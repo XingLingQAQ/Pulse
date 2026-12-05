@@ -1,7 +1,8 @@
 use windows_numerics::Vector2;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
@@ -402,6 +403,87 @@ impl Painter {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+        }
+    }
+
+    pub fn draw_area_chart(
+        &self,
+        rect: Rect,
+        values: &[f32],
+        max_val: f32,
+        stroke: D2D1_COLOR_F,
+        fill: D2D1_COLOR_F,
+        grid: D2D1_COLOR_F,
+    ) {
+        for i in 1..=4 {
+            let y = rect.y + (rect.h / 5.0) * i as f32;
+            self.draw_line(rect.x, y, rect.x + rect.w, y, 1.0, grid);
+        }
+        if values.len() < 2 || max_val <= 0.0 || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let Some(brush) = self.brush.as_ref() else {
+            return;
+        };
+
+        let pad_y = 10.0;
+        let usable_h = (rect.h - pad_y * 2.0).max(1.0);
+        let slots = (values.len() - 1).max(1) as f32;
+        let step_x = rect.w / slots;
+
+        let point_at = |idx: usize, val: f32| -> Vector2 {
+            let norm = (val / max_val).clamp(0.0, 1.0);
+            Vector2 {
+                X: rect.x + idx as f32 * step_x,
+                Y: rect.y + rect.h - pad_y - norm * usable_h,
+            }
+        };
+
+        // SAFETY: Path geometry is created from the same D2D1Factory and closed before draw.
+        unsafe {
+            if let Ok(area_geo) = self.factory.CreatePathGeometry() {
+                if let Ok(sink) = area_geo.Open() {
+                    let first = point_at(0, values[0]);
+                    sink.BeginFigure(
+                        Vector2 {
+                            X: first.X,
+                            Y: rect.y + rect.h,
+                        },
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    sink.AddLine(first);
+                    for (idx, &v) in values.iter().enumerate().skip(1) {
+                        sink.AddLine(point_at(idx, v));
+                    }
+                    let last_x = rect.x + (values.len() - 1) as f32 * step_x;
+                    sink.AddLine(Vector2 {
+                        X: last_x,
+                        Y: rect.y + rect.h,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    if sink.Close().is_ok() {
+                        brush.SetColor(&fill);
+                        target.FillGeometry(&area_geo, brush, None);
+                    }
+                }
+            }
+
+            if let Ok(line_geo) = self.factory.CreatePathGeometry() {
+                if let Ok(sink) = line_geo.Open() {
+                    sink.BeginFigure(point_at(0, values[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+                    for (idx, &v) in values.iter().enumerate().skip(1) {
+                        sink.AddLine(point_at(idx, v));
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        brush.SetColor(&stroke);
+                        target.DrawGeometry(&line_geo, brush, 1.6, None);
+                    }
+                }
+            }
         }
     }
 

@@ -127,8 +127,17 @@ fn terminates_only_the_spawned_child() -> Result<(), Box<dyn std::error::Error>>
 #[test]
 fn collects_real_windows_snapshots() -> Result<(), Box<dyn std::error::Error>> {
     let mut collector = SystemCollector::new()?;
+    let cpu_name = collector.cpu_name.clone();
+    let cpu_mhz = collector.cpu_mhz;
     collector.buffer.resize(1, 0);
     let first = collector.collect()?;
+    assert_eq!(first.summary.net_rx_bytes_per_sec, 0);
+    assert_eq!(first.summary.net_tx_bytes_per_sec, 0);
+    assert_eq!(first.summary.disk_total_bytes_per_sec, 0);
+    assert_eq!(first.summary.cpu_name, cpu_name);
+    assert_eq!(first.summary.cpu_mhz, cpu_mhz);
+    assert!(!cpu_name.is_empty());
+    assert_eq!(cpu_name, cpu_name.trim());
     assert!(collector.buffer.len() > 1);
     assert!(
         first
@@ -143,6 +152,16 @@ fn collects_real_windows_snapshots() -> Result<(), Box<dyn std::error::Error>> {
     assert!(second.summary.logical_cpus > 0);
     assert!(second.summary.memory_total_bytes > 0);
     assert!(second.summary.memory_used_bytes <= second.summary.memory_total_bytes);
+    assert!(second.summary.memory_commit_limit_bytes > 0);
+    assert!(second.summary.memory_committed_bytes <= second.summary.memory_commit_limit_bytes);
+    assert_eq!(second.summary.cpu_name, cpu_name);
+    assert_eq!(second.summary.cpu_mhz, cpu_mhz);
+    assert_eq!(
+        second.summary.disk_total_bytes_per_sec,
+        second.processes.iter().fold(0u64, |total, process| {
+            total.saturating_add(process.disk_bytes_per_sec)
+        })
+    );
     assert_eq!(
         second.summary.process_count as usize,
         second.processes.len()
@@ -178,5 +197,18 @@ fn collects_real_windows_snapshots() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(second.summary.self_private_bytes, own.private_working_set);
     assert!(own.private_working_set > 0);
     assert!(!own.name.is_empty());
+    Ok(())
+}
+
+#[test]
+fn collect_uses_cached_cpu_information() -> Result<(), CoreError> {
+    let mut collector = SystemCollector::new()?;
+    collector.cpu_name = "Cached CPU".to_owned();
+    collector.cpu_mhz = 1234;
+    for _ in 0..2 {
+        let snapshot = collector.collect()?;
+        assert_eq!(snapshot.summary.cpu_name, "Cached CPU");
+        assert_eq!(snapshot.summary.cpu_mhz, 1234);
+    }
     Ok(())
 }

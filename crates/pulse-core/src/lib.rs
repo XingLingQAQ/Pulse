@@ -1,3 +1,5 @@
+mod cpu;
+mod net;
 mod nt;
 
 use std::collections::HashMap;
@@ -39,6 +41,14 @@ pub struct SystemSummary {
     pub total_cpu_percent: f32,
     pub memory_used_bytes: u64,
     pub memory_total_bytes: u64,
+    pub memory_committed_bytes: u64,
+    pub memory_commit_limit_bytes: u64,
+    pub disk_total_bytes_per_sec: u64,
+    pub net_rx_bytes_per_sec: u64,
+    pub net_tx_bytes_per_sec: u64,
+    pub cpu_name: String,
+    pub cpu_mhz: u32,
+    pub net_adapter_name: String,
     pub process_count: u32,
     pub thread_count: u32,
     pub handle_count: u32,
@@ -119,6 +129,9 @@ pub struct SystemCollector {
     current: HashMap<u32, ProcessCounters>,
     last_sample: Option<Instant>,
     logical_cpus: u32,
+    cpu_name: String,
+    cpu_mhz: u32,
+    previous_network: Option<net::NetworkCounters>,
 }
 
 impl SystemCollector {
@@ -126,12 +139,16 @@ impl SystemCollector {
         let mut info = SYSTEM_INFO::default();
         // SAFETY: info is writable storage for SYSTEM_INFO.
         unsafe { GetSystemInfo(&mut info) };
+        let (cpu_name, cpu_mhz) = cpu::read_info();
         Ok(Self {
             buffer: vec![0; 64 * 1024],
             previous: HashMap::new(),
             current: HashMap::new(),
             last_sample: None,
             logical_cpus: info.dwNumberOfProcessors,
+            cpu_name,
+            cpu_mhz,
+            previous_network: None,
         })
     }
 
@@ -150,9 +167,21 @@ impl SystemCollector {
         let elapsed_secs = self
             .last_sample
             .map_or(0.0, |last| sampled_at.duration_since(last).as_secs_f64());
+        let (network, net_adapter_name) = net::collect()?;
+        let (net_rx_bytes_per_sec, net_tx_bytes_per_sec) =
+            network.rates(self.previous_network.as_ref(), elapsed_secs);
         let mut summary = SystemSummary {
             memory_used_bytes: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
             memory_total_bytes: memory.ullTotalPhys,
+            memory_committed_bytes: memory
+                .ullTotalPageFile
+                .saturating_sub(memory.ullAvailPageFile),
+            memory_commit_limit_bytes: memory.ullTotalPageFile,
+            net_rx_bytes_per_sec,
+            net_tx_bytes_per_sec,
+            cpu_name: self.cpu_name.clone(),
+            cpu_mhz: self.cpu_mhz,
+            net_adapter_name,
             process_count: records.len() as u32,
             logical_cpus: self.logical_cpus,
             uptime_secs: timestamp_ms / 1000,
@@ -169,6 +198,8 @@ impl SystemCollector {
             // PID 0 accounts for idle time, not CPU usage.
             process.cpu_percent = if process.pid == 0 { 0.0 } else { cpu };
             process.disk_bytes_per_sec = disk;
+            summary.disk_total_bytes_per_sec =
+                summary.disk_total_bytes_per_sec.saturating_add(disk);
             summary.total_cpu_percent += process.cpu_percent;
             summary.thread_count = summary.thread_count.saturating_add(process.threads);
             summary.handle_count = summary.handle_count.saturating_add(process.handles);
@@ -181,12 +212,21 @@ impl SystemCollector {
         summary.total_cpu_percent = summary.total_cpu_percent.clamp(0.0, 100.0);
         std::mem::swap(&mut self.previous, &mut self.current);
         self.last_sample = Some(sampled_at);
+        self.previous_network = Some(network);
         Ok(SystemSnapshot {
             timestamp_ms,
             summary,
             processes,
         })
     }
+}
+
+fn decode_utf16_nul(value: &[u16]) -> String {
+    let end = value
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(value.len());
+    String::from_utf16_lossy(&value[..end])
 }
 
 pub fn terminate_process(pid: u32) -> Result<(), CoreError> {

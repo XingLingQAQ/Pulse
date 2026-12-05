@@ -28,6 +28,9 @@ fn snapshot(processes: Vec<ProcessSample>) -> SystemSnapshot {
             total_cpu_percent: 25.0,
             memory_used_bytes: 256,
             memory_total_bytes: 1024,
+            disk_total_bytes_per_sec: 1_572_864,
+            net_rx_bytes_per_sec: 262_144,
+            net_tx_bytes_per_sec: 524_288,
             ..Default::default()
         },
         processes,
@@ -118,20 +121,29 @@ fn paused_state_preserves_snapshot_and_histories_then_resumes() {
     let first = state.latest.clone().unwrap();
     assert_eq!(state.cpu_history.latest(), 25.0);
     assert_eq!(state.mem_history.latest(), 25.0);
+    assert_eq!(state.disk_history.latest(), 1.5);
+    assert_eq!(state.net_history.latest(), 0.75);
     let mut next = snapshot(vec![]);
     next.summary.total_cpu_percent = 50.0;
     next.summary.memory_used_bytes = 512;
+    next.summary.disk_total_bytes_per_sec = 2 * 1024 * 1024;
+    next.summary.net_rx_bytes_per_sec = 1024 * 1024;
+    next.summary.net_tx_bytes_per_sec = 2 * 1024 * 1024;
     let next = Arc::new(next);
     state.paused = true;
     state.apply_snapshot(next.clone());
     assert!(Arc::ptr_eq(state.latest.as_ref().unwrap(), &first));
     assert_eq!(state.cpu_history.to_vec(), vec![25.0]);
     assert_eq!(state.mem_history.to_vec(), vec![25.0]);
+    assert_eq!(state.disk_history.to_vec(), vec![1.5]);
+    assert_eq!(state.net_history.to_vec(), vec![0.75]);
     state.paused = false;
     state.apply_snapshot(next.clone());
     assert!(Arc::ptr_eq(state.latest.as_ref().unwrap(), &next));
     assert_eq!(state.cpu_history.to_vec(), vec![25.0, 50.0]);
     assert_eq!(state.mem_history.to_vec(), vec![25.0, 50.0]);
+    assert_eq!(state.disk_history.to_vec(), vec![1.5, 2.0]);
+    assert_eq!(state.net_history.to_vec(), vec![0.75, 3.0]);
 }
 
 #[test]
@@ -141,6 +153,9 @@ fn history_is_capped_at_sixty_and_handles_zero_total_memory() {
         let mut next = snapshot(vec![]);
         next.summary.total_cpu_percent = value as f32;
         next.summary.memory_total_bytes = 0;
+        next.summary.disk_total_bytes_per_sec = value * 1024 * 1024;
+        next.summary.net_rx_bytes_per_sec = value * 1024 * 1024;
+        next.summary.net_tx_bytes_per_sec = value * 1024 * 1024;
         state.apply_snapshot(Arc::new(next));
     }
     assert_eq!(state.cpu_history.len(), 60);
@@ -149,6 +164,38 @@ fn history_is_capped_at_sixty_and_handles_zero_total_memory() {
         (5..65).map(|n| n as f32).collect::<Vec<_>>()
     );
     assert_eq!(state.mem_history.to_vec(), vec![0.0; 60]);
+    assert_eq!(state.disk_history.len(), 60);
+    assert_eq!(state.disk_history.to_vec(), state.cpu_history.to_vec());
+    assert_eq!(state.net_history.len(), 60);
+    assert_eq!(
+        state.net_history.to_vec(),
+        (5..65).map(|n| (n * 2) as f32).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn disk_and_network_histories_start_empty_and_record_zero_rates() {
+    let mut state = AppState::new();
+    assert!(state.disk_history.is_empty());
+    assert!(state.net_history.is_empty());
+    let mut next = snapshot(vec![]);
+    next.summary = SystemSummary::default();
+    state.apply_snapshot(Arc::new(next));
+    assert_eq!(state.disk_history.to_vec(), vec![0.0]);
+    assert_eq!(state.net_history.to_vec(), vec![0.0]);
+}
+
+#[test]
+fn network_history_saturates_before_converting_to_megabytes() {
+    let mut state = AppState::new();
+    let mut next = snapshot(vec![]);
+    next.summary.disk_total_bytes_per_sec = u64::MAX;
+    next.summary.net_rx_bytes_per_sec = u64::MAX;
+    next.summary.net_tx_bytes_per_sec = u64::MAX;
+    state.apply_snapshot(Arc::new(next));
+    let expected = u64::MAX as f32 / (1024.0 * 1024.0);
+    assert_eq!(state.disk_history.latest(), expected);
+    assert_eq!(state.net_history.latest(), expected);
 }
 
 #[test]

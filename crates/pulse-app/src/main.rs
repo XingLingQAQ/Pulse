@@ -4,7 +4,7 @@ use pulse_core::terminate_process;
 use pulse_state::{AppState, CollectorLoop, SharedSnapshot, SortColumn};
 use pulse_ui::{PulseUi, UiAction};
 use pulse_win32::{
-    WindowConfig, WindowHandler, close_window, invalidate, minimize_window, post_snapshot_ready,
+    WindowConfig, WindowHandler, close_window, hide_to_tray, invalidate, post_snapshot_ready,
     run_window, toggle_maximize_window,
 };
 use windows::Win32::Foundation::HWND;
@@ -93,6 +93,11 @@ impl WindowHandler for PulseApp {
                     ui.scroll_offset = 0.0;
                 }
             }
+            UiAction::SelectMetric(metric) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.active_metric = metric;
+                }
+            }
             UiAction::SetMode(mode) => {
                 self.state.mode = mode;
             }
@@ -137,7 +142,13 @@ impl WindowHandler for PulseApp {
                     }
                 }
             }
-            UiAction::WinMinimize => minimize_window(hwnd),
+            UiAction::WinMinimize => {
+                if let Some(ui) = &mut self.ui {
+                    ui.discard_resources();
+                }
+                hide_to_tray(hwnd);
+                return;
+            }
             UiAction::WinMaximize => toggle_maximize_window(hwnd),
             UiAction::WinClose => close_window(hwnd),
         }
@@ -153,7 +164,6 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool) {
-        // Ctrl+F focuses search; Esc clears focus/query.
         if ctrl && (vk == b'F' as u16) {
             if let Some(ui) = &mut self.ui {
                 ui.search_focused = true;
@@ -191,8 +201,18 @@ impl WindowHandler for PulseApp {
         }
     }
 
+    fn on_hidden_to_tray(&mut self) {
+        if let Some(ui) = &mut self.ui {
+            ui.discard_resources();
+        }
+    }
+
     fn is_drag_region(&self, x: f32, y: f32) -> bool {
         self.ui.as_ref().is_some_and(|u| u.is_drag_region(x, y))
+    }
+
+    fn ime_position(&self) -> Option<(f32, f32)> {
+        self.ui.as_ref().and_then(|u| u.ime_position())
     }
 }
 

@@ -4,8 +4,9 @@ pub mod theme;
 use painter::{FontStyle, Painter, Rect, TextAlign};
 use pulse_state::{AppState, ProcessFilter, ProcessRow, SortColumn, ViewMode};
 use taffy::prelude::*;
-use theme::Theme;
+use theme::{Theme, ThemeMode};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -16,9 +17,18 @@ pub enum ActiveTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerfMetric {
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAction {
     None,
     SelectTab(ActiveTab),
+    SelectMetric(PerfMetric),
     SetMode(ViewMode),
     SetFilter(ProcessFilter),
     CycleSort,
@@ -42,6 +52,7 @@ struct HitRegion {
 pub struct PulseUi {
     pub theme: Theme,
     pub active_tab: ActiveTab,
+    pub active_metric: PerfMetric,
     pub search_focused: bool,
     pub scroll_offset: f32,
     pub hover_pos: (f32, f32),
@@ -51,6 +62,7 @@ pub struct PulseUi {
     painter: Painter,
     hit_regions: Vec<HitRegion>,
     header_rect: Rect,
+    search_rect: Rect,
     list_viewport: Rect,
 }
 
@@ -66,6 +78,7 @@ impl PulseUi {
         Ok(Self {
             theme: Theme::light(),
             active_tab: ActiveTab::Processes,
+            active_metric: PerfMetric::Cpu,
             search_focused: false,
             scroll_offset: 0.0,
             hover_pos: (-1.0, -1.0),
@@ -75,6 +88,7 @@ impl PulseUi {
             painter: Painter::new(dpi)?,
             hit_regions: Vec::with_capacity(64),
             header_rect: Rect::default(),
+            search_rect: Rect::default(),
             list_viewport: Rect::default(),
         })
     }
@@ -90,8 +104,20 @@ impl PulseUi {
         self.painter.resize(phys_w, phys_h);
     }
 
+    pub fn discard_resources(&mut self) {
+        self.painter.discard_resources();
+    }
+
     pub fn toggle_software_render(&mut self) {
         self.painter.toggle_software();
+    }
+
+    pub fn ime_position(&self) -> Option<(f32, f32)> {
+        if self.search_focused && self.search_rect.w > 0.0 {
+            Some((self.search_rect.x + 12.0, self.search_rect.y + self.search_rect.h + 4.0))
+        } else {
+            None
+        }
     }
 
     pub fn scroll(&mut self, wheel_steps: f32, total_rows: usize) {
@@ -234,13 +260,21 @@ impl PulseUi {
 
         match self.active_tab {
             ActiveTab::Processes => self.draw_processes_tab(body_r, state, &rows),
-            ActiveTab::Performance => self.draw_placeholder_tab(body_r, "性能", "Phase 2 将接入 60 秒实时折线图与硬件指标"),
-            ActiveTab::Network => self.draw_placeholder_tab(body_r, "端口与网络", "Phase 3 将接入 IP Helper 端口反查与 ETW 流量监控"),
-            ActiveTab::Startup => self.draw_placeholder_tab(body_r, "启动项", "Phase 4 将接入注册表 Run、启动目录与计划任务管理"),
+            ActiveTab::Performance => self.draw_performance_tab(body_r, state),
+            ActiveTab::Network => self.draw_placeholder_tab(
+                body_r,
+                "端口与网络",
+                "Phase 3 将接入 IP Helper 端口反查与进程网络监控",
+            ),
+            ActiveTab::Startup => self.draw_placeholder_tab(
+                body_r,
+                "启动项",
+                "Phase 4 将接入注册表 Run、启动目录与计划任务管理",
+            ),
         }
 
         if let Some(toast) = &self.status_toast {
-            let tw = 220.0;
+            let tw = 240.0;
             let th = 30.0;
             let tr = Rect::new(self.width - tw - 18.0, self.height - th - 16.0, tw, th);
             self.painter.fill_rounded_rect(tr, 8.0, t.ink);
@@ -257,7 +291,6 @@ impl PulseUi {
         self.painter
             .draw_line(r.x + r.w - 0.5, r.y, r.x + r.w - 0.5, r.y + r.h, 1.0, t.border);
 
-        // Brand mark
         self.painter.fill_circle(r.x + 26.0, r.y + 27.0, 4.0, t.ink);
         self.painter.draw_text(
             "Pulse",
@@ -311,7 +344,6 @@ impl PulseUi {
             y += 38.0;
         }
 
-        // Bottom quiet metadata
         let meta_y = r.y + r.h - 74.0;
         self.painter
             .draw_line(r.x + 16.0, meta_y, r.x + r.w - 16.0, meta_y, 1.0, t.border);
@@ -366,25 +398,31 @@ impl PulseUi {
         self.painter
             .draw_line(r.x, r.y + r.h - 0.5, r.x + r.w, r.y + r.h - 0.5, 1.0, t.border);
 
-        // Search input box
         let search_r = Rect::new(r.x + 22.0, r.y + 11.0, 260.0, 32.0);
+        self.search_rect = search_r;
         self.painter.fill_rounded_rect(search_r, 8.0, t.subtle);
         if self.search_focused {
             self.painter
                 .stroke_rounded_rect(search_r, 8.0, 1.0, t.border_strong);
         }
-        let search_label = if state.search_query.is_empty() {
-            "搜索进程或 PID"
+        let search_display = if state.search_query.is_empty() {
+            if self.search_focused {
+                "|".to_string()
+            } else {
+                "搜索进程或 PID".to_string()
+            }
+        } else if self.search_focused {
+            format!("{}|", state.search_query)
         } else {
-            state.search_query.as_str()
+            state.search_query.clone()
         };
-        let search_color = if state.search_query.is_empty() {
+        let search_color = if state.search_query.is_empty() && !self.search_focused {
             t.text_3
         } else {
             t.text_1
         };
         self.painter.draw_text(
-            search_label,
+            &search_display,
             Rect::new(search_r.x + 12.0, search_r.y, search_r.w - 58.0, search_r.h),
             FontStyle::Small,
             TextAlign::Left,
@@ -402,7 +440,6 @@ impl PulseUi {
             action: UiAction::FocusSearch,
         });
 
-        // Window controls on far right
         let win_btn_w = 28.0;
         let close_r = Rect::new(r.x + r.w - 16.0 - win_btn_w, r.y + 13.0, win_btn_w, 28.0);
         let max_r = Rect::new(close_r.x - win_btn_w - 4.0, r.y + 13.0, win_btn_w, 28.0);
@@ -420,27 +457,27 @@ impl PulseUi {
             self.hit_regions.push(HitRegion { rect: btn, action: act });
         }
 
-        // End task button
         let end_r = Rect::new(min_r.x - 88.0, r.y + 11.0, 76.0, 32.0);
-        let end_hover = end_r.contains(self.hover_pos.0, self.hover_pos.1);
-        if end_hover {
-            self.painter.fill_rounded_rect(end_r, 8.0, t.hover);
+        if self.active_tab == ActiveTab::Processes {
+            let end_hover = end_r.contains(self.hover_pos.0, self.hover_pos.1);
+            if end_hover {
+                self.painter.fill_rounded_rect(end_r, 8.0, t.hover);
+            }
+            self.painter
+                .stroke_rounded_rect(end_r, 8.0, 1.0, t.border_strong);
+            self.painter.draw_text(
+                "结束任务",
+                end_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                if end_hover { t.danger } else { t.text_2 },
+            );
+            self.hit_regions.push(HitRegion {
+                rect: end_r,
+                action: UiAction::EndSelected,
+            });
         }
-        self.painter
-            .stroke_rounded_rect(end_r, 8.0, 1.0, t.border_strong);
-        self.painter.draw_text(
-            "结束任务",
-            end_r,
-            FontStyle::Small,
-            TextAlign::Center,
-            if end_hover { t.danger } else { t.text_2 },
-        );
-        self.hit_regions.push(HitRegion {
-            rect: end_r,
-            action: UiAction::EndSelected,
-        });
 
-        // Theme toggle button
         let theme_r = Rect::new(end_r.x - 40.0, r.y + 11.0, 32.0, 32.0);
         if theme_r.contains(self.hover_pos.0, self.hover_pos.1) {
             self.painter.fill_rounded_rect(theme_r, 8.0, t.hover);
@@ -448,7 +485,7 @@ impl PulseUi {
         self.painter
             .stroke_rounded_rect(theme_r, 8.0, 1.0, t.border_strong);
         self.painter.draw_text(
-            if t.mode == theme::ThemeMode::Light { "☾" } else { "☀" },
+            if t.mode == ThemeMode::Light { "☾" } else { "☀" },
             theme_r,
             FontStyle::Body,
             TextAlign::Center,
@@ -459,7 +496,6 @@ impl PulseUi {
             action: UiAction::ToggleTheme,
         });
 
-        // Pause / Live button
         let pause_r = Rect::new(theme_r.x - 66.0, r.y + 11.0, 58.0, 32.0);
         if pause_r.contains(self.hover_pos.0, self.hover_pos.1) {
             self.painter.fill_rounded_rect(pause_r, 8.0, t.hover);
@@ -478,7 +514,6 @@ impl PulseUi {
             action: UiAction::TogglePause,
         });
 
-        // Segmented Normal / Pro toggle
         let seg_r = Rect::new(pause_r.x - 116.0, r.y + 11.0, 108.0, 32.0);
         self.painter.fill_rounded_rect(seg_r, 8.0, t.track);
         let norm_r = Rect::new(seg_r.x + 2.0, seg_r.y + 2.0, 52.0, 28.0);
@@ -515,7 +550,6 @@ impl PulseUi {
     fn draw_processes_tab(&mut self, r: Rect, state: &AppState, rows: &[ProcessRow]) {
         let t = self.theme;
 
-        // 1. Quiet KPI Strip
         let kpi_r = Rect::new(r.x, r.y, r.w, KPI_H);
         self.painter.draw_line(
             kpi_r.x,
@@ -526,36 +560,33 @@ impl PulseUi {
             t.border,
         );
 
-        let (cpu_val, cpu_sub, mem_val, mem_sub, proc_val, proc_sub, up_val) =
+        let (cpu_val, cpu_sub, mem_val, mem_sub, disk_val, net_val) =
             if let Some(snap) = &state.latest {
                 let s = &snap.summary;
+                let net_total = s.net_rx_bytes_per_sec.saturating_add(s.net_tx_bytes_per_sec);
+                let ghz = if s.cpu_mhz > 0 {
+                    format!("{:.2} GHz", s.cpu_mhz as f32 / 1000.0)
+                } else {
+                    format!("{} 核", s.logical_cpus)
+                };
                 (
                     format!("{:.1}%", s.total_cpu_percent),
-                    format!("{} 逻辑核", s.logical_cpus),
+                    ghz,
                     format_gb(s.memory_used_bytes),
                     format!("/ {}", format_gb(s.memory_total_bytes)),
-                    format!("{}", s.process_count),
-                    format!("{} 线程", s.thread_count),
-                    format_uptime(s.uptime_secs),
+                    format_rate(s.disk_total_bytes_per_sec),
+                    format_rate(net_total),
                 )
             } else {
-                (
-                    "--".into(),
-                    "采集中".into(),
-                    "--".into(),
-                    "".into(),
-                    "--".into(),
-                    "".into(),
-                    "--".into(),
-                )
+                ("--".into(), "采集中".into(), "--".into(), "".into(), "--".into(), "--".into())
             };
 
         let col_w = (kpi_r.w - 44.0) / 4.0;
         let kpis = [
             ("CPU", cpu_val.as_str(), cpu_sub.as_str()),
             ("内存", mem_val.as_str(), mem_sub.as_str()),
-            ("进程", proc_val.as_str(), proc_sub.as_str()),
-            ("运行时间", up_val.as_str(), "系统快照"),
+            ("磁盘", disk_val.as_str(), "总吞吐"),
+            ("网络", net_val.as_str(), "实时"),
         ];
         for (idx, (label, val, sub)) in kpis.iter().enumerate() {
             let x = kpi_r.x + 22.0 + col_w * idx as f32;
@@ -568,21 +599,20 @@ impl PulseUi {
             );
             self.painter.draw_text(
                 val,
-                Rect::new(x, kpi_r.y + 29.0, 108.0, 26.0),
+                Rect::new(x, kpi_r.y + 29.0, 118.0, 26.0),
                 FontStyle::KpiValue,
                 TextAlign::Left,
                 t.text_1,
             );
             self.painter.draw_text(
                 sub,
-                Rect::new(x + 92.0, kpi_r.y + 34.0, (col_w - 100.0).max(20.0), 18.0),
+                Rect::new(x + 114.0, kpi_r.y + 34.0, (col_w - 122.0).max(20.0), 18.0),
                 FontStyle::SmallMono,
                 TextAlign::Left,
                 t.text_3,
             );
         }
 
-        // 2. Filter & Sort Sub-bar
         let sub_r = Rect::new(r.x, kpi_r.y + kpi_r.h, r.w, SUBBAR_H);
         self.painter.draw_line(
             sub_r.x,
@@ -641,7 +671,6 @@ impl PulseUi {
             action: UiAction::CycleSort,
         });
 
-        // 3. Column Header
         let hdr_r = Rect::new(r.x + 22.0, sub_r.y + sub_r.h + 4.0, r.w - 44.0, COLHDR_H);
         let is_pro = state.mode == ViewMode::Pro;
         let col_disk_w = 88.0;
@@ -664,7 +693,6 @@ impl PulseUi {
         self.painter.draw_text("内存", Rect::new(x_mem, hdr_r.y, col_mem_w, hdr_r.h), FontStyle::Small, TextAlign::Right, t.text_3);
         self.painter.draw_text("磁盘", Rect::new(x_disk, hdr_r.y, col_disk_w, hdr_r.h), FontStyle::Small, TextAlign::Right, t.text_3);
 
-        // 4. Virtualized Process List
         let list_y = hdr_r.y + hdr_r.h + 2.0;
         let list_h = (r.y + r.h - list_y - 8.0).max(1.0);
         self.list_viewport = Rect::new(r.x + 12.0, list_y, r.w - 24.0, list_h);
@@ -701,7 +729,6 @@ impl PulseUi {
                 self.painter.fill_rounded_rect(row_r, 9.0, t.hover);
             }
 
-            // Quiet activity dot
             let dot_color = if row.cpu_percent >= 5.0 { t.ink } else { t.text_3 };
             self.painter
                 .fill_circle(x_name + 4.0, ry + ROW_H * 0.5, 3.0, dot_color);
@@ -755,6 +782,274 @@ impl PulseUi {
                 rect: row_r,
                 action: UiAction::SelectProcess(row.pid),
             });
+        }
+    }
+
+    fn draw_performance_tab(&mut self, r: Rect, state: &AppState) {
+        let t = self.theme;
+        let left_w = 204.0;
+        let left_r = Rect::new(r.x, r.y, left_w, r.h);
+        let right_r = Rect::new(r.x + left_w, r.y, (r.w - left_w).max(1.0), r.h);
+
+        self.painter.draw_line(
+            left_r.x + left_r.w - 0.5,
+            left_r.y,
+            left_r.x + left_r.w - 0.5,
+            left_r.y + left_r.h,
+            1.0,
+            t.border,
+        );
+
+        let snap = state.latest.as_ref();
+        let cpu_pct = state.cpu_history.latest();
+        let mem_pct = state.mem_history.latest();
+        let disk_mb = state.disk_history.latest();
+        let net_mb = state.net_history.latest();
+
+        let (cpu_sub, mem_sub, disk_sub, net_sub) = if let Some(s) = snap {
+            let sm = &s.summary;
+            let ghz = if sm.cpu_mhz > 0 {
+                format!("{:.2} GHz · {} 核", sm.cpu_mhz as f32 / 1000.0, sm.logical_cpus)
+            } else {
+                format!("{} 逻辑核", sm.logical_cpus)
+            };
+            let adapter = if sm.net_adapter_name.is_empty() {
+                "网络适配器".to_string()
+            } else {
+                sm.net_adapter_name.clone()
+            };
+            (
+                ghz,
+                format!("{} / {}", format_gb(sm.memory_used_bytes), format_gb(sm.memory_total_bytes)),
+                "进程总 I/O".to_string(),
+                adapter,
+            )
+        } else {
+            ("采集中".into(), "--".into(), "--".into(), "--".into())
+        };
+
+        let cards = [
+            (PerfMetric::Cpu, "CPU", format!("{:.0}%", cpu_pct), cpu_sub),
+            (PerfMetric::Memory, "内存", format!("{:.0}%", mem_pct), mem_sub),
+            (PerfMetric::Disk, "磁盘", format!("{:.1} MB/s", disk_mb), disk_sub),
+            (PerfMetric::Network, "网络", format!("{:.1} MB/s", net_mb), net_sub),
+        ];
+
+        let mut cy = left_r.y + 14.0;
+        for (metric, title, val, sub) in cards {
+            let btn = Rect::new(left_r.x + 12.0, cy, left_r.w - 24.0, 52.0);
+            let active = self.active_metric == metric;
+            if active {
+                self.painter.fill_rounded_rect(btn, 8.0, t.nav_active);
+            } else if btn.contains(self.hover_pos.0, self.hover_pos.1) {
+                self.painter.fill_rounded_rect(btn, 8.0, t.hover);
+            }
+            self.painter.draw_text(
+                title,
+                Rect::new(btn.x + 12.0, btn.y + 8.0, 70.0, 18.0),
+                if active { FontStyle::BodyMedium } else { FontStyle::Body },
+                TextAlign::Left,
+                if active { t.text_1 } else { t.text_2 },
+            );
+            self.painter.draw_text(
+                &val,
+                Rect::new(btn.x + 84.0, btn.y + 8.0, btn.w - 96.0, 18.0),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                t.text_1,
+            );
+            self.painter.draw_text(
+                &sub,
+                Rect::new(btn.x + 12.0, btn.y + 28.0, btn.w - 24.0, 16.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: btn,
+                action: UiAction::SelectMetric(metric),
+            });
+            cy += 58.0;
+        }
+
+        // Right detail pane
+        let pad = 26.0;
+        let content_w = (right_r.w - pad * 2.0).max(120.0);
+        let (title, big_val, series, max_val, stats) = match self.active_metric {
+            PerfMetric::Cpu => {
+                let (name, mhz, procs_threads, handles, uptime) = snap
+                    .map(|s| {
+                        let sm = &s.summary;
+                        (
+                            if sm.cpu_name.is_empty() { "CPU".into() } else { sm.cpu_name.clone() },
+                            if sm.cpu_mhz > 0 { format!("{:.2} GHz", sm.cpu_mhz as f32 / 1000.0) } else { "--".into() },
+                            format!("{} / {}", sm.process_count, sm.thread_count),
+                            format!("{}", sm.handle_count),
+                            format_uptime(sm.uptime_secs),
+                        )
+                    })
+                    .unwrap_or_else(|| ("CPU".into(), "--".into(), "--".into(), "--".into(), "--".into()));
+                (
+                    format!("CPU · {}", name),
+                    format!("{:.1}%", cpu_pct),
+                    state.cpu_history.to_vec(),
+                    100.0_f32,
+                    [
+                        ("基准频率", mhz),
+                        ("进程 / 线程", procs_threads),
+                        ("句柄总数", handles),
+                        ("运行时间", uptime),
+                    ],
+                )
+            }
+            PerfMetric::Memory => {
+                let (used, avail, commit, pct) = snap
+                    .map(|s| {
+                        let sm = &s.summary;
+                        let avail_b = sm.memory_total_bytes.saturating_sub(sm.memory_used_bytes);
+                        (
+                            format_gb(sm.memory_used_bytes),
+                            format_gb(avail_b),
+                            format!("{} / {}", format_gb(sm.memory_committed_bytes), format_gb(sm.memory_commit_limit_bytes)),
+                            format!("{:.1}%", mem_pct),
+                        )
+                    })
+                    .unwrap_or_else(|| ("--".into(), "--".into(), "--".into(), "--".into()));
+                let total_lbl = snap
+                    .map(|s| format_gb(s.summary.memory_total_bytes))
+                    .unwrap_or_else(|| "--".into());
+                (
+                    format!("内存 · {}", total_lbl),
+                    format!("{:.1}%", mem_pct),
+                    state.mem_history.to_vec(),
+                    100.0_f32,
+                    [
+                        ("使用中", used),
+                        ("可用内存", avail),
+                        ("已提交", commit),
+                        ("占用率", pct),
+                    ],
+                )
+            }
+            PerfMetric::Disk => {
+                let series = state.disk_history.to_vec();
+                let peak = series.iter().copied().fold(10.0_f32, f32::max) * 1.2;
+                let (cur, peak_s, procs, up) = snap
+                    .map(|s| {
+                        let sm = &s.summary;
+                        (
+                            format_rate(sm.disk_total_bytes_per_sec),
+                            format!("{:.1} MB/s", series.iter().copied().fold(0.0_f32, f32::max)),
+                            format!("{}", sm.process_count),
+                            format_uptime(sm.uptime_secs),
+                        )
+                    })
+                    .unwrap_or_else(|| ("--".into(), "--".into(), "--".into(), "--".into()));
+                (
+                    "磁盘 · 系统总吞吐".to_string(),
+                    format!("{:.1} MB/s", disk_mb),
+                    series,
+                    peak,
+                    [
+                        ("当前速率", cur),
+                        ("60s 峰值", peak_s),
+                        ("活跃进程", procs),
+                        ("运行时间", up),
+                    ],
+                )
+            }
+            PerfMetric::Network => {
+                let series = state.net_history.to_vec();
+                let peak = series.iter().copied().fold(5.0_f32, f32::max) * 1.2;
+                let (adapter, rx, tx, peak_s) = snap
+                    .map(|s| {
+                        let sm = &s.summary;
+                        (
+                            if sm.net_adapter_name.is_empty() { "网络".into() } else { sm.net_adapter_name.clone() },
+                            format_rate(sm.net_rx_bytes_per_sec),
+                            format_rate(sm.net_tx_bytes_per_sec),
+                            format!("{:.1} MB/s", series.iter().copied().fold(0.0_f32, f32::max)),
+                        )
+                    })
+                    .unwrap_or_else(|| ("网络".into(), "--".into(), "--".into(), "--".into()));
+                (
+                    format!("网络 · {}", adapter),
+                    format!("{:.1} MB/s", net_mb),
+                    series,
+                    peak,
+                    [
+                        ("接收", rx),
+                        ("发送", tx),
+                        ("60s 峰值", peak_s),
+                        ("采集方式", "IP Helper".into()),
+                    ],
+                )
+            }
+        };
+
+        self.painter.draw_text(
+            &title,
+            Rect::new(right_r.x + pad, right_r.y + 22.0, content_w - 130.0, 24.0),
+            FontStyle::Brand,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            "60 秒定长环形缓冲 · 按需局部重绘",
+            Rect::new(right_r.x + pad, right_r.y + 46.0, content_w - 130.0, 18.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        self.painter.draw_text(
+            &big_val,
+            Rect::new(right_r.x + pad + content_w - 130.0, right_r.y + 22.0, 130.0, 32.0),
+            FontStyle::KpiValue,
+            TextAlign::Right,
+            t.text_1,
+        );
+
+        let chart_box = Rect::new(right_r.x + pad, right_r.y + 82.0, content_w, 260.0);
+        self.painter.fill_rounded_rect(chart_box, 12.0, t.panel);
+        self.painter
+            .stroke_rounded_rect(chart_box, 12.0, 1.0, t.border);
+
+        let fill_color = D2D1_COLOR_F {
+            r: t.ink.r,
+            g: t.ink.g,
+            b: t.ink.b,
+            a: if t.mode == ThemeMode::Dark { 0.11 } else { 0.065 },
+        };
+        let inner_chart = Rect::new(
+            chart_box.x + 12.0,
+            chart_box.y + 10.0,
+            (chart_box.w - 24.0).max(1.0),
+            (chart_box.h - 20.0).max(1.0),
+        );
+        self.painter
+            .draw_area_chart(inner_chart, &series, max_val, t.ink, fill_color, t.border);
+
+        // 4-column bottom stats grid
+        let stats_y = chart_box.y + chart_box.h + 24.0;
+        let cell_w = content_w / 4.0;
+        for (i, (k, v)) in stats.iter().enumerate() {
+            let cx = right_r.x + pad + i as f32 * cell_w;
+            self.painter
+                .draw_line(cx, stats_y, cx + cell_w - 16.0, stats_y, 1.0, t.border);
+            self.painter.draw_text(
+                k,
+                Rect::new(cx, stats_y + 10.0, cell_w - 16.0, 18.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+            self.painter.draw_text(
+                v,
+                Rect::new(cx, stats_y + 30.0, cell_w - 16.0, 22.0),
+                FontStyle::Mono,
+                TextAlign::Left,
+                t.text_1,
+            );
         }
     }
 
