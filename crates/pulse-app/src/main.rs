@@ -1,11 +1,14 @@
 #![windows_subsystem = "windows"]
 
-use pulse_core::terminate_process;
-use pulse_state::{AppState, CollectorLoop, SharedSnapshot, SortColumn};
-use pulse_ui::{PulseUi, UiAction};
+use pulse_core::{
+    PriorityClass, inspect_process, resume_process, set_process_affinity, set_process_priority,
+    suspend_process, terminate_process, terminate_process_tree,
+};
+use pulse_state::{AppState, CollectorLoop, SharedSnapshot, SortColumn, ViewMode};
+use pulse_ui::{ActiveTab, PulseUi, UiAction};
 use pulse_win32::{
-    WindowConfig, WindowHandler, close_window, hide_to_tray, invalidate, post_snapshot_ready,
-    run_window, toggle_maximize_window,
+    WindowConfig, WindowHandler, close_window, copy_to_clipboard, hide_to_tray, invalidate,
+    post_snapshot_ready, run_window, toggle_maximize_window,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -25,6 +28,20 @@ impl PulseApp {
             collector: None,
             ui: None,
             dpi: 96,
+        }
+    }
+
+    fn refresh_selected_detail(&mut self) {
+        if self.state.mode != ViewMode::Pro {
+            return;
+        }
+        let pid = self
+            .state
+            .selected_pid
+            .or_else(|| self.state.visible_rows().first().map(|r| r.pid));
+        if let (Some(pid), Some(ui)) = (pid, &mut self.ui) {
+            self.state.selected_pid = Some(pid);
+            ui.selected_detail = inspect_process(pid).ok();
         }
     }
 }
@@ -100,11 +117,43 @@ impl WindowHandler for PulseApp {
             }
             UiAction::SetMode(mode) => {
                 self.state.mode = mode;
+                self.refresh_selected_detail();
             }
             UiAction::SetFilter(filter) => {
                 self.state.filter = filter;
                 if let Some(ui) = &mut self.ui {
                     ui.scroll_offset = 0.0;
+                }
+            }
+            UiAction::ToggleTreeView => {
+                self.state.tree_view = !self.state.tree_view;
+            }
+            UiAction::ToggleSuspendSelected => {
+                if let Some(pid) = self.state.selected_pid {
+                    let suspended = self
+                        .state
+                        .latest
+                        .as_ref()
+                        .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                        .is_some_and(|p| p.is_suspended);
+                    let res = if suspended {
+                        resume_process(pid)
+                    } else {
+                        suspend_process(pid)
+                    };
+                    let msg = match res {
+                        Ok(()) => {
+                            if suspended {
+                                format!("已恢复 PID {pid}")
+                            } else {
+                                format!("已挂起 PID {pid}")
+                            }
+                        }
+                        Err(e) => format!("操作失败: {e}"),
+                    };
+                    if let Some(ui) = &mut self.ui {
+                        ui.status_toast = Some(msg);
+                    }
                 }
             }
             UiAction::CycleSort => {
@@ -130,16 +179,125 @@ impl WindowHandler for PulseApp {
             UiAction::FocusSearch => {}
             UiAction::SelectProcess(pid) => {
                 self.state.selected_pid = Some(pid);
+                self.refresh_selected_detail();
             }
             UiAction::EndSelected => {
                 if let Some(pid) = self.state.selected_pid {
                     let msg = match terminate_process(pid) {
-                        Ok(()) => format!("已结束进程 PID {}", pid),
-                        Err(e) => format!("结束失败: {}", e),
+                        Ok(()) => format!("已结束进程 PID {pid}"),
+                        Err(e) => format!("结束失败: {e}"),
                     };
                     if let Some(ui) = &mut self.ui {
                         ui.status_toast = Some(msg);
                     }
+                }
+            }
+            UiAction::EndTreeSelected => {
+                if let (Some(pid), Some(snap)) = (self.state.selected_pid, &self.state.latest) {
+                    let msg = match terminate_process_tree(pid, &snap.processes) {
+                        Ok(n) => format!("已结束进程树 ({n} 个进程)"),
+                        Err(e) => format!("结束进程树失败: {e}"),
+                    };
+                    if let Some(ui) = &mut self.ui {
+                        ui.status_toast = Some(msg);
+                    }
+                }
+            }
+            UiAction::TogglePrioritySelected => {
+                if let Some(pid) = self.state.selected_pid {
+                    let is_high = self
+                        .ui
+                        .as_ref()
+                        .and_then(|u| u.selected_detail.as_ref())
+                        .filter(|d| d.pid == pid)
+                        .is_some_and(|d| d.priority_class == PriorityClass::High);
+                    let target = if is_high {
+                        PriorityClass::Normal
+                    } else {
+                        PriorityClass::High
+                    };
+                    let msg = match set_process_priority(pid, target) {
+                        Ok(()) => {
+                            self.refresh_selected_detail();
+                            if is_high {
+                                "已恢复正常优先级".to_string()
+                            } else {
+                                "已设为高优先级".to_string()
+                            }
+                        }
+                        Err(e) => format!("修改优先级失败: {e}"),
+                    };
+                    if let Some(ui) = &mut self.ui {
+                        ui.status_toast = Some(msg);
+                    }
+                }
+            }
+            UiAction::ToggleCoreAffinity(core_idx) => {
+                if let Some(pid) = self.state.selected_pid {
+                    let cur_mask = self
+                        .ui
+                        .as_ref()
+                        .and_then(|u| u.selected_detail.as_ref())
+                        .filter(|d| d.pid == pid)
+                        .map(|d| d.affinity_mask)
+                        .unwrap_or(0);
+                    let new_mask = cur_mask ^ (1usize << core_idx);
+                    let msg = if new_mask == 0 {
+                        "至少保留 1 个核心".to_string()
+                    } else {
+                        match set_process_affinity(pid, new_mask) {
+                            Ok(()) => {
+                                self.refresh_selected_detail();
+                                format!("已更新 PID {pid} 亲和性")
+                            }
+                            Err(e) => format!("绑核失败: {e}"),
+                        }
+                    };
+                    if let Some(ui) = &mut self.ui {
+                        ui.status_toast = Some(msg);
+                    }
+                }
+            }
+            UiAction::CopyCommandLine => {
+                let text = self
+                    .ui
+                    .as_ref()
+                    .and_then(|u| u.selected_detail.as_ref())
+                    .map(|d| {
+                        if !d.command_line.is_empty() {
+                            d.command_line.clone()
+                        } else {
+                            d.exe_path.clone()
+                        }
+                    })
+                    .unwrap_or_default();
+                let msg = if !text.is_empty() && copy_to_clipboard(hwnd, &text) {
+                    "已复制命令行".to_string()
+                } else {
+                    "无可用命令行可复制".to_string()
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.status_toast = Some(msg);
+                }
+            }
+            UiAction::LocatePortPid(pid) => {
+                self.state.selected_pid = Some(pid);
+                self.state.mode = ViewMode::Pro;
+                self.state.search_query.clear();
+                if let Some(ui) = &mut self.ui {
+                    ui.active_tab = ActiveTab::Processes;
+                    ui.scroll_offset = 0.0;
+                    ui.status_toast = Some(format!("已定位 PID {pid}"));
+                }
+                self.refresh_selected_detail();
+            }
+            UiAction::KillPortPid(pid) => {
+                let msg = match terminate_process(pid) {
+                    Ok(()) => format!("已结束 PID {pid}"),
+                    Err(e) => format!("结束失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.status_toast = Some(msg);
                 }
             }
             UiAction::WinMinimize => {
@@ -156,7 +314,10 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_mouse_wheel(&mut self, hwnd: HWND, delta: f32) {
-        let count = self.state.visible_rows().len();
+        let count = match self.ui.as_ref().map(|u| u.active_tab) {
+            Some(ActiveTab::Network) => self.state.visible_ports().len(),
+            _ => self.state.visible_rows().len(),
+        };
         if let Some(ui) = &mut self.ui {
             ui.scroll(delta, count);
         }
@@ -197,6 +358,14 @@ impl WindowHandler for PulseApp {
     fn on_snapshot_ready(&mut self, hwnd: HWND) {
         if let Some(snap) = self.shared.load() {
             self.state.apply_snapshot(snap);
+            if self.state.mode == ViewMode::Pro
+                && self
+                    .ui
+                    .as_ref()
+                    .is_some_and(|u| u.selected_detail.is_none())
+            {
+                self.refresh_selected_detail();
+            }
             invalidate(hwnd);
         }
     }

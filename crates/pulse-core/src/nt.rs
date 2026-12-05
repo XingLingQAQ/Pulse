@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_NOT_ENOUGH_MEMORY};
+use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_NOT_ENOUGH_MEMORY, HANDLE};
 
 use crate::{CoreError, ProcessCounters, ProcessGroup, ProcessSample};
 
@@ -8,6 +8,15 @@ const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xc0000004_u32 as i32;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process: HANDLE,
+        information_class: u32,
+        information: *mut c_void,
+        information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+    fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtResumeProcess(process: HANDLE) -> i32;
     fn NtQuerySystemInformation(
         information_class: u32,
         information: *mut c_void,
@@ -83,6 +92,63 @@ struct SystemThreadInformation {
 
 fn invalid_data() -> CoreError {
     CoreError::Win32(ERROR_INVALID_DATA.0)
+}
+
+pub(super) fn process_status(status: i32) -> Result<(), CoreError> {
+    match status as u32 {
+        0xc0000022 => Err(CoreError::AccessDenied),
+        0xc000000b | 0xc000010a => Err(CoreError::NotFound),
+        _ if status < 0 => Err(CoreError::NtStatus(status)),
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn suspend(handle: HANDLE) -> Result<(), CoreError> {
+    // SAFETY: caller holds a live process handle with PROCESS_SUSPEND_RESUME rights.
+    process_status(unsafe { NtSuspendProcess(handle) })
+}
+
+pub(super) fn resume(handle: HANDLE) -> Result<(), CoreError> {
+    // SAFETY: caller holds a live process handle with PROCESS_SUSPEND_RESUME rights.
+    process_status(unsafe { NtResumeProcess(handle) })
+}
+
+pub(super) fn command_line(handle: HANDLE) -> Result<String, CoreError> {
+    let mut buffer = vec![0u8; 512];
+    loop {
+        let length =
+            u32::try_from(buffer.len()).map_err(|_| CoreError::Win32(ERROR_NOT_ENOUGH_MEMORY.0))?;
+        let mut returned = 0;
+        // SAFETY: handle is live; buffer and returned are writable for the given sizes.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                60,
+                buffer.as_mut_ptr().cast(),
+                length,
+                &mut returned,
+            )
+        };
+        if matches!(status as u32, 0xc0000004 | 0xc0000023 | 0x80000005) && returned > length {
+            buffer.resize(returned as usize, 0);
+            continue;
+        }
+        process_status(status)?;
+        let bytes = buffer.get(..returned as usize).ok_or_else(invalid_data)?;
+        return parse_command_line(bytes);
+    }
+}
+
+fn parse_command_line(buffer: &[u8]) -> Result<String, CoreError> {
+    let header = buffer
+        .get(..size_of::<UnicodeString>())
+        .ok_or_else(invalid_data)?;
+    // SAFETY: header covers the integer/pointer-only layout; alignment is not assumed.
+    let name = unsafe { header.as_ptr().cast::<UnicodeString>().read_unaligned() };
+    if name.length == 0 {
+        return Ok(String::new());
+    }
+    decode_name(buffer, &name, size_of::<UnicodeString>())
 }
 
 pub(super) fn query_processes(buffer: &mut Vec<u8>) -> Result<usize, CoreError> {
