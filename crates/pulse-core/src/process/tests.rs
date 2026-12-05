@@ -1,0 +1,297 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::{ProcessGroup, SystemCollector};
+
+use super::*;
+
+struct TestChild(Child);
+
+impl TestChild {
+    fn spawn() -> Result<Self, Box<dyn std::error::Error>> {
+        let mut child = Self(
+            Command::new(std::env::current_exe()?)
+                .args(["--exact", "process::tests::controlled_child", "--nocapture"])
+                .arg("--skip")
+                .arg("unused-filter".repeat(64))
+                .env("PULSE_CORE_TEST_CHILD", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(0x08000000)
+                .spawn()?,
+        );
+        let stdout = child.0.stdout.as_mut().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Err("child exited before becoming ready".into());
+            }
+            if line.trim_end().ends_with("READY") {
+                break;
+            }
+        }
+        Ok(child)
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn wait_for_exit(&mut self) -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err("child did not exit".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for TestChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn controlled_child() {
+    if std::env::var_os("PULSE_CORE_TEST_CHILD").is_none() {
+        return;
+    }
+    println!("READY");
+    std::io::stdout().flush().unwrap();
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input).unwrap();
+}
+
+fn process(pid: u32, ppid: u32) -> ProcessSample {
+    ProcessSample {
+        pid,
+        ppid,
+        name: "test".to_owned(),
+        group: ProcessGroup::App,
+        cpu_percent: 0.0,
+        private_working_set: 0,
+        disk_bytes_per_sec: 0,
+        threads: 1,
+        handles: 1,
+        priority_base: 8,
+        is_suspended: false,
+    }
+}
+
+#[test]
+fn controls_refuse_system_and_current_processes_and_zero_affinity() {
+    for pid in [0, 4, std::process::id()] {
+        for result in [
+            suspend_process(pid),
+            resume_process(pid),
+            set_process_priority(pid, PriorityClass::Normal),
+            set_process_affinity(pid, 1),
+            terminate_process_tree(pid, &[]).map(|_| ()),
+        ] {
+            assert!(matches!(result, Err(CoreError::AccessDenied)));
+        }
+    }
+    for pid in [0, 4, std::process::id(), u32::MAX] {
+        assert!(matches!(
+            set_process_affinity(pid, 0),
+            Err(CoreError::Win32(87))
+        ));
+    }
+}
+
+#[test]
+fn controls_report_missing_processes() {
+    for result in [
+        suspend_process(u32::MAX),
+        resume_process(u32::MAX),
+        set_process_priority(u32::MAX, PriorityClass::Normal),
+        set_process_affinity(u32::MAX, 1),
+        inspect_process(u32::MAX).map(|_| ()),
+        terminate_process_tree(u32::MAX, &[]).map(|_| ()),
+    ] {
+        assert!(matches!(result, Err(CoreError::NotFound)));
+    }
+}
+
+#[test]
+fn all_priority_classes_round_trip_and_invalid_values_are_rejected() {
+    for class in [
+        PriorityClass::Idle,
+        PriorityClass::BelowNormal,
+        PriorityClass::Normal,
+        PriorityClass::AboveNormal,
+        PriorityClass::High,
+        PriorityClass::Realtime,
+    ] {
+        assert_eq!(
+            PriorityClass::from_windows(class.windows_value().0).unwrap(),
+            class
+        );
+    }
+    for value in [0, 1, u32::MAX] {
+        assert!(matches!(
+            PriorityClass::from_windows(value),
+            Err(CoreError::Win32(13))
+        ));
+    }
+}
+
+#[test]
+fn inspects_current_process_path_command_line_and_masks() -> Result<(), Box<dyn std::error::Error>>
+{
+    let detail = inspect_process(std::process::id())?;
+    assert_eq!(detail.pid, std::process::id());
+    assert!(std::path::Path::new(&detail.exe_path).is_absolute());
+    let exe = std::env::current_exe()?;
+    let name = exe.file_name().unwrap().to_string_lossy();
+    assert!(detail.exe_path.ends_with(name.as_ref()));
+    assert!(detail.command_line.contains(name.as_ref()));
+    assert_ne!(detail.affinity_mask, 0);
+    assert_eq!(
+        detail.affinity_mask & detail.system_affinity_mask,
+        detail.affinity_mask
+    );
+    Ok(())
+}
+
+#[test]
+fn suspends_and_resumes_a_live_child() -> Result<(), Box<dyn std::error::Error>> {
+    let mut child = TestChild::spawn()?;
+    let mut collector = SystemCollector::new()?;
+    suspend_process(child.pid())?;
+    // Release the synchronous read so its thread can enter the suspend wait.
+    drop(child.0.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = collector.collect()?;
+        if snapshot
+            .processes
+            .iter()
+            .any(|p| p.pid == child.pid() && p.is_suspended)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child never entered suspended state"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(30));
+    assert!(child.0.try_wait()?.is_none());
+    resume_process(child.pid())?;
+    assert!(child.wait_for_exit()?.success());
+    Ok(())
+}
+
+#[test]
+fn updates_live_child_priority_and_affinity() -> Result<(), Box<dyn std::error::Error>> {
+    let child = TestChild::spawn()?;
+    let original = inspect_process(child.pid())?;
+    assert!(original.command_line.contains(&"unused-filter".repeat(64)));
+    for class in [
+        PriorityClass::Idle,
+        PriorityClass::BelowNormal,
+        PriorityClass::Normal,
+        PriorityClass::AboveNormal,
+        PriorityClass::High,
+    ] {
+        set_process_priority(child.pid(), class)?;
+        assert_eq!(inspect_process(child.pid())?.priority_class, class);
+    }
+    set_process_priority(child.pid(), original.priority_class)?;
+    let mask = original.affinity_mask & original.affinity_mask.wrapping_neg();
+    set_process_affinity(child.pid(), mask)?;
+    assert_eq!(inspect_process(child.pid())?.affinity_mask, mask);
+    assert!(matches!(
+        set_process_affinity(child.pid(), 0),
+        Err(CoreError::Win32(87))
+    ));
+    let invalid = !original.system_affinity_mask;
+    if invalid != 0 {
+        assert!(matches!(
+            set_process_affinity(child.pid(), invalid),
+            Err(CoreError::Win32(87))
+        ));
+    }
+    set_process_affinity(child.pid(), original.affinity_mask)?;
+    assert_eq!(
+        inspect_process(child.pid())?.affinity_mask,
+        original.affinity_mask
+    );
+    Ok(())
+}
+
+#[test]
+fn termination_order_is_postorder_and_handles_duplicates_and_cycles() {
+    let root = u32::MAX;
+    let a = root - 1;
+    let b = root - 2;
+    let grandchild = root - 3;
+    let processes = [
+        process(root, grandchild),
+        process(a, root),
+        process(b, root),
+        process(grandchild, a),
+        process(a, root),
+        process(root - 4, 0),
+    ];
+    assert_eq!(
+        termination_order(root, &processes).unwrap(),
+        vec![grandchild, a, b, root]
+    );
+    assert_eq!(termination_order(root, &[]).unwrap(), vec![root]);
+    assert_eq!(
+        termination_order(root, &[process(root, root)]).unwrap(),
+        vec![root]
+    );
+}
+
+#[test]
+fn termination_checks_the_whole_tree_before_killing() -> Result<(), Box<dyn std::error::Error>> {
+    let mut child = TestChild::spawn()?;
+    for protected in [0, 4, std::process::id()] {
+        let processes = [process(u32::MAX, child.pid()), process(protected, u32::MAX)];
+        assert!(matches!(
+            terminate_process_tree(child.pid(), &processes),
+            Err(CoreError::AccessDenied)
+        ));
+        assert!(child.0.try_wait()?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn terminates_only_supplied_descendants_and_ignores_missing_children()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut root = TestChild::spawn()?;
+    let mut child = TestChild::spawn()?;
+    let mut grandchild = TestChild::spawn()?;
+    let mut unrelated = TestChild::spawn()?;
+    let processes = [
+        process(root.pid(), 0),
+        process(child.pid(), root.pid()),
+        process(grandchild.pid(), child.pid()),
+        process(u32::MAX, root.pid()),
+        process(unrelated.pid(), 0),
+    ];
+    assert_eq!(terminate_process_tree(root.pid(), &processes)?, 3);
+    for process in [&mut root, &mut child, &mut grandchild] {
+        assert_eq!(process.wait_for_exit()?.code(), Some(1));
+    }
+    assert!(unrelated.0.try_wait()?.is_none());
+    Ok(())
+}

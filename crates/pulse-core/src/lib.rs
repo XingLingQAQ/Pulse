@@ -1,6 +1,14 @@
 mod cpu;
 mod net;
 mod nt;
+mod ports;
+mod process;
+
+pub use ports::{ListeningPort, PortProtocol};
+pub use process::{
+    PriorityClass, ProcessDetail, inspect_process, resume_process, set_process_affinity,
+    set_process_priority, suspend_process, terminate_process_tree,
+};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -62,6 +70,7 @@ pub struct SystemSnapshot {
     pub timestamp_ms: u64,
     pub summary: SystemSummary,
     pub processes: Vec<ProcessSample>,
+    pub ports: Vec<ListeningPort>,
 }
 
 #[derive(Debug)]
@@ -125,6 +134,7 @@ impl ProcessCounters {
 
 pub struct SystemCollector {
     buffer: Vec<u8>,
+    port_buffer: Vec<u8>,
     previous: HashMap<u32, ProcessCounters>,
     current: HashMap<u32, ProcessCounters>,
     last_sample: Option<Instant>,
@@ -142,6 +152,7 @@ impl SystemCollector {
         let (cpu_name, cpu_mhz) = cpu::read_info();
         Ok(Self {
             buffer: vec![0; 64 * 1024],
+            port_buffer: vec![0; 4096],
             previous: HashMap::new(),
             current: HashMap::new(),
             last_sample: None,
@@ -210,6 +221,7 @@ impl SystemCollector {
             processes.push(process);
         }
         summary.total_cpu_percent = summary.total_cpu_percent.clamp(0.0, 100.0);
+        let ports = ports::collect(&mut self.port_buffer, &processes)?;
         std::mem::swap(&mut self.previous, &mut self.current);
         self.last_sample = Some(sampled_at);
         self.previous_network = Some(network);
@@ -217,6 +229,7 @@ impl SystemCollector {
             timestamp_ms,
             summary,
             processes,
+            ports,
         })
     }
 }

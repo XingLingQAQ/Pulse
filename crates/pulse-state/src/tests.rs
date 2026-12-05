@@ -34,6 +34,7 @@ fn snapshot(processes: Vec<ProcessSample>) -> SystemSnapshot {
             ..Default::default()
         },
         processes,
+        ports: Vec::new(),
     }
 }
 
@@ -45,6 +46,234 @@ fn state(processes: Vec<ProcessSample>) -> AppState {
 
 fn pids(state: &AppState) -> Vec<u32> {
     state.visible_rows().iter().map(|row| row.pid).collect()
+}
+
+fn port(pid: u32, name: &str, local_port: u16) -> ListeningPort {
+    ListeningPort {
+        protocol: pulse_core::PortProtocol::Tcp,
+        local_addr: "127.0.0.1".to_owned(),
+        local_port,
+        pid,
+        process_name: name.to_owned(),
+        state: "LISTENING",
+    }
+}
+
+fn tree_process(pid: u32, ppid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSample {
+    let mut process = process(pid, name, memory, cpu);
+    process.ppid = ppid;
+    process
+}
+
+fn tree_positions(state: &AppState) -> Vec<(u32, u16)> {
+    state
+        .visible_rows()
+        .into_iter()
+        .map(|row| (row.pid, row.depth))
+        .collect()
+}
+
+#[test]
+fn primary_port_uses_each_pids_minimum_and_survives_aggregation() {
+    let mut snapshot = snapshot(vec![
+        process(10, "Editor", 10, 1.0),
+        process(20, "EDITOR", 30, 1.0),
+        process(30, "editor", 20, 1.0),
+        process(40, "Other", 40, 1.0),
+    ]);
+    snapshot.ports = vec![
+        port(10, "Editor", 8080),
+        port(10, "Editor", 443),
+        port(30, "editor", 80),
+        port(999, "missing", 1),
+    ];
+    let mut state = AppState::new();
+    state.apply_snapshot(Arc::new(snapshot));
+    let rows = state.visible_rows();
+    assert_eq!((rows[0].pid, rows[0].primary_port), (20, Some(80)));
+    assert_eq!((rows[1].pid, rows[1].primary_port), (40, None));
+    state.mode = ViewMode::Pro;
+    let mut values: Vec<_> = state
+        .visible_rows()
+        .iter()
+        .map(|row| (row.pid, row.primary_port))
+        .collect();
+    values.sort_unstable();
+    assert_eq!(
+        values,
+        vec![(10, Some(443)), (20, None), (30, Some(80)), (40, None)]
+    );
+    let mut next = state.latest.as_ref().unwrap().as_ref().clone();
+    next.ports.clear();
+    state.apply_snapshot(Arc::new(next));
+    assert!(
+        state
+            .visible_rows()
+            .iter()
+            .all(|row| row.primary_port.is_none())
+    );
+}
+
+#[test]
+fn visible_ports_searches_port_name_and_pid_without_changing_order() {
+    let mut snapshot = snapshot(vec![]);
+    snapshot.ports = vec![
+        port(123, "ÉDITOR.exe", 443),
+        port(456, "Worker.exe", 8080),
+        port(789, "server", 8081),
+    ];
+    let mut state = AppState::new();
+    assert!(state.visible_ports().is_empty());
+    state.apply_snapshot(Arc::new(snapshot));
+    assert_eq!(state.visible_ports().len(), 3);
+    for (query, expected) in [
+        ("éditor", vec![123]),
+        ("WORK", vec![456]),
+        ("23", vec![123]),
+        ("808", vec![456, 789]),
+        ("443", vec![123]),
+        ("absent", vec![]),
+    ] {
+        state.search_query = query.to_owned();
+        assert_eq!(
+            state
+                .visible_ports()
+                .iter()
+                .map(|port| port.pid)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    state.search_query.clear();
+    state.filter = ProcessFilter::HighUsage;
+    state.mode = ViewMode::Pro;
+    state.tree_view = true;
+    assert_eq!(state.visible_ports().len(), 3);
+    assert!(std::ptr::eq(
+        state.visible_ports()[0],
+        &state.latest.as_ref().unwrap().ports[0]
+    ));
+}
+
+#[test]
+fn pro_tree_sorts_roots_and_siblings_for_every_sort_column() {
+    let mut state = state(vec![
+        tree_process(10, 0, "B root", 80, 1.0),
+        tree_process(11, 10, "Z child", 40, 5.0),
+        tree_process(12, 10, "A child", 50, 4.0),
+        tree_process(13, 12, "grandchild", 100, 10.0),
+        tree_process(20, 999, "A root", 60, 2.0),
+        tree_process(21, 20, "Z child", 5, 2.0),
+        tree_process(22, 20, "A child", 6, 1.0),
+    ]);
+    state.mode = ViewMode::Pro;
+    assert!(!state.tree_view);
+    assert!(state.visible_rows().iter().all(|row| row.depth == 0));
+    state.tree_view = true;
+    assert_eq!(
+        tree_positions(&state),
+        vec![
+            (10, 0),
+            (12, 1),
+            (13, 2),
+            (11, 1),
+            (20, 0),
+            (22, 1),
+            (21, 1)
+        ]
+    );
+    state.sort = SortColumn::Cpu;
+    assert_eq!(
+        tree_positions(&state),
+        vec![
+            (20, 0),
+            (21, 1),
+            (22, 1),
+            (10, 0),
+            (11, 1),
+            (12, 1),
+            (13, 2)
+        ]
+    );
+    state.sort = SortColumn::Name;
+    assert_eq!(
+        tree_positions(&state),
+        vec![
+            (20, 0),
+            (22, 1),
+            (21, 1),
+            (10, 0),
+            (12, 1),
+            (13, 2),
+            (11, 1)
+        ]
+    );
+    state.mode = ViewMode::Normal;
+    assert!(state.visible_rows().iter().all(|row| row.depth == 0));
+}
+
+#[test]
+fn tree_handles_cycles_self_parents_and_idle_without_duplicates() {
+    let mut state = state(vec![
+        tree_process(0, 0, "idle", 0, 0.0),
+        tree_process(10, 11, "cycle", 10, 0.0),
+        tree_process(11, 10, "cycle", 9, 0.0),
+        tree_process(12, 11, "leaf", 8, 0.0),
+        tree_process(20, 20, "self", 20, 0.0),
+        tree_process(30, 0, "root", 30, 0.0),
+    ]);
+    state.mode = ViewMode::Pro;
+    state.tree_view = true;
+    assert_eq!(
+        tree_positions(&state),
+        vec![(30, 0), (20, 0), (0, 0), (10, 0), (11, 1), (12, 2)]
+    );
+}
+
+#[test]
+fn tree_filters_before_linking_and_uses_pid_to_break_sort_ties() {
+    let mut parent = tree_process(10, 0, "parent", 10, 1.0);
+    parent.group = ProcessGroup::Background;
+    let mut state = state(vec![
+        parent,
+        tree_process(12, 10, "MATCH", 10, 1.0),
+        tree_process(11, 10, "match", 10, 1.0),
+        tree_process(13, 11, "Match", 10, 1.0),
+    ]);
+    state.mode = ViewMode::Pro;
+    state.tree_view = true;
+    state.search_query = "match".to_owned();
+    for sort in [SortColumn::Memory, SortColumn::Cpu, SortColumn::Name] {
+        state.sort = sort;
+        assert_eq!(tree_positions(&state), vec![(11, 0), (13, 1), (12, 0)]);
+    }
+    state.search_query.clear();
+    state.filter = ProcessFilter::App;
+    assert_eq!(tree_positions(&state), vec![(11, 0), (13, 1), (12, 0)]);
+    state.filter = ProcessFilter::Background;
+    assert_eq!(tree_positions(&state), vec![(10, 0)]);
+    state.filter = ProcessFilter::HighUsage;
+    assert!(state.visible_rows().is_empty());
+}
+
+#[test]
+fn deep_tree_uses_iterative_traversal_and_saturates_display_depth() {
+    let count = u32::from(u16::MAX) + 3;
+    let mut state = state(
+        (1..=count)
+            .map(|pid| tree_process(pid, pid - 1, "node", 0, 0.0))
+            .collect(),
+    );
+    state.mode = ViewMode::Pro;
+    state.tree_view = true;
+    let rows = state.visible_rows();
+    assert_eq!(rows.len(), count as usize);
+    assert!(
+        rows.iter()
+            .enumerate()
+            .all(|(index, row)| row.pid as usize == index + 1
+                && row.depth == index.min(u16::MAX as usize) as u16)
+    );
 }
 
 #[test]

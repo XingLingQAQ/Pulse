@@ -2,6 +2,49 @@ use std::mem::offset_of;
 
 use super::*;
 
+#[test]
+fn command_line_checks_pointer_and_utf16_bounds() {
+    let mut bytes = vec![0; 24];
+    bytes[..2].copy_from_slice(&6u16.to_ne_bytes());
+    bytes[2..4].copy_from_slice(&8u16.to_ne_bytes());
+    let address = bytes.as_ptr() as usize + 16;
+    put_u64(&mut bytes, 8, address as u64);
+    bytes[16..22].copy_from_slice(&[b'A', 0, 0, 0xd8, b'B', 0]);
+    assert_eq!(parse_command_line(&bytes).unwrap(), "A\u{fffd}B");
+    bytes[..2].copy_from_slice(&5u16.to_ne_bytes());
+    assert!(parse_command_line(&bytes).is_err());
+    bytes[..2].copy_from_slice(&10u16.to_ne_bytes());
+    assert!(parse_command_line(&bytes).is_err());
+    bytes[..2].copy_from_slice(&6u16.to_ne_bytes());
+    for pointer in [0, address - 1, address + 4, usize::MAX] {
+        put_u64(&mut bytes, 8, pointer as u64);
+        assert!(parse_command_line(&bytes).is_err());
+    }
+    assert!(parse_command_line(&bytes[..15]).is_err());
+    assert_eq!(parse_command_line(&[0; 16]).unwrap(), "");
+}
+
+#[test]
+fn process_status_preserves_nt_errors_and_maps_access_and_exit() {
+    assert!(process_status(0).is_ok());
+    assert!(process_status(1).is_ok());
+    assert!(matches!(
+        process_status(0xc0000022u32 as i32),
+        Err(CoreError::AccessDenied)
+    ));
+    for status in [0xc000000bu32, 0xc000010a] {
+        assert!(matches!(
+            process_status(status as i32),
+            Err(CoreError::NotFound)
+        ));
+    }
+    assert!(matches!(
+        process_status(0xc0000008u32 as i32),
+        Err(CoreError::NtStatus(_))
+    ));
+    assert!(command_line(HANDLE::default()).is_err());
+}
+
 fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
