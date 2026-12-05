@@ -1,17 +1,39 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, HANDLE};
+use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, HANDLE, HMODULE};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LookupAccountSidW,
+    SID_NAME_USE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
+};
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+};
+use windows::Win32::System::ProcessStatus::{
+    EnumProcessModulesEx, GetModuleBaseNameW, GetModuleFileNameExW, GetModuleInformation,
+    LIST_MODULES_ALL, MODULEINFO,
+};
+use windows::Win32::System::SystemInformation::{
+    IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
+    IMAGE_FILE_MACHINE_UNKNOWN,
+};
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass,
-    GetProcessAffinityMask, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
-    OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32,
+    GetProcessAffinityMask, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IsWow64Process2,
+    NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS,
+    PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME,
-    QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass, SetProcessAffinityMask,
+    PROCESS_VM_READ, QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
+    SetProcessAffinityMask,
 };
-use windows::core::PWSTR;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{PCWSTR, PWSTR, w};
 
-use crate::{CoreError, ProcessSample, nt, terminate_process, win32_error};
+use crate::{
+    CoreError, ListeningPort, ProcessSample, decode_utf16_nul, nt, terminate_process, win32_error,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PriorityClass {
@@ -185,6 +207,440 @@ pub fn terminate_process_tree(pid: u32, processes: &[ProcessSample]) -> Result<u
         }
     }
     Ok(terminated)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadState {
+    Initialized,
+    Ready,
+    Running,
+    Standby,
+    Terminated,
+    Waiting,
+    Transition,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub struct ThreadInfo {
+    pub tid: u32,
+    pub state: ThreadState,
+    pub wait_reason: &'static str,
+    pub priority: i32,
+    pub base_priority: i32,
+    pub kernel_time_100ns: u64,
+    pub user_time_100ns: u64,
+    pub start_address: usize,
+    pub context_switches: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleInfo {
+    pub name: String,
+    pub path: String,
+    pub base_addr: usize,
+    pub size_bytes: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessHandleItem {
+    pub kind: String,
+    pub target: String,
+    pub handle_value: usize,
+}
+
+pub fn inspect_process_threads(pid: u32) -> Result<Vec<ThreadInfo>, CoreError> {
+    nt::query_process_threads(pid)
+}
+
+pub fn inspect_process_modules(pid: u32) -> Result<Vec<ModuleInfo>, CoreError> {
+    let process = open_process(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+    let handle = HANDLE(process.as_raw_handle());
+    let mut modules = vec![HMODULE::default(); 256];
+    let mut needed = 0u32;
+    loop {
+        let cb = (modules.len() * size_of::<HMODULE>()) as u32;
+        // SAFETY: handle has query+vm_read rights; modules is writable for cb bytes.
+        unsafe {
+            EnumProcessModulesEx(
+                handle,
+                modules.as_mut_ptr(),
+                cb,
+                &mut needed,
+                LIST_MODULES_ALL,
+            )
+        }
+        .map_err(win32_error)?;
+        let count = needed as usize / size_of::<HMODULE>();
+        if count <= modules.len() {
+            modules.truncate(count);
+            break;
+        }
+        modules.resize(count, HMODULE::default());
+    }
+
+    let mut result = Vec::with_capacity(modules.len());
+    let mut name_buf = [0u16; 260];
+    let mut path_buf = [0u16; 1024];
+    for module in modules {
+        // SAFETY: handle and module are valid; name_buf is writable.
+        let nlen = unsafe { GetModuleBaseNameW(handle, Some(module), &mut name_buf) } as usize;
+        let name = decode_utf16_nul(&name_buf[..nlen.min(name_buf.len())]);
+        // SAFETY: handle and module are valid; path_buf is writable.
+        let plen =
+            unsafe { GetModuleFileNameExW(Some(handle), Some(module), &mut path_buf) } as usize;
+        let path = decode_utf16_nul(&path_buf[..plen.min(path_buf.len())]);
+        let mut info = MODULEINFO::default();
+        // SAFETY: info is writable with exact struct size.
+        let _ = unsafe {
+            GetModuleInformation(handle, module, &mut info, size_of::<MODULEINFO>() as u32)
+        };
+        result.push(ModuleInfo {
+            name,
+            path,
+            base_addr: info.lpBaseOfDll as usize,
+            size_bytes: info.SizeOfImage,
+        });
+    }
+    Ok(result)
+}
+
+pub fn inspect_process_handles(
+    pid: u32,
+    ports: &[ListeningPort],
+) -> Result<Vec<ProcessHandleItem>, CoreError> {
+    let mut items: Vec<ProcessHandleItem> = ports
+        .iter()
+        .filter(|p| p.pid == pid)
+        .map(|p| ProcessHandleItem {
+            kind: match p.protocol {
+                crate::PortProtocol::Tcp => "TCP".to_owned(),
+                crate::PortProtocol::Udp => "UDP".to_owned(),
+            },
+            target: format!("{}:{} ({})", p.local_addr, p.local_port, p.state),
+            handle_value: 0,
+        })
+        .collect();
+    if let Ok(mut kernel_handles) = nt::query_process_handles(pid) {
+        items.append(&mut kernel_handles);
+    }
+    Ok(items)
+}
+
+pub(crate) fn split_command_and_args(input: &str) -> Option<(String, String)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            let file = rest[..end].trim();
+            if file.is_empty() {
+                return None;
+            }
+            let args = rest[end + 1..].trim();
+            return Some((file.to_owned(), args.to_owned()));
+        }
+        let file = rest.trim();
+        return (!file.is_empty()).then(|| (file.to_owned(), String::new()));
+    }
+    match trimmed.split_once(char::is_whitespace) {
+        Some((file, args)) => Some((file.to_owned(), args.trim().to_owned())),
+        None => Some((trimmed.to_owned(), String::new())),
+    }
+}
+
+pub fn run_new_task(command: &str, as_admin: bool) -> Result<(), CoreError> {
+    let (file, args) =
+        split_command_and_args(command).ok_or(CoreError::Win32(ERROR_INVALID_PARAMETER.0))?;
+    let file_w: Vec<u16> = file.encode_utf16().chain(std::iter::once(0)).collect();
+    let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+    let verb = if as_admin { w!("runas") } else { w!("open") };
+    let params = if args.is_empty() {
+        PCWSTR::null()
+    } else {
+        PCWSTR(args_w.as_ptr())
+    };
+    // SAFETY: verb, file_w, and params are valid NUL-terminated UTF-16 strings.
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            verb,
+            PCWSTR(file_w.as_ptr()),
+            params,
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = res.0 as isize;
+    if code <= 32 {
+        return match code {
+            2 | 3 => Err(CoreError::NotFound),
+            5 => Err(CoreError::AccessDenied),
+            _ => Err(CoreError::Win32(code.max(0) as u32)),
+        };
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProcessMeta {
+    pub exe_path: String,
+    pub file_description: String,
+    pub user: String,
+    pub arch: String,
+    pub integrity: String,
+}
+
+pub(crate) fn query_process_meta(
+    pid: u32,
+    desc_cache: &mut HashMap<String, String>,
+) -> ProcessMeta {
+    let Ok(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        return ProcessMeta::default();
+    };
+    let handle = HANDLE(process.as_raw_handle());
+
+    let mut path_buf = vec![0u16; 1024];
+    let mut path_len = path_buf.len() as u32;
+    let exe_path = if unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut path_len,
+        )
+    }
+    .is_ok()
+    {
+        decode_utf16_nul(&path_buf[..(path_len as usize).min(path_buf.len())])
+    } else {
+        String::new()
+    };
+
+    let file_description = if exe_path.is_empty() {
+        String::new()
+    } else if let Some(cached) = desc_cache.get(&exe_path) {
+        cached.clone()
+    } else {
+        let desc = query_file_description(&exe_path);
+        desc_cache.insert(exe_path.clone(), desc.clone());
+        desc
+    };
+
+    let (user, integrity) = query_token_info(handle);
+    let arch = query_process_arch(handle);
+
+    ProcessMeta {
+        exe_path,
+        file_description,
+        user,
+        arch,
+        integrity,
+    }
+}
+
+fn query_process_arch(handle: HANDLE) -> String {
+    let mut proc_machine = IMAGE_FILE_MACHINE::default();
+    let mut native_machine = IMAGE_FILE_MACHINE::default();
+    // SAFETY: handle has query rights; machine outputs are writable.
+    if unsafe { IsWow64Process2(handle, &mut proc_machine, Some(&mut native_machine)) }.is_err() {
+        return String::new();
+    }
+    let effective = if proc_machine != IMAGE_FILE_MACHINE_UNKNOWN {
+        proc_machine
+    } else {
+        native_machine
+    };
+    match effective {
+        IMAGE_FILE_MACHINE_I386 => "x86".to_owned(),
+        IMAGE_FILE_MACHINE_ARM64 => "ARM64".to_owned(),
+        _ => "x64".to_owned(),
+    }
+}
+
+fn query_token_info(handle: HANDLE) -> (String, String) {
+    let mut token = HANDLE::default();
+    // SAFETY: handle is open; token receives a new token handle closed below.
+    if unsafe { OpenProcessToken(handle, TOKEN_QUERY, &mut token) }.is_err() || token.is_invalid() {
+        return (String::new(), String::new());
+    }
+    // SAFETY: token was just opened by OpenProcessToken.
+    let _token_guard = unsafe { OwnedHandle::from_raw_handle(token.0) };
+
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    let user = if needed > 0 {
+        let mut buf = vec![0u8; needed as usize];
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                needed,
+                &mut needed,
+            )
+        }
+        .is_ok()
+            && buf.len() >= size_of::<TOKEN_USER>()
+        {
+            // SAFETY: buf holds TOKEN_USER returned by GetTokenInformation.
+            let tu = unsafe { buf.as_ptr().cast::<TOKEN_USER>().read_unaligned() };
+            let mut name = [0u16; 128];
+            let mut name_len = name.len() as u32;
+            let mut domain = [0u16; 128];
+            let mut dom_len = domain.len() as u32;
+            let mut sid_use = SID_NAME_USE::default();
+            // SAFETY: tu.User.Sid points inside buf; output buffers are writable.
+            if unsafe {
+                LookupAccountSidW(
+                    PCWSTR::null(),
+                    tu.User.Sid,
+                    Some(PWSTR(name.as_mut_ptr())),
+                    &mut name_len,
+                    Some(PWSTR(domain.as_mut_ptr())),
+                    &mut dom_len,
+                    &mut sid_use,
+                )
+            }
+            .is_ok()
+            {
+                decode_utf16_nul(&name[..(name_len as usize).min(name.len())])
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let mut ineeded = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut ineeded) };
+    let integrity = if ineeded > 0 {
+        let mut buf = vec![0u8; ineeded as usize];
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                ineeded,
+                &mut ineeded,
+            )
+        }
+        .is_ok()
+            && buf.len() >= size_of::<TOKEN_MANDATORY_LABEL>()
+        {
+            // SAFETY: buf holds TOKEN_MANDATORY_LABEL returned by GetTokenInformation.
+            let label = unsafe {
+                buf.as_ptr()
+                    .cast::<TOKEN_MANDATORY_LABEL>()
+                    .read_unaligned()
+            };
+            // SAFETY: label.Label.Sid is a valid SID inside buf.
+            let count = unsafe { *GetSidSubAuthorityCount(label.Label.Sid) } as u32;
+            if count > 0 {
+                // SAFETY: count - 1 is within subauthority bounds.
+                let rid = unsafe { *GetSidSubAuthority(label.Label.Sid, count - 1) };
+                if rid >= 0x4000 {
+                    "系统".to_owned()
+                } else if rid >= 0x3000 {
+                    "高".to_owned()
+                } else if rid >= 0x2000 {
+                    "中".to_owned()
+                } else {
+                    "低".to_owned()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    (user, integrity)
+}
+
+fn query_file_description(exe_path: &str) -> String {
+    let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dummy = 0u32;
+    // SAFETY: wide is NUL-terminated.
+    let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut dummy)) };
+    if size == 0 {
+        return String::new();
+    }
+    let mut data = vec![0u8; size as usize];
+    // SAFETY: data is writable for size bytes.
+    if unsafe {
+        GetFileVersionInfoW(
+            PCWSTR(wide.as_ptr()),
+            Some(0),
+            size,
+            data.as_mut_ptr().cast::<c_void>(),
+        )
+    }
+    .is_err()
+    {
+        return String::new();
+    }
+
+    let mut trans_ptr: *mut c_void = std::ptr::null_mut();
+    let mut trans_len = 0u32;
+    let mut subblocks = Vec::new();
+    // SAFETY: data holds valid version info resource.
+    if unsafe {
+        VerQueryValueW(
+            data.as_ptr().cast::<c_void>(),
+            w!("\\VarFileInfo\\Translation"),
+            &mut trans_ptr,
+            &mut trans_len,
+        )
+    }
+    .as_bool()
+        && !trans_ptr.is_null()
+        && trans_len >= 4
+    {
+        // SAFETY: trans_ptr points to at least 4 bytes inside data.
+        let lang_cp = unsafe { std::slice::from_raw_parts(trans_ptr.cast::<u16>(), 2) };
+        subblocks.push(format!(
+            "\\StringFileInfo\\{:04x}{:04x}\\FileDescription",
+            lang_cp[0], lang_cp[1]
+        ));
+    }
+    subblocks.push("\\StringFileInfo\\040904b0\\FileDescription".to_owned());
+    subblocks.push("\\StringFileInfo\\080404b0\\FileDescription".to_owned());
+
+    for block in subblocks {
+        let block_w: Vec<u16> = block.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut val_ptr: *mut c_void = std::ptr::null_mut();
+        let mut val_len = 0u32;
+        // SAFETY: block_w is NUL-terminated; data is valid version info.
+        if unsafe {
+            VerQueryValueW(
+                data.as_ptr().cast::<c_void>(),
+                PCWSTR(block_w.as_ptr()),
+                &mut val_ptr,
+                &mut val_len,
+            )
+        }
+        .as_bool()
+            && !val_ptr.is_null()
+            && val_len > 0
+        {
+            // SAFETY: val_ptr points to val_len UTF-16 code units inside data.
+            let slice =
+                unsafe { std::slice::from_raw_parts(val_ptr.cast::<u16>(), val_len as usize) };
+            let desc = decode_utf16_nul(slice).trim().to_owned();
+            if !desc.is_empty() {
+                return desc;
+            }
+        }
+    }
+    String::new()
 }
 
 #[cfg(test)]

@@ -18,6 +18,18 @@ fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSample {
         handles: 3,
         priority_base: 8,
         is_suspended: false,
+        session_id: 1,
+        commit_bytes: memory,
+        kernel_percent: cpu * 0.25,
+        user_percent: cpu * 0.75,
+        read_total_bytes: 100,
+        write_total_bytes: 50,
+        create_time: 1000,
+        exe_path: format!("C:\\App\\{name}"),
+        file_description: format!("{name} Desc"),
+        user: "Tester".to_owned(),
+        arch: "x64".to_owned(),
+        integrity: "中".to_owned(),
     }
 }
 
@@ -589,4 +601,96 @@ fn dropping_collector_joins_the_worker_and_stops_callbacks() {
         receiver.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
     ));
+}
+
+#[test]
+fn normal_mode_group_expansion_inserts_sorted_children_and_collapses() {
+    let mut app = state(vec![
+        process(10, "chrome.exe", 100, 1.0),
+        process(20, "chrome.exe", 300, 3.0),
+        process(30, "notepad.exe", 50, 0.5),
+    ]);
+    assert!(matches!(app.drawer_tab, DrawerTab::Overview));
+    let collapsed = app.visible_process_items();
+    assert_eq!(collapsed.len(), 2);
+    assert!(collapsed[0].has_children && !collapsed[0].is_expanded);
+
+    app.toggle_group_expanded("Chrome.exe");
+    let expanded = app.visible_process_items();
+    assert_eq!(expanded.len(), 4);
+    assert!(expanded[0].is_expanded && !expanded[0].is_group_child);
+    assert!(expanded[1].is_group_child && expanded[1].row.pid == 20);
+    assert!(expanded[2].is_group_child && expanded[2].row.pid == 10);
+    assert!(!expanded[3].is_group_child && expanded[3].row.pid == 30);
+
+    app.toggle_group_expanded("chrome.exe");
+    assert_eq!(app.visible_process_items().len(), 2);
+}
+
+#[test]
+fn pro_tree_collapse_hides_descendants() {
+    let mut app = state(vec![
+        tree_process(10, 0, "root.exe", 500, 5.0),
+        tree_process(20, 10, "child.exe", 200, 2.0),
+        tree_process(30, 20, "leaf.exe", 100, 1.0),
+    ]);
+    app.mode = ViewMode::Pro;
+    app.tree_view = true;
+    assert_eq!(app.visible_process_items().len(), 3);
+    app.toggle_tree_node(10);
+    let items = app.visible_process_items();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].has_children && !items[0].is_expanded);
+}
+
+#[test]
+fn detail_rows_user_session_aggregation_and_service_filtering_work() {
+    let mut p1 = process(10, "app.exe", 1000, 4.0);
+    p1.session_id = 1;
+    let mut p2 = process(20, "bg.exe", 2000, 6.0);
+    p2.session_id = 2;
+    let mut app = state(vec![p1, p2]);
+    assert_eq!(app.visible_detail_rows().len(), 2);
+
+    let sessions = vec![
+        UserSession {
+            session_id: 1,
+            username: "Alice".to_owned(),
+            domain: "HOST".to_owned(),
+            session_name: "Console".to_owned(),
+            state: SessionState::Active,
+        },
+        UserSession {
+            session_id: 2,
+            username: "Bob".to_owned(),
+            domain: "HOST".to_owned(),
+            session_name: "RDP-Tcp#1".to_owned(),
+            state: SessionState::Disconnected,
+        },
+    ];
+    let agg = app.aggregate_user_sessions(&sessions);
+    assert_eq!(agg.len(), 2);
+    assert_eq!((agg[0].process_count, agg[0].memory_bytes), (1, 1000));
+
+    let services = vec![
+        ServiceInfo {
+            name: "sshd".to_owned(),
+            display_name: "OpenSSH".to_owned(),
+            pid: Some(20),
+            status: pulse_core::ServiceStatus::Running,
+            start_type: pulse_core::ServiceStartType::Auto,
+            description: "SSH Server".to_owned(),
+        },
+        ServiceInfo {
+            name: "Spooler".to_owned(),
+            display_name: "Print Spooler".to_owned(),
+            pid: None,
+            status: pulse_core::ServiceStatus::Stopped,
+            start_type: pulse_core::ServiceStartType::Manual,
+            description: "Printing".to_owned(),
+        },
+    ];
+    app.search_query = "ssh".to_owned();
+    assert_eq!(app.visible_services(&services).len(), 1);
+    assert_eq!(app.aggregate_user_sessions(&sessions).len(), 0);
 }

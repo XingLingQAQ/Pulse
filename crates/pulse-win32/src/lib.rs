@@ -25,19 +25,19 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
+    AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GWLP_USERDATA, GetClientRect,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDI_APPLICATION, IsZoomed,
     LoadCursorW, LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CHAR, WM_CREATE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_core::{PCWSTR, w};
 
@@ -59,10 +59,10 @@ impl Default for WindowConfig {
     fn default() -> Self {
         Self {
             title: "Pulse".to_string(),
-            width: 1180,
-            height: 760,
-            min_width: 820,
-            min_height: 540,
+            width: 1240,
+            height: 780,
+            min_width: 900,
+            min_height: 580,
         }
     }
 }
@@ -74,6 +74,7 @@ pub trait WindowHandler: 'static {
     fn on_dpi_changed(&mut self, hwnd: HWND, dpi: u32);
     fn on_mouse_move(&mut self, hwnd: HWND, x: f32, y: f32);
     fn on_mouse_down(&mut self, hwnd: HWND, x: f32, y: f32);
+    fn on_mouse_double_click(&mut self, hwnd: HWND, x: f32, y: f32);
     fn on_mouse_wheel(&mut self, hwnd: HWND, delta: f32);
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool);
     fn on_char(&mut self, hwnd: HWND, ch: char);
@@ -81,6 +82,25 @@ pub trait WindowHandler: 'static {
     fn on_hidden_to_tray(&mut self);
     fn is_drag_region(&self, x: f32, y: f32) -> bool;
     fn ime_position(&self) -> Option<(f32, f32)>;
+}
+
+pub fn open_file_location(exe_path: &str) -> bool {
+    if exe_path.is_empty() {
+        return false;
+    }
+    let args = to_wide(&format!("/select,\"{exe_path}\""));
+    // SAFETY: explorer.exe /select,"path" opens Explorer highlighting the target binary.
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    res.0 as isize > 32
 }
 
 struct WindowState<H: WindowHandler> {
@@ -282,7 +302,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
         let title_wide = to_wide(&config.title);
 
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc::<H>),
             hInstance: hinstance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -493,6 +513,13 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
             let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
             state.handler.on_mouse_down(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let scale = state.dpi as f32 / 96.0;
+            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
+            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            state.handler.on_mouse_double_click(hwnd, x, y);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {

@@ -1,15 +1,19 @@
 #![windows_subsystem = "windows"]
 
 use pulse_core::{
-    CoreError, PriorityClass, inspect_process, is_taskmgr_replaced, list_startup_items,
-    resume_process, set_process_affinity, set_process_priority, set_startup_enabled,
-    set_taskmgr_replacement, suspend_process, terminate_process, terminate_process_tree,
+    CoreError, disconnect_session, inspect_process, inspect_process_handles,
+    inspect_process_modules, inspect_process_threads, is_elevated, is_taskmgr_replaced,
+    list_services, list_startup_items, list_user_sessions, logoff_session, restart_service,
+    resume_process, run_new_task, set_process_affinity, set_process_priority, set_startup_enabled,
+    set_taskmgr_replacement, start_service, stop_service, suspend_process, terminate_process,
+    terminate_process_tree,
 };
-use pulse_state::{AppState, CollectorLoop, SharedSnapshot, SortColumn, ViewMode};
-use pulse_ui::{ActiveTab, PulseUi, UiAction};
+use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
+use pulse_ui::theme::Theme;
+use pulse_ui::{ActiveTab, AffinityPreset, DoubleClickAction, PulseUi, UiAction};
 use pulse_win32::{
     WindowConfig, WindowHandler, close_window, copy_to_clipboard, hide_to_tray, invalidate,
-    post_snapshot_ready, relaunch_elevated, run_window, toggle_maximize_window,
+    open_file_location, post_snapshot_ready, relaunch_elevated, run_window, toggle_maximize_window,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -18,6 +22,7 @@ struct PulseApp {
     shared: SharedSnapshot,
     collector: Option<CollectorLoop>,
     ui: Option<PulseUi>,
+    hwnd: Option<HWND>,
     dpi: u32,
 }
 
@@ -28,7 +33,24 @@ impl PulseApp {
             shared: SharedSnapshot::new(),
             collector: None,
             ui: None,
+            hwnd: None,
             dpi: 96,
+        }
+    }
+
+    fn restart_collector(&mut self, interval_ms: u64) {
+        self.collector = None;
+        let Some(hwnd) = self.hwnd else {
+            return;
+        };
+        let raw_hwnd = hwnd.0 as isize;
+        let shared = self.shared.clone();
+        if let Ok(loop_handle) = CollectorLoop::start(
+            shared,
+            interval_ms,
+            Box::new(move || post_snapshot_ready(raw_hwnd)),
+        ) {
+            self.collector = Some(loop_handle);
         }
     }
 
@@ -40,29 +62,49 @@ impl PulseApp {
             .state
             .selected_pid
             .or_else(|| self.state.visible_rows().first().map(|r| r.pid));
-        if let (Some(pid), Some(ui)) = (pid, &mut self.ui) {
-            self.state.selected_pid = Some(pid);
+        let Some(pid) = pid else {
+            return;
+        };
+        self.state.selected_pid = Some(pid);
+
+        let ports = self
+            .state
+            .latest
+            .as_ref()
+            .map(|s| s.ports.as_slice())
+            .unwrap_or(&[]);
+
+        let drawer_tab = self.state.drawer_tab;
+        if let Some(ui) = &mut self.ui {
             ui.selected_detail = inspect_process(pid).ok();
+            match drawer_tab {
+                DrawerTab::Overview => {}
+                DrawerTab::Threads => {
+                    ui.selected_threads = inspect_process_threads(pid).unwrap_or_default();
+                }
+                DrawerTab::Handles => {
+                    ui.selected_handles = inspect_process_handles(pid, ports).unwrap_or_default();
+                }
+                DrawerTab::Modules => {
+                    ui.selected_modules = inspect_process_modules(pid).unwrap_or_default();
+                }
+            }
         }
     }
 }
 
 impl WindowHandler for PulseApp {
     fn on_create(&mut self, hwnd: HWND, dpi: u32) {
+        self.hwnd = Some(hwnd);
         self.dpi = dpi;
         if let Ok(mut ui) = PulseUi::new(dpi) {
             ui.ifeo_enabled = is_taskmgr_replaced();
+            ui.is_elevated = is_elevated();
+            ui.sessions = list_user_sessions().unwrap_or_default();
+            ui.services = list_services().unwrap_or_default();
             self.ui = Some(ui);
         }
-        let raw_hwnd = hwnd.0 as isize;
-        let shared = self.shared.clone();
-        if let Ok(loop_handle) = CollectorLoop::start(
-            shared,
-            1000,
-            Box::new(move || post_snapshot_ready(raw_hwnd)),
-        ) {
-            self.collector = Some(loop_handle);
-        }
+        self.restart_collector(1000);
     }
 
     fn on_paint(&mut self, hwnd: HWND) {
@@ -101,6 +143,9 @@ impl WindowHandler for PulseApp {
 
         if let Some(ui) = &mut self.ui {
             ui.search_focused = action == UiAction::FocusSearch;
+            if ui.run_modal_open {
+                ui.run_input_focused = action == UiAction::FocusRunInput;
+            }
             ui.status_toast = None;
         }
 
@@ -110,10 +155,23 @@ impl WindowHandler for PulseApp {
                 if let Some(ui) = &mut self.ui {
                     ui.active_tab = tab;
                     ui.scroll_offset = 0.0;
-                    if tab == ActiveTab::Startup {
-                        if let Ok(items) = list_startup_items() {
-                            ui.startups = items;
+                    match tab {
+                        ActiveTab::Startup => {
+                            if let Ok(items) = list_startup_items() {
+                                ui.startups = items;
+                            }
                         }
+                        ActiveTab::Users => {
+                            if let Ok(sessions) = list_user_sessions() {
+                                ui.sessions = sessions;
+                            }
+                        }
+                        ActiveTab::Services => {
+                            if let Ok(services) = list_services() {
+                                ui.services = services;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -134,6 +192,37 @@ impl WindowHandler for PulseApp {
             }
             UiAction::ToggleTreeView => {
                 self.state.tree_view = !self.state.tree_view;
+            }
+            UiAction::CycleSort => {
+                self.state.sort = match self.state.sort {
+                    SortColumn::Memory => SortColumn::Cpu,
+                    SortColumn::Cpu => SortColumn::Name,
+                    SortColumn::Name => SortColumn::Memory,
+                };
+            }
+            UiAction::TogglePause => {
+                self.state.paused = !self.state.paused;
+            }
+            UiAction::SelectProcess(pid) => {
+                self.state.selected_pid = Some(pid);
+                self.refresh_selected_detail();
+            }
+            UiAction::ToggleExpandPid(pid) => {
+                if self.state.tree_view {
+                    self.state.toggle_tree_node(pid);
+                } else if let Some(name) = self
+                    .state
+                    .latest
+                    .as_ref()
+                    .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                    .map(|p| p.name.clone())
+                {
+                    self.state.toggle_group_expanded(&name);
+                }
+            }
+            UiAction::SetDrawerTab(dt) => {
+                self.state.drawer_tab = dt;
+                self.refresh_selected_detail();
             }
             UiAction::ToggleSuspendSelected => {
                 if let Some(pid) = self.state.selected_pid {
@@ -163,83 +252,31 @@ impl WindowHandler for PulseApp {
                     }
                 }
             }
-            UiAction::CycleSort => {
-                self.state.sort = match self.state.sort {
-                    SortColumn::Memory => SortColumn::Cpu,
-                    SortColumn::Cpu => SortColumn::Name,
-                    SortColumn::Name => SortColumn::Memory,
-                };
-            }
-            UiAction::TogglePause => {
-                self.state.paused = !self.state.paused;
-            }
-            UiAction::ToggleTheme => {
+            UiAction::OpenSelectedLocation => {
+                let path = self
+                    .ui
+                    .as_ref()
+                    .and_then(|u| u.selected_detail.as_ref())
+                    .map(|d| d.exe_path.clone())
+                    .or_else(|| {
+                        let pid = self.state.selected_pid?;
+                        self.state
+                            .latest
+                            .as_ref()?
+                            .processes
+                            .iter()
+                            .find(|p| p.pid == pid)
+                            .map(|p| p.exe_path.clone())
+                    })
+                    .unwrap_or_default();
+                let ok = open_file_location(&path);
                 if let Some(ui) = &mut self.ui {
-                    ui.theme.toggle();
+                    ui.status_toast = Some(if ok {
+                        "已在资源管理器中定位".to_owned()
+                    } else {
+                        "无法打开进程目录".to_owned()
+                    });
                 }
-            }
-            UiAction::ToggleRenderMode => {
-                if let Some(ui) = &mut self.ui {
-                    ui.toggle_software_render();
-                }
-            }
-            UiAction::ToggleIfeo => {
-                let target = self.ui.as_ref().is_some_and(|u| !u.ifeo_enabled);
-                let msg = match set_taskmgr_replacement(target) {
-                    Ok(()) => {
-                        if let Some(ui) = &mut self.ui {
-                            ui.ifeo_enabled = is_taskmgr_replaced();
-                        }
-                        if target {
-                            "已接管系统任务管理器 (IFEO)".to_string()
-                        } else {
-                            "已还原 Windows 原生任务管理器".to_string()
-                        }
-                    }
-                    Err(CoreError::AccessDenied) => {
-                        if relaunch_elevated() {
-                            "需要管理员权限，已请求 UAC 提权".to_string()
-                        } else {
-                            "需要管理员权限才能修改 IFEO".to_string()
-                        }
-                    }
-                    Err(e) => format!("IFEO 操作失败: {e}"),
-                };
-                if let Some(ui) = &mut self.ui {
-                    ui.status_toast = Some(msg);
-                }
-            }
-            UiAction::ToggleStartup(idx) => {
-                let item = self.ui.as_ref().and_then(|u| u.startups.get(idx)).cloned();
-                if let Some(item) = item {
-                    let target = !item.enabled;
-                    let msg = match set_startup_enabled(&item, target) {
-                        Ok(()) => {
-                            if let Some(ui) = &mut self.ui {
-                                if let Some(slot) = ui.startups.get_mut(idx) {
-                                    slot.enabled = target;
-                                }
-                            }
-                            format!("{} {}", item.name, if target { "已启用" } else { "已禁用" })
-                        }
-                        Err(CoreError::AccessDenied) => {
-                            if relaunch_elevated() {
-                                "系统启动项需管理员权限，已请求 UAC".to_string()
-                            } else {
-                                "需要管理员权限才能修改此启动项".to_string()
-                            }
-                        }
-                        Err(e) => format!("修改启动项失败: {e}"),
-                    };
-                    if let Some(ui) = &mut self.ui {
-                        ui.status_toast = Some(msg);
-                    }
-                }
-            }
-            UiAction::FocusSearch => {}
-            UiAction::SelectProcess(pid) => {
-                self.state.selected_pid = Some(pid);
-                self.refresh_selected_detail();
             }
             UiAction::EndSelected => {
                 if let Some(pid) = self.state.selected_pid {
@@ -263,27 +300,25 @@ impl WindowHandler for PulseApp {
                     }
                 }
             }
-            UiAction::TogglePrioritySelected => {
+            UiAction::JumpToPpid(ppid) => {
+                let exists = self
+                    .state
+                    .latest
+                    .as_ref()
+                    .is_some_and(|s| s.processes.iter().any(|p| p.pid == ppid));
+                if exists {
+                    self.state.selected_pid = Some(ppid);
+                    self.refresh_selected_detail();
+                } else if let Some(ui) = &mut self.ui {
+                    ui.status_toast = Some(format!("父进程 PID {ppid} 已退出"));
+                }
+            }
+            UiAction::SetPrioritySelected(class) => {
                 if let Some(pid) = self.state.selected_pid {
-                    let is_high = self
-                        .ui
-                        .as_ref()
-                        .and_then(|u| u.selected_detail.as_ref())
-                        .filter(|d| d.pid == pid)
-                        .is_some_and(|d| d.priority_class == PriorityClass::High);
-                    let target = if is_high {
-                        PriorityClass::Normal
-                    } else {
-                        PriorityClass::High
-                    };
-                    let msg = match set_process_priority(pid, target) {
+                    let msg = match set_process_priority(pid, class) {
                         Ok(()) => {
                             self.refresh_selected_detail();
-                            if is_high {
-                                "已恢复正常优先级".to_string()
-                            } else {
-                                "已设为高优先级".to_string()
-                            }
+                            format!("已更新 PID {pid} 优先级")
                         }
                         Err(e) => format!("修改优先级失败: {e}"),
                     };
@@ -318,6 +353,39 @@ impl WindowHandler for PulseApp {
                     }
                 }
             }
+            UiAction::SetAffinityPreset(preset) => {
+                if let Some(pid) = self.state.selected_pid {
+                    let sys_mask = self
+                        .ui
+                        .as_ref()
+                        .and_then(|u| u.selected_detail.as_ref())
+                        .filter(|d| d.pid == pid)
+                        .map(|d| d.system_affinity_mask)
+                        .unwrap_or(0);
+                    let target_mask = match preset {
+                        AffinityPreset::All => sys_mask,
+                        AffinityPreset::PCores => sys_mask & 0x0F,
+                        AffinityPreset::ECores => sys_mask & !0x0F,
+                    };
+                    let target_mask = if target_mask == 0 {
+                        sys_mask
+                    } else {
+                        target_mask
+                    };
+                    if target_mask != 0 {
+                        let msg = match set_process_affinity(pid, target_mask) {
+                            Ok(()) => {
+                                self.refresh_selected_detail();
+                                format!("已应用 PID {pid} 亲和性预设")
+                            }
+                            Err(e) => format!("绑核失败: {e}"),
+                        };
+                        if let Some(ui) = &mut self.ui {
+                            ui.status_toast = Some(msg);
+                        }
+                    }
+                }
+            }
             UiAction::CopyCommandLine => {
                 let text = self
                     .ui
@@ -340,6 +408,111 @@ impl WindowHandler for PulseApp {
                     ui.status_toast = Some(msg);
                 }
             }
+            UiAction::ToggleStartup(idx) => {
+                let item = self.ui.as_ref().and_then(|u| u.startups.get(idx)).cloned();
+                if let Some(item) = item {
+                    let target = !item.enabled;
+                    let msg = match set_startup_enabled(&item, target) {
+                        Ok(()) => {
+                            if let Some(ui) = &mut self.ui {
+                                if let Some(slot) = ui.startups.get_mut(idx) {
+                                    slot.enabled = target;
+                                }
+                            }
+                            format!("{} {}", item.name, if target { "已启用" } else { "已禁用" })
+                        }
+                        Err(CoreError::AccessDenied) => {
+                            if relaunch_elevated() {
+                                "系统启动项需管理员权限，已请求 UAC".to_string()
+                            } else {
+                                "需要管理员权限才能修改此启动项".to_string()
+                            }
+                        }
+                        Err(e) => format!("修改启动项失败: {e}"),
+                    };
+                    if let Some(ui) = &mut self.ui {
+                        ui.status_toast = Some(msg);
+                    }
+                }
+            }
+            UiAction::DisconnectSession(sid) => {
+                let msg = match disconnect_session(sid) {
+                    Ok(()) => {
+                        if let Some(ui) = &mut self.ui {
+                            ui.sessions = list_user_sessions().unwrap_or_default();
+                        }
+                        format!("已断开会话 {sid}")
+                    }
+                    Err(e) => format!("断开失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.status_toast = Some(msg);
+                }
+            }
+            UiAction::LogoffSession(sid) => {
+                let msg = match logoff_session(sid) {
+                    Ok(()) => {
+                        if let Some(ui) = &mut self.ui {
+                            ui.sessions = list_user_sessions().unwrap_or_default();
+                        }
+                        format!("已注销会话 {sid}")
+                    }
+                    Err(e) => format!("注销失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.status_toast = Some(msg);
+                }
+            }
+            UiAction::ToggleService(idx) => {
+                let svc = self.ui.as_ref().and_then(|u| u.services.get(idx)).cloned();
+                if let Some(svc) = svc {
+                    let is_run = svc.status == pulse_core::ServiceStatus::Running;
+                    let res = if is_run {
+                        stop_service(&svc.name)
+                    } else {
+                        start_service(&svc.name)
+                    };
+                    let msg = match res {
+                        Ok(()) => {
+                            if let Some(ui) = &mut self.ui {
+                                ui.services = list_services().unwrap_or_default();
+                            }
+                            format!(
+                                "服务 {} {}",
+                                svc.name,
+                                if is_run {
+                                    "已发送停止"
+                                } else {
+                                    "已发送启动"
+                                }
+                            )
+                        }
+                        Err(CoreError::AccessDenied) => "需要管理员权限控制服务".to_owned(),
+                        Err(e) => format!("服务操作失败: {e}"),
+                    };
+                    if let Some(ui) = &mut self.ui {
+                        ui.status_toast = Some(msg);
+                    }
+                }
+            }
+            UiAction::RestartService(idx) => {
+                let svc = self.ui.as_ref().and_then(|u| u.services.get(idx)).cloned();
+                if let Some(svc) = svc {
+                    let msg = match restart_service(&svc.name) {
+                        Ok(()) => {
+                            if let Some(ui) = &mut self.ui {
+                                ui.services = list_services().unwrap_or_default();
+                            }
+                            format!("已重启服务 {}", svc.name)
+                        }
+                        Err(CoreError::AccessDenied) => "需要管理员权限重启服务".to_owned(),
+                        Err(e) => format!("重启失败: {e}"),
+                    };
+                    if let Some(ui) = &mut self.ui {
+                        ui.status_toast = Some(msg);
+                    }
+                }
+            }
             UiAction::LocatePortPid(pid) => {
                 self.state.selected_pid = Some(pid);
                 self.state.mode = ViewMode::Pro;
@@ -360,15 +533,138 @@ impl WindowHandler for PulseApp {
                     ui.status_toast = Some(msg);
                 }
             }
-            UiAction::WinMinimize => {
+            UiAction::SetThemeDark(dark) => {
                 if let Some(ui) = &mut self.ui {
-                    ui.discard_resources();
+                    ui.theme = if dark { Theme::dark() } else { Theme::light() };
                 }
-                hide_to_tray(hwnd);
-                return;
+            }
+            UiAction::SetSampleInterval(ms) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.sample_interval_ms = ms;
+                    ui.status_toast = Some(format!("刷新频率已设为 {} ms", ms));
+                }
+                self.restart_collector(ms);
+            }
+            UiAction::ToggleMinimizeToTray => {
+                if let Some(ui) = &mut self.ui {
+                    ui.minimize_to_tray = !ui.minimize_to_tray;
+                }
+            }
+            UiAction::ToggleIfeo => {
+                let target = self.ui.as_ref().is_some_and(|u| !u.ifeo_enabled);
+                let msg = match set_taskmgr_replacement(target) {
+                    Ok(()) => {
+                        if let Some(ui) = &mut self.ui {
+                            ui.ifeo_enabled = is_taskmgr_replaced();
+                        }
+                        if target {
+                            "已接管系统任务管理器 (IFEO)".to_string()
+                        } else {
+                            "已还原 Windows 原生任务管理器".to_string()
+                        }
+                    }
+                    Err(CoreError::AccessDenied) => {
+                        if relaunch_elevated() {
+                            "需要管理员权限，已请求 UAC 提权".to_string()
+                        } else {
+                            "需要管理员权限才能修改 IFEO".to_string()
+                        }
+                    }
+                    Err(e) => format!("IFEO 操作失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.status_toast = Some(msg);
+                }
+            }
+            UiAction::RequestElevation => {
+                let ok = relaunch_elevated();
+                if let Some(ui) = &mut self.ui {
+                    ui.status_toast = Some(if ok {
+                        "正在请求 UAC 管理员提权...".to_owned()
+                    } else {
+                        "未能发起 UAC 提权".to_owned()
+                    });
+                }
+            }
+            UiAction::SetRenderPref(pref) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.set_render_preference(pref);
+                }
+            }
+            UiAction::OpenRunModal => {
+                if let Some(ui) = &mut self.ui {
+                    ui.run_modal_open = true;
+                    ui.run_input_focused = true;
+                }
+            }
+            UiAction::CloseRunModal => {
+                if let Some(ui) = &mut self.ui {
+                    ui.run_modal_open = false;
+                    ui.run_input_focused = false;
+                }
+            }
+            UiAction::ToggleRunAsAdmin => {
+                if let Some(ui) = &mut self.ui {
+                    ui.run_as_admin = !ui.run_as_admin;
+                }
+            }
+            UiAction::SubmitRunModal => {
+                let (cmd, admin) = self
+                    .ui
+                    .as_ref()
+                    .map(|u| (u.run_input.clone(), u.run_as_admin))
+                    .unwrap_or_default();
+                if let Some(ui) = &mut self.ui {
+                    ui.run_modal_open = false;
+                    ui.run_input_focused = false;
+                    if !cmd.trim().is_empty() {
+                        ui.status_toast = Some(match run_new_task(&cmd, admin) {
+                            Ok(()) => {
+                                ui.run_input.clear();
+                                format!("已启动: {}", cmd.trim())
+                            }
+                            Err(e) => format!("启动失败: {e}"),
+                        });
+                    }
+                }
+            }
+            UiAction::FocusSearch | UiAction::FocusRunInput => {}
+            UiAction::WinMinimize => {
+                let to_tray = self.ui.as_ref().is_some_and(|u| u.minimize_to_tray);
+                if to_tray {
+                    if let Some(ui) = &mut self.ui {
+                        ui.discard_resources();
+                    }
+                    hide_to_tray(hwnd);
+                    return;
+                }
             }
             UiAction::WinMaximize => toggle_maximize_window(hwnd),
             UiAction::WinClose => close_window(hwnd),
+        }
+        invalidate(hwnd);
+    }
+
+    fn on_mouse_double_click(&mut self, hwnd: HWND, x: f32, y: f32) {
+        let dbl = self.ui.as_ref().and_then(|ui| ui.double_click_at(x, y));
+        let Some(action) = dbl else {
+            return;
+        };
+        match action {
+            DoubleClickAction::ToggleExpandGroup(name) => {
+                self.state.toggle_group_expanded(&name);
+            }
+            DoubleClickAction::ToggleTreeNode(pid) => {
+                self.state.toggle_tree_node(pid);
+            }
+            DoubleClickAction::OpenProInspector(pid) => {
+                self.state.selected_pid = Some(pid);
+                self.state.mode = ViewMode::Pro;
+                if let Some(ui) = &mut self.ui {
+                    ui.active_tab = ActiveTab::Processes;
+                }
+                self.refresh_selected_detail();
+            }
         }
         invalidate(hwnd);
     }
@@ -377,7 +673,16 @@ impl WindowHandler for PulseApp {
         let count = match self.ui.as_ref().map(|u| u.active_tab) {
             Some(ActiveTab::Network) => self.state.visible_ports().len(),
             Some(ActiveTab::Startup) => self.ui.as_ref().map_or(0, |u| u.startups.len()),
-            _ => self.state.visible_rows().len(),
+            Some(ActiveTab::Users) => self
+                .ui
+                .as_ref()
+                .map_or(0, |u| self.state.aggregate_user_sessions(&u.sessions).len()),
+            Some(ActiveTab::Details) => self.state.visible_detail_rows().len(),
+            Some(ActiveTab::Services) => self
+                .ui
+                .as_ref()
+                .map_or(0, |u| self.state.visible_services(&u.services).len()),
+            _ => self.state.visible_process_items().len(),
         };
         if let Some(ui) = &mut self.ui {
             ui.scroll(delta, count);
@@ -386,6 +691,38 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool) {
+        let modal_open = self.ui.as_ref().is_some_and(|u| u.run_modal_open);
+        if modal_open {
+            if vk == 0x1B {
+                if let Some(ui) = &mut self.ui {
+                    ui.run_modal_open = false;
+                    ui.run_input_focused = false;
+                }
+                invalidate(hwnd);
+            } else if vk == 0x0D {
+                let (cmd, admin) = self
+                    .ui
+                    .as_ref()
+                    .map(|u| (u.run_input.clone(), u.run_as_admin))
+                    .unwrap_or_default();
+                if let Some(ui) = &mut self.ui {
+                    ui.run_modal_open = false;
+                    ui.run_input_focused = false;
+                    if !cmd.trim().is_empty() {
+                        ui.status_toast = Some(match run_new_task(&cmd, admin) {
+                            Ok(()) => {
+                                ui.run_input.clear();
+                                format!("已启动: {}", cmd.trim())
+                            }
+                            Err(e) => format!("启动失败: {e}"),
+                        });
+                    }
+                }
+                invalidate(hwnd);
+            }
+            return;
+        }
+
         if ctrl && (vk == b'F' as u16) {
             if let Some(ui) = &mut self.ui {
                 ui.search_focused = true;
@@ -401,6 +738,18 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_char(&mut self, hwnd: HWND, ch: char) {
+        if let Some(ui) = &mut self.ui {
+            if ui.run_modal_open && ui.run_input_focused {
+                if ch == '\u{8}' {
+                    ui.run_input.pop();
+                } else if !ch.is_control() {
+                    ui.run_input.push(ch);
+                }
+                invalidate(hwnd);
+                return;
+            }
+        }
+
         let focused = self.ui.as_ref().is_some_and(|u| u.search_focused);
         if !focused {
             return;

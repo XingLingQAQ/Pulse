@@ -1,0 +1,1318 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pulse UI v3 评审镜像 & 标注台</title>
+  <style>
+    :root {
+      --stage: #eef0f3;
+      --surface: #ffffff;
+      --sidebar: #fafafa;
+      --panel: #fcfcfd;
+      --subtle: #f4f4f6;
+      --track: #f1f2f4;
+      --hover: #f5f6f8;
+      --selected: #eef0f3;
+      --nav-active: #eceef1;
+      --border: rgba(15, 23, 42, 0.065);
+      --border-strong: rgba(15, 23, 42, 0.12);
+      --text-1: #111113;
+      --text-2: #52525b;
+      --text-3: #9ca3af;
+      --ink: #18181b;
+      --ink-inv: #ffffff;
+      --danger: #dc2626;
+      --danger-bg: rgba(220, 38, 38, 0.08);
+      --win-shadow: 0 24px 64px -18px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.08);
+      --anno-accent: #2563eb;
+      --anno-accent-soft: rgba(37, 99, 235, 0.12);
+    }
+
+    html.dark {
+      --stage: #0b0c0e;
+      --surface: #16171a;
+      --sidebar: #131416;
+      --panel: #191a1e;
+      --subtle: #202126;
+      --track: #222328;
+      --hover: #1e1f24;
+      --selected: #25272d;
+      --nav-active: #23252b;
+      --border: rgba(255, 255, 255, 0.07);
+      --border-strong: rgba(255, 255, 255, 0.13);
+      --text-1: #f4f4f5;
+      --text-2: #a1a1aa;
+      --text-3: #63636e;
+      --ink: #f4f4f5;
+      --ink-inv: #111113;
+      --danger: #f87171;
+      --danger-bg: rgba(248, 113, 113, 0.12);
+      --win-shadow: 0 28px 72px -18px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.08);
+      --anno-accent: #60a5fa;
+      --anno-accent-soft: rgba(96, 165, 250, 0.16);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: var(--stage); color: var(--text-1);
+      font-family: "Microsoft YaHei UI", "Segoe UI Variable Text", -apple-system, sans-serif;
+      font-size: 13px; -webkit-font-smoothing: antialiased; overflow: hidden;
+    }
+
+    .mono { font-family: "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .workbench { display: flex; width: 100vw; height: 100vh; overflow: hidden; }
+    .stage-area {
+      flex: 1; min-width: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center;
+      padding: 20px 24px 68px 24px; position: relative; overflow: auto;
+    }
+
+    /* ==================== PULSE WINDOW (1240x780) ==================== */
+    .pulse-window {
+      width: 1240px; height: 780px;
+      max-width: calc(100% - 16px); max-height: calc(100% - 16px);
+      background: var(--surface); border-radius: 10px; box-shadow: var(--win-shadow);
+      display: flex; overflow: hidden; position: relative; user-select: none;
+    }
+
+    /* ==================== SIDEBAR (194px, FULL WIN TASKMGR TABS) ==================== */
+    .sidebar {
+      width: 194px; flex-shrink: 0; background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; justify-content: space-between;
+    }
+    .brand-bar { height: 44px; padding: 0 18px; display: flex; align-items: center; gap: 9px; }
+    .brand-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink); flex-shrink: 0; }
+    .brand-title { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; color: var(--text-1); }
+
+    .nav-list { padding: 6px 10px; display: flex; flex-direction: column; gap: 2px; }
+    .nav-sep { height: 1px; background: var(--border); margin: 6px 8px; }
+    .nav-item {
+      height: 33px; padding: 0 11px; border-radius: 8px; border: none;
+      background: transparent; color: var(--text-2); font-size: 13px; font-family: inherit;
+      display: flex; align-items: center; justify-content: space-between;
+      cursor: pointer; text-align: left; transition: background 100ms ease, color 100ms ease;
+    }
+    .nav-item:hover { background: var(--hover); color: var(--text-1); }
+    .nav-item.active { background: var(--nav-active); color: var(--text-1); font-weight: 500; }
+    .nav-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+    .nav-icon { font-size: 13px; width: 16px; text-align: center; opacity: 0.78; flex-shrink: 0; }
+    .nav-badge { font-size: 11px; color: var(--text-3); }
+
+    .sidebar-footer { padding: 10px; border-top: 1px solid var(--border); }
+
+    /* ==================== MAIN COLUMN ==================== */
+    .main-col { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--surface); }
+
+    /* BALANCED WIN11 TITLEBAR (44px): Page Title + Centered Search + Run New Task + Native Caption */
+    .titlebar {
+      height: 44px; flex-shrink: 0; border-bottom: 1px solid var(--border);
+      padding-left: 20px; display: grid;
+      grid-template-columns: 1fr auto 1fr; align-items: center;
+    }
+    .titlebar-left {
+      display: flex; align-items: center; gap: 8px; min-width: 0;
+    }
+    .page-crumb { font-size: 13px; font-weight: 600; color: var(--text-1); }
+    .host-pill {
+      font-size: 11px; color: var(--text-3); padding: 2px 7px;
+      border-radius: 999px; background: var(--subtle);
+    }
+
+    .search-box {
+      width: 380px; height: 30px; background: var(--subtle);
+      border-radius: 7px; border: 1px solid transparent; padding: 0 10px;
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    }
+    .search-box:focus-within { border-color: var(--border-strong); background: var(--surface); }
+    .search-input {
+      flex: 1; min-width: 0; border: none; outline: none;
+      background: transparent; color: var(--text-1); font-size: 12px; font-family: inherit;
+    }
+    .search-input::placeholder { color: var(--text-3); }
+    .search-kbd { font-size: 10px; color: var(--text-3); flex-shrink: 0; }
+
+    .titlebar-right {
+      display: flex; align-items: center; justify-content: flex-end; height: 100%; gap: 8px;
+    }
+    .run-task-btn {
+      height: 28px; padding: 0 10px; border-radius: 6px;
+      border: 1px solid var(--border-strong); background: transparent;
+      color: var(--text-2); font-size: 11px; font-family: inherit;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+    }
+    .run-task-btn:hover { background: var(--hover); color: var(--text-1); }
+    .caption-sep { width: 1px; height: 16px; background: var(--border); margin-left: 2px; }
+
+    .win-caption { display: flex; align-items: stretch; height: 100%; }
+    .caption-btn {
+      width: 46px; height: 100%; border: none; background: transparent;
+      color: var(--text-2); font-size: 12px; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center;
+      transition: background 90ms ease, color 90ms ease;
+    }
+    .caption-btn:hover { background: var(--hover); color: var(--text-1); }
+    .caption-btn.close:hover { background: #e81123; color: #ffffff; }
+
+    /* Body */
+    .body-area { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+
+    /* KPI Strip */
+    .kpi-strip {
+      height: 64px; flex-shrink: 0; border-bottom: 1px solid var(--border);
+      padding: 0 22px; display: grid; grid-template-columns: repeat(4, 1fr); align-items: center; gap: 8px;
+    }
+    .kpi-label { font-size: 11px; color: var(--text-3); line-height: 15px; }
+    .kpi-val-row { display: flex; align-items: baseline; gap: 6px; margin-top: 2px; }
+    .kpi-val { font-size: 18px; font-weight: 600; color: var(--text-1); line-height: 22px; }
+    .kpi-sub { font-size: 11px; color: var(--text-3); }
+
+    /* Contextual Toolbar */
+    .subbar {
+      height: 44px; flex-shrink: 0; border-bottom: 1px solid var(--border);
+      padding: 0 20px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .subbar-left, .subbar-right { display: flex; align-items: center; gap: 6px; }
+    .filter-group { display: inline-flex; align-items: center; gap: 2px; }
+    .filter-btn {
+      height: 26px; padding: 0 10px; border: none; border-radius: 6px;
+      background: transparent; color: var(--text-2); font-size: 11px; font-family: inherit; cursor: pointer;
+    }
+    .filter-btn:hover { background: var(--hover); color: var(--text-1); }
+    .filter-btn.active { background: var(--selected); color: var(--text-1); font-weight: 500; }
+    .bar-sep { width: 1px; height: 16px; background: var(--border-strong); margin: 0 2px; }
+
+    .seg-sm {
+      height: 26px; padding: 2px; border-radius: 7px; background: var(--track);
+      display: inline-flex; align-items: center;
+    }
+    .seg-sm-btn {
+      height: 22px; padding: 0 10px; border: none; border-radius: 5px;
+      background: transparent; color: var(--text-2); font-size: 11px; font-family: inherit; cursor: pointer;
+    }
+    .seg-sm-btn.active {
+      background: var(--surface); color: var(--text-1); font-weight: 500;
+      box-shadow: 0 1px 2px rgba(0,0,0,0.06);
+    }
+
+    .outline-btn {
+      height: 26px; padding: 0 10px; border-radius: 6px;
+      border: 1px solid var(--border-strong); background: transparent;
+      color: var(--text-2); font-size: 11px; font-family: inherit; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap;
+    }
+    .outline-btn:hover { background: var(--hover); color: var(--text-1); }
+    .outline-btn.active-soft { background: var(--selected); color: var(--text-1); font-weight: 500; }
+    .outline-btn.danger:hover { color: var(--danger); border-color: rgba(220, 38, 38, 0.35); background: var(--danger-bg); }
+    .outline-btn.md { height: 30px; border-radius: 7px; padding: 0 12px; }
+
+    /* Process Workspace */
+    .proc-workspace { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+    .list-pane { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+
+    .col-header {
+      height: 30px; flex-shrink: 0; padding: 4px 20px 0 20px;
+      display: grid; align-items: center; font-size: 11px; color: var(--text-3);
+    }
+    .list-scroll {
+      flex: 1; overflow-y: auto; padding: 2px 10px 10px 10px;
+      display: flex; flex-direction: column; gap: 1px;
+    }
+
+    .proc-grid-normal { grid-template-columns: minmax(160px, 1fr) 68px 86px 86px; }
+    .proc-grid-pro { grid-template-columns: minmax(150px, 1fr) 60px 60px 80px 58px; }
+    .port-grid { grid-template-columns: 56px 82px 136px minmax(110px, 1fr) 72px 104px; }
+    .startup-grid { grid-template-columns: 200px minmax(120px, 1fr) 104px 64px; }
+    .service-grid { grid-template-columns: 170px 66px minmax(140px, 1fr) 82px 82px 110px; }
+    .user-grid { grid-template-columns: minmax(160px, 1fr) 78px 86px 76px 96px 104px; }
+    .detail-grid { grid-template-columns: 185px 62px 72px 115px 62px 86px 52px minmax(120px, 1fr); }
+
+    .data-row {
+      height: 36px; flex-shrink: 0; padding: 0 10px; border-radius: 8px;
+      display: grid; align-items: center; cursor: pointer;
+    }
+    .data-row:hover { background: var(--hover); }
+    .data-row.selected { background: var(--selected); }
+
+    .name-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .chevron-btn {
+      width: 16px; height: 16px; border: none; background: transparent;
+      color: var(--text-3); font-size: 10px; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center;
+      padding: 0; flex-shrink: 0; border-radius: 4px;
+    }
+    .chevron-btn:hover { background: var(--nav-active); color: var(--text-1); }
+
+    /* Real 18x18 App Icon Badge (maps to SHGetFileInfoW / ExtractIconExW in Rust) */
+    .app-icon {
+      width: 18px; height: 18px; border-radius: 5px; flex-shrink: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      background: var(--subtle); border: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .app-icon svg { width: 12px; height: 12px; display: block; }
+
+    .text-right { text-align: right; }
+    .c-t1 { color: var(--text-1); }
+    .c-t2 { color: var(--text-2); }
+    .c-t3 { color: var(--text-3); }
+    .fw-med { font-weight: 500; }
+
+    /* ==================== PRO INSPECTOR DRAWER ==================== */
+    .pro-drawer {
+      width: 360px; flex-shrink: 0; background: var(--panel);
+      border-left: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden;
+    }
+    .drawer-top { padding: 14px 16px 10px 16px; border-bottom: 1px solid var(--border); }
+    .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .drawer-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .drawer-title { font-size: 14px; font-weight: 600; color: var(--text-1); }
+    .badge-row { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .mini-badge {
+      height: 19px; padding: 0 6px; border-radius: 5px;
+      border: 1px solid var(--border-strong); font-size: 10px; color: var(--text-2);
+      display: inline-flex; align-items: center;
+    }
+    .drawer-sub { margin-top: 4px; font-size: 11px; color: var(--text-3); display: flex; align-items: center; gap: 6px; }
+    .drawer-quick-bar { margin-top: 10px; display: flex; gap: 6px; }
+
+    .drawer-tabs { display: flex; padding: 0 12px; border-bottom: 1px solid var(--border); gap: 4px; }
+    .dtab-btn {
+      height: 34px; padding: 0 8px; border: none; border-bottom: 2px solid transparent;
+      background: transparent; color: var(--text-3); font-size: 11px; font-family: inherit; cursor: pointer;
+    }
+    .dtab-btn:hover { color: var(--text-1); }
+    .dtab-btn.active { color: var(--text-1); font-weight: 500; border-bottom-color: var(--ink); }
+    .drawer-body { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; }
+
+    .kv-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px 12px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+    .kv-grid.cols-3 { grid-template-columns: repeat(3, 1fr); }
+    .kv-k { font-size: 10px; color: var(--text-3); }
+    .kv-v { font-size: 12px; color: var(--text-1); margin-top: 2px; }
+    .sec-hdr { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--text-3); margin-bottom: 6px; }
+    .cmd-box { background: var(--subtle); border-radius: 7px; padding: 8px 10px; font-size: 11px; color: var(--text-2); line-height: 1.5; word-break: break-all; user-select: text; }
+    .core-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+    .core-btn { height: 25px; border: none; border-radius: 5px; font-size: 11px; cursor: pointer; background: var(--subtle); color: var(--text-3); }
+    .core-btn.on { background: var(--ink); color: var(--ink-inv); }
+    .mini-table { display: flex; flex-direction: column; gap: 4px; }
+    .mini-row { padding: 7px 9px; border-radius: 7px; background: var(--subtle); display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; }
+
+    .link-btn { border: none; background: transparent; color: var(--text-2); font-size: 11px; font-family: inherit; cursor: pointer; padding: 0; }
+    .link-btn:hover { color: var(--text-1); text-decoration: underline; }
+    .link-btn.danger:hover { color: var(--danger); }
+
+    /* Settings */
+    .settings-scroll { flex: 1; overflow-y: auto; padding: 24px 32px; }
+    .settings-wrap { max-width: 660px; display: flex; flex-direction: column; gap: 22px; }
+    .settings-group-title { font-size: 11px; font-weight: 500; color: var(--text-3); margin-bottom: 8px; }
+    .settings-card { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); overflow: hidden; }
+    .setting-row { padding: 13px 16px; display: flex; align-items: center; justify-content: space-between; gap: 16px; border-bottom: 1px solid var(--border); }
+    .setting-row:last-child { border-bottom: none; }
+    .setting-title { font-size: 13px; color: var(--text-1); font-weight: 500; }
+    .setting-desc { font-size: 11px; color: var(--text-3); margin-top: 2px; }
+
+    .pill-switch {
+      width: 32px; height: 18px; border-radius: 9px; background: var(--border-strong);
+      position: relative; cursor: pointer; flex-shrink: 0; border: none; padding: 0;
+    }
+    .pill-switch.on { background: var(--ink); }
+    .pill-switch::after {
+      content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+      border-radius: 50%; background: var(--ink-inv); transition: transform 120ms ease;
+    }
+    .pill-switch.on::after { transform: translateX(14px); }
+
+    /* Performance Tab */
+    .perf-layout { flex: 1; min-height: 0; display: flex; }
+    .perf-left { width: 204px; flex-shrink: 0; border-right: 1px solid var(--border); padding: 14px 12px; display: flex; flex-direction: column; gap: 6px; }
+    .metric-card { height: 52px; padding: 8px 12px; border-radius: 8px; border: none; background: transparent; text-align: left; cursor: pointer; display: flex; flex-direction: column; justify-content: space-between; font-family: inherit; }
+    .metric-card:hover { background: var(--hover); }
+    .metric-card.active { background: var(--nav-active); }
+    .metric-top { display: flex; justify-content: space-between; align-items: center; width: 100%; }
+    .perf-right { flex: 1; min-width: 0; padding: 22px 26px; display: flex; flex-direction: column; }
+    .perf-head { display: flex; justify-content: space-between; align-items: flex-start; }
+    .chart-box { margin-top: 20px; height: 260px; border-radius: 12px; background: var(--panel); border: 1px solid var(--border); padding: 10px 12px; }
+    .perf-stats { margin-top: 24px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+    .stat-cell { border-top: 1px solid var(--border); padding-top: 10px; }
+
+    .page-header {
+      height: 54px; flex-shrink: 0; border-bottom: 1px solid var(--border);
+      padding: 0 22px; display: flex; align-items: center; justify-content: space-between;
+    }
+
+    /* Run New Task Modal */
+    .modal-backdrop {
+      position: absolute; inset: 0; background: rgba(15, 23, 42, 0.22);
+      display: none; align-items: center; justify-content: center; z-index: 30;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      width: 400px; background: var(--surface); border: 1px solid var(--border-strong);
+      border-radius: 12px; padding: 18px; box-shadow: 0 20px 50px -12px rgba(0,0,0,0.28);
+    }
+
+    .pulse-toast {
+      position: absolute; right: 18px; bottom: 16px; min-width: 200px; height: 30px;
+      padding: 0 14px; border-radius: 8px; background: var(--ink); color: var(--ink-inv);
+      font-size: 11px; display: flex; align-items: center; justify-content: center;
+      opacity: 0; pointer-events: none; transition: opacity 150ms ease; z-index: 25;
+    }
+    .pulse-toast.show { opacity: 1; }
+
+    /* ==================== ANNOTATION SYSTEM ==================== */
+    .anno-layer { position: absolute; inset: 0; pointer-events: none; z-index: 40; }
+    .anno-layer.active { pointer-events: auto; cursor: crosshair; }
+    .anno-hover-outline { position: absolute; border: 1.5px dashed var(--anno-accent); background: var(--anno-accent-soft); border-radius: 6px; pointer-events: none; display: none; z-index: 41; }
+    .anno-hover-tag { position: absolute; top: -22px; left: 0; background: var(--anno-accent); color: #fff; font-size: 10px; padding: 2px 6px; border-radius: 4px; white-space: nowrap; font-family: "Cascadia Mono", Consolas, monospace; }
+    .anno-drag-box { position: absolute; border: 2px solid var(--anno-accent); background: var(--anno-accent-soft); border-radius: 6px; pointer-events: none; display: none; z-index: 42; }
+    .anno-pin { position: absolute; width: 24px; height: 24px; margin-left: -12px; margin-top: -12px; border-radius: 50%; background: var(--anno-accent); color: #fff; font-size: 11px; font-weight: 600; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 8px rgba(0,0,0,0.25), 0 0 0 2px #fff; cursor: pointer; pointer-events: auto; z-index: 45; }
+    .anno-box-marker { position: absolute; border: 2px solid var(--anno-accent); background: var(--anno-accent-soft); border-radius: 6px; pointer-events: auto; cursor: pointer; z-index: 44; }
+    .anno-box-badge { position: absolute; top: -11px; left: -11px; width: 22px; height: 22px; border-radius: 50%; background: var(--anno-accent); color: #fff; font-size: 11px; font-weight: 600; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(0,0,0,0.25), 0 0 0 2px #fff; }
+
+    .review-dock {
+      position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+      background: var(--surface); border: 1px solid var(--border-strong);
+      box-shadow: 0 12px 32px -8px rgba(0,0,0,0.2); border-radius: 12px;
+      padding: 6px 8px; display: flex; align-items: center; gap: 6px; z-index: 80;
+    }
+    .dock-btn { height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--text-2); font-size: 12px; font-family: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .dock-btn:hover { background: var(--hover); color: var(--text-1); }
+    .dock-btn.active { background: var(--anno-accent); color: #fff; }
+    .dock-btn.primary { background: var(--ink); color: var(--ink-inv); }
+    .dock-sep { width: 1px; height: 18px; background: var(--border-strong); margin: 0 2px; }
+
+    .anno-popover { position: fixed; width: 310px; background: var(--surface); border: 1px solid var(--border-strong); box-shadow: 0 16px 40px -10px rgba(0,0,0,0.26); border-radius: 12px; padding: 12px; z-index: 90; display: none; }
+    .anno-popover.open { display: block; }
+    .pop-meta { font-size: 11px; color: var(--text-3); margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+    .tag-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+    .tag-chip { height: 22px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--border-strong); background: transparent; color: var(--text-2); font-size: 11px; font-family: inherit; cursor: pointer; }
+    .tag-chip.selected { background: var(--anno-accent); border-color: var(--anno-accent); color: #fff; }
+    .pop-textarea { width: 100%; height: 76px; resize: vertical; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--subtle); color: var(--text-1); padding: 8px; font-size: 12px; font-family: inherit; outline: none; }
+    .pop-textarea:focus { border-color: var(--anno-accent); }
+    .pop-actions { margin-top: 8px; display: flex; justify-content: space-between; align-items: center; }
+
+    .review-panel { width: 300px; flex-shrink: 0; background: var(--surface); border-left: 1px solid var(--border-strong); display: flex; flex-direction: column; z-index: 60; }
+    .review-panel.collapsed { display: none; }
+    .rp-head { padding: 14px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
+    .rp-list { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+    .rp-card { padding: 10px 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--border); cursor: pointer; }
+    .rp-card:hover { border-color: var(--border-strong); }
+    .rp-card.active { border-color: var(--anno-accent); }
+    .rp-foot { padding: 12px; border-top: 1px solid var(--border); display: flex; gap: 8px; }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: rgba(128, 128, 138, 0.25); border-radius: 999px; }
+  </style>
+</head>
+<body>
+  <div class="workbench">
+    <div class="stage-area">
+      <!-- ==================== PULSE UI v3 ==================== -->
+      <div id="pulseWindow" class="pulse-window" data-ui-part="window.shell">
+        <!-- FULL WIN TASKMGR SIDEBAR -->
+        <aside class="sidebar" data-ui-part="sidebar">
+          <div>
+            <div class="brand-bar" data-ui-part="sidebar.brand">
+              <span class="brand-dot"></span>
+              <span class="brand-title">Pulse</span>
+            </div>
+            <nav class="nav-list" data-ui-part="sidebar.nav">
+              <button class="nav-item active" data-tab="processes" data-ui-part="sidebar.nav.processes">
+                <span class="nav-left"><span class="nav-icon">≡</span><span>进程</span></span>
+                <span id="navProcBadge" class="nav-badge mono">7</span>
+              </button>
+              <button class="nav-item" data-tab="performance" data-ui-part="sidebar.nav.performance">
+                <span class="nav-left"><span class="nav-icon">∿</span><span>性能</span></span>
+              </button>
+              <button class="nav-item" data-tab="startup" data-ui-part="sidebar.nav.startup">
+                <span class="nav-left"><span class="nav-icon">⏻</span><span>启动应用</span></span>
+              </button>
+              <button class="nav-item" data-tab="users" data-ui-part="sidebar.nav.users">
+                <span class="nav-left"><span class="nav-icon">☺</span><span>用户</span></span>
+                <span id="navUserBadge" class="nav-badge mono">2</span>
+              </button>
+              <button class="nav-item" data-tab="details" data-ui-part="sidebar.nav.details">
+                <span class="nav-left"><span class="nav-icon">▤</span><span>详细信息</span></span>
+              </button>
+              <button class="nav-item" data-tab="services" data-ui-part="sidebar.nav.services">
+                <span class="nav-left"><span class="nav-icon">❖</span><span>服务</span></span>
+                <span id="navSvcBadge" class="nav-badge mono">6</span>
+              </button>
+              <div class="nav-sep"></div>
+              <button class="nav-item" data-tab="network" data-ui-part="sidebar.nav.network">
+                <span class="nav-left"><span class="nav-icon">◎</span><span>端口与网络</span></span>
+                <span id="navPortBadge" class="nav-badge mono">5</span>
+              </button>
+            </nav>
+          </div>
+
+          <div class="sidebar-footer" data-ui-part="sidebar.footer">
+            <button class="nav-item" data-tab="settings" data-ui-part="sidebar.nav.settings">
+              <span class="nav-left"><span class="nav-icon">⚙</span><span>设置</span></span>
+            </button>
+          </div>
+        </aside>
+
+        <!-- MAIN COLUMN -->
+        <div class="main-col">
+          <!-- BALANCED WIN11 TITLEBAR -->
+          <header class="titlebar" data-ui-part="titlebar">
+            <div class="titlebar-left" data-ui-part="titlebar.crumb">
+              <span id="pageCrumb" class="page-crumb">进程</span>
+              <span id="hostPill" class="host-pill mono">CPU 18% · 14.1 GB</span>
+            </div>
+
+            <div class="search-box" data-ui-part="titlebar.search">
+              <input id="searchInput" class="search-input" type="text" placeholder="搜索进程、服务、PID 或端口" />
+              <span class="search-kbd mono">Ctrl+F</span>
+            </div>
+
+            <div class="titlebar-right">
+              <button id="btnRunNew" class="run-task-btn" data-ui-part="titlebar.run-task">+ 运行新任务</button>
+              <span class="caption-sep"></span>
+              <div class="win-caption" data-ui-part="titlebar.caption">
+                <button class="caption-btn" id="btnWinMin" title="最小化到托盘">─</button>
+                <button class="caption-btn" id="btnWinMax" title="最大化">☐</button>
+                <button class="caption-btn close" id="btnWinClose" title="关闭">✕</button>
+              </div>
+            </div>
+          </header>
+
+          <main id="bodyArea" class="body-area"></main>
+        </div>
+
+        <!-- Run New Task Modal -->
+        <div id="runModal" class="modal-backdrop">
+          <div class="modal-card">
+            <div style="font-size:14px; font-weight:600;">运行新任务</div>
+            <div class="c-t3" style="font-size:11px; margin-top:4px;">输入程序、文件夹、文档或命令名称，Pulse 将为你打开它。</div>
+            <input id="runInput" type="text" placeholder="例如：cmd、powershell、wt、regedit" style="width:100%; height:34px; margin-top:12px; padding:0 10px; border-radius:7px; border:1px solid var(--border-strong); background:var(--subtle); color:var(--text-1); font-size:12px; outline:none;" />
+            <label style="display:flex; align-items:center; gap:6px; margin-top:10px; font-size:11px; color:var(--text-2); cursor:pointer;">
+              <input id="runAdmin" type="checkbox" /> 以系统管理员权限创建此任务
+            </label>
+            <div style="margin-top:16px; display:flex; justify-content:flex-end; gap:8px;">
+              <button id="runCancel" class="outline-btn md">取消</button>
+              <button id="runOk" class="dock-btn primary" style="height:30px;">运行</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="pulseToast" class="pulse-toast"></div>
+
+        <!-- ANNOTATION OVERLAY -->
+        <div id="annoLayer" class="anno-layer">
+          <div id="annoHoverOutline" class="anno-hover-outline">
+            <span id="annoHoverTag" class="anno-hover-tag"></span>
+          </div>
+          <div id="annoDragBox" class="anno-drag-box"></div>
+          <div id="annoMarkers"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT ANNOTATION PANEL -->
+    <aside id="reviewPanel" class="review-panel">
+      <div class="rp-head">
+        <div>
+          <div style="font-weight:600; font-size:13px;">UI 标注清单 (v3)</div>
+          <div id="rpSub" class="c-t3" style="font-size:11px; margin-top:2px;">共 0 条修改意见</div>
+        </div>
+        <button id="btnClearAll" class="link-btn danger">清空</button>
+      </div>
+      <div id="rpList" class="rp-list"></div>
+      <div class="rp-foot">
+        <button id="btnCopyMd" class="dock-btn primary" style="flex:1; justify-content:center;">复制 Markdown</button>
+        <button id="btnExportJson" class="outline-btn md">导出 JSON</button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- FLOATING REVIEW DOCK -->
+  <div class="review-dock">
+    <button id="dockInteract" class="dock-btn active">交互模式</button>
+    <button id="dockPin" class="dock-btn">点选标注</button>
+    <button id="dockBox" class="dock-btn">框选标注</button>
+    <span class="dock-sep"></span>
+    <button id="dockTogglePins" class="dock-btn">隐藏标记</button>
+    <button id="dockTogglePanel" class="dock-btn">收起清单</button>
+    <span class="dock-sep"></span>
+    <button id="dockCopyQuick" class="dock-btn primary">复制标注给 AI</button>
+  </div>
+
+  <!-- POPOVER -->
+  <div id="annoPopover" class="anno-popover">
+    <div class="pop-meta">
+      <span id="popContext" class="mono truncate"></span>
+      <button id="popClose" class="link-btn">✕</button>
+    </div>
+    <div id="popTags" class="tag-chips"></div>
+    <textarea id="popText" class="pop-textarea" placeholder="写下你的修改意见..."></textarea>
+    <div class="pop-actions">
+      <button id="popDelete" class="link-btn danger">删除</button>
+      <div style="display:flex; gap:6px;">
+        <button id="popCancel" class="outline-btn">取消</button>
+        <button id="popSave" class="dock-btn active" style="height:26px; font-size:11px;">保存 (Ctrl+Enter)</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const TAG_OPTIONS = ['间距/对齐', '字体/字号', '颜色/对比度', '布局/尺寸', '交互/文案', '新增功能'];
+    const STORAGE_KEY = 'pulse_ui_annotations_v3';
+
+    /* Crisp monochrome/brand-tinted 18x18 icons (in Rust: real EXE icons via SHGetFileInfoW) */
+    function appIconSvg(kind) {
+      const icons = {
+        chrome: `<svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.2" stroke="#2563eb" stroke-width="1.5"/><circle cx="8" cy="8" r="2.2" fill="#2563eb"/></svg>`,
+        code: `<svg viewBox="0 0 16 16" fill="none"><path d="M5.5 4.5L2.5 8l3 3.5M10.5 4.5L13.5 8l-3 3.5M9 3.5L7 12.5" stroke="#0284c7" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+        rust: `<svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5" stroke="#ea580c" stroke-width="1.5" stroke-dasharray="2.5 1.5"/><circle cx="8" cy="8" r="1.8" fill="#ea580c"/></svg>`,
+        node: `<svg viewBox="0 0 16 16" fill="none"><polygon points="8,2 13,5 13,11 8,14 3,11 3,5" stroke="#16a34a" stroke-width="1.4" fill="none"/></svg>`,
+        db: `<svg viewBox="0 0 16 16" fill="none"><ellipse cx="8" cy="4.2" rx="4.5" ry="1.8" stroke="#4f46e5" stroke-width="1.3"/><path d="M3.5 4.2v7.6c0 1 2 1.8 4.5 1.8s4.5-.8 4.5-1.8V4.2" stroke="#4f46e5" stroke-width="1.3"/></svg>`,
+        folder: `<svg viewBox="0 0 16 16" fill="none"><path d="M2.5 4.5h4l1.3 1.5h5.7v6.5h-11z" stroke="#d97706" stroke-width="1.3" stroke-linejoin="round"/></svg>`,
+        sys: `<svg viewBox="0 0 16 16" fill="none"><rect x="3" y="3" width="10" height="10" rx="2" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.5" fill="currentColor"/></svg>`,
+      };
+      return `<span class="app-icon">${icons[kind] || icons.sys}</span>`;
+    }
+
+    const TAB_TITLES = {
+      processes: '进程',
+      performance: '性能',
+      startup: '启动应用',
+      users: '用户',
+      details: '详细信息',
+      services: '服务',
+      network: '端口与网络',
+      settings: '设置',
+    };
+
+    const uiState = {
+      tab: 'processes',
+      mode: 'normal',
+      filter: 'all',
+      sort: 'mem',
+      treeView: false,
+      expandedGroups: { 'chrome.exe': false, 'Code.exe': false },
+      paused: false,
+      dark: false,
+      renderPref: 'auto',
+      sampleInterval: '1000',
+      minimizeToTray: true,
+      ifeoEnabled: false,
+      metric: 'cpu',
+      drawerTab: 'overview',
+      search: '',
+      selectedPid: 14208,
+      processes: [
+        {
+          pid: 14208, ppid: 4120, depth: 0, icon: 'chrome', name: 'chrome.exe', desc: 'Google Chrome', group: 'app', childCount: 14,
+          cpu: 6.4, kernelPct: 1.8, userPct: 4.6, memMb: 2468, commitMb: 2890,
+          diskMb: 1.2, readTotalMb: 412, writeTotalMb: 128, threads: 86, handles: 2410,
+          suspended: false, port: 9222, priority: '正常', ioPriority: '正常', arch: 'x64',
+          integrity: '中', user: 'XingLingQAQ', sessionId: 1, startTime: '14:02:18',
+          exePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+          cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --profile-directory=Default --remote-debugging-port=9222',
+          cores: [1,1,1,1,1,1,1,1],
+          children: [
+            { pid: 14290, icon: 'chrome', name: 'chrome.exe (GPU 进程)', cpu: 2.1, memMb: 520, diskMb: 0.2 },
+            { pid: 14356, icon: 'chrome', name: 'chrome.exe (渲染器 · Pulse)', cpu: 1.8, memMb: 410, diskMb: 0.1 },
+            { pid: 14412, icon: 'chrome', name: 'chrome.exe (网络服务)', cpu: 0.7, memMb: 148, diskMb: 0.5 },
+          ],
+          threadList: [
+            { tid: 14212, state: 'Running', reason: '—', cpu: '2.8%', prio: 8, addr: 'chrome.dll+0x4a2f10' },
+            { tid: 14244, state: 'Waiting', reason: 'UserRequest', cpu: '1.1%', prio: 8, addr: 'chrome.dll+0x11c8a0' },
+            { tid: 14308, state: 'Waiting', reason: 'WrQueue', cpu: '0.4%', prio: 9, addr: 'ntdll.dll!TpWorkerThread' },
+          ],
+          handleList: [
+            { kind: 'TCP', target: '127.0.0.1:9222  (LISTENING)', unlockable: false },
+            { kind: 'File', target: 'User Data\\Default\\Cache\\data_1', unlockable: true },
+            { kind: 'File', target: 'User Data\\Default\\History-journal', unlockable: true },
+          ],
+          moduleList: [
+            { name: 'chrome.exe', base: '0x7FF6A1200000', size: '3.4 MB' },
+            { name: 'chrome.dll', base: '0x7FF812400000', size: '248.6 MB' },
+            { name: 'ntdll.dll', base: '0x7FF8E4800000', size: '2.1 MB' },
+          ],
+        },
+        {
+          pid: 19844, ppid: 4120, depth: 0, icon: 'code', name: 'Code.exe', desc: 'Visual Studio Code', group: 'app', childCount: 9,
+          cpu: 4.1, kernelPct: 0.9, userPct: 3.2, memMb: 1864, commitMb: 2120,
+          diskMb: 0.8, readTotalMb: 280, writeTotalMb: 94, threads: 64, handles: 1850,
+          suspended: false, port: 5173, priority: '正常', ioPriority: '正常', arch: 'x64',
+          integrity: '中', user: 'XingLingQAQ', sessionId: 1, startTime: '14:15:09',
+          exePath: 'C:\\Users\\XingLingQAQ\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe',
+          cmd: '"C:\\Users\\XingLingQAQ\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe" D:\\Project\\pulse',
+          cores: [1,1,1,1,1,1,1,1],
+          children: [
+            { pid: 22104, icon: 'rust', name: 'rust-analyzer.exe', cpu: 5.2, memMb: 1420, diskMb: 0.4 },
+            { pid: 25312, icon: 'node', name: 'node.exe (Extension Host)', cpu: 1.3, memMb: 308, diskMb: 0.1 },
+          ],
+          threadList: [{ tid: 19848, state: 'Running', reason: '—', cpu: '2.1%', prio: 8, addr: 'Code.exe+0x19a040' }],
+          handleList: [{ kind: 'TCP', target: '127.0.0.1:5173  (LISTENING)', unlockable: false }, { kind: 'File', target: 'D:\\Project\\pulse\\Cargo.lock', unlockable: true }],
+          moduleList: [{ name: 'Code.exe', base: '0x7FF690000000', size: '164.2 MB' }],
+        },
+        {
+          pid: 22104, ppid: 19844, depth: 1, icon: 'rust', name: 'rust-analyzer.exe', desc: 'Rust Language Server', group: 'bg', childCount: 1,
+          cpu: 5.2, kernelPct: 0.6, userPct: 4.6, memMb: 1420, commitMb: 1580,
+          diskMb: 0.4, readTotalMb: 620, writeTotalMb: 42, threads: 22, handles: 512,
+          suspended: false, port: null, priority: '低于正常', ioPriority: '低', arch: 'x64',
+          integrity: '中', user: 'XingLingQAQ', sessionId: 1, startTime: '14:15:12',
+          exePath: 'C:\\Users\\XingLingQAQ\\.vscode\\extensions\\rust-analyzer\\server\\rust-analyzer.exe',
+          cmd: 'rust-analyzer.exe --log-file C:\\Temp\\ra.log',
+          cores: [1,1,1,1,0,0,0,0], children: [],
+          threadList: [{ tid: 22110, state: 'Running', reason: '—', cpu: '4.1%', prio: 6, addr: 'rust-analyzer.exe+0x82b00' }],
+          handleList: [{ kind: 'File', target: 'D:\\Project\\pulse\\target\\debug\\deps', unlockable: true }],
+          moduleList: [{ name: 'rust-analyzer.exe', base: '0x7FF610000000', size: '42.8 MB' }],
+        },
+        {
+          pid: 25312, ppid: 19844, depth: 1, icon: 'node', name: 'node.exe', desc: 'Node.js Runtime', group: 'bg', childCount: 1,
+          cpu: 1.3, kernelPct: 0.3, userPct: 1.0, memMb: 308, commitMb: 380,
+          diskMb: 0.1, readTotalMb: 44, writeTotalMb: 12, threads: 14, handles: 380,
+          suspended: false, port: 8080, priority: '正常', ioPriority: '正常', arch: 'x64',
+          integrity: '中', user: 'XingLingQAQ', sessionId: 1, startTime: '14:22:01',
+          exePath: 'C:\\Program Files\\nodejs\\node.exe', cmd: 'node.exe --watch src/server.ts --port 8080',
+          cores: [1,1,1,1,1,1,1,1], children: [],
+          threadList: [{ tid: 25320, state: 'Waiting', reason: 'UserRequest', cpu: '0.8%', prio: 8, addr: 'node.exe+0x33120' }],
+          handleList: [{ kind: 'TCP', target: '0.0.0.0:8080  (LISTENING)', unlockable: false }],
+          moduleList: [{ name: 'node.exe', base: '0x7FF640000000', size: '74.5 MB' }],
+        },
+        {
+          pid: 6120, ppid: 812, depth: 0, icon: 'db', name: 'postgres.exe', desc: 'PostgreSQL Server', group: 'bg', childCount: 6,
+          cpu: 0.6, kernelPct: 0.2, userPct: 0.4, memMb: 416, commitMb: 510,
+          diskMb: 1.8, readTotalMb: 920, writeTotalMb: 380, threads: 18, handles: 490,
+          suspended: false, port: 5432, priority: '正常', ioPriority: '正常', arch: 'x64',
+          integrity: '高 · 服务', user: 'NETWORK SERVICE', sessionId: 0, startTime: '08:00:04',
+          exePath: 'C:\\Program Files\\PostgreSQL\\16\\bin\\postgres.exe', cmd: '"C:\\Program Files\\PostgreSQL\\16\\bin\\postgres.exe" -D data',
+          cores: [1,1,1,1,1,1,1,1], children: [],
+          threadList: [{ tid: 6124, state: 'Waiting', reason: 'UserRequest', cpu: '0.3%', prio: 8, addr: 'postgres.exe+0x12040' }],
+          handleList: [{ kind: 'TCP', target: '127.0.0.1:5432  (LISTENING)', unlockable: false }],
+          moduleList: [{ name: 'postgres.exe', base: '0x7FF620000000', size: '11.2 MB' }],
+        },
+        {
+          pid: 4120, ppid: 920, depth: 0, icon: 'folder', name: 'explorer.exe', desc: 'Windows 资源管理器', group: 'sys', childCount: 1,
+          cpu: 0.4, kernelPct: 0.2, userPct: 0.2, memMb: 146, commitMb: 190,
+          diskMb: 0.0, readTotalMb: 18, writeTotalMb: 2, threads: 52, handles: 2180,
+          suspended: false, port: null, priority: '正常', ioPriority: '正常', arch: 'x64',
+          integrity: '中', user: 'XingLingQAQ', sessionId: 1, startTime: '08:00:19',
+          exePath: 'C:\\Windows\\explorer.exe', cmd: 'C:\\Windows\\explorer.exe',
+          cores: [1,1,1,1,1,1,1,1], children: [],
+          threadList: [{ tid: 4124, state: 'Waiting', reason: 'WrUserRequest', cpu: '0.2%', prio: 8, addr: 'explorer.exe+0x9100' }],
+          handleList: [], moduleList: [{ name: 'explorer.exe', base: '0x7FF670000000', size: '5.1 MB' }],
+        },
+        {
+          pid: 1104, ppid: 720, depth: 0, icon: 'sys', name: 'dwm.exe', desc: '桌面窗口管理器', group: 'sys', childCount: 1,
+          cpu: 0.9, kernelPct: 0.5, userPct: 0.4, memMb: 135, commitMb: 162,
+          diskMb: 0.0, readTotalMb: 4, writeTotalMb: 0, threads: 19, handles: 890,
+          suspended: false, port: null, priority: '高', ioPriority: '高', arch: 'x64',
+          integrity: '系统', user: 'DWM-1', sessionId: 1, startTime: '08:00:08',
+          exePath: 'C:\\Windows\\System32\\dwm.exe', cmd: 'dwm.exe',
+          cores: [1,1,1,1,1,1,1,1], children: [],
+          threadList: [{ tid: 1112, state: 'Waiting', reason: 'WrQueue', cpu: '0.6%', prio: 13, addr: 'dwmcore.dll+0x44b0' }],
+          handleList: [], moduleList: [{ name: 'dwm.exe', base: '0x7FF650000000', size: '0.2 MB' }],
+        },
+      ],
+      users: [
+        { name: 'XingLingQAQ', session: 'RDP-Tcp#2', id: 1, status: '活跃', cpu: 17.6, memMb: 6206, procs: 42 },
+        { name: 'Administrator', session: 'Console', id: 2, status: '已断开', cpu: 0.2, memMb: 312, procs: 11 },
+      ],
+      services: [
+        { name: 'TermService', pid: 1320, desc: '远程桌面服务 (RDP)', status: '正在运行', startType: '自动' },
+        { name: 'postgresql-x64-16', pid: 6120, desc: 'PostgreSQL 16 数据库服务', status: '正在运行', startType: '自动' },
+        { name: 'sshd', pid: 2410, desc: 'OpenSSH SSH Server', status: '正在运行', startType: '自动' },
+        { name: 'Dnscache', pid: 1580, desc: 'DNS Client', status: '正在运行', startType: '自动' },
+        { name: 'Spooler', pid: null, desc: 'Print Spooler', status: '已停止', startType: '手动' },
+        { name: 'wuauserv', pid: null, desc: 'Windows Update', status: '已停止', startType: '手动' },
+      ],
+      ports: [
+        { proto: 'TCP', port: 3389, addr: '0.0.0.0', name: 'svchost.exe', pid: 1320 },
+        { proto: 'TCP', port: 5173, addr: '127.0.0.1', name: 'Code.exe', pid: 19844 },
+        { proto: 'TCP', port: 5432, addr: '127.0.0.1', name: 'postgres.exe', pid: 6120 },
+        { proto: 'TCP', port: 8080, addr: '0.0.0.0', name: 'node.exe', pid: 25312 },
+        { proto: 'UDP', port: 5353, addr: '::', name: 'chrome.exe', pid: 14208 },
+      ],
+      startups: [
+        { icon: 'sys', name: 'Pulse', cmd: '"D:\\Project\\pulse\\target\\release\\pulse.exe"', source: 'HKCU\\Run', enabled: true },
+        { icon: 'sys', name: 'SecurityHealth', cmd: '%windir%\\system32\\SecurityHealthSystray.exe', source: 'HKLM\\Run', enabled: true },
+        { icon: 'code', name: 'Docker Desktop', cmd: '"C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe"', source: 'HKCU\\Run', enabled: false },
+        { icon: 'folder', name: 'agent-tray.lnk', cmd: 'C:\\Users\\XingLingQAQ\\AppData\\Roaming\\...\\agent-tray.lnk', source: '启动目录', enabled: true },
+      ],
+      history: {
+        cpu: Array.from({ length: 60 }, (_, i) => 16 + Math.sin(i / 4) * 5 + (i % 3)),
+        mem: Array.from({ length: 60 }, (_, i) => 44 + Math.cos(i / 9) * 1.4),
+        disk: Array.from({ length: 60 }, (_, i) => 2.5 + Math.abs(Math.sin(i / 3)) * 5),
+        net: Array.from({ length: 60 }, (_, i) => 6 + Math.abs(Math.cos(i / 3.5)) * 9),
+      },
+    };
+
+    const review = { tool: 'interact', showMarkers: true, panelOpen: true, annotations: loadAnnotations(), activeId: null, draft: null, dragging: null };
+    function loadAnnotations() { try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch { return []; } }
+    function saveAnnotations() { localStorage.setItem(STORAGE_KEY, JSON.stringify(review.annotations)); }
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = document.getElementById('pulseToast'); el.textContent = msg; el.classList.add('show');
+      clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 1800);
+    }
+    function fmtMem(mb) { return mb >= 1024 ? (mb / 1024).toFixed(2) + ' GB' : (mb >= 50 ? mb.toFixed(0) : mb.toFixed(1)) + ' MB'; }
+
+    function getFilteredProcesses() {
+      const q = uiState.search.trim().toLowerCase();
+      let list = uiState.processes.filter(p => {
+        if (uiState.filter === 'app' && p.group !== 'app') return false;
+        if (uiState.filter === 'bg' && p.group !== 'bg') return false;
+        if (uiState.filter === 'high' && p.cpu < 3 && p.memMb < 512) return false;
+        if (!q) return true;
+        return p.name.toLowerCase().includes(q) || p.desc.toLowerCase().includes(q) || String(p.pid).includes(q) || (p.port && String(p.port).includes(q));
+      });
+      if (!uiState.treeView) {
+        list.sort((a, b) => uiState.sort === 'cpu' ? b.cpu - a.cpu : uiState.sort === 'name' ? a.name.localeCompare(b.name) : b.memMb - a.memMb);
+      }
+      return list;
+    }
+
+    function renderChrome() {
+      document.documentElement.classList.toggle('dark', uiState.dark);
+      document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.tab === uiState.tab));
+      document.getElementById('pageCrumb').textContent = TAB_TITLES[uiState.tab] || 'Pulse';
+      document.getElementById('navProcBadge').textContent = getFilteredProcesses().length;
+      document.getElementById('navUserBadge').textContent = uiState.users.length;
+      document.getElementById('navSvcBadge').textContent = uiState.services.length;
+      document.getElementById('navPortBadge').textContent = uiState.ports.length;
+    }
+
+    function renderBody() {
+      const body = document.getElementById('bodyArea');
+      if (uiState.tab === 'processes') renderProcessesTab(body);
+      else if (uiState.tab === 'performance') renderPerformanceTab(body);
+      else if (uiState.tab === 'startup') renderStartupTab(body);
+      else if (uiState.tab === 'users') renderUsersTab(body);
+      else if (uiState.tab === 'details') renderDetailsTab(body);
+      else if (uiState.tab === 'services') renderServicesTab(body);
+      else if (uiState.tab === 'network') renderNetworkTab(body);
+      else renderSettingsTab(body);
+      renderMarkers();
+    }
+
+    function renderProcessesTab(body) {
+      const isPro = uiState.mode === 'pro';
+      const rows = getFilteredProcesses();
+      const cur = uiState.processes.find(p => p.pid === uiState.selectedPid) || rows[0];
+      const sortText = uiState.sort === 'mem' ? '内存 ↓' : uiState.sort === 'cpu' ? 'CPU ↓' : '名称 A-Z';
+
+      body.innerHTML = `
+        <div class="kpi-strip" data-ui-part="processes.kpi">
+          <div><div class="kpi-label">CPU</div><div class="kpi-val-row"><span class="kpi-val mono">18.4%</span><span class="kpi-sub mono">3.80 GHz</span></div></div>
+          <div><div class="kpi-label">内存</div><div class="kpi-val-row"><span class="kpi-val mono">14.1 GB</span><span class="kpi-sub mono">/ 32.0 GB</span></div></div>
+          <div><div class="kpi-label">磁盘</div><div class="kpi-val-row"><span class="kpi-val mono">4.5 MB/s</span><span class="kpi-sub mono">总吞吐</span></div></div>
+          <div><div class="kpi-label">网络</div><div class="kpi-val-row"><span class="kpi-val mono">12.4 MB/s</span><span class="kpi-sub mono">实时</span></div></div>
+        </div>
+
+        <div class="subbar" data-ui-part="processes.toolbar">
+          <div class="subbar-left">
+            <div class="filter-group" data-ui-part="processes.filters">
+              ${[['all','全部'],['app','应用'],['bg','后台'],['high','高占用']].map(([k, lbl]) =>
+                `<button class="filter-btn ${uiState.filter === k ? 'active' : ''}" data-filter="${k}">${lbl}</button>`
+              ).join('')}
+            </div>
+            <span class="bar-sep"></span>
+            <button id="btnTree" class="outline-btn ${uiState.treeView ? 'active-soft' : ''}" data-ui-part="processes.btn-tree">进程树</button>
+            <button id="btnSort" class="outline-btn" data-ui-part="processes.btn-sort">${sortText}</button>
+          </div>
+          <div class="subbar-right">
+            <div class="seg-sm" data-ui-part="processes.mode-switch">
+              <button id="btnNormal" class="seg-sm-btn ${!isPro ? 'active' : ''}">普通</button>
+              <button id="btnPro" class="seg-sm-btn ${isPro ? 'active' : ''}">专业</button>
+            </div>
+            <button id="btnPause" class="outline-btn ${uiState.paused ? 'active-soft' : ''}" data-ui-part="processes.btn-pause">${uiState.paused ? '已冻结' : '实时'}</button>
+            <button id="btnEndTask" class="outline-btn danger" data-ui-part="processes.btn-end">结束任务</button>
+          </div>
+        </div>
+
+        <div class="proc-workspace">
+          <div class="list-pane" data-ui-part="processes.list-pane">
+            <div class="col-header ${isPro ? 'proc-grid-pro' : 'proc-grid-normal'}" data-ui-part="processes.col-header">
+              <div>名称</div>
+              ${isPro ? '<div class="mono">PID</div>' : ''}
+              <div class="text-right">CPU</div>
+              <div class="text-right">内存</div>
+              <div class="text-right">${isPro ? '端口' : '磁盘'}</div>
+            </div>
+            <div class="list-scroll" id="procRows" data-ui-part="processes.rows">
+              ${rows.map(r => {
+                const sel = r.pid === uiState.selectedPid;
+                const indent = uiState.treeView ? r.depth * 16 : 0;
+                const hasChildren = !uiState.treeView && r.children && r.children.length > 0;
+                const expanded = !!uiState.expandedGroups[r.name];
+                const prefix = uiState.treeView && r.depth > 0 ? '└ ' : '';
+                const label = !isPro && r.childCount > 1 ? `${r.desc}  (${r.childCount})` : r.suspended ? `${prefix}${r.name}  [挂起]` : `${prefix}${r.name}`;
+
+                let html = `
+                  <div class="data-row ${sel ? 'selected' : ''} ${isPro ? 'proc-grid-pro' : 'proc-grid-normal'}" data-pid="${r.pid}" data-expand-key="${hasChildren ? r.name : ''}" data-ui-part="processes.row" title="${hasChildren ? '双击展开/收起子进程' : '双击进入专业详情'}">
+                    <div class="name-cell" style="padding-left:${indent}px;">
+                      ${hasChildren ? `<button class="chevron-btn" data-expand="${r.name}">${expanded ? '▾' : '▸'}</button>` : '<span style="width:16px; flex-shrink:0;"></span>'}
+                      ${appIconSvg(r.icon)}
+                      <span class="truncate ${sel ? 'fw-med' : ''} ${r.suspended ? 'c-t3' : 'c-t1'}">${label}</span>
+                    </div>
+                    ${isPro ? `<div class="mono c-t3" style="font-size:12px;">${r.pid}</div>` : ''}
+                    <div class="mono text-right ${r.cpu >= 5 ? 'c-t1' : 'c-t2'}" style="font-size:12px;">${r.cpu.toFixed(1)}%</div>
+                    <div class="mono text-right c-t2" style="font-size:12px;">${fmtMem(r.memMb)}</div>
+                    <div class="mono text-right ${isPro && r.port ? 'c-t1' : 'c-t3'}" style="font-size:12px;">${isPro ? (r.port ? ':' + r.port : '—') : r.diskMb.toFixed(1) + ' MB/s'}</div>
+                  </div>
+                `;
+                if (hasChildren && expanded) {
+                  html += r.children.map(ch => `
+                    <div class="data-row ${isPro ? 'proc-grid-pro' : 'proc-grid-normal'}" data-pid="${ch.pid}" data-ui-part="processes.child-row">
+                      <div class="name-cell" style="padding-left:32px;">
+                        <span class="mono c-t3" style="font-size:11px;">└</span>
+                        ${appIconSvg(ch.icon)}
+                        <span class="truncate c-t2" style="font-size:12px;">${ch.name}</span>
+                      </div>
+                      ${isPro ? `<div class="mono c-t3" style="font-size:11px;">${ch.pid}</div>` : ''}
+                      <div class="mono text-right c-t3" style="font-size:11px;">${ch.cpu.toFixed(1)}%</div>
+                      <div class="mono text-right c-t3" style="font-size:11px;">${fmtMem(ch.memMb)}</div>
+                      <div class="mono text-right c-t3" style="font-size:11px;">${isPro ? '—' : ch.diskMb.toFixed(1) + ' MB/s'}</div>
+                    </div>
+                  `).join('');
+                }
+                return html;
+              }).join('')}
+            </div>
+          </div>
+
+          ${isPro && cur ? renderProDrawerHtml(cur) : ''}
+        </div>
+      `;
+
+      body.querySelectorAll('[data-filter]').forEach(b => b.onclick = () => { uiState.filter = b.dataset.filter; renderAll(); });
+      body.querySelector('#btnSort').onclick = () => { uiState.sort = uiState.sort === 'mem' ? 'cpu' : uiState.sort === 'cpu' ? 'name' : 'mem'; renderAll(); };
+      body.querySelector('#btnTree').onclick = () => { uiState.treeView = !uiState.treeView; renderAll(); };
+      body.querySelector('#btnNormal').onclick = () => { uiState.mode = 'normal'; renderAll(); };
+      body.querySelector('#btnPro').onclick = () => { uiState.mode = 'pro'; renderAll(); };
+      body.querySelector('#btnPause').onclick = () => { uiState.paused = !uiState.paused; renderAll(); };
+      body.querySelector('#btnEndTask').onclick = () => showToast(`已结束进程 PID ${uiState.selectedPid}`);
+
+      body.querySelectorAll('[data-expand]').forEach(b => b.onclick = e => {
+        e.stopPropagation();
+        uiState.expandedGroups[b.dataset.expand] = !uiState.expandedGroups[b.dataset.expand];
+        renderAll();
+      });
+      body.querySelectorAll('#procRows .data-row').forEach(r => {
+        r.onclick = () => {
+          const pid = Number(r.dataset.pid);
+          if (uiState.processes.some(p => p.pid === pid)) { uiState.selectedPid = pid; renderAll(); }
+        };
+        /* Double-click expands/collapses children, or opens Pro inspector for leaf rows */
+        r.ondblclick = () => {
+          const key = r.dataset.expandKey;
+          if (key) {
+            uiState.expandedGroups[key] = !uiState.expandedGroups[key];
+            renderAll();
+          } else {
+            const pid = Number(r.dataset.pid);
+            if (uiState.processes.some(p => p.pid === pid)) {
+              uiState.selectedPid = pid;
+              uiState.mode = 'pro';
+              renderAll();
+            }
+          }
+        };
+      });
+
+      if (isPro && cur) wireProDrawer(body, cur);
+    }
+
+    function renderUsersTab(body) {
+      body.innerHTML = `
+        <div class="page-header" data-ui-part="users.header">
+          <div>
+            <div style="font-size:14px; font-weight:600;">用户与会话</div>
+            <div class="c-t3" style="font-size:11px; margin-top:2px;">管理本机与 RDP 远程桌面会话的资源占用</div>
+          </div>
+          <span class="mono c-t3" style="font-size:11px;">WTS API</span>
+        </div>
+        <div class="col-header user-grid">
+          <div>用户</div><div>会话</div><div>状态</div><div class="text-right">CPU</div><div class="text-right">内存</div><div class="text-right">操作</div>
+        </div>
+        <div class="list-scroll" data-ui-part="users.rows">
+          ${uiState.users.map(u => `
+            <div class="data-row user-grid">
+              <div class="name-cell">${appIconSvg('sys')}<span class="fw-med c-t1">${u.name}</span><span class="c-t3 mono" style="font-size:11px;">(${u.procs})</span></div>
+              <div class="mono c-t3" style="font-size:11px;">${u.session}</div>
+              <div><span class="mini-badge">${u.status}</span></div>
+              <div class="mono text-right c-t2" style="font-size:12px;">${u.cpu.toFixed(1)}%</div>
+              <div class="mono text-right c-t2" style="font-size:12px;">${fmtMem(u.memMb)}</div>
+              <div class="text-right" style="display:flex; justify-content:flex-end; gap:10px;">
+                <button class="link-btn" data-uact="断开 ${u.name}">断开</button>
+                <button class="link-btn danger" data-uact="注销 ${u.name}">注销</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `;
+      body.querySelectorAll('[data-uact]').forEach(b => b.onclick = () => showToast(`已请求：${b.dataset.uact}`));
+    }
+
+    function renderDetailsTab(body) {
+      const rows = getFilteredProcesses();
+      body.innerHTML = `
+        <div class="page-header" data-ui-part="details.header">
+          <div>
+            <div style="font-size:14px; font-weight:600;">详细信息</div>
+            <div class="c-t3" style="font-size:11px; margin-top:2px;">高密度平铺视图 · 双击任意行进入专业详情抽屉</div>
+          </div>
+          <span class="mono c-t3" style="font-size:11px;">${rows.length} 个进程</span>
+        </div>
+        <div class="col-header detail-grid">
+          <div>名称</div><div class="mono">PID</div><div>状态</div><div>用户名</div><div class="text-right">CPU</div><div class="text-right">工作集</div><div class="text-right">架构</div><div style="padding-left:12px;">描述</div>
+        </div>
+        <div class="list-scroll" data-ui-part="details.rows">
+          ${rows.map(r => `
+            <div class="data-row detail-grid" data-dpid="${r.pid}">
+              <div class="name-cell">${appIconSvg(r.icon)}<span class="truncate c-t1">${r.name}</span></div>
+              <div class="mono c-t3" style="font-size:12px;">${r.pid}</div>
+              <div class="c-t2" style="font-size:11px;">${r.suspended ? '已挂起' : '正在运行'}</div>
+              <div class="c-t3 truncate" style="font-size:11px;">${r.user}</div>
+              <div class="mono text-right c-t2" style="font-size:12px;">${r.cpu.toFixed(1)}%</div>
+              <div class="mono text-right c-t2" style="font-size:12px;">${fmtMem(r.memMb)}</div>
+              <div class="mono text-right c-t3" style="font-size:11px;">${r.arch}</div>
+              <div class="c-t3 truncate" style="font-size:11px; padding-left:12px;">${r.desc}</div>
+            </div>
+          `).join('')}
+        </div>
+      `;
+      body.querySelectorAll('[data-dpid]').forEach(el => el.ondblclick = () => {
+        uiState.selectedPid = Number(el.dataset.dpid);
+        uiState.mode = 'pro'; uiState.tab = 'processes'; renderAll();
+      });
+    }
+
+    function renderServicesTab(body) {
+      const q = uiState.search.trim().toLowerCase();
+      const rows = uiState.services.filter(s => !q || s.name.toLowerCase().includes(q) || s.desc.toLowerCase().includes(q) || (s.pid && String(s.pid).includes(q)));
+      body.innerHTML = `
+        <div class="page-header" data-ui-part="services.header">
+          <div>
+            <div style="font-size:14px; font-weight:600;">Windows 服务</div>
+            <div class="c-t3" style="font-size:11px; margin-top:2px;">查看与控制本机系统服务（SCM）</div>
+          </div>
+          <span class="mono c-t3" style="font-size:11px;">${rows.filter(s => s.status === '正在运行').length} / ${rows.length} 运行中</span>
+        </div>
+        <div class="col-header service-grid">
+          <div>名称</div><div class="mono">PID</div><div>描述</div><div>状态</div><div>启动类型</div><div class="text-right">操作</div>
+        </div>
+        <div class="list-scroll" data-ui-part="services.rows">
+          ${rows.map((s, idx) => `
+            <div class="data-row service-grid">
+              <div class="mono c-t1 truncate" style="font-size:12px;">${s.name}</div>
+              <div class="mono c-t3" style="font-size:12px;">${s.pid ?? '—'}</div>
+              <div class="c-t2 truncate" style="font-size:12px; padding-right:8px;">${s.desc}</div>
+              <div><span class="mini-badge">${s.status}</span></div>
+              <div class="c-t3" style="font-size:11px;">${s.startType}</div>
+              <div class="text-right" style="display:flex; justify-content:flex-end; gap:10px;">
+                <button class="link-btn" data-stoggle="${idx}">${s.status === '正在运行' ? '停止' : '启动'}</button>
+                <button class="link-btn" data-srestart="${idx}">重启</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `;
+      body.querySelectorAll('[data-stoggle]').forEach(b => b.onclick = () => {
+        const s = uiState.services[Number(b.dataset.stoggle)];
+        s.status = s.status === '正在运行' ? '已停止' : '正在运行';
+        s.pid = s.status === '正在运行' ? Math.floor(3000 + Math.random() * 6000) : null;
+        showToast(`服务 ${s.name} ${s.status}`); renderAll();
+      });
+      body.querySelectorAll('[data-srestart]').forEach(b => b.onclick = () => {
+        const s = uiState.services[Number(b.dataset.srestart)];
+        s.status = '正在运行'; showToast(`已重启服务 ${s.name}`); renderAll();
+      });
+    }
+
+    function renderProDrawerHtml(cur) {
+      const dt = uiState.drawerTab;
+      let tabContent = '';
+      if (dt === 'overview') {
+        tabContent = `
+          <div class="kv-grid cols-3" data-ui-part="pro-drawer.identity">
+            <div><div class="kv-k">用户</div><div class="kv-v truncate">${cur.user}</div></div>
+            <div><div class="kv-k">会话 / 启动</div><div class="kv-v mono">S${cur.sessionId} · ${cur.startTime}</div></div>
+            <div><div class="kv-k">父进程</div><div class="kv-v mono"><button class="link-btn mono" data-jump-ppid="${cur.ppid}">PID ${cur.ppid} ↗</button></div></div>
+          </div>
+          <div class="kv-grid" data-ui-part="pro-drawer.memory-io">
+            <div><div class="kv-k">私有工作集 / 提交</div><div class="kv-v mono">${fmtMem(cur.memMb)} / ${fmtMem(cur.commitMb)}</div></div>
+            <div><div class="kv-k">CPU 内核 / 用户态</div><div class="kv-v mono">${cur.kernelPct}% / ${cur.userPct}%</div></div>
+            <div><div class="kv-k">累计磁盘读 / 写</div><div class="kv-v mono">${cur.readTotalMb} / ${cur.writeTotalMb} MB</div></div>
+            <div><div class="kv-k">线程 / 句柄 / I/O 优先</div><div class="kv-v mono">${cur.threads} / ${cur.handles} / ${cur.ioPriority}</div></div>
+          </div>
+          <div data-ui-part="pro-drawer.cmdline">
+            <div class="sec-hdr"><span>命令行</span><div style="display:flex; gap:10px;"><button id="btnOpenLoc" class="link-btn">打开目录</button><button id="btnCopyCmd" class="link-btn">复制</button></div></div>
+            <div class="cmd-box mono">${cur.cmd}</div>
+          </div>
+          <div data-ui-part="pro-drawer.priority">
+            <div class="sec-hdr"><span>进程优先级</span><span class="mono">${cur.priority}</span></div>
+            <div class="seg-sm" style="width:100%; display:grid; grid-template-columns:repeat(5,1fr);">
+              ${['低','低于正常','正常','高于正常','高'].map(p => `<button class="seg-sm-btn ${cur.priority === p ? 'active' : ''}" data-set-prio="${p}" style="padding:0;">${p}</button>`).join('')}
+            </div>
+          </div>
+          <div data-ui-part="pro-drawer.affinity">
+            <div class="sec-hdr"><span>核心亲和性</span><div style="display:flex; gap:8px;"><button class="link-btn" data-aff-preset="all">全选</button><button class="link-btn" data-aff-preset="p">仅 P 核</button><button class="link-btn" data-aff-preset="e">仅 E 核</button></div></div>
+            <div class="core-grid">${cur.cores.map((on, i) => `<button class="core-btn mono ${on ? 'on' : ''}" data-core="${i}">${i < 4 ? 'P' : 'E'}${i}</button>`).join('')}</div>
+          </div>`;
+      } else if (dt === 'threads') {
+        tabContent = `<div class="sec-hdr"><span>活跃线程 (${cur.threads})</span><span class="mono">TID · 状态 · 地址</span></div>
+          <div class="mini-table">${cur.threadList.map(th => `<div class="mini-row"><div style="min-width:0;"><div class="mono c-t1">TID ${th.tid} · <span class="c-t2">${th.state}</span> <span class="c-t3">(${th.reason})</span></div><div class="mono c-t3 truncate" style="font-size:10px; margin-top:2px;">${th.addr}</div></div><div style="text-align:right; flex-shrink:0;"><div class="mono c-t1">${th.cpu}</div><div class="mono c-t3" style="font-size:10px;">P${th.prio}</div></div></div>`).join('')}</div>`;
+      } else if (dt === 'handles') {
+        tabContent = `<div class="sec-hdr"><span>监听端口与锁定句柄 (${cur.handles})</span></div>
+          <div class="mini-table">${cur.handleList.length ? cur.handleList.map((h, i) => `<div class="mini-row"><div style="min-width:0;"><span class="mini-badge mono" style="margin-right:6px;">${h.kind}</span><span class="mono c-t2 truncate">${h.target}</span></div>${h.unlockable ? `<button class="link-btn danger" data-unlock="${i}" style="flex-shrink:0;">解锁</button>` : ''}</div>`).join('') : '<div class="c-t3" style="padding:20px 0; text-align:center;">无锁定句柄或监听端口</div>'}</div>`;
+      } else {
+        tabContent = `<div class="sec-hdr"><span>已加载模块 (${cur.moduleList.length})</span><span class="mono">基址 · 大小</span></div>
+          <div class="mini-table">${cur.moduleList.map(m => `<div class="mini-row"><div class="mono c-t1 truncate">${m.name}</div><div class="mono c-t3" style="flex-shrink:0;">${m.base} · ${m.size}</div></div>`).join('')}</div>`;
+      }
+      return `
+        <aside class="pro-drawer" data-ui-part="pro-drawer">
+          <div class="drawer-top">
+            <div class="drawer-head">
+              <div class="drawer-title-wrap">${appIconSvg(cur.icon)}<div class="drawer-title truncate">${cur.name}</div></div>
+              <div class="badge-row"><span class="mini-badge mono">${cur.arch}</span><span class="mini-badge">${cur.integrity}</span></div>
+            </div>
+            <div class="drawer-sub mono">PID ${cur.pid} · PPID ${cur.ppid} · ${cur.suspended ? '已挂起' : '运行中'}</div>
+            <div class="drawer-quick-bar">
+              <button id="btnDrawerSuspend" class="outline-btn" style="flex:1;">${cur.suspended ? '恢复' : '挂起'}</button>
+              <button id="btnDrawerDump" class="outline-btn" style="flex:1;">转储 Dump</button>
+              <button id="btnDrawerKillTree" class="outline-btn danger" style="flex:1;">结束进程树</button>
+            </div>
+          </div>
+          <div class="drawer-tabs">
+            ${[['overview','概览'],['threads','线程'],['handles','句柄/端口'],['modules','模块']].map(([k, lbl]) => `<button class="dtab-btn ${dt === k ? 'active' : ''}" data-dtab="${k}">${lbl}</button>`).join('')}
+          </div>
+          <div class="drawer-body">${tabContent}</div>
+        </aside>`;
+    }
+
+    function wireProDrawer(body, cur) {
+      body.querySelectorAll('[data-dtab]').forEach(b => b.onclick = () => { uiState.drawerTab = b.dataset.dtab; renderAll(); });
+      body.querySelector('#btnDrawerSuspend').onclick = () => { cur.suspended = !cur.suspended; showToast(cur.suspended ? `已挂起 PID ${cur.pid}` : `已恢复 PID ${cur.pid}`); renderAll(); };
+      body.querySelector('#btnDrawerDump').onclick = () => showToast(`已生成 ${cur.name} 内存转储`);
+      body.querySelector('#btnDrawerKillTree').onclick = () => showToast(`已结束进程树 PID ${cur.pid}`);
+      const btnJump = body.querySelector('[data-jump-ppid]');
+      if (btnJump) btnJump.onclick = () => { const ppid = Number(btnJump.dataset.jumpPpid); if (uiState.processes.some(p => p.pid === ppid)) { uiState.selectedPid = ppid; renderAll(); } else showToast(`父进程 PID ${ppid} 不在当前列表中`); };
+      const btnCopy = body.querySelector('#btnCopyCmd');
+      if (btnCopy) btnCopy.onclick = () => { navigator.clipboard?.writeText(cur.cmd).catch(() => {}); showToast('已复制命令行'); };
+      const btnOpenLoc = body.querySelector('#btnOpenLoc');
+      if (btnOpenLoc) btnOpenLoc.onclick = () => showToast(`定位目录: ${cur.exePath}`);
+      body.querySelectorAll('[data-set-prio]').forEach(b => b.onclick = () => { cur.priority = b.dataset.setPrio; showToast(`优先级已设为「${cur.priority}」`); renderAll(); });
+      body.querySelectorAll('[data-core]').forEach(b => b.onclick = () => { const idx = Number(b.dataset.core); if (cur.cores[idx] && cur.cores.filter(Boolean).length <= 1) { showToast('至少保留 1 个核心'); return; } cur.cores[idx] = cur.cores[idx] ? 0 : 1; renderAll(); });
+      body.querySelectorAll('[data-aff-preset]').forEach(b => b.onclick = () => { const p = b.dataset.affPreset; cur.cores = p === 'all' ? [1,1,1,1,1,1,1,1] : p === 'p' ? [1,1,1,1,0,0,0,0] : [0,0,0,0,1,1,1,1]; renderAll(); });
+      body.querySelectorAll('[data-unlock]').forEach(b => b.onclick = () => { cur.handleList.splice(Number(b.dataset.unlock), 1); showToast('已关闭文件占用句柄'); renderAll(); });
+    }
+
+    function renderSettingsTab(body) {
+      body.innerHTML = `
+        <div class="page-header"><div><div style="font-size:14px; font-weight:600;">设置</div><div class="c-t3" style="font-size:11px; margin-top:2px;">外观、系统接管与渲染配置</div></div></div>
+        <div class="settings-scroll"><div class="settings-wrap">
+          <section><div class="settings-group-title">外观与显示</div><div class="settings-card">
+            <div class="setting-row"><div><div class="setting-title">主题外观</div><div class="setting-desc">极简纯白浅色或单色深色主题</div></div><div class="seg-sm"><button class="seg-sm-btn ${!uiState.dark ? 'active' : ''}" data-set-theme="light">浅色</button><button class="seg-sm-btn ${uiState.dark ? 'active' : ''}" data-set-theme="dark">深色</button></div></div>
+            <div class="setting-row"><div><div class="setting-title">刷新频率</div><div class="setting-desc">系统快照采样间隔</div></div><div class="seg-sm">${[['500','0.5 秒'],['1000','1 秒'],['2000','2 秒']].map(([v, l]) => `<button class="seg-sm-btn ${uiState.sampleInterval === v ? 'active' : ''}" data-set-interval="${v}">${l}</button>`).join('')}</div></div>
+            <div class="setting-row"><div><div class="setting-title">最小化到系统托盘</div><div class="setting-desc">隐藏窗口时主动释放 Direct2D 画布，将常驻内存压至 5 MB 内</div></div><button id="swTray" class="pill-switch ${uiState.minimizeToTray ? 'on' : ''}"></button></div>
+          </div></section>
+          <section><div class="settings-group-title">系统集成</div><div class="settings-card">
+            <div class="setting-row"><div><div class="setting-title">接管 Windows 任务管理器 (IFEO)</div><div class="setting-desc">按 Ctrl+Shift+Esc 或右键任务栏时直接启动 Pulse，可随时一键还原</div></div><button id="swIfeo" class="pill-switch ${uiState.ifeoEnabled ? 'on' : ''}"></button></div>
+            <div class="setting-row"><div><div class="setting-title">管理员权限</div><div class="setting-desc">读取完整系统进程命令行、内核句柄与修改服务/启动项需要提权</div></div><button id="btnUac" class="outline-btn md">以管理员身份重启</button></div>
+          </div></section>
+          <section><div class="settings-group-title">渲染与诊断</div><div class="settings-card">
+            <div class="setting-row"><div><div class="setting-title">渲染引擎</div><div class="setting-desc">无独显 Windows Server / RDP 环境下自动回退 Direct2D 软件光栅</div></div><div class="seg-sm">${[['auto','自动'],['hw','Direct2D'],['sw','D2D 软光栅']].map(([v, l]) => `<button class="seg-sm-btn ${uiState.renderPref === v ? 'active' : ''}" data-set-render="${v}">${l}</button>`).join('')}</div></div>
+            <div class="setting-row"><div><div class="setting-title">关于 Pulse</div><div class="setting-desc mono">v0.1.0 · 自身专用工作集 14.2 MB · 原生 Direct2D / DirectWrite</div></div><span class="mono c-t3" style="font-size:11px;">x64</span></div>
+          </div></section>
+        </div></div>`;
+      body.querySelectorAll('[data-set-theme]').forEach(b => b.onclick = () => { uiState.dark = b.dataset.setTheme === 'dark'; renderAll(); });
+      body.querySelectorAll('[data-set-interval]').forEach(b => b.onclick = () => { uiState.sampleInterval = b.dataset.setInterval; showToast(`刷新频率已设为 ${b.textContent}`); renderAll(); });
+      body.querySelector('#swTray').onclick = () => { uiState.minimizeToTray = !uiState.minimizeToTray; renderAll(); };
+      body.querySelector('#swIfeo').onclick = () => { uiState.ifeoEnabled = !uiState.ifeoEnabled; showToast(uiState.ifeoEnabled ? '已接管系统任务管理器' : '已还原 Windows 原生任务管理器'); renderAll(); };
+      body.querySelector('#btnUac').onclick = () => showToast('正在请求 UAC 管理员提权...');
+      body.querySelectorAll('[data-set-render]').forEach(b => b.onclick = () => { uiState.renderPref = b.dataset.setRender; showToast(`渲染模式: ${b.textContent}`); renderAll(); });
+    }
+
+    function renderPerformanceTab(body) {
+      const m = uiState.metric;
+      const metaMap = {
+        cpu: { title: 'CPU · Intel Xeon / Core Ultra', val: '18.4%', max: 100, stats: [['基准频率', '3.80 GHz'], ['进程 / 线程', '7 / 275'], ['句柄总数', '8,712'], ['运行时间', '2d 06h']] },
+        mem: { title: '内存 · 32.0 GB', val: '44.1%', max: 100, stats: [['使用中', '14.1 GB'], ['可用内存', '17.9 GB'], ['已提交', '18.4 / 36.0 GB'], ['占用率', '44.1%']] },
+        disk: { title: '磁盘 · 系统总吞吐', val: '4.5 MB/s', max: 12, stats: [['当前速率', '4.5 MB/s'], ['60s 峰值', '7.5 MB/s'], ['活跃进程', '7'], ['运行时间', '2d 06h']] },
+        net: { title: '网络 · Realtek 2.5GbE', val: '12.4 MB/s', max: 20, stats: [['接收', '10.2 MB/s'], ['发送', '2.2 MB/s'], ['60s 峰值', '15.0 MB/s'], ['采集方式', 'IP Helper']] },
+      };
+      const cur = metaMap[m];
+      body.innerHTML = `<div class="perf-layout"><div class="perf-left">${[['cpu','CPU','18%','3.80 GHz · 16 核'],['mem','内存','44%','14.1 / 32.0 GB'],['disk','磁盘','4.5 MB/s','进程总 I/O'],['net','网络','12.4 MB/s','Realtek 2.5GbE']].map(([k, t, v, sub]) => `<button class="metric-card ${m === k ? 'active' : ''}" data-metric="${k}"><div class="metric-top"><span class="${m === k ? 'c-t1 fw-med' : 'c-t2'}">${t}</span><span class="mono c-t1" style="font-size:11px;">${v}</span></div><div class="c-t3 truncate" style="font-size:11px;">${sub}</div></button>`).join('')}</div><div class="perf-right"><div class="perf-head"><div><div style="font-size:14px; font-weight:600;">${cur.title}</div><div class="c-t3" style="font-size:11px; margin-top:3px;">60 秒定长环形缓冲 · 按需局部重绘</div></div><div class="kpi-val mono">${cur.val}</div></div><div class="chart-box"><canvas id="perfCanvas" style="width:100%; height:100%; display:block;"></canvas></div><div class="perf-stats">${cur.stats.map(([k, v]) => `<div class="stat-cell"><div class="kpi-label">${k}</div><div class="mono c-t1" style="margin-top:4px; font-size:12px;">${v}</div></div>`).join('')}</div></div></div>`;
+      body.querySelectorAll('[data-metric]').forEach(b => b.onclick = () => { uiState.metric = b.dataset.metric; renderAll(); });
+      drawPerfCanvas(uiState.history[m], cur.max);
+    }
+
+    function drawPerfCanvas(series, maxVal) {
+      const canvas = document.getElementById('perfCanvas'); if (!canvas) return;
+      const rect = canvas.getBoundingClientRect(); const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.max(1, Math.floor(rect.width * dpr)); canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+      const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
+      const w = rect.width, h = rect.height;
+      ctx.strokeStyle = uiState.dark ? 'rgba(255,255,255,0.07)' : 'rgba(15,23,42,0.07)'; ctx.lineWidth = 1;
+      for (let i = 1; i <= 4; i++) { const y = (h / 5) * i; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+      const step = w / (series.length - 1);
+      ctx.beginPath();
+      series.forEach((v, i) => { const x = i * step, y = h - 10 - (Math.min(v, maxVal) / maxVal) * (h - 20); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+      ctx.strokeStyle = uiState.dark ? '#f4f4f5' : '#18181b'; ctx.lineWidth = 1.6; ctx.stroke();
+      ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+      ctx.fillStyle = uiState.dark ? 'rgba(244,244,245,0.11)' : 'rgba(24,24,27,0.065)'; ctx.fill();
+    }
+
+    function renderNetworkTab(body) {
+      const q = uiState.search.trim().toLowerCase();
+      const rows = uiState.ports.filter(p => !q || String(p.port).includes(q) || p.name.toLowerCase().includes(q) || String(p.pid).includes(q));
+      body.innerHTML = `<div class="page-header"><div><div style="font-size:14px; font-weight:600;">端口与网络占用</div><div class="c-t3" style="font-size:11px; margin-top:2px;">在顶部搜索框输入端口号（如 8080）即可瞬间反查进程</div></div><span class="mono c-t3" style="font-size:11px;">IP Helper API</span></div>
+        <div class="col-header port-grid"><div>协议</div><div>端口</div><div>本地地址</div><div>进程</div><div class="mono">PID</div><div class="text-right">操作</div></div>
+        <div class="list-scroll">${rows.map(p => `<div class="data-row port-grid"><div class="mono c-t3" style="font-size:11px;">${p.proto}</div><div class="mono c-t1" style="font-size:12px;">:${p.port}</div><div class="mono c-t3" style="font-size:11px;">${p.addr}</div><div class="c-t1 truncate">${p.name}</div><div class="mono c-t3" style="font-size:12px;">${p.pid}</div><div class="text-right" style="display:flex; justify-content:flex-end; gap:12px;"><button class="link-btn" data-locate="${p.pid}">定位</button><button class="link-btn danger" data-kill="${p.pid}">结束</button></div></div>`).join('')}</div>`;
+      body.querySelectorAll('[data-locate]').forEach(b => b.onclick = () => { uiState.selectedPid = Number(b.dataset.locate); uiState.mode = 'pro'; uiState.tab = 'processes'; showToast(`已定位 PID ${uiState.selectedPid}`); renderAll(); });
+      body.querySelectorAll('[data-kill]').forEach(b => b.onclick = () => showToast(`已结束 PID ${b.dataset.kill}`));
+    }
+
+    function renderStartupTab(body) {
+      const enabledCnt = uiState.startups.filter(s => s.enabled).length;
+      body.innerHTML = `<div class="page-header"><div><div style="font-size:14px; font-weight:600;">启动应用</div><div class="c-t3" style="font-size:11px; margin-top:2px;">统一管理注册表 Run 与启动目录（非破坏性开关）</div></div><span class="mono c-t2" style="font-size:11px;">${enabledCnt} / ${uiState.startups.length} 已启用</span></div>
+        <div class="col-header startup-grid"><div>应用</div><div>命令行 / 路径</div><div>来源</div><div class="text-right">状态</div></div>
+        <div class="list-scroll">${uiState.startups.map((s, idx) => `<div class="data-row startup-grid"><div class="name-cell">${appIconSvg(s.icon)}<span class="c-t1 fw-med truncate">${s.name}</span></div><div class="mono c-t3 truncate" style="font-size:11px; padding-right:12px;">${s.cmd}</div><div class="mono c-t3" style="font-size:11px;">${s.source}</div><div style="display:flex; justify-content:flex-end;"><button class="pill-switch ${s.enabled ? 'on' : ''}" data-sidx="${idx}"></button></div></div>`).join('')}</div>`;
+      body.querySelectorAll('[data-sidx]').forEach(b => b.onclick = () => { const s = uiState.startups[Number(b.dataset.sidx)]; s.enabled = !s.enabled; showToast(`${s.name} ${s.enabled ? '已启用' : '已禁用'}`); renderAll(); });
+    }
+
+    function renderAll() { renderChrome(); renderBody(); renderReviewPanel(); }
+
+    /* ==================== ANNOTATION ENGINE ==================== */
+    const pulseWin = document.getElementById('pulseWindow'), annoLayer = document.getElementById('annoLayer'), hoverOutline = document.getElementById('annoHoverOutline'), hoverTag = document.getElementById('annoHoverTag'), dragBox = document.getElementById('annoDragBox'), markersEl = document.getElementById('annoMarkers'), popover = document.getElementById('annoPopover');
+    function setTool(tool) { review.tool = tool; annoLayer.classList.toggle('active', tool !== 'interact'); hoverOutline.style.display = 'none'; document.getElementById('dockInteract').classList.toggle('active', tool === 'interact'); document.getElementById('dockPin').classList.toggle('active', tool === 'pin'); document.getElementById('dockBox').classList.toggle('active', tool === 'box'); }
+    function detectPartAt(clientX, clientY) {
+      annoLayer.style.pointerEvents = 'none'; const el = document.elementFromPoint(clientX, clientY); annoLayer.style.pointerEvents = review.tool !== 'interact' ? 'auto' : 'none';
+      const partEl = el?.closest('[data-ui-part]'); if (!partEl || !pulseWin.contains(partEl)) return null;
+      const wr = pulseWin.getBoundingClientRect(), pr = partEl.getBoundingClientRect();
+      return { part: partEl.dataset.uiPart, x: Math.round(pr.left - wr.left), y: Math.round(pr.top - wr.top), w: Math.round(pr.width), h: Math.round(pr.height) };
+    }
+    annoLayer.addEventListener('mousemove', e => {
+      if (review.tool === 'interact') return;
+      const wr = pulseWin.getBoundingClientRect(), rx = e.clientX - wr.left, ry = e.clientY - wr.top;
+      if (review.dragging) { dragBox.style.display = 'block'; dragBox.style.left = Math.min(review.dragging.x0, rx) + 'px'; dragBox.style.top = Math.min(review.dragging.y0, ry) + 'px'; dragBox.style.width = Math.abs(rx - review.dragging.x0) + 'px'; dragBox.style.height = Math.abs(ry - review.dragging.y0) + 'px'; return; }
+      const hit = detectPartAt(e.clientX, e.clientY);
+      if (hit) { hoverOutline.style.display = 'block'; hoverOutline.style.left = hit.x + 'px'; hoverOutline.style.top = hit.y + 'px'; hoverOutline.style.width = hit.w + 'px'; hoverOutline.style.height = hit.h + 'px'; hoverTag.textContent = `${hit.part} (${hit.w}×${hit.h})`; } else hoverOutline.style.display = 'none';
+    });
+    annoLayer.addEventListener('mouseleave', () => { hoverOutline.style.display = 'none'; });
+    annoLayer.addEventListener('mousedown', e => {
+      if (review.tool === 'interact' || e.target !== annoLayer) return;
+      const wr = pulseWin.getBoundingClientRect(), rx = Math.round(e.clientX - wr.left), ry = Math.round(e.clientY - wr.top), hit = detectPartAt(e.clientX, e.clientY);
+      if (review.tool === 'pin') openPopoverForNew({ kind: 'pin', x: rx, y: ry, w: 0, h: 0, part: hit ? hit.part : 'window.shell', tab: uiState.tab, mode: uiState.mode, dark: uiState.dark, tags: [], note: '' }, e.clientX, e.clientY);
+      else if (review.tool === 'box') review.dragging = { x0: rx, y0: ry, part: hit ? hit.part : 'window.shell' };
+    });
+    window.addEventListener('mouseup', e => {
+      if (!review.dragging) return;
+      const wr = pulseWin.getBoundingClientRect(), rx = Math.round(e.clientX - wr.left), ry = Math.round(e.clientY - wr.top);
+      const x = Math.min(review.dragging.x0, rx), y = Math.min(review.dragging.y0, ry), w = Math.max(24, Math.abs(rx - review.dragging.x0)), h = Math.max(24, Math.abs(ry - review.dragging.y0)), part = review.dragging.part;
+      review.dragging = null; dragBox.style.display = 'none';
+      openPopoverForNew({ kind: 'box', x, y, w, h, part, tab: uiState.tab, mode: uiState.mode, dark: uiState.dark, tags: [], note: '' }, e.clientX, e.clientY);
+    });
+    function openPopoverForNew(draft, cx, cy) { review.draft = draft; review.activeId = null; showPopover(draft, cx, cy, false); }
+    function openPopoverForExisting(anno, cx, cy) { review.draft = { ...anno, tags: [...anno.tags] }; review.activeId = anno.id; showPopover(review.draft, cx, cy, true); }
+    function showPopover(item, cx, cy, isExisting) {
+      document.getElementById('popContext').textContent = `${item.part} · ${item.tab}/${item.mode}`;
+      document.getElementById('popDelete').style.visibility = isExisting ? 'visible' : 'hidden';
+      const tagsEl = document.getElementById('popTags');
+      tagsEl.innerHTML = TAG_OPTIONS.map(t => `<button class="tag-chip ${item.tags.includes(t) ? 'selected' : ''}" data-tag="${t}">${t}</button>`).join('');
+      tagsEl.querySelectorAll('.tag-chip').forEach(b => b.onclick = () => { const tag = b.dataset.tag; if (review.draft.tags.includes(tag)) review.draft.tags = review.draft.tags.filter(x => x !== tag); else review.draft.tags.push(tag); b.classList.toggle('selected'); });
+      const ta = document.getElementById('popText'); ta.value = item.note || '';
+      popover.style.left = Math.min(window.innerWidth - 330, Math.max(12, cx + 14)) + 'px';
+      popover.style.top = Math.min(window.innerHeight - 240, Math.max(12, cy + 14)) + 'px';
+      popover.classList.add('open'); setTimeout(() => ta.focus(), 10);
+    }
+    function closePopover() { popover.classList.remove('open'); review.draft = null; }
+    function commitPopover() {
+      if (!review.draft) return;
+      const note = document.getElementById('popText').value.trim(); if (!note) { showToast('请输入标注内容'); return; }
+      review.draft.note = note;
+      if (review.activeId) { const idx = review.annotations.findIndex(a => a.id === review.activeId); if (idx >= 0) review.annotations[idx] = { ...review.draft }; }
+      else { review.draft.id = Date.now(); review.annotations.push({ ...review.draft }); }
+      saveAnnotations(); closePopover(); renderMarkers(); renderReviewPanel(); showToast('已保存标注');
+    }
+    function renderMarkers() {
+      if (!review.showMarkers) { markersEl.innerHTML = ''; return; }
+      const visible = review.annotations.map((a, i) => ({ ...a, num: i + 1 })).filter(a => a.tab === uiState.tab && a.mode === uiState.mode);
+      markersEl.innerHTML = visible.map(a => a.kind === 'box'
+        ? `<div class="anno-box-marker" data-aid="${a.id}" style="left:${a.x}px; top:${a.y}px; width:${a.w}px; height:${a.h}px;"><span class="anno-box-badge">${a.num}</span></div>`
+        : `<div class="anno-pin" data-aid="${a.id}" style="left:${a.x}px; top:${a.y}px;">${a.num}</div>`
+      ).join('');
+      markersEl.querySelectorAll('[data-aid]').forEach(el => { el.onclick = e => { e.stopPropagation(); const anno = review.annotations.find(a => a.id === Number(el.dataset.aid)); if (anno) openPopoverForExisting(anno, e.clientX, e.clientY); }; });
+    }
+    function renderReviewPanel() {
+      document.getElementById('rpSub').textContent = `共 ${review.annotations.length} 条修改意见`;
+      const list = document.getElementById('rpList');
+      if (!review.annotations.length) {
+        list.innerHTML = `<div class="c-t3" style="padding:28px 12px; text-align:center; font-size:12px; line-height:1.7;">已按 4 条意见升级为 v3：<br/>平衡顶栏、应用图标、双击展开、<br/>完整用户/服务/详细信息页。</div>`;
+        return;
+      }
+      list.innerHTML = review.annotations.map((a, i) => `<div class="rp-card ${review.activeId === a.id ? 'active' : ''}" data-jump="${a.id}"><div style="display:flex; justify-content:space-between; align-items:center; gap:6px;"><span class="mono" style="font-size:11px; color:var(--anno-accent); font-weight:600;">#${i + 1} · ${a.part}</span><span class="c-t3 mono" style="font-size:10px;">${a.tab}/${a.mode}${a.dark ? '/dark' : ''}</span></div>${a.tags.length ? `<div style="margin-top:4px; display:flex; flex-wrap:wrap; gap:4px;">${a.tags.map(t => `<span style="font-size:10px; padding:1px 6px; border-radius:999px; background:var(--subtle); color:var(--text-2);">${t}</span>`).join('')}</div>` : ''}<div style="margin-top:6px; font-size:12px; color:var(--text-1); line-height:1.5; white-space:pre-wrap;">${a.note.replace(/</g, '&lt;')}</div></div>`).join('');
+      list.querySelectorAll('[data-jump]').forEach(card => { card.onclick = () => { const anno = review.annotations.find(a => a.id === Number(card.dataset.jump)); if (!anno) return; uiState.tab = anno.tab; uiState.mode = anno.mode; uiState.dark = anno.dark; review.activeId = anno.id; renderAll(); const wr = pulseWin.getBoundingClientRect(); openPopoverForExisting(anno, wr.left + anno.x, wr.top + anno.y); }; });
+    }
+    function buildMarkdown() {
+      if (!review.annotations.length) return '（当前无 UI 标注）';
+      const lines = ['# Pulse UI v3 修改标注反馈', ''];
+      review.annotations.forEach((a, i) => {
+        const pos = a.kind === 'box' ? `区域 (${a.x}, ${a.y}) ${a.w}×${a.h}px` : `坐标 (${a.x}, ${a.y})`;
+        const tags = a.tags.length ? ` [${a.tags.join(', ')}]` : '';
+        lines.push(`## #${i + 1} ${a.part}${tags}`);
+        lines.push(`- **视图上下文**：页面 \`${a.tab}\` · 模式 \`${a.mode}\` · 主题 \`${a.dark ? 'dark' : 'light'}\` · ${pos}`);
+        lines.push(`- **修改意见**：${a.note}`); lines.push('');
+      });
+      return lines.join('\n');
+    }
+    function copyMarkdown() {
+      const md = buildMarkdown();
+      if (navigator.clipboard?.writeText) navigator.clipboard.writeText(md).then(() => showToast('已复制 Markdown 标注')).catch(() => fallbackCopy(md));
+      else fallbackCopy(md);
+    }
+    function fallbackCopy(txt) { const ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); showToast('已复制 Markdown 标注'); } catch { showToast('复制失败'); } document.body.removeChild(ta); }
+
+    document.querySelectorAll('.nav-item').forEach(b => b.onclick = () => { uiState.tab = b.dataset.tab; renderAll(); });
+    document.getElementById('btnWinMin').onclick = () => showToast('最小化到托盘并释放 D2D 画布');
+    document.getElementById('btnWinMax').onclick = () => showToast('切换窗口最大化');
+    document.getElementById('btnWinClose').onclick = () => showToast('关闭窗口');
+    document.getElementById('searchInput').oninput = e => { uiState.search = e.target.value; renderAll(); };
+
+    const runModal = document.getElementById('runModal');
+    document.getElementById('btnRunNew').onclick = () => { runModal.classList.add('open'); setTimeout(() => document.getElementById('runInput').focus(), 20); };
+    document.getElementById('runCancel').onclick = () => runModal.classList.remove('open');
+    document.getElementById('runOk').onclick = () => {
+      const val = document.getElementById('runInput').value.trim();
+      const admin = document.getElementById('runAdmin').checked;
+      runModal.classList.remove('open');
+      if (val) showToast(`已启动: ${val}${admin ? ' (管理员)' : ''}`);
+    };
+
+    document.getElementById('dockInteract').onclick = () => setTool('interact');
+    document.getElementById('dockPin').onclick = () => setTool('pin');
+    document.getElementById('dockBox').onclick = () => setTool('box');
+    document.getElementById('dockTogglePins').onclick = e => { review.showMarkers = !review.showMarkers; e.target.textContent = review.showMarkers ? '隐藏标记' : '显示标记'; renderMarkers(); };
+    document.getElementById('dockTogglePanel').onclick = e => { review.panelOpen = !review.panelOpen; document.getElementById('reviewPanel').classList.toggle('collapsed', !review.panelOpen); e.target.textContent = review.panelOpen ? '收起清单' : '展开清单'; };
+    document.getElementById('dockCopyQuick').onclick = copyMarkdown;
+    document.getElementById('btnCopyMd').onclick = copyMarkdown;
+    document.getElementById('btnExportJson').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(review.annotations, null, 2)], { type: 'application/json' })); a.download = 'pulse-ui-annotations-v3.json'; a.click(); };
+    document.getElementById('btnClearAll').onclick = () => { review.annotations = []; saveAnnotations(); closePopover(); renderMarkers(); renderReviewPanel(); showToast('已清空所有标注'); };
+
+    document.getElementById('popClose').onclick = closePopover;
+    document.getElementById('popCancel').onclick = closePopover;
+    document.getElementById('popSave').onclick = commitPopover;
+    document.getElementById('popDelete').onclick = () => { if (!review.activeId) return; review.annotations = review.annotations.filter(a => a.id !== review.activeId); saveAnnotations(); closePopover(); renderMarkers(); renderReviewPanel(); showToast('已删除标注'); };
+    document.getElementById('popText').addEventListener('keydown', e => { if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); commitPopover(); } if (e.key === 'Escape') { e.preventDefault(); closePopover(); } });
+    window.addEventListener('keydown', e => {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+      if (e.key.toLowerCase() === 'a') setTool(review.tool === 'interact' ? 'pin' : 'interact');
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); document.getElementById('searchInput').focus(); }
+    });
+
+    renderAll();
+  </script>
+</body>
+</html>

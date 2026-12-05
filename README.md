@@ -6,21 +6,21 @@
 
 - **极致轻量**：单文件发布体积 `< 600 KB`（目标 `< 4 MB`）；事件驱动按需重绘，空闲 CPU 接近 `0%`；最小化到系统托盘主动释放 Direct2D 画布以压缩常驻内存。
 - **桌面与服务器通吃**：桌面环境优先 Direct2D 硬件加速，无独显 Windows Server / RDP 自动回退 Direct2D 软件光栅，ClearType 锐利中文显示。
-- **普通 / 专业双模式**：
-  - **普通模式**：自动聚合同名应用子进程 CPU/内存/磁盘占用，支持全部分组/高占用筛选、排序与 `Ctrl+F` 实时搜索（支持中文 IME 候选框跟随）。
-  - **专业模式**：展开 PID 与主监听端口列、PPID 进程树视图与右侧极简详情抽屉（完整命令行一键复制、CPU 核心亲和性矩阵、挂起/恢复、优先级切换、结束进程树）。
-- **性能页**：CPU / 内存 / 磁盘 / 网络 60 秒定长环形缓冲实时单色面积折线图与硬件概览。
-- **端口与网络页**：基于 IP Helper API（IPv4/IPv6 TCP + UDP）按端口号秒查进程，支持一键定位或结束任务。
-- **启动项与系统接管**：非破坏性管理 `HKCU\Run` / `HKLM\Run` 与启动目录（兼容 Windows `StartupApproved`）；支持 IFEO 一键接管 / 还原 `taskmgr.exe` 与按需 UAC 提权。
+- **三栏原生 Win11 标题栏与运行新任务**：左侧页标题 + 实时 CPU/内存胶囊、居中 380px 搜索框（支持 `Ctrl+F` 与中文 IME 候选框跟随）、右侧 `+ 运行新任务` 弹窗（`ShellExecuteW` 支持可选管理员提权）与贴边原生控制按钮。
+- **真实应用图标与双击交互**：基于 `SHGetFileInfoW` / `ExtractIconExW` 提取 32-bit RGBA 图标并按路径缓存为 Direct2D 位图；支持双击应用组/父进程展开折叠、双击叶子进程直接打开 360px 专业检查器。
+- **普通 / 专业双模式与 4 标签检查器**：
+  - **普通模式**：自动聚合同名应用子进程 CPU/内存/磁盘占用，支持按应用/后台/高占用筛选、排序与分组展开查看子进程。
+  - **专业模式**：展开 PID 与主监听端口列、PPID 进程树视图与右侧 360px 4 标签检查器（`概览`、`线程`、`句柄/端口`、`模块`），支持命令行复制、打开目录、优先级/CPU 核心亲和性调整、挂起/恢复与结束进程树。
+- **完整系统管理视图**：覆盖 `进程`、`性能`（60 秒环形缓冲折线图）、`启动应用`（非破坏性 `StartupApproved` 开关）、`用户`（WTS 会话聚合与断开/注销）、`详细信息`（高密度平铺与架构/描述展示）、`服务`（SCM 服务枚举与启动/停止/重启）、`端口与网络`（IPv4/IPv6 TCP+UDP 秒查定位）及底部 `设置`（浅色/深色主题、采样频率、托盘行为、IFEO 接管 `taskmgr.exe` 与渲染引擎切换）。
 
 ## Workspace 结构
 
 | Crate | 职责 |
 | :--- | :--- |
-| `pulse-core` | Windows 底层采集与控制（`NtQuerySystemInformation`、`GetIfTable2`、`GetExtendedTcpTable/UdpTable`、进程详情与控制、启动项、IFEO） |
-| `pulse-state` | 共享快照、60 秒定长环形缓冲、普通模式聚合、专业模式 PPID 进程树与端口过滤 |
-| `pulse-win32` | 无边框圆角窗口、Per-Monitor V2 DPI、中文 IME 候选框跟随、系统托盘、剪贴板与按需 UAC |
-| `pulse-ui` | `taffy` Flexbox 布局、安全 Direct2D/DirectWrite `Painter`、纯白/深色极简主题、虚拟滚动列表与折线图 |
+| `pulse-core` | Windows 底层采集与控制（`NtQuerySystemInformation`、进程扩展元数据与图标提取、线程/模块/句柄检查、`GetIfTable2`、`GetExtendedTcpTable/UdpTable`、SCM 服务、WTS 会话、启动项、IFEO） |
+| `pulse-state` | 共享快照、60 秒定长环形缓冲、普通模式聚合与分组展开、专业模式 PPID 进程树、4 标签抽屉与用户/服务/详细信息视图模型 |
+| `pulse-win32` | 无边框圆角窗口、Per-Monitor V2 DPI、双击消息分发、中文 IME 候选框跟随、系统托盘、剪贴板与按需 UAC |
+| `pulse-ui` | `taffy` Flexbox 布局、安全 Direct2D/DirectWrite `Painter` 与 D2D 位图图标缓存、纯白/深色极简主题、虚拟滚动列表与折线图 |
 | `pulse-app` | 主程序入口 |
 
 ## 快捷键
