@@ -211,6 +211,8 @@ pub struct AppState {
     pub selected_pid: Option<u32>,
     pub cpu_history: RingBuffer<60>,
     pub mem_history: RingBuffer<60>,
+    pub disk_history: RingBuffer<60>,
+    pub net_history: RingBuffer<60>,
     pub latest: Option<Arc<SystemSnapshot>>,
 }
 
@@ -231,6 +233,8 @@ impl AppState {
             selected_pid: None,
             cpu_history: RingBuffer::new(),
             mem_history: RingBuffer::new(),
+            disk_history: RingBuffer::new(),
+            net_history: RingBuffer::new(),
             latest: None,
         }
     }
@@ -247,6 +251,14 @@ impl AppState {
         };
         self.cpu_history.push(summary.total_cpu_percent);
         self.mem_history.push(memory_percent);
+        self.disk_history
+            .push(summary.disk_total_bytes_per_sec as f32 / (1024.0 * 1024.0));
+        self.net_history.push(
+            summary
+                .net_rx_bytes_per_sec
+                .saturating_add(summary.net_tx_bytes_per_sec) as f32
+                / (1024.0 * 1024.0),
+        );
         self.latest = Some(snapshot);
     }
 

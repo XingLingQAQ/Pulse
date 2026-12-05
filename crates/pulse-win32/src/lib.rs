@@ -12,22 +12,35 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, IsZoomed, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW,
-    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+use windows::Win32::UI::Input::Ime::{
+    CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
 };
-use windows_core::PCWSTR;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GWLP_USERDATA, GetClientRect,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDI_APPLICATION, IsZoomed,
+    LoadCursorW, LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+};
+use windows_core::{PCWSTR, w};
 
 pub const WM_APP_SNAPSHOT: u32 = WM_APP + 1;
+const WM_APP_TRAY: u32 = WM_APP + 2;
+const TRAY_ICON_ID: u32 = 1;
+const MENU_SHOW: usize = 1001;
+const MENU_EXIT: usize = 1002;
 
 pub struct WindowConfig {
     pub title: String,
@@ -60,7 +73,9 @@ pub trait WindowHandler: 'static {
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool);
     fn on_char(&mut self, hwnd: HWND, ch: char);
     fn on_snapshot_ready(&mut self, hwnd: HWND);
+    fn on_hidden_to_tray(&mut self);
     fn is_drag_region(&self, x: f32, y: f32) -> bool;
+    fn ime_position(&self) -> Option<(f32, f32)>;
 }
 
 struct WindowState<H: WindowHandler> {
@@ -68,6 +83,7 @@ struct WindowState<H: WindowHandler> {
     min_width: i32,
     min_height: i32,
     dpi: u32,
+    tray_added: bool,
 }
 
 pub fn post_snapshot_ready(raw_hwnd: isize) {
@@ -87,9 +103,17 @@ pub fn invalidate(hwnd: HWND) {
     }
 }
 
-pub fn minimize_window(hwnd: HWND) {
+pub fn hide_to_tray(hwnd: HWND) {
+    // SAFETY: Hiding the main window lets the app release Direct2D surfaces while staying in tray.
     unsafe {
-        let _ = SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_MINIMIZE as usize)), None);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+pub fn restore_from_tray(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 
@@ -112,6 +136,85 @@ pub fn close_window(hwnd: HWND) {
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn add_tray_icon(hwnd: HWND) -> bool {
+    // SAFETY: Registers a standard Win32 taskbar notification icon for this HWND.
+    unsafe {
+        let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_APP_TRAY,
+            hIcon: icon,
+            ..Default::default()
+        };
+        let tip: Vec<u16> = "Pulse 任务管理器".encode_utf16().collect();
+        let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
+        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    unsafe {
+        let nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            ..Default::default()
+        };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+fn show_tray_menu(hwnd: HWND) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("显示 Pulse"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("退出"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = DestroyMenu(menu);
+
+        match cmd {
+            MENU_SHOW => restore_from_tray(hwnd),
+            MENU_EXIT => close_window(hwnd),
+            _ => {}
+        }
+    }
+}
+
+fn update_ime_candidate_pos(hwnd: HWND, x: i32, y: i32) {
+    // SAFETY: Standard IMM32 composition window positioning on WM_IME_STARTCOMPOSITION.
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if !himc.is_invalid() {
+            let form = COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: POINT { x, y },
+                rcArea: RECT::default(),
+            };
+            let _ = ImmSetCompositionWindow(himc, &form);
+            let _ = ImmReleaseContext(hwnd, himc);
+        }
+    }
 }
 
 pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows_core::Result<()> {
@@ -138,6 +241,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             min_width: config.min_width,
             min_height: config.min_height,
             dpi: 96,
+            tray_added: false,
         });
         let state_ptr = Box::into_raw(state);
 
@@ -163,13 +267,12 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             Some(state_ptr as *const c_void),
         )?;
 
-        // Enable Windows 11 rounded corners and subtle DWM drop shadow.
         let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             &corner as *const _ as *const c_void,
-            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
         let margins = MARGINS {
             cxLeftWidth: 1,
@@ -206,7 +309,6 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_CREATE {
-        // SAFETY: lparam points to CREATESTRUCTW containing our Box<WindowState<H>>.
         let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let state_ptr = cs.lpCreateParams as *mut WindowState<H>;
         unsafe {
@@ -214,6 +316,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             if let Some(state) = state_ptr.as_mut() {
                 let dpi = GetDpiForWindow(hwnd);
                 state.dpi = if dpi == 0 { 96 } else { dpi };
+                state.tray_added = add_tray_icon(hwnd);
                 state.handler.on_create(hwnd, state.dpi);
             }
         }
@@ -302,6 +405,13 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             state.handler.on_dpi_changed(hwnd, state.dpi);
             LRESULT(0)
         }
+        WM_IME_STARTCOMPOSITION => {
+            if let Some((lx, ly)) = state.handler.ime_position() {
+                let scale = state.dpi as f32 / 96.0;
+                update_ime_candidate_pos(hwnd, (lx * scale) as i32, (ly * scale) as i32);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             unsafe {
@@ -347,7 +457,22 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             state.handler.on_snapshot_ready(hwnd);
             LRESULT(0)
         }
+        WM_APP_TRAY => {
+            let event = lparam.0 as u32;
+            match event {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    restore_from_tray(hwnd);
+                    invalidate(hwnd);
+                }
+                WM_RBUTTONUP => show_tray_menu(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            if state.tray_added {
+                remove_tray_icon(hwnd);
+            }
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(state_ptr));
