@@ -10,10 +10,13 @@ use pulse_core::{
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::theme::Theme;
-use pulse_ui::{ActiveTab, AffinityPreset, DoubleClickAction, PulseUi, UiAction};
+use pulse_ui::{
+    ActiveTab, AffinityPreset, DoubleClickAction, PulseUi, UiAction, extract_exe_from_cmd,
+};
 use pulse_win32::{
     WindowConfig, WindowHandler, close_window, copy_to_clipboard, hide_to_tray, invalidate,
-    open_file_location, post_snapshot_ready, relaunch_elevated, run_window, toggle_maximize_window,
+    open_file_location, post_snapshot_ready, relaunch_elevated, run_window, set_animation_timer,
+    toggle_maximize_window,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -24,6 +27,7 @@ struct PulseApp {
     ui: Option<PulseUi>,
     hwnd: Option<HWND>,
     dpi: u32,
+    animating: bool,
 }
 
 impl PulseApp {
@@ -35,6 +39,14 @@ impl PulseApp {
             ui: None,
             hwnd: None,
             dpi: 96,
+            animating: false,
+        }
+    }
+
+    fn ensure_animating(&mut self, hwnd: HWND) {
+        if !self.animating {
+            self.animating = true;
+            set_animation_timer(hwnd, true);
         }
     }
 
@@ -91,6 +103,62 @@ impl PulseApp {
             }
         }
     }
+
+    fn process_exe_path(&self, pid: u32) -> String {
+        if let Some(detail) = self
+            .ui
+            .as_ref()
+            .and_then(|u| u.selected_detail.as_ref())
+            .filter(|d| d.pid == pid && !d.exe_path.is_empty())
+        {
+            return detail.exe_path.clone();
+        }
+        self.state
+            .latest
+            .as_ref()
+            .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+            .map(|p| p.exe_path.clone())
+            .filter(|p| !p.is_empty())
+            .or_else(|| inspect_process(pid).ok().map(|d| d.exe_path))
+            .unwrap_or_default()
+    }
+
+    fn terminate_pid_with_toast(&mut self, pid: u32) {
+        let msg = match terminate_process(pid) {
+            Ok(()) => format!("已结束进程 PID {pid}"),
+            Err(e) => format!("结束失败: {e}"),
+        };
+        if let Some(ui) = &mut self.ui {
+            ui.show_toast(msg);
+        }
+    }
+
+    fn toggle_suspend_pid(&mut self, pid: u32) {
+        let suspended = self
+            .state
+            .latest
+            .as_ref()
+            .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+            .is_some_and(|p| p.is_suspended);
+        let res = if suspended {
+            resume_process(pid)
+        } else {
+            suspend_process(pid)
+        };
+        let msg = match res {
+            Ok(()) => {
+                if suspended {
+                    format!("已恢复 PID {pid}")
+                } else {
+                    format!("已挂起 PID {pid}")
+                }
+            }
+            Err(e) => format!("操作失败: {e}"),
+        };
+        if let Some(ui) = &mut self.ui {
+            ui.show_toast(msg);
+        }
+    }
 }
 
 impl WindowHandler for PulseApp {
@@ -131,30 +199,57 @@ impl WindowHandler for PulseApp {
     fn on_mouse_move(&mut self, hwnd: HWND, x: f32, y: f32) {
         if let Some(ui) = &mut self.ui {
             ui.hover_pos = (x, y);
+            let _ = ui.drag_scrollbar(y);
+        }
+        invalidate(hwnd);
+    }
+
+    fn on_mouse_up(&mut self, _hwnd: HWND, _x: f32, _y: f32) {
+        if let Some(ui) = &mut self.ui {
+            ui.stop_scrollbar_drag();
+        }
+    }
+
+    fn on_mouse_right_up(&mut self, hwnd: HWND, x: f32, y: f32) {
+        let opened = self
+            .ui
+            .as_mut()
+            .is_some_and(|ui| ui.open_context_menu_at(x, y));
+        if opened {
+            self.ensure_animating(hwnd);
         }
         invalidate(hwnd);
     }
 
     fn on_mouse_down(&mut self, hwnd: HWND, x: f32, y: f32) {
+        if let Some(ui) = &mut self.ui {
+            if ui.start_scrollbar_drag(x, y) {
+                invalidate(hwnd);
+                return;
+            }
+        }
+
         let action = match &self.ui {
             Some(ui) => ui.hit_test(x, y),
             None => UiAction::None,
         };
 
         if let Some(ui) = &mut self.ui {
+            if action != UiAction::None {
+                ui.close_context_menu();
+            }
             ui.search_focused = action == UiAction::FocusSearch;
             if ui.run_modal_open {
                 ui.run_input_focused = action == UiAction::FocusRunInput;
             }
-            ui.status_toast = None;
         }
 
         match action {
-            UiAction::None => {}
+            UiAction::None | UiAction::CloseContextMenu => {}
             UiAction::SelectTab(tab) => {
                 if let Some(ui) = &mut self.ui {
                     ui.active_tab = tab;
-                    ui.scroll_offset = 0.0;
+                    ui.reset_scroll();
                     match tab {
                         ActiveTab::Startup => {
                             if let Ok(items) = list_startup_items() {
@@ -187,7 +282,7 @@ impl WindowHandler for PulseApp {
             UiAction::SetFilter(filter) => {
                 self.state.filter = filter;
                 if let Some(ui) = &mut self.ui {
-                    ui.scroll_offset = 0.0;
+                    ui.reset_scroll();
                 }
             }
             UiAction::ToggleTreeView => {
@@ -224,70 +319,74 @@ impl WindowHandler for PulseApp {
                 self.state.drawer_tab = dt;
                 self.refresh_selected_detail();
             }
+            UiAction::OpenProInspectorPid(pid) => {
+                self.state.selected_pid = Some(pid);
+                self.state.mode = ViewMode::Pro;
+                if let Some(ui) = &mut self.ui {
+                    ui.active_tab = ActiveTab::Processes;
+                }
+                self.refresh_selected_detail();
+            }
             UiAction::ToggleSuspendSelected => {
                 if let Some(pid) = self.state.selected_pid {
-                    let suspended = self
-                        .state
-                        .latest
-                        .as_ref()
-                        .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
-                        .is_some_and(|p| p.is_suspended);
-                    let res = if suspended {
-                        resume_process(pid)
-                    } else {
-                        suspend_process(pid)
-                    };
-                    let msg = match res {
-                        Ok(()) => {
-                            if suspended {
-                                format!("已恢复 PID {pid}")
-                            } else {
-                                format!("已挂起 PID {pid}")
-                            }
-                        }
-                        Err(e) => format!("操作失败: {e}"),
-                    };
+                    self.toggle_suspend_pid(pid);
+                }
+            }
+            UiAction::ToggleSuspendPid(pid) => {
+                self.toggle_suspend_pid(pid);
+            }
+            UiAction::OpenSelectedLocation => {
+                if let Some(pid) = self.state.selected_pid {
+                    let path = self.process_exe_path(pid);
+                    let ok = open_file_location(&path);
                     if let Some(ui) = &mut self.ui {
-                        ui.status_toast = Some(msg);
+                        ui.show_toast(if ok {
+                            "已在资源管理器中定位"
+                        } else {
+                            "无法打开进程目录"
+                        });
                     }
                 }
             }
-            UiAction::OpenSelectedLocation => {
-                let path = self
-                    .ui
-                    .as_ref()
-                    .and_then(|u| u.selected_detail.as_ref())
-                    .map(|d| d.exe_path.clone())
-                    .or_else(|| {
-                        let pid = self.state.selected_pid?;
-                        self.state
-                            .latest
-                            .as_ref()?
-                            .processes
-                            .iter()
-                            .find(|p| p.pid == pid)
-                            .map(|p| p.exe_path.clone())
-                    })
-                    .unwrap_or_default();
+            UiAction::OpenProcessLocationPid(pid) => {
+                let path = self.process_exe_path(pid);
                 let ok = open_file_location(&path);
                 if let Some(ui) = &mut self.ui {
-                    ui.status_toast = Some(if ok {
-                        "已在资源管理器中定位".to_owned()
+                    ui.show_toast(if ok {
+                        "已在资源管理器中定位"
                     } else {
-                        "无法打开进程目录".to_owned()
+                        "无法打开进程目录"
+                    });
+                }
+            }
+            UiAction::CopyProcessPathPid(pid) => {
+                let path = self.process_exe_path(pid);
+                let ok = !path.is_empty() && copy_to_clipboard(hwnd, &path);
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(if ok {
+                        "已复制进程路径"
+                    } else {
+                        "无可用路径可复制"
+                    });
+                }
+            }
+            UiAction::CopyProcessPid(pid) => {
+                let ok = copy_to_clipboard(hwnd, &pid.to_string());
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(if ok {
+                        format!("已复制 PID {pid}")
+                    } else {
+                        "复制失败".to_owned()
                     });
                 }
             }
             UiAction::EndSelected => {
                 if let Some(pid) = self.state.selected_pid {
-                    let msg = match terminate_process(pid) {
-                        Ok(()) => format!("已结束进程 PID {pid}"),
-                        Err(e) => format!("结束失败: {e}"),
-                    };
-                    if let Some(ui) = &mut self.ui {
-                        ui.status_toast = Some(msg);
-                    }
+                    self.terminate_pid_with_toast(pid);
                 }
+            }
+            UiAction::EndProcessPid(pid) => {
+                self.terminate_pid_with_toast(pid);
             }
             UiAction::EndTreeSelected => {
                 if let (Some(pid), Some(snap)) = (self.state.selected_pid, &self.state.latest) {
@@ -296,7 +395,18 @@ impl WindowHandler for PulseApp {
                         Err(e) => format!("结束进程树失败: {e}"),
                     };
                     if let Some(ui) = &mut self.ui {
-                        ui.status_toast = Some(msg);
+                        ui.show_toast(msg);
+                    }
+                }
+            }
+            UiAction::KillProcessTreePid(pid) => {
+                if let Some(snap) = &self.state.latest {
+                    let msg = match terminate_process_tree(pid, &snap.processes) {
+                        Ok(n) => format!("已结束进程树 ({n} 个进程)"),
+                        Err(e) => format!("结束进程树失败: {e}"),
+                    };
+                    if let Some(ui) = &mut self.ui {
+                        ui.show_toast(msg);
                     }
                 }
             }
@@ -310,7 +420,7 @@ impl WindowHandler for PulseApp {
                     self.state.selected_pid = Some(ppid);
                     self.refresh_selected_detail();
                 } else if let Some(ui) = &mut self.ui {
-                    ui.status_toast = Some(format!("父进程 PID {ppid} 已退出"));
+                    ui.show_toast(format!("父进程 PID {ppid} 已退出"));
                 }
             }
             UiAction::SetPrioritySelected(class) => {
@@ -323,8 +433,22 @@ impl WindowHandler for PulseApp {
                         Err(e) => format!("修改优先级失败: {e}"),
                     };
                     if let Some(ui) = &mut self.ui {
-                        ui.status_toast = Some(msg);
+                        ui.show_toast(msg);
                     }
+                }
+            }
+            UiAction::SetProcessPriorityPid(pid, class) => {
+                let msg = match set_process_priority(pid, class) {
+                    Ok(()) => {
+                        if self.state.selected_pid == Some(pid) {
+                            self.refresh_selected_detail();
+                        }
+                        format!("已更新 PID {pid} 优先级")
+                    }
+                    Err(e) => format!("修改优先级失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(msg);
                 }
             }
             UiAction::ToggleCoreAffinity(core_idx) => {
@@ -349,7 +473,7 @@ impl WindowHandler for PulseApp {
                         }
                     };
                     if let Some(ui) = &mut self.ui {
-                        ui.status_toast = Some(msg);
+                        ui.show_toast(msg);
                     }
                 }
             }
@@ -381,7 +505,7 @@ impl WindowHandler for PulseApp {
                             Err(e) => format!("绑核失败: {e}"),
                         };
                         if let Some(ui) = &mut self.ui {
-                            ui.status_toast = Some(msg);
+                            ui.show_toast(msg);
                         }
                     }
                 }
@@ -400,12 +524,12 @@ impl WindowHandler for PulseApp {
                     })
                     .unwrap_or_default();
                 let msg = if !text.is_empty() && copy_to_clipboard(hwnd, &text) {
-                    "已复制命令行".to_string()
+                    "已复制命令行"
                 } else {
-                    "无可用命令行可复制".to_string()
+                    "无可用命令行可复制"
                 };
                 if let Some(ui) = &mut self.ui {
-                    ui.status_toast = Some(msg);
+                    ui.show_toast(msg);
                 }
             }
             UiAction::ToggleStartup(idx) => {
@@ -431,8 +555,40 @@ impl WindowHandler for PulseApp {
                         Err(e) => format!("修改启动项失败: {e}"),
                     };
                     if let Some(ui) = &mut self.ui {
-                        ui.status_toast = Some(msg);
+                        ui.show_toast(msg);
                     }
+                }
+            }
+            UiAction::OpenStartupLocation(idx) => {
+                let exe = self
+                    .ui
+                    .as_ref()
+                    .and_then(|u| u.startups.get(idx))
+                    .map(|s| extract_exe_from_cmd(&s.command))
+                    .unwrap_or_default();
+                let ok = open_file_location(&exe);
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(if ok {
+                        "已在资源管理器中定位"
+                    } else {
+                        "无法打开启动项位置"
+                    });
+                }
+            }
+            UiAction::CopyStartupCommand(idx) => {
+                let cmd = self
+                    .ui
+                    .as_ref()
+                    .and_then(|u| u.startups.get(idx))
+                    .map(|s| s.command.clone())
+                    .unwrap_or_default();
+                let ok = !cmd.is_empty() && copy_to_clipboard(hwnd, &cmd);
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(if ok {
+                        "已复制启动命令"
+                    } else {
+                        "复制失败"
+                    });
                 }
             }
             UiAction::DisconnectSession(sid) => {
@@ -446,7 +602,7 @@ impl WindowHandler for PulseApp {
                     Err(e) => format!("断开失败: {e}"),
                 };
                 if let Some(ui) = &mut self.ui {
-                    ui.status_toast = Some(msg);
+                    ui.show_toast(msg);
                 }
             }
             UiAction::LogoffSession(sid) => {
@@ -460,7 +616,7 @@ impl WindowHandler for PulseApp {
                     Err(e) => format!("注销失败: {e}"),
                 };
                 if let Some(ui) = &mut self.ui {
-                    ui.status_toast = Some(msg);
+                    ui.show_toast(msg);
                 }
             }
             UiAction::ToggleService(idx) => {
@@ -480,18 +636,14 @@ impl WindowHandler for PulseApp {
                             format!(
                                 "服务 {} {}",
                                 svc.name,
-                                if is_run {
-                                    "已发送停止"
-                                } else {
-                                    "已发送启动"
-                                }
+                                if is_run { "已停止" } else { "已启动" }
                             )
                         }
                         Err(CoreError::AccessDenied) => "需要管理员权限控制服务".to_owned(),
                         Err(e) => format!("服务操作失败: {e}"),
                     };
                     if let Some(ui) = &mut self.ui {
-                        ui.status_toast = Some(msg);
+                        ui.show_toast(msg);
                     }
                 }
             }
@@ -509,8 +661,24 @@ impl WindowHandler for PulseApp {
                         Err(e) => format!("重启失败: {e}"),
                     };
                     if let Some(ui) = &mut self.ui {
-                        ui.status_toast = Some(msg);
+                        ui.show_toast(msg);
                     }
+                }
+            }
+            UiAction::CopyServiceName(idx) => {
+                let name = self
+                    .ui
+                    .as_ref()
+                    .and_then(|u| u.services.get(idx))
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                let ok = !name.is_empty() && copy_to_clipboard(hwnd, &name);
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(if ok {
+                        "已复制服务名"
+                    } else {
+                        "复制失败"
+                    });
                 }
             }
             UiAction::LocatePortPid(pid) => {
@@ -519,18 +687,28 @@ impl WindowHandler for PulseApp {
                 self.state.search_query.clear();
                 if let Some(ui) = &mut self.ui {
                     ui.active_tab = ActiveTab::Processes;
-                    ui.scroll_offset = 0.0;
-                    ui.status_toast = Some(format!("已定位 PID {pid}"));
+                    ui.reset_scroll();
+                    ui.show_toast(format!("已定位 PID {pid}"));
                 }
                 self.refresh_selected_detail();
             }
             UiAction::KillPortPid(pid) => {
-                let msg = match terminate_process(pid) {
-                    Ok(()) => format!("已结束 PID {pid}"),
-                    Err(e) => format!("结束失败: {e}"),
-                };
+                self.terminate_pid_with_toast(pid);
+            }
+            UiAction::CopyPortAddress(idx) => {
+                let addr = self
+                    .state
+                    .visible_ports()
+                    .get(idx)
+                    .map(|p| format!("{}:{}", p.local_addr, p.local_port))
+                    .unwrap_or_default();
+                let ok = !addr.is_empty() && copy_to_clipboard(hwnd, &addr);
                 if let Some(ui) = &mut self.ui {
-                    ui.status_toast = Some(msg);
+                    ui.show_toast(if ok {
+                        "已复制本地地址"
+                    } else {
+                        "复制失败"
+                    });
                 }
             }
             UiAction::SetThemeDark(dark) => {
@@ -541,7 +719,7 @@ impl WindowHandler for PulseApp {
             UiAction::SetSampleInterval(ms) => {
                 if let Some(ui) = &mut self.ui {
                     ui.sample_interval_ms = ms;
-                    ui.status_toast = Some(format!("刷新频率已设为 {} ms", ms));
+                    ui.show_toast(format!("刷新频率已设为 {ms} ms"));
                 }
                 self.restart_collector(ms);
             }
@@ -573,16 +751,16 @@ impl WindowHandler for PulseApp {
                     Err(e) => format!("IFEO 操作失败: {e}"),
                 };
                 if let Some(ui) = &mut self.ui {
-                    ui.status_toast = Some(msg);
+                    ui.show_toast(msg);
                 }
             }
             UiAction::RequestElevation => {
                 let ok = relaunch_elevated();
                 if let Some(ui) = &mut self.ui {
-                    ui.status_toast = Some(if ok {
-                        "正在请求 UAC 管理员提权...".to_owned()
+                    ui.show_toast(if ok {
+                        "正在请求 UAC 管理员提权..."
                     } else {
-                        "未能发起 UAC 提权".to_owned()
+                        "未能发起 UAC 提权"
                     });
                 }
             }
@@ -618,13 +796,14 @@ impl WindowHandler for PulseApp {
                     ui.run_modal_open = false;
                     ui.run_input_focused = false;
                     if !cmd.trim().is_empty() {
-                        ui.status_toast = Some(match run_new_task(&cmd, admin) {
+                        let msg = match run_new_task(&cmd, admin) {
                             Ok(()) => {
                                 ui.run_input.clear();
                                 format!("已启动: {}", cmd.trim())
                             }
                             Err(e) => format!("启动失败: {e}"),
-                        });
+                        };
+                        ui.show_toast(msg);
                     }
                 }
             }
@@ -642,6 +821,8 @@ impl WindowHandler for PulseApp {
             UiAction::WinMaximize => toggle_maximize_window(hwnd),
             UiAction::WinClose => close_window(hwnd),
         }
+
+        self.ensure_animating(hwnd);
         invalidate(hwnd);
     }
 
@@ -666,6 +847,7 @@ impl WindowHandler for PulseApp {
                 self.refresh_selected_detail();
             }
         }
+        self.ensure_animating(hwnd);
         invalidate(hwnd);
     }
 
@@ -687,6 +869,7 @@ impl WindowHandler for PulseApp {
         if let Some(ui) = &mut self.ui {
             ui.scroll(delta, count);
         }
+        self.ensure_animating(hwnd);
         invalidate(hwnd);
     }
 
@@ -698,6 +881,7 @@ impl WindowHandler for PulseApp {
                     ui.run_modal_open = false;
                     ui.run_input_focused = false;
                 }
+                self.ensure_animating(hwnd);
                 invalidate(hwnd);
             } else if vk == 0x0D {
                 let (cmd, admin) = self
@@ -709,15 +893,17 @@ impl WindowHandler for PulseApp {
                     ui.run_modal_open = false;
                     ui.run_input_focused = false;
                     if !cmd.trim().is_empty() {
-                        ui.status_toast = Some(match run_new_task(&cmd, admin) {
+                        let msg = match run_new_task(&cmd, admin) {
                             Ok(()) => {
                                 ui.run_input.clear();
                                 format!("已启动: {}", cmd.trim())
                             }
                             Err(e) => format!("启动失败: {e}"),
-                        });
+                        };
+                        ui.show_toast(msg);
                     }
                 }
+                self.ensure_animating(hwnd);
                 invalidate(hwnd);
             }
             return;
@@ -725,15 +911,141 @@ impl WindowHandler for PulseApp {
 
         if ctrl && (vk == b'F' as u16) {
             if let Some(ui) = &mut self.ui {
+                ui.close_context_menu();
                 ui.search_focused = true;
             }
             invalidate(hwnd);
-        } else if vk == 0x1B {
+            return;
+        }
+
+        // Esc: close context menu -> unfocus/clear search -> exit Pro drawer
+        if vk == 0x1B {
+            let mut handled = false;
             if let Some(ui) = &mut self.ui {
-                ui.search_focused = false;
+                if ui.is_context_menu_open() {
+                    ui.close_context_menu();
+                    handled = true;
+                } else if ui.search_focused || !self.state.search_query.is_empty() {
+                    ui.search_focused = false;
+                    self.state.search_query.clear();
+                    handled = true;
+                }
             }
-            self.state.search_query.clear();
+            if !handled && self.state.mode == ViewMode::Pro {
+                self.state.mode = ViewMode::Normal;
+            }
+            self.ensure_animating(hwnd);
             invalidate(hwnd);
+            return;
+        }
+
+        // F5: manual immediate refresh
+        if vk == 0x74 {
+            let tab = self.ui.as_ref().map(|u| u.active_tab);
+            if let Some(ui) = &mut self.ui {
+                match tab {
+                    Some(ActiveTab::Startup) => {
+                        ui.startups = list_startup_items().unwrap_or_default();
+                    }
+                    Some(ActiveTab::Users) => {
+                        ui.sessions = list_user_sessions().unwrap_or_default();
+                    }
+                    Some(ActiveTab::Services) => {
+                        ui.services = list_services().unwrap_or_default();
+                    }
+                    _ => {}
+                }
+                ui.show_toast("已刷新");
+            }
+            self.refresh_selected_detail();
+            self.ensure_animating(hwnd);
+            invalidate(hwnd);
+            return;
+        }
+
+        let search_focused = self.ui.as_ref().is_some_and(|u| u.search_focused);
+        if search_focused {
+            return;
+        }
+
+        let active_tab = self.ui.as_ref().map(|u| u.active_tab);
+        if matches!(
+            active_tab,
+            Some(ActiveTab::Processes) | Some(ActiveTab::Details)
+        ) {
+            match vk {
+                // Up / Down arrow selection
+                0x26 | 0x28 => {
+                    let pids: Vec<u32> = if active_tab == Some(ActiveTab::Details) {
+                        self.state
+                            .visible_detail_rows()
+                            .into_iter()
+                            .map(|r| r.pid)
+                            .collect()
+                    } else {
+                        self.state
+                            .visible_process_items()
+                            .into_iter()
+                            .map(|i| i.row.pid)
+                            .collect()
+                    };
+                    if !pids.is_empty() {
+                        let cur_idx = self
+                            .state
+                            .selected_pid
+                            .and_then(|pid| pids.iter().position(|&p| p == pid))
+                            .unwrap_or(0);
+                        let next_idx = if vk == 0x26 {
+                            cur_idx.saturating_sub(1)
+                        } else {
+                            (cur_idx + 1).min(pids.len() - 1)
+                        };
+                        self.state.selected_pid = Some(pids[next_idx]);
+                        self.refresh_selected_detail();
+                        if let Some(ui) = &mut self.ui {
+                            ui.ensure_row_visible(next_idx);
+                        }
+                        self.ensure_animating(hwnd);
+                        invalidate(hwnd);
+                    }
+                }
+                // Enter: expand/collapse group or open Pro inspector
+                0x0D => {
+                    if let Some(pid) = self.state.selected_pid {
+                        if active_tab == Some(ActiveTab::Processes) {
+                            let items = self.state.visible_process_items();
+                            if let Some(item) = items.iter().find(|i| i.row.pid == pid) {
+                                if item.has_children {
+                                    if self.state.tree_view {
+                                        self.state.toggle_tree_node(pid);
+                                    } else {
+                                        self.state.toggle_group_expanded(&item.row.name);
+                                    }
+                                    self.ensure_animating(hwnd);
+                                    invalidate(hwnd);
+                                    return;
+                                }
+                            }
+                        }
+                        self.state.mode = ViewMode::Pro;
+                        if let Some(ui) = &mut self.ui {
+                            ui.active_tab = ActiveTab::Processes;
+                        }
+                        self.refresh_selected_detail();
+                        self.ensure_animating(hwnd);
+                        invalidate(hwnd);
+                    }
+                }
+                // Delete: terminate selected process
+                0x2E => {
+                    if let Some(pid) = self.state.selected_pid {
+                        self.terminate_pid_with_toast(pid);
+                        self.ensure_animating(hwnd);
+                        invalidate(hwnd);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -760,7 +1072,19 @@ impl WindowHandler for PulseApp {
             self.state.search_query.push(ch);
         }
         if let Some(ui) = &mut self.ui {
-            ui.scroll_offset = 0.0;
+            ui.reset_scroll();
+        }
+        invalidate(hwnd);
+    }
+
+    fn on_timer(&mut self, hwnd: HWND) {
+        let keep_going = self
+            .ui
+            .as_mut()
+            .is_some_and(|ui| ui.tick_animations(&self.state));
+        if !keep_going {
+            self.animating = false;
+            set_animation_timer(hwnd, false);
         }
         invalidate(hwnd);
     }
@@ -781,6 +1105,10 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_hidden_to_tray(&mut self) {
+        self.animating = false;
+        if let Some(hwnd) = self.hwnd {
+            set_animation_timer(hwnd, false);
+        }
         if let Some(ui) = &mut self.ui {
             ui.discard_resources();
         }

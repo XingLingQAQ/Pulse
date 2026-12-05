@@ -29,20 +29,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GWLP_USERDATA, GetClientRect,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDI_APPLICATION, IsZoomed,
-    LoadCursorW, LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    KillTimer, LoadCursorW, LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CHAR, WM_CREATE,
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW,
-    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows_core::{PCWSTR, w};
 
 pub const WM_APP_SNAPSHOT: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
+const ANIM_TIMER_ID: usize = 1;
 const TRAY_ICON_ID: u32 = 1;
 const MENU_SHOW: usize = 1001;
 const MENU_EXIT: usize = 1002;
@@ -74,14 +76,28 @@ pub trait WindowHandler: 'static {
     fn on_dpi_changed(&mut self, hwnd: HWND, dpi: u32);
     fn on_mouse_move(&mut self, hwnd: HWND, x: f32, y: f32);
     fn on_mouse_down(&mut self, hwnd: HWND, x: f32, y: f32);
+    fn on_mouse_up(&mut self, hwnd: HWND, x: f32, y: f32);
+    fn on_mouse_right_up(&mut self, hwnd: HWND, x: f32, y: f32);
     fn on_mouse_double_click(&mut self, hwnd: HWND, x: f32, y: f32);
     fn on_mouse_wheel(&mut self, hwnd: HWND, delta: f32);
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool);
     fn on_char(&mut self, hwnd: HWND, ch: char);
+    fn on_timer(&mut self, hwnd: HWND);
     fn on_snapshot_ready(&mut self, hwnd: HWND);
     fn on_hidden_to_tray(&mut self);
     fn is_drag_region(&self, x: f32, y: f32) -> bool;
     fn ime_position(&self) -> Option<(f32, f32)>;
+}
+
+pub fn set_animation_timer(hwnd: HWND, active: bool) {
+    // SAFETY: SetTimer/KillTimer manage a 60fps UI timer on the window handle only while animating.
+    unsafe {
+        if active {
+            let _ = SetTimer(Some(hwnd), ANIM_TIMER_ID, 16, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+        }
+    }
 }
 
 pub fn open_file_location(exe_path: &str) -> bool {
@@ -515,11 +531,31 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             state.handler.on_mouse_down(hwnd, x, y);
             LRESULT(0)
         }
+        WM_LBUTTONUP => {
+            let scale = state.dpi as f32 / 96.0;
+            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
+            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            state.handler.on_mouse_up(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let scale = state.dpi as f32 / 96.0;
+            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
+            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            state.handler.on_mouse_right_up(hwnd, x, y);
+            LRESULT(0)
+        }
         WM_LBUTTONDBLCLK => {
             let scale = state.dpi as f32 / 96.0;
             let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
             let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
             state.handler.on_mouse_double_click(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == ANIM_TIMER_ID {
+                state.handler.on_timer(hwnd);
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
