@@ -1,14 +1,19 @@
 mod cpu;
+mod ifeo;
 mod net;
 mod nt;
 mod ports;
 mod process;
+mod registry;
+mod startup;
 
+pub use ifeo::{is_elevated, is_taskmgr_replaced, set_taskmgr_replacement};
 pub use ports::{ListeningPort, PortProtocol};
 pub use process::{
     PriorityClass, ProcessDetail, inspect_process, resume_process, set_process_affinity,
     set_process_priority, suspend_process, terminate_process_tree,
 };
+pub use startup::{StartupItem, StartupSource, list_startup_items, set_startup_enabled};
 
 use std::collections::HashMap;
 use std::fmt;
