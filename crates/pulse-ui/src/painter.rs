@@ -17,9 +17,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
-    IDWriteFactory, IDWriteTextFormat,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -61,6 +62,7 @@ pub enum FontStyle {
     BodyMedium,
     Small,
     SmallMono,
+    SmallMonoWrap,
     KpiValue,
     Brand,
     Mono,
@@ -85,10 +87,10 @@ impl Rect {
 
     fn to_d2d(self) -> D2D_RECT_F {
         D2D_RECT_F {
-            left: self.x,
-            top: self.y,
-            right: self.x + self.w,
-            bottom: self.y + self.h,
+            left: self.x.round(),
+            top: self.y.round(),
+            right: (self.x + self.w).round(),
+            bottom: (self.y + self.h).round(),
         }
     }
 }
@@ -106,6 +108,7 @@ pub struct Painter {
     fmt_body_med: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
     fmt_small_mono: IDWriteTextFormat,
+    fmt_small_mono_wrap: IDWriteTextFormat,
     fmt_kpi: IDWriteTextFormat,
     fmt_brand: IDWriteTextFormat,
     fmt_mono: IDWriteTextFormat,
@@ -116,6 +119,7 @@ fn make_format(
     family: PCWSTR,
     weight: DWRITE_FONT_WEIGHT,
     size: f32,
+    wrap: bool,
 ) -> windows_core::Result<IDWriteTextFormat> {
     // SAFETY: DirectWrite factory creates immutable-layout text format with static font name.
     unsafe {
@@ -128,8 +132,20 @@ fn make_format(
             size,
             w!("zh-CN"),
         )?;
-        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        if wrap {
+            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+        } else {
+            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        }
+        let trimming_sign = dwrite.CreateEllipsisTrimmingSign(&fmt)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        fmt.SetTrimming(&trimming, Some(&trimming_sign))?;
         Ok(fmt)
     }
 }
@@ -144,13 +160,19 @@ impl Painter {
             let ui_font = w!("Microsoft YaHei UI");
             let mono_font = w!("Cascadia Mono");
 
-            let fmt_body = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 13.0)?;
-            let fmt_body_med = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_MEDIUM, 13.0)?;
-            let fmt_small = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0)?;
-            let fmt_small_mono = make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0)?;
-            let fmt_kpi = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 19.0)?;
-            let fmt_brand = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?;
-            let fmt_mono = make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 12.0)?;
+            let fmt_body = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 13.0, false)?;
+            let fmt_body_med =
+                make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_MEDIUM, 13.0, false)?;
+            let fmt_small = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0, false)?;
+            let fmt_small_mono =
+                make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0, false)?;
+            let fmt_small_mono_wrap =
+                make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0, true)?;
+            let fmt_kpi = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 19.0, false)?;
+            let fmt_brand =
+                make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0, false)?;
+            let fmt_mono =
+                make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 12.0, false)?;
 
             Ok(Self {
                 factory,
@@ -165,6 +187,7 @@ impl Painter {
                 fmt_body_med,
                 fmt_small,
                 fmt_small_mono,
+                fmt_small_mono_wrap,
                 fmt_kpi,
                 fmt_brand,
                 fmt_mono,
@@ -373,6 +396,27 @@ impl Painter {
         }
     }
 
+    pub fn draw_shadow_rounded_rect(&self, rect: Rect, radius: f32, alpha_scale: f32) {
+        for (expand, alpha) in [(6.0, 0.035), (3.0, 0.06), (1.0, 0.09)] {
+            let sr = Rect::new(
+                rect.x - expand,
+                rect.y - expand + 2.0,
+                rect.w + expand * 2.0,
+                rect.h + expand * 2.0,
+            );
+            self.fill_rounded_rect(
+                sr,
+                radius + expand * 0.5,
+                D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: alpha * alpha_scale,
+                },
+            );
+        }
+    }
+
     pub fn draw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: D2D1_COLOR_F) {
         if let Some((target, brush)) = self.set_color(color) {
             unsafe {
@@ -416,6 +460,7 @@ impl Painter {
             FontStyle::BodyMedium => &self.fmt_body_med,
             FontStyle::Small => &self.fmt_small,
             FontStyle::SmallMono => &self.fmt_small_mono,
+            FontStyle::SmallMonoWrap => &self.fmt_small_mono_wrap,
             FontStyle::KpiValue => &self.fmt_kpi,
             FontStyle::Brand => &self.fmt_brand,
             FontStyle::Mono => &self.fmt_mono,
