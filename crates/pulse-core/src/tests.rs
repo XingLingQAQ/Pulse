@@ -10,17 +10,22 @@ use super::*;
 fn rates_use_elapsed_time_and_all_logical_cpus() {
     let previous = ProcessCounters {
         create_time: 1,
-        cpu_time: 10_000_000,
+        kernel_time: 4_000_000,
+        user_time: 6_000_000,
         read_bytes: 100,
         write_bytes: 200,
     };
     let current = ProcessCounters {
-        cpu_time: 30_000_000,
+        kernel_time: 8_000_000,
+        user_time: 22_000_000,
         read_bytes: 500,
         write_bytes: 800,
         ..previous
     };
-    assert_eq!(current.rates(Some(&previous), 2.0, 4), (25.0, 500));
+    assert_eq!(
+        current.rates(Some(&previous), 2.0, 4),
+        (25.0, 5.0, 20.0, 500)
+    );
     assert_eq!(current.rates(Some(&previous), 0.1, 1).0, 100.0);
 }
 
@@ -28,36 +33,40 @@ fn rates_use_elapsed_time_and_all_logical_cpus() {
 fn first_sample_reused_pids_and_zero_intervals_have_no_rates() {
     let previous = ProcessCounters {
         create_time: 1,
-        cpu_time: 100,
+        kernel_time: 50,
+        user_time: 50,
         read_bytes: 100,
         write_bytes: 100,
     };
     let reused = ProcessCounters {
         create_time: 2,
-        cpu_time: 1_000_000,
+        kernel_time: 500_000,
+        user_time: 500_000,
         read_bytes: 10_000,
         write_bytes: 10_000,
     };
-    assert_eq!(reused.rates(None, 1.0, 1), (0.0, 0));
-    assert_eq!(reused.rates(Some(&previous), 1.0, 1), (0.0, 0));
-    assert_eq!(previous.rates(Some(&previous), 0.0, 1), (0.0, 0));
+    assert_eq!(reused.rates(None, 1.0, 1), (0.0, 0.0, 0.0, 0));
+    assert_eq!(reused.rates(Some(&previous), 1.0, 1), (0.0, 0.0, 0.0, 0));
+    assert_eq!(previous.rates(Some(&previous), 0.0, 1), (0.0, 0.0, 0.0, 0));
 }
 
 #[test]
 fn counter_regressions_do_not_underflow() {
     let previous = ProcessCounters {
         create_time: 1,
-        cpu_time: 100,
+        kernel_time: 50,
+        user_time: 50,
         read_bytes: 100,
         write_bytes: 100,
     };
     let current = ProcessCounters {
-        cpu_time: 10,
+        kernel_time: 5,
+        user_time: 5,
         read_bytes: 10,
         write_bytes: 150,
         ..previous
     };
-    assert_eq!(current.rates(Some(&previous), 1.0, 1), (0.0, 50));
+    assert_eq!(current.rates(Some(&previous), 1.0, 1), (0.0, 0.0, 0.0, 50));
 }
 
 #[test]

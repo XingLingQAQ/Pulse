@@ -1,17 +1,30 @@
 mod cpu;
+mod icon;
 mod ifeo;
 mod net;
 mod nt;
 mod ports;
 mod process;
 mod registry;
+mod service;
+mod session;
 mod startup;
 
+pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{is_elevated, is_taskmgr_replaced, set_taskmgr_replacement};
 pub use ports::{ListeningPort, PortProtocol};
 pub use process::{
-    PriorityClass, ProcessDetail, inspect_process, resume_process, set_process_affinity,
-    set_process_priority, suspend_process, terminate_process_tree,
+    ModuleInfo, PriorityClass, ProcessDetail, ProcessHandleItem, ThreadInfo, ThreadState,
+    inspect_process, inspect_process_handles, inspect_process_modules, inspect_process_threads,
+    resume_process, run_new_task, set_process_affinity, set_process_priority, suspend_process,
+    terminate_process_tree,
+};
+pub use service::{
+    ServiceInfo, ServiceStartType, ServiceStatus, list_services, restart_service, start_service,
+    stop_service,
+};
+pub use session::{
+    SessionState, UserSession, disconnect_session, list_user_sessions, logoff_session,
 };
 pub use startup::{StartupItem, StartupSource, list_startup_items, set_startup_enabled};
 
@@ -47,6 +60,18 @@ pub struct ProcessSample {
     pub handles: u32,
     pub priority_base: i32,
     pub is_suspended: bool,
+    pub session_id: u32,
+    pub commit_bytes: u64,
+    pub kernel_percent: f32,
+    pub user_percent: f32,
+    pub read_total_bytes: u64,
+    pub write_total_bytes: u64,
+    pub create_time: i64,
+    pub exe_path: String,
+    pub file_description: String,
+    pub user: String,
+    pub arch: String,
+    pub integrity: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -113,25 +138,38 @@ fn win32_error(error: windows::core::Error) -> CoreError {
 #[derive(Clone, Copy)]
 struct ProcessCounters {
     create_time: i64,
-    cpu_time: u64,
+    kernel_time: u64,
+    user_time: u64,
     read_bytes: u64,
     write_bytes: u64,
 }
 
 impl ProcessCounters {
-    fn rates(&self, previous: Option<&Self>, elapsed_secs: f64, logical_cpus: u32) -> (f32, u64) {
+    fn rates(
+        &self,
+        previous: Option<&Self>,
+        elapsed_secs: f64,
+        logical_cpus: u32,
+    ) -> (f32, f32, f32, u64) {
         let Some(previous) = previous.filter(|p| p.create_time == self.create_time) else {
-            return (0.0, 0);
+            return (0.0, 0.0, 0.0, 0);
         };
         if elapsed_secs <= 0.0 {
-            return (0.0, 0);
+            return (0.0, 0.0, 0.0, 0);
         }
-        let cpu_time = self.cpu_time.saturating_sub(previous.cpu_time);
-        let cpu_percent = cpu_time as f64 / (elapsed_secs * 100_000.0 * logical_cpus as f64);
+        let denom = elapsed_secs * 100_000.0 * logical_cpus as f64;
+        let kernel_delta = self.kernel_time.saturating_sub(previous.kernel_time);
+        let user_delta = self.user_time.saturating_sub(previous.user_time);
+        let kernel_pct = (kernel_delta as f64 / denom).clamp(0.0, 100.0) as f32;
+        let user_pct = (user_delta as f64 / denom).clamp(0.0, 100.0) as f32;
+        let cpu_pct =
+            ((kernel_delta.saturating_add(user_delta)) as f64 / denom).clamp(0.0, 100.0) as f32;
         let io_bytes = self.read_bytes.saturating_sub(previous.read_bytes) as u128
             + self.write_bytes.saturating_sub(previous.write_bytes) as u128;
         (
-            cpu_percent.clamp(0.0, 100.0) as f32,
+            cpu_pct,
+            kernel_pct,
+            user_pct,
             (io_bytes as f64 / elapsed_secs) as u64,
         )
     }
@@ -142,6 +180,8 @@ pub struct SystemCollector {
     port_buffer: Vec<u8>,
     previous: HashMap<u32, ProcessCounters>,
     current: HashMap<u32, ProcessCounters>,
+    meta_cache: HashMap<(u32, i64), process::ProcessMeta>,
+    desc_cache: HashMap<String, String>,
     last_sample: Option<Instant>,
     logical_cpus: u32,
     cpu_name: String,
@@ -160,6 +200,8 @@ impl SystemCollector {
             port_buffer: vec![0; 4096],
             previous: HashMap::new(),
             current: HashMap::new(),
+            meta_cache: HashMap::new(),
+            desc_cache: HashMap::new(),
             last_sample: None,
             logical_cpus: info.dwNumberOfProcessors,
             cpu_name,
@@ -205,15 +247,43 @@ impl SystemCollector {
         };
         self.current.clear();
         let mut processes = Vec::with_capacity(records.len());
+        let mut next_meta_cache = HashMap::with_capacity(records.len());
         for (mut process, counters) in records {
-            let (cpu, disk) = counters.rates(
+            let (cpu, kernel_pct, user_pct, disk) = counters.rates(
                 self.previous.get(&process.pid),
                 elapsed_secs,
                 self.logical_cpus,
             );
             // PID 0 accounts for idle time, not CPU usage.
-            process.cpu_percent = if process.pid == 0 { 0.0 } else { cpu };
+            if process.pid == 0 {
+                process.cpu_percent = 0.0;
+                process.kernel_percent = 0.0;
+                process.user_percent = 0.0;
+            } else {
+                process.cpu_percent = cpu;
+                process.kernel_percent = kernel_pct;
+                process.user_percent = user_pct;
+            }
             process.disk_bytes_per_sec = disk;
+
+            if process.pid > 4 {
+                let key = (process.pid, process.create_time);
+                let meta = match self.meta_cache.remove(&key) {
+                    Some(cached) => cached,
+                    None => process::query_process_meta(process.pid, &mut self.desc_cache),
+                };
+                process.exe_path = meta.exe_path.clone();
+                process.file_description = meta.file_description.clone();
+                process.user = meta.user.clone();
+                process.arch = meta.arch.clone();
+                process.integrity = meta.integrity.clone();
+                next_meta_cache.insert(key, meta);
+            } else {
+                process.user = "SYSTEM".to_owned();
+                process.arch = "x64".to_owned();
+                process.integrity = "系统".to_owned();
+            }
+
             summary.disk_total_bytes_per_sec =
                 summary.disk_total_bytes_per_sec.saturating_add(disk);
             summary.total_cpu_percent += process.cpu_percent;
@@ -225,6 +295,7 @@ impl SystemCollector {
             self.current.insert(process.pid, counters);
             processes.push(process);
         }
+        self.meta_cache = next_meta_cache;
         summary.total_cpu_percent = summary.total_cpu_percent.clamp(0.0, 100.0);
         let ports = ports::collect(&mut self.port_buffer, &processes)?;
         std::mem::swap(&mut self.previous, &mut self.current);

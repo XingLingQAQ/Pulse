@@ -2,7 +2,10 @@ use std::ffi::c_void;
 
 use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_NOT_ENOUGH_MEMORY, HANDLE};
 
-use crate::{CoreError, ProcessCounters, ProcessGroup, ProcessSample};
+use crate::{
+    CoreError, ProcessCounters, ProcessGroup, ProcessHandleItem, ProcessSample, ThreadInfo,
+    ThreadState,
+};
 
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xc0000004_u32 as i32;
 
@@ -254,10 +257,23 @@ pub(super) fn parse_processes(
                 handles: info.handle_count,
                 priority_base: info.base_priority,
                 is_suspended,
+                session_id: info.session_id,
+                commit_bytes: info.pagefile_usage as u64,
+                kernel_percent: 0.0,
+                user_percent: 0.0,
+                read_total_bytes: info.read_transfer_count.max(0) as u64,
+                write_total_bytes: info.write_transfer_count.max(0) as u64,
+                create_time: info.create_time,
+                exe_path: String::new(),
+                file_description: String::new(),
+                user: String::new(),
+                arch: String::new(),
+                integrity: String::new(),
             },
             ProcessCounters {
                 create_time: info.create_time,
-                cpu_time: info.user_time.max(0) as u64 + info.kernel_time.max(0) as u64,
+                kernel_time: info.kernel_time.max(0) as u64,
+                user_time: info.user_time.max(0) as u64,
                 read_bytes: info.read_transfer_count.max(0) as u64,
                 write_bytes: info.write_transfer_count.max(0) as u64,
             },
@@ -291,6 +307,200 @@ fn decode_name(
     Ok(char::decode_utf16(units)
         .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
         .collect())
+}
+
+fn thread_state_from_raw(raw: u32) -> ThreadState {
+    match raw {
+        0 => ThreadState::Initialized,
+        1 => ThreadState::Ready,
+        2 => ThreadState::Running,
+        3 => ThreadState::Standby,
+        4 => ThreadState::Terminated,
+        5 => ThreadState::Waiting,
+        6 => ThreadState::Transition,
+        _ => ThreadState::Unknown,
+    }
+}
+
+fn wait_reason_name(raw: u32) -> &'static str {
+    match raw {
+        0 => "Executive",
+        1 => "FreePage",
+        2 => "PageIn",
+        3 => "PoolAllocation",
+        4 => "DelayExecution",
+        5 => "Suspended",
+        6 => "UserRequest",
+        7 => "WrExecutive",
+        8 => "WrFreePage",
+        9 => "WrPageIn",
+        10 => "WrPoolAllocation",
+        11 => "WrDelayExecution",
+        12 => "WrSuspended",
+        13 => "WrUserRequest",
+        15 => "WrQueue",
+        16 => "WrLpcReceive",
+        17 => "WrLpcReply",
+        18 => "WrVirtualMemory",
+        19 => "WrPageOut",
+        20 => "WrRendezvous",
+        31 => "WrFastMutex",
+        34 => "WrPushLock",
+        _ => "Other",
+    }
+}
+
+pub(super) fn query_process_threads(target_pid: u32) -> Result<Vec<ThreadInfo>, CoreError> {
+    let mut buffer = vec![0u8; 64 * 1024];
+    let len = query_processes(&mut buffer)?;
+    let slice = buffer.get(..len).ok_or_else(invalid_data)?;
+    let mut offset = 0usize;
+    loop {
+        let remaining = slice.get(offset..).ok_or_else(invalid_data)?;
+        let header = remaining
+            .get(..size_of::<SystemProcessInformation>())
+            .ok_or_else(invalid_data)?;
+        // SAFETY: header covers the integer/pointer-only layout; alignment is not assumed.
+        let info = unsafe {
+            header
+                .as_ptr()
+                .cast::<SystemProcessInformation>()
+                .read_unaligned()
+        };
+        let record_length = if info.next_entry_offset == 0 {
+            remaining.len()
+        } else {
+            info.next_entry_offset as usize
+        };
+        let record = remaining.get(..record_length).ok_or_else(invalid_data)?;
+        let pid = u32::try_from(info.unique_process_id).map_err(|_| invalid_data())?;
+        if pid == target_pid {
+            let thread_bytes = (info.number_of_threads as usize)
+                .checked_mul(size_of::<SystemThreadInformation>())
+                .ok_or_else(invalid_data)?;
+            let threads_end = size_of::<SystemProcessInformation>()
+                .checked_add(thread_bytes)
+                .ok_or_else(invalid_data)?;
+            let threads = record
+                .get(size_of::<SystemProcessInformation>()..threads_end)
+                .ok_or_else(invalid_data)?;
+            let mut result = Vec::with_capacity(info.number_of_threads as usize);
+            for bytes in threads.chunks_exact(size_of::<SystemThreadInformation>()) {
+                // SAFETY: each chunk covers SystemThreadInformation.
+                let th = unsafe {
+                    bytes
+                        .as_ptr()
+                        .cast::<SystemThreadInformation>()
+                        .read_unaligned()
+                };
+                result.push(ThreadInfo {
+                    tid: th.thread_id as u32,
+                    state: thread_state_from_raw(th.thread_state),
+                    wait_reason: if th.thread_state == 5 {
+                        wait_reason_name(th.wait_reason)
+                    } else {
+                        "—"
+                    },
+                    priority: th.priority,
+                    base_priority: th.base_priority,
+                    kernel_time_100ns: th.kernel_time.max(0) as u64,
+                    user_time_100ns: th.user_time.max(0) as u64,
+                    start_address: th.start_address,
+                    context_switches: th.context_switches,
+                });
+            }
+            return Ok(result);
+        }
+        if info.next_entry_offset == 0 {
+            return Err(CoreError::NotFound);
+        }
+        offset = offset.checked_add(record_length).ok_or_else(invalid_data)?;
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemHandleInformationExHeader {
+    number_of_handles: usize,
+    reserved: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemHandleTableEntryInfoEx {
+    object: usize,
+    unique_process_id: usize,
+    handle_value: usize,
+    granted_access: u32,
+    creator_back_trace_index: u16,
+    object_type_index: u16,
+    handle_attributes: u32,
+    reserved: u32,
+}
+
+pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandleItem>, CoreError> {
+    let mut buffer = vec![0u8; 512 * 1024];
+    loop {
+        let length =
+            u32::try_from(buffer.len()).map_err(|_| CoreError::Win32(ERROR_NOT_ENOUGH_MEMORY.0))?;
+        let mut returned = 0;
+        // SAFETY: querying SystemExtendedHandleInformation (64) into writable buffer.
+        let status = unsafe {
+            NtQuerySystemInformation(64, buffer.as_mut_ptr().cast(), length, &mut returned)
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let new_length = u64::from(returned).max(u64::from(length) * 2);
+            let new_length = u32::try_from(new_length)
+                .map_err(|_| CoreError::Win32(ERROR_NOT_ENOUGH_MEMORY.0))?;
+            buffer.resize(new_length as usize, 0);
+            continue;
+        }
+        if status < 0 {
+            return Err(CoreError::NtStatus(status));
+        }
+        let used = (returned as usize).min(buffer.len());
+        let slice = buffer.get(..used).ok_or_else(invalid_data)?;
+        let hdr_bytes = slice
+            .get(..size_of::<SystemHandleInformationExHeader>())
+            .ok_or_else(invalid_data)?;
+        // SAFETY: hdr_bytes covers SystemHandleInformationExHeader.
+        let hdr = unsafe {
+            hdr_bytes
+                .as_ptr()
+                .cast::<SystemHandleInformationExHeader>()
+                .read_unaligned()
+        };
+        let entries_bytes = slice
+            .get(size_of::<SystemHandleInformationExHeader>()..)
+            .ok_or_else(invalid_data)?;
+        let mut items = Vec::new();
+        for chunk in entries_bytes
+            .chunks_exact(size_of::<SystemHandleTableEntryInfoEx>())
+            .take(hdr.number_of_handles)
+        {
+            // SAFETY: chunk covers SystemHandleTableEntryInfoEx.
+            let entry = unsafe {
+                chunk
+                    .as_ptr()
+                    .cast::<SystemHandleTableEntryInfoEx>()
+                    .read_unaligned()
+            };
+            if entry.unique_process_id == target_pid as usize {
+                items.push(ProcessHandleItem {
+                    kind: "Handle".to_owned(),
+                    target: format!(
+                        "0x{:X} · Type #{} (0x{:06X})",
+                        entry.handle_value, entry.object_type_index, entry.granted_access
+                    ),
+                    handle_value: entry.handle_value,
+                });
+                if items.len() >= 128 {
+                    break;
+                }
+            }
+        }
+        return Ok(items);
+    }
 }
 
 #[cfg(test)]

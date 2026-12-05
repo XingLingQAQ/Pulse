@@ -88,7 +88,51 @@ fn process(pid: u32, ppid: u32) -> ProcessSample {
         handles: 1,
         priority_base: 8,
         is_suspended: false,
+        session_id: 1,
+        commit_bytes: 0,
+        kernel_percent: 0.0,
+        user_percent: 0.0,
+        read_total_bytes: 0,
+        write_total_bytes: 0,
+        create_time: 0,
+        exe_path: String::new(),
+        file_description: String::new(),
+        user: String::new(),
+        arch: String::new(),
+        integrity: String::new(),
     }
+}
+
+#[test]
+fn split_command_and_args_handles_quoted_and_unquoted_inputs() {
+    assert_eq!(split_command_and_args("   "), None);
+    assert_eq!(
+        split_command_and_args("\"C:\\Program Files\\App\\app.exe\" --flag 1"),
+        Some((
+            "C:\\Program Files\\App\\app.exe".to_owned(),
+            "--flag 1".to_owned()
+        ))
+    );
+    assert_eq!(
+        split_command_and_args("notepad.exe readme.txt"),
+        Some(("notepad.exe".to_owned(), "readme.txt".to_owned()))
+    );
+    assert_eq!(
+        split_command_and_args("cmd.exe"),
+        Some(("cmd.exe".to_owned(), String::new()))
+    );
+}
+
+#[test]
+fn inspects_current_process_threads_modules_and_handles() -> Result<(), CoreError> {
+    let pid = std::process::id();
+    let threads = inspect_process_threads(pid)?;
+    assert!(!threads.is_empty());
+    let modules = inspect_process_modules(pid)?;
+    assert!(!modules.is_empty());
+    let handles = inspect_process_handles(pid, &[])?;
+    assert!(!handles.is_empty());
+    Ok(())
 }
 
 #[test]

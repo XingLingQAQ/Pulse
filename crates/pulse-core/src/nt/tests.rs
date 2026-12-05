@@ -141,7 +141,7 @@ fn parses_linked_records_and_replaces_invalid_utf16() {
     assert_eq!(process.priority_base, 8);
     assert!(process.is_suspended);
     assert_eq!(counters.create_time, 1234);
-    assert_eq!(counters.cpu_time, 500);
+    assert_eq!(counters.kernel_time + counters.user_time, 500);
     assert_eq!(counters.read_bytes, 1000);
     assert_eq!(counters.write_bytes, 2000);
     assert_eq!(records[1].0.name, "\u{fffd}A");

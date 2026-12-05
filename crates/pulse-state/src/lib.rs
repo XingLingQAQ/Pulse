@@ -1,11 +1,12 @@
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use pulse_core::{
-    CoreError, ListeningPort, ProcessGroup, ProcessSample, SystemCollector, SystemSnapshot,
+    CoreError, ListeningPort, ProcessGroup, ProcessSample, ServiceInfo, SessionState,
+    SystemCollector, SystemSnapshot, UserSession,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,21 +30,60 @@ pub enum SortColumn {
     Name,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerTab {
+    Overview,
+    Threads,
+    Handles,
+    Modules,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessRow {
     pub pid: u32,
     pub ppid: u32,
     pub name: String,
+    pub desc: String,
+    pub exe_path: String,
+    pub user: String,
+    pub session_id: u32,
+    pub arch: String,
+    pub integrity: String,
     pub group: ProcessGroup,
     pub child_count: u32,
     pub depth: u16,
     pub cpu_percent: f32,
+    pub kernel_percent: f32,
+    pub user_percent: f32,
     pub memory_bytes: u64,
+    pub commit_bytes: u64,
     pub disk_bytes_per_sec: u64,
+    pub read_total_bytes: u64,
+    pub write_total_bytes: u64,
     pub threads: u32,
     pub handles: u32,
     pub is_suspended: bool,
     pub primary_port: Option<u16>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessListItem {
+    pub row: ProcessRow,
+    pub is_group_child: bool,
+    pub has_children: bool,
+    pub is_expanded: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserSessionRow {
+    pub session_id: u32,
+    pub username: String,
+    pub domain: String,
+    pub session_name: String,
+    pub state: SessionState,
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+    pub process_count: u32,
 }
 
 impl From<&ProcessSample> for ProcessRow {
@@ -52,12 +92,23 @@ impl From<&ProcessSample> for ProcessRow {
             pid: process.pid,
             ppid: process.ppid,
             name: process.name.clone(),
+            desc: process.file_description.clone(),
+            exe_path: process.exe_path.clone(),
+            user: process.user.clone(),
+            session_id: process.session_id,
+            arch: process.arch.clone(),
+            integrity: process.integrity.clone(),
             group: process.group,
             child_count: 1,
             depth: 0,
             cpu_percent: process.cpu_percent,
+            kernel_percent: process.kernel_percent,
+            user_percent: process.user_percent,
             memory_bytes: process.private_working_set,
+            commit_bytes: process.commit_bytes,
             disk_bytes_per_sec: process.disk_bytes_per_sec,
+            read_total_bytes: process.read_total_bytes,
+            write_total_bytes: process.write_total_bytes,
             threads: process.threads,
             handles: process.handles,
             is_suspended: process.is_suspended,
@@ -214,6 +265,9 @@ pub struct AppState {
     pub search_query: String,
     pub paused: bool,
     pub selected_pid: Option<u32>,
+    pub drawer_tab: DrawerTab,
+    pub expanded_groups: HashSet<String>,
+    pub collapsed_tree_pids: HashSet<u32>,
     pub cpu_history: RingBuffer<60>,
     pub mem_history: RingBuffer<60>,
     pub disk_history: RingBuffer<60>,
@@ -237,11 +291,27 @@ impl AppState {
             search_query: String::new(),
             paused: false,
             selected_pid: None,
+            drawer_tab: DrawerTab::Overview,
+            expanded_groups: HashSet::new(),
+            collapsed_tree_pids: HashSet::new(),
             cpu_history: RingBuffer::new(),
             mem_history: RingBuffer::new(),
             disk_history: RingBuffer::new(),
             net_history: RingBuffer::new(),
             latest: None,
+        }
+    }
+
+    pub fn toggle_group_expanded(&mut self, name: &str) {
+        let key = name.to_lowercase();
+        if !self.expanded_groups.remove(&key) {
+            self.expanded_groups.insert(key);
+        }
+    }
+
+    pub fn toggle_tree_node(&mut self, pid: u32) {
+        if !self.collapsed_tree_pids.remove(&pid) {
+            self.collapsed_tree_pids.insert(pid);
         }
     }
 
@@ -324,6 +394,179 @@ impl AppState {
         }
     }
 
+    pub fn visible_process_items(&self) -> Vec<ProcessListItem> {
+        let Some(snapshot) = &self.latest else {
+            return Vec::new();
+        };
+        if self.mode == ViewMode::Pro && self.tree_view {
+            let rows = self.visible_rows();
+            let mut items = Vec::with_capacity(rows.len());
+            let mut skip_depth: Option<u16> = None;
+            for (idx, row) in rows.iter().enumerate() {
+                if let Some(d) = skip_depth {
+                    if row.depth > d {
+                        continue;
+                    }
+                    skip_depth = None;
+                }
+                let has_children = rows.get(idx + 1).is_some_and(|next| next.depth > row.depth);
+                let is_collapsed = has_children && self.collapsed_tree_pids.contains(&row.pid);
+                if is_collapsed {
+                    skip_depth = Some(row.depth);
+                }
+                items.push(ProcessListItem {
+                    row: row.clone(),
+                    is_group_child: false,
+                    has_children,
+                    is_expanded: has_children && !is_collapsed,
+                });
+            }
+            return items;
+        }
+
+        let rows = self.visible_rows();
+        if self.mode == ViewMode::Pro || self.expanded_groups.is_empty() {
+            return rows
+                .into_iter()
+                .map(|row| {
+                    let has_children = self.mode == ViewMode::Normal && row.child_count > 1;
+                    ProcessListItem {
+                        row,
+                        is_group_child: false,
+                        has_children,
+                        is_expanded: false,
+                    }
+                })
+                .collect();
+        }
+
+        let mut primary_ports: HashMap<u32, u16> = HashMap::new();
+        for port in &snapshot.ports {
+            primary_ports
+                .entry(port.pid)
+                .and_modify(|current| *current = (*current).min(port.local_port))
+                .or_insert(port.local_port);
+        }
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let has_children = row.child_count > 1;
+            let key = row.name.to_lowercase();
+            let is_expanded = has_children && self.expanded_groups.contains(&key);
+            items.push(ProcessListItem {
+                row,
+                is_group_child: false,
+                has_children,
+                is_expanded,
+            });
+            if is_expanded {
+                let mut children: Vec<ProcessRow> = snapshot
+                    .processes
+                    .iter()
+                    .filter(|p| p.name.to_lowercase() == key)
+                    .map(|p| {
+                        let mut child = ProcessRow::from(p);
+                        child.primary_port = primary_ports.get(&p.pid).copied();
+                        child
+                    })
+                    .collect();
+                sort_rows(&mut children, self.sort);
+                for child in children {
+                    items.push(ProcessListItem {
+                        row: child,
+                        is_group_child: true,
+                        has_children: false,
+                        is_expanded: false,
+                    });
+                }
+            }
+        }
+        items
+    }
+
+    pub fn visible_detail_rows(&self) -> Vec<ProcessRow> {
+        let Some(snapshot) = &self.latest else {
+            return Vec::new();
+        };
+        let mut primary_ports: HashMap<u32, u16> = HashMap::new();
+        for port in &snapshot.ports {
+            primary_ports
+                .entry(port.pid)
+                .and_modify(|current| *current = (*current).min(port.local_port))
+                .or_insert(port.local_port);
+        }
+        let query = self.search_query.to_lowercase();
+        let mut rows: Vec<ProcessRow> = snapshot
+            .processes
+            .iter()
+            .filter(|p| {
+                query.is_empty()
+                    || p.name.to_lowercase().contains(&query)
+                    || p.file_description.to_lowercase().contains(&query)
+                    || p.user.to_lowercase().contains(&query)
+                    || p.pid.to_string().contains(&query)
+            })
+            .map(|p| {
+                let mut row = ProcessRow::from(p);
+                row.primary_port = primary_ports.get(&p.pid).copied();
+                row
+            })
+            .collect();
+        sort_rows(&mut rows, self.sort);
+        rows
+    }
+
+    pub fn aggregate_user_sessions(&self, sessions: &[UserSession]) -> Vec<UserSessionRow> {
+        let query = self.search_query.to_lowercase();
+        let mut per_session: HashMap<u32, (f32, u64, u32)> = HashMap::new();
+        if let Some(snapshot) = &self.latest {
+            for p in &snapshot.processes {
+                let entry = per_session.entry(p.session_id).or_insert((0.0, 0, 0));
+                entry.0 += p.cpu_percent;
+                entry.1 = entry.1.saturating_add(p.private_working_set);
+                entry.2 = entry.2.saturating_add(1);
+            }
+        }
+        sessions
+            .iter()
+            .filter(|s| {
+                query.is_empty()
+                    || s.username.to_lowercase().contains(&query)
+                    || s.session_name.to_lowercase().contains(&query)
+                    || s.session_id.to_string().contains(&query)
+            })
+            .map(|s| {
+                let (cpu_percent, memory_bytes, process_count) = per_session
+                    .get(&s.session_id)
+                    .copied()
+                    .unwrap_or((0.0, 0, 0));
+                UserSessionRow {
+                    session_id: s.session_id,
+                    username: s.username.clone(),
+                    domain: s.domain.clone(),
+                    session_name: s.session_name.clone(),
+                    state: s.state,
+                    cpu_percent,
+                    memory_bytes,
+                    process_count,
+                }
+            })
+            .collect()
+    }
+
+    pub fn visible_services<'a>(&self, services: &'a [ServiceInfo]) -> Vec<&'a ServiceInfo> {
+        let query = self.search_query.to_lowercase();
+        services
+            .iter()
+            .filter(|s| {
+                query.is_empty()
+                    || s.name.to_lowercase().contains(&query)
+                    || s.display_name.to_lowercase().contains(&query)
+                    || s.description.to_lowercase().contains(&query)
+                    || s.pid.is_some_and(|pid| pid.to_string().contains(&query))
+            })
+            .collect()
+    }
+
     pub fn visible_ports(&self) -> Vec<&ListeningPort> {
         let Some(snapshot) = &self.latest else {
             return Vec::new();
@@ -339,6 +582,19 @@ impl AppState {
                     || port.pid.to_string().contains(&query)
             })
             .collect()
+    }
+}
+
+fn sort_rows(rows: &mut [ProcessRow], sort: SortColumn) {
+    match sort {
+        SortColumn::Memory => rows
+            .sort_unstable_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes).then(a.pid.cmp(&b.pid))),
+        SortColumn::Cpu => rows.sort_unstable_by(|a, b| {
+            b.cpu_percent
+                .total_cmp(&a.cpu_percent)
+                .then(a.pid.cmp(&b.pid))
+        }),
+        SortColumn::Name => rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.pid)),
     }
 }
 
@@ -413,6 +669,15 @@ fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> 
                     .saturating_add(process.disk_bytes_per_sec);
                 row.threads = row.threads.saturating_add(process.threads);
                 row.handles = row.handles.saturating_add(process.handles);
+                row.commit_bytes = row.commit_bytes.saturating_add(process.commit_bytes);
+                row.kernel_percent += process.kernel_percent;
+                row.user_percent += process.user_percent;
+                row.read_total_bytes = row
+                    .read_total_bytes
+                    .saturating_add(process.read_total_bytes);
+                row.write_total_bytes = row
+                    .write_total_bytes
+                    .saturating_add(process.write_total_bytes);
                 row.is_suspended &= process.is_suspended;
                 row.primary_port = row
                     .primary_port

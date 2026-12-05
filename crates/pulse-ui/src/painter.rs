@@ -1,14 +1,17 @@
+use std::collections::HashMap;
+
+use pulse_core::IconPixels;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_HARDWARE, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget,
-    ID2D1SolidColorBrush,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_HARDWARE,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -22,6 +25,13 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows_core::{PCWSTR, w};
 use windows_numerics::Vector2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderPreference {
+    Auto,
+    Hardware,
+    Software,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderBackend {
@@ -88,8 +98,9 @@ pub struct Painter {
     dwrite: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
+    bitmap_cache: HashMap<String, Option<ID2D1Bitmap>>,
     backend: RenderBackend,
-    prefer_software: bool,
+    render_pref: RenderPreference,
     dpi: u32,
     fmt_body: IDWriteTextFormat,
     fmt_body_med: IDWriteTextFormat,
@@ -146,8 +157,9 @@ impl Painter {
                 dwrite,
                 target: None,
                 brush: None,
+                bitmap_cache: HashMap::new(),
                 backend: RenderBackend::Hardware,
-                prefer_software: false,
+                render_pref: RenderPreference::Auto,
                 dpi: dpi.max(96),
                 fmt_body,
                 fmt_body_med,
@@ -164,12 +176,27 @@ impl Painter {
         self.backend
     }
 
+    pub fn render_preference(&self) -> RenderPreference {
+        self.render_pref
+    }
+
+    pub fn set_render_preference(&mut self, pref: RenderPreference) {
+        if self.render_pref != pref {
+            self.render_pref = pref;
+            self.discard_resources();
+        }
+    }
+
     pub fn toggle_software(&mut self) {
-        self.prefer_software = !self.prefer_software;
-        self.discard_resources();
+        let next = match self.render_pref {
+            RenderPreference::Software => RenderPreference::Auto,
+            _ => RenderPreference::Software,
+        };
+        self.set_render_preference(next);
     }
 
     pub fn discard_resources(&mut self) {
+        self.bitmap_cache.clear();
         self.brush = None;
         self.target = None;
     }
@@ -227,33 +254,36 @@ impl Painter {
         };
 
         // Hardware first; automatically fall back to Direct2D software rasterization (headless Server / RDP).
-        let (target, backend) = if !self.prefer_software {
-            let hw = unsafe {
-                self.factory.CreateHwndRenderTarget(
-                    &make_props(D2D1_RENDER_TARGET_TYPE_HARDWARE),
-                    &hwnd_props,
-                )
-            };
-            match hw {
-                Ok(t) => (t, RenderBackend::Hardware),
-                Err(_) => {
-                    let sw = unsafe {
-                        self.factory.CreateHwndRenderTarget(
-                            &make_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE),
-                            &hwnd_props,
-                        )?
-                    };
-                    (sw, RenderBackend::Software)
+        let (target, backend) = match self.render_pref {
+            RenderPreference::Software => {
+                let sw = unsafe {
+                    self.factory.CreateHwndRenderTarget(
+                        &make_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE),
+                        &hwnd_props,
+                    )?
+                };
+                (sw, RenderBackend::Software)
+            }
+            RenderPreference::Hardware | RenderPreference::Auto => {
+                let hw = unsafe {
+                    self.factory.CreateHwndRenderTarget(
+                        &make_props(D2D1_RENDER_TARGET_TYPE_HARDWARE),
+                        &hwnd_props,
+                    )
+                };
+                match hw {
+                    Ok(t) => (t, RenderBackend::Hardware),
+                    Err(_) => {
+                        let sw = unsafe {
+                            self.factory.CreateHwndRenderTarget(
+                                &make_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE),
+                                &hwnd_props,
+                            )?
+                        };
+                        (sw, RenderBackend::Software)
+                    }
                 }
             }
-        } else {
-            let sw = unsafe {
-                self.factory.CreateHwndRenderTarget(
-                    &make_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE),
-                    &hwnd_props,
-                )?
-            };
-            (sw, RenderBackend::Software)
         };
 
         unsafe {
@@ -492,5 +522,77 @@ impl Painter {
 
     pub fn dwrite(&self) -> &IDWriteFactory {
         &self.dwrite
+    }
+
+    pub fn draw_icon(
+        &mut self,
+        cache_key: &str,
+        pixels: Option<&IconPixels>,
+        rect: Rect,
+        box_bg: D2D1_COLOR_F,
+        box_border: D2D1_COLOR_F,
+        fallback_fg: D2D1_COLOR_F,
+    ) {
+        self.fill_rounded_rect(rect, 5.0, box_bg);
+        self.stroke_rounded_rect(rect, 5.0, 1.0, box_border);
+
+        if !cache_key.is_empty() && !self.bitmap_cache.contains_key(cache_key) {
+            let bmp = pixels.and_then(|px| self.upload_rgba_bitmap(px));
+            self.bitmap_cache.insert(cache_key.to_owned(), bmp);
+        }
+
+        if let (Some(target), Some(Some(bmp))) = (&self.target, self.bitmap_cache.get(cache_key)) {
+            let dest = Rect::new(rect.x + 2.0, rect.y + 2.0, rect.w - 4.0, rect.h - 4.0).to_d2d();
+            // SAFETY: bmp was created by this render target; dest is a valid D2D rect.
+            unsafe {
+                target.DrawBitmap(
+                    bmp,
+                    Some(&dest),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+            return;
+        }
+
+        let inner = Rect::new(rect.x + 4.5, rect.y + 4.5, rect.w - 9.0, rect.h - 9.0);
+        self.stroke_rounded_rect(inner, 2.0, 1.2, fallback_fg);
+        self.fill_circle(
+            rect.x + rect.w * 0.5,
+            rect.y + rect.h * 0.5,
+            1.5,
+            fallback_fg,
+        );
+    }
+
+    fn upload_rgba_bitmap(&self, px: &IconPixels) -> Option<ID2D1Bitmap> {
+        let target = self.target.as_ref()?;
+        let expected = px.width.checked_mul(px.height)?.checked_mul(4)? as usize;
+        if px.width == 0 || px.height == 0 || px.rgba.len() < expected {
+            return None;
+        }
+        let mut bgra = Vec::with_capacity(expected);
+        for chunk in px.rgba[..expected].chunks_exact(4) {
+            let a = chunk[3] as u16;
+            let r = ((chunk[0] as u16 * a + 127) / 255) as u8;
+            let g = ((chunk[1] as u16 * a + 127) / 255) as u8;
+            let b = ((chunk[2] as u16 * a + 127) / 255) as u8;
+            bgra.extend_from_slice(&[b, g, r, chunk[3]]);
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U {
+            width: px.width,
+            height: px.height,
+        };
+        // SAFETY: bgra has exact size width*height*4 matching pitch width*4.
+        unsafe { target.CreateBitmap(size, Some(bgra.as_ptr().cast()), px.width * 4, &props) }.ok()
     }
 }
