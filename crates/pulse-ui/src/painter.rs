@@ -1,4 +1,3 @@
-use windows_numerics::Vector2;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
@@ -14,14 +13,15 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows_core::{PCWSTR, w};
+use windows_numerics::Vector2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderBackend {
@@ -127,8 +127,7 @@ impl Painter {
     pub fn new(dpi: u32) -> windows_core::Result<Self> {
         // SAFETY: Standard D2D1 & DirectWrite factory initialization.
         unsafe {
-            let factory: ID2D1Factory =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
             let ui_font = w!("Microsoft YaHei UI");
@@ -137,8 +136,7 @@ impl Painter {
             let fmt_body = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 13.0)?;
             let fmt_body_med = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_MEDIUM, 13.0)?;
             let fmt_small = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0)?;
-            let fmt_small_mono =
-                make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0)?;
+            let fmt_small_mono = make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0)?;
             let fmt_kpi = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 19.0)?;
             let fmt_brand = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?;
             let fmt_mono = make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 12.0)?;
@@ -231,8 +229,10 @@ impl Painter {
         // Hardware first; automatically fall back to Direct2D software rasterization (headless Server / RDP).
         let (target, backend) = if !self.prefer_software {
             let hw = unsafe {
-                self.factory
-                    .CreateHwndRenderTarget(&make_props(D2D1_RENDER_TARGET_TYPE_HARDWARE), &hwnd_props)
+                self.factory.CreateHwndRenderTarget(
+                    &make_props(D2D1_RENDER_TARGET_TYPE_HARDWARE),
+                    &hwnd_props,
+                )
             };
             match hw {
                 Ok(t) => (t, RenderBackend::Hardware),
@@ -297,7 +297,10 @@ impl Painter {
         }
     }
 
-    fn set_color(&self, color: D2D1_COLOR_F) -> Option<(&ID2D1HwndRenderTarget, &ID2D1SolidColorBrush)> {
+    fn set_color(
+        &self,
+        color: D2D1_COLOR_F,
+    ) -> Option<(&ID2D1HwndRenderTarget, &ID2D1SolidColorBrush)> {
         let target = self.target.as_ref()?;
         let brush = self.brush.as_ref()?;
         unsafe {

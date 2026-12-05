@@ -1,0 +1,92 @@
+use std::os::windows::ffi::OsStrExt;
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegDeleteValueW,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{PCWSTR, w};
+
+use crate::CoreError;
+use crate::registry::{self, RegistryKey, decode_string, io_error};
+
+const TASKMGR_IFEO: PCWSTR = w!(
+    "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\taskmgr.exe"
+);
+
+pub fn is_elevated() -> bool {
+    let mut token = HANDLE::default();
+    // SAFETY: the current-process pseudo-handle is valid; token is writable handle storage.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut length = 0;
+    // SAFETY: token has query access; elevation and length match the requested information.
+    let result = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut length,
+        )
+    };
+    // SAFETY: this function owns token and closes it exactly once.
+    let _ = unsafe { CloseHandle(token) };
+    result.is_ok() && elevation.TokenIsElevated != 0
+}
+
+pub fn is_taskmgr_replaced() -> bool {
+    let Ok(Some(key)) = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, KEY_QUERY_VALUE) else {
+        return false;
+    };
+    let Ok(Some((REG_SZ, data))) = key.value("Debugger") else {
+        return false;
+    };
+    let Ok(debugger) = decode_string(&data) else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    debugger_matches(&debugger, &exe.to_string_lossy())
+}
+
+fn debugger_matches(debugger: &str, exe: &str) -> bool {
+    let debugger = debugger.trim();
+    let debugger = debugger
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .unwrap_or(debugger);
+    debugger.to_lowercase() == exe.to_lowercase()
+}
+
+pub fn set_taskmgr_replacement(enable: bool) -> Result<(), CoreError> {
+    if enable {
+        let exe = std::env::current_exe().map_err(io_error)?;
+        // IFEO's Debugger is a command line; quote paths containing spaces.
+        let data: Vec<_> = [b'"' as u16]
+            .into_iter()
+            .chain(exe.as_os_str().encode_wide())
+            .chain([b'"' as u16, 0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let key = RegistryKey::create(HKEY_LOCAL_MACHINE, TASKMGR_IFEO)?;
+        return key.set_value("Debugger", REG_SZ, &data);
+    }
+    let Some(key) = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, KEY_SET_VALUE)? else {
+        return Ok(());
+    };
+    // SAFETY: key has set-value access and the value name is static NUL-terminated UTF-16.
+    let status = unsafe { RegDeleteValueW(key.0, w!("Debugger")) };
+    if registry::is_missing(status) {
+        Ok(())
+    } else {
+        status.ok().map_err(|_| registry::error(status))
+    }
+}
+
+#[cfg(test)]
+mod tests;

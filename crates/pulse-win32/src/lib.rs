@@ -22,6 +22,7 @@ use windows::Win32::UI::Input::Ime::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
@@ -167,6 +168,25 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
         let _ = CloseClipboard();
         ok
     }
+}
+
+pub fn relaunch_elevated() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_w = to_wide(&exe.to_string_lossy());
+    // SAFETY: Standard ShellExecuteW("runas") UAC elevation request for the current binary.
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(exe_w.as_ptr()),
+            None,
+            None,
+            SW_SHOW,
+        )
+    };
+    res.0 as isize > 32
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -410,7 +430,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             }
 
             let scale = state.dpi as f32 / 96.0;
-            if state.handler.is_drag_region(pt.x as f32 / scale, pt.y as f32 / scale) {
+            if state
+                .handler
+                .is_drag_region(pt.x as f32 / scale, pt.y as f32 / scale)
+            {
                 LRESULT(HTCAPTION as isize)
             } else {
                 LRESULT(HTCLIENT as isize)

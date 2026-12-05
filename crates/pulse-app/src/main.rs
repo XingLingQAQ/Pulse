@@ -1,14 +1,15 @@
 #![windows_subsystem = "windows"]
 
 use pulse_core::{
-    PriorityClass, inspect_process, resume_process, set_process_affinity, set_process_priority,
-    suspend_process, terminate_process, terminate_process_tree,
+    CoreError, PriorityClass, inspect_process, is_taskmgr_replaced, list_startup_items,
+    resume_process, set_process_affinity, set_process_priority, set_startup_enabled,
+    set_taskmgr_replacement, suspend_process, terminate_process, terminate_process_tree,
 };
 use pulse_state::{AppState, CollectorLoop, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::{ActiveTab, PulseUi, UiAction};
 use pulse_win32::{
     WindowConfig, WindowHandler, close_window, copy_to_clipboard, hide_to_tray, invalidate,
-    post_snapshot_ready, run_window, toggle_maximize_window,
+    post_snapshot_ready, relaunch_elevated, run_window, toggle_maximize_window,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -49,7 +50,8 @@ impl PulseApp {
 impl WindowHandler for PulseApp {
     fn on_create(&mut self, hwnd: HWND, dpi: u32) {
         self.dpi = dpi;
-        if let Ok(ui) = PulseUi::new(dpi) {
+        if let Ok(mut ui) = PulseUi::new(dpi) {
+            ui.ifeo_enabled = is_taskmgr_replaced();
             self.ui = Some(ui);
         }
         let raw_hwnd = hwnd.0 as isize;
@@ -108,6 +110,11 @@ impl WindowHandler for PulseApp {
                 if let Some(ui) = &mut self.ui {
                     ui.active_tab = tab;
                     ui.scroll_offset = 0.0;
+                    if tab == ActiveTab::Startup {
+                        if let Ok(items) = list_startup_items() {
+                            ui.startups = items;
+                        }
+                    }
                 }
             }
             UiAction::SelectMetric(metric) => {
@@ -174,6 +181,59 @@ impl WindowHandler for PulseApp {
             UiAction::ToggleRenderMode => {
                 if let Some(ui) = &mut self.ui {
                     ui.toggle_software_render();
+                }
+            }
+            UiAction::ToggleIfeo => {
+                let target = self.ui.as_ref().is_some_and(|u| !u.ifeo_enabled);
+                let msg = match set_taskmgr_replacement(target) {
+                    Ok(()) => {
+                        if let Some(ui) = &mut self.ui {
+                            ui.ifeo_enabled = is_taskmgr_replaced();
+                        }
+                        if target {
+                            "已接管系统任务管理器 (IFEO)".to_string()
+                        } else {
+                            "已还原 Windows 原生任务管理器".to_string()
+                        }
+                    }
+                    Err(CoreError::AccessDenied) => {
+                        if relaunch_elevated() {
+                            "需要管理员权限，已请求 UAC 提权".to_string()
+                        } else {
+                            "需要管理员权限才能修改 IFEO".to_string()
+                        }
+                    }
+                    Err(e) => format!("IFEO 操作失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.status_toast = Some(msg);
+                }
+            }
+            UiAction::ToggleStartup(idx) => {
+                let item = self.ui.as_ref().and_then(|u| u.startups.get(idx)).cloned();
+                if let Some(item) = item {
+                    let target = !item.enabled;
+                    let msg = match set_startup_enabled(&item, target) {
+                        Ok(()) => {
+                            if let Some(ui) = &mut self.ui {
+                                if let Some(slot) = ui.startups.get_mut(idx) {
+                                    slot.enabled = target;
+                                }
+                            }
+                            format!("{} {}", item.name, if target { "已启用" } else { "已禁用" })
+                        }
+                        Err(CoreError::AccessDenied) => {
+                            if relaunch_elevated() {
+                                "系统启动项需管理员权限，已请求 UAC".to_string()
+                            } else {
+                                "需要管理员权限才能修改此启动项".to_string()
+                            }
+                        }
+                        Err(e) => format!("修改启动项失败: {e}"),
+                    };
+                    if let Some(ui) = &mut self.ui {
+                        ui.status_toast = Some(msg);
+                    }
                 }
             }
             UiAction::FocusSearch => {}
@@ -316,6 +376,7 @@ impl WindowHandler for PulseApp {
     fn on_mouse_wheel(&mut self, hwnd: HWND, delta: f32) {
         let count = match self.ui.as_ref().map(|u| u.active_tab) {
             Some(ActiveTab::Network) => self.state.visible_ports().len(),
+            Some(ActiveTab::Startup) => self.ui.as_ref().map_or(0, |u| u.startups.len()),
             _ => self.state.visible_rows().len(),
         };
         if let Some(ui) = &mut self.ui {
