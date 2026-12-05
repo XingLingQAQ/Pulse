@@ -1,0 +1,18 @@
+[package]
+name = "pulse-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "pulse"
+path = "src/main.rs"
+
+[dependencies]
+pulse-core = { workspace = true }
+pulse-state = { workspace = true }
+pulse-win32 = { workspace = true }
+pulse-ui = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }

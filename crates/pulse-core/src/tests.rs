@@ -1,0 +1,182 @@
+use std::io;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use super::*;
+
+#[test]
+fn rates_use_elapsed_time_and_all_logical_cpus() {
+    let previous = ProcessCounters {
+        create_time: 1,
+        cpu_time: 10_000_000,
+        read_bytes: 100,
+        write_bytes: 200,
+    };
+    let current = ProcessCounters {
+        cpu_time: 30_000_000,
+        read_bytes: 500,
+        write_bytes: 800,
+        ..previous
+    };
+    assert_eq!(current.rates(Some(&previous), 2.0, 4), (25.0, 500));
+    assert_eq!(current.rates(Some(&previous), 0.1, 1).0, 100.0);
+}
+
+#[test]
+fn first_sample_reused_pids_and_zero_intervals_have_no_rates() {
+    let previous = ProcessCounters {
+        create_time: 1,
+        cpu_time: 100,
+        read_bytes: 100,
+        write_bytes: 100,
+    };
+    let reused = ProcessCounters {
+        create_time: 2,
+        cpu_time: 1_000_000,
+        read_bytes: 10_000,
+        write_bytes: 10_000,
+    };
+    assert_eq!(reused.rates(None, 1.0, 1), (0.0, 0));
+    assert_eq!(reused.rates(Some(&previous), 1.0, 1), (0.0, 0));
+    assert_eq!(previous.rates(Some(&previous), 0.0, 1), (0.0, 0));
+}
+
+#[test]
+fn counter_regressions_do_not_underflow() {
+    let previous = ProcessCounters {
+        create_time: 1,
+        cpu_time: 100,
+        read_bytes: 100,
+        write_bytes: 100,
+    };
+    let current = ProcessCounters {
+        cpu_time: 10,
+        read_bytes: 10,
+        write_bytes: 150,
+        ..previous
+    };
+    assert_eq!(current.rates(Some(&previous), 1.0, 1), (0.0, 50));
+}
+
+#[test]
+fn errors_preserve_windows_codes() {
+    use windows::core::{Error, HRESULT};
+    assert!(matches!(
+        win32_error(Error::from_hresult(HRESULT::from_win32(5))),
+        CoreError::AccessDenied
+    ));
+    assert!(matches!(
+        win32_error(Error::from_hresult(HRESULT::from_win32(87))),
+        CoreError::NotFound
+    ));
+    assert!(matches!(
+        win32_error(Error::from_hresult(HRESULT::from_win32(1168))),
+        CoreError::NotFound
+    ));
+    assert!(matches!(
+        win32_error(Error::from_hresult(HRESULT::from_win32(8))),
+        CoreError::Win32(8)
+    ));
+    assert_eq!(
+        CoreError::NtStatus(0xc0000004_u32 as i32).to_string(),
+        "NTSTATUS 0xC0000004"
+    );
+    let error: &dyn std::error::Error = &CoreError::AccessDenied;
+    assert_eq!(error.to_string(), "Access denied");
+}
+
+#[test]
+fn refuses_system_and_current_process_termination() {
+    for pid in [0, 4, std::process::id()] {
+        assert!(matches!(
+            terminate_process(pid),
+            Err(CoreError::AccessDenied)
+        ));
+    }
+}
+
+#[test]
+fn missing_process_returns_not_found() {
+    assert!(matches!(
+        terminate_process(u32::MAX),
+        Err(CoreError::NotFound)
+    ));
+}
+
+#[test]
+fn terminates_only_the_spawned_child() -> Result<(), Box<dyn std::error::Error>> {
+    let mut child = Command::new("cmd.exe")
+        .args(["/D", "/Q", "/C", "pause"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000)
+        .spawn()?;
+    let result = terminate_process(child.id());
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    result?;
+    assert_eq!(status.code(), Some(1));
+    Ok(())
+}
+
+#[test]
+fn collects_real_windows_snapshots() -> Result<(), Box<dyn std::error::Error>> {
+    let mut collector = SystemCollector::new()?;
+    collector.buffer.resize(1, 0);
+    let first = collector.collect()?;
+    assert!(collector.buffer.len() > 1);
+    assert!(
+        first
+            .processes
+            .iter()
+            .all(|p| p.cpu_percent == 0.0 && p.disk_bytes_per_sec == 0)
+    );
+    thread::sleep(Duration::from_millis(30));
+    let second = collector.collect()?;
+    assert!(second.timestamp_ms >= first.timestamp_ms);
+    assert_eq!(second.summary.uptime_secs, second.timestamp_ms / 1000);
+    assert!(second.summary.logical_cpus > 0);
+    assert!(second.summary.memory_total_bytes > 0);
+    assert!(second.summary.memory_used_bytes <= second.summary.memory_total_bytes);
+    assert_eq!(
+        second.summary.process_count as usize,
+        second.processes.len()
+    );
+    assert_eq!(
+        second.summary.thread_count,
+        second.processes.iter().map(|p| p.threads).sum()
+    );
+    assert_eq!(
+        second.summary.handle_count,
+        second.processes.iter().map(|p| p.handles).sum()
+    );
+    assert!(
+        second
+            .processes
+            .iter()
+            .all(|p| (0.0..=100.0).contains(&p.cpu_percent))
+    );
+    let cpu_sum: f32 = second.processes.iter().map(|p| p.cpu_percent).sum();
+    assert_eq!(second.summary.total_cpu_percent, cpu_sum.clamp(0.0, 100.0));
+    assert!(
+        second
+            .processes
+            .iter()
+            .filter(|p| p.pid == 0)
+            .all(|p| p.cpu_percent == 0.0)
+    );
+    let own = second
+        .processes
+        .iter()
+        .find(|p| p.pid == std::process::id())
+        .ok_or_else(|| io::Error::other("collector omitted its own process"))?;
+    assert_eq!(second.summary.self_private_bytes, own.private_working_set);
+    assert!(own.private_working_set > 0);
+    assert!(!own.name.is_empty());
+    Ok(())
+}

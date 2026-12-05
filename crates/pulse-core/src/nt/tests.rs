@@ -1,0 +1,187 @@
+use std::mem::offset_of;
+
+use super::*;
+
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn fixture(names: &[&[u16]]) -> Vec<u8> {
+    let sizes: Vec<usize> = names
+        .iter()
+        .map(|name| (256 + 80 + name.len() * 2 + 2).next_multiple_of(8))
+        .collect();
+    let mut bytes = vec![0; sizes.iter().sum()];
+    let mut offset = 0;
+    for (index, (name, size)) in names.iter().zip(&sizes).enumerate() {
+        if index + 1 < names.len() {
+            put_u32(&mut bytes, offset, *size as u32);
+        }
+        put_u32(&mut bytes, offset + 4, 1);
+        put_u64(&mut bytes, offset + 8, 4096);
+        put_u64(&mut bytes, offset + 32, 1234);
+        put_u64(&mut bytes, offset + 40, 200);
+        put_u64(&mut bytes, offset + 48, 300);
+        let name_length = (name.len() * 2) as u16;
+        bytes[offset + 56..offset + 58].copy_from_slice(&name_length.to_le_bytes());
+        bytes[offset + 58..offset + 60].copy_from_slice(&(name_length + 2).to_le_bytes());
+        let name_start = offset + 336;
+        let name_address = bytes.as_ptr() as usize + name_start;
+        put_u64(&mut bytes, offset + 64, name_address as u64);
+        put_u32(&mut bytes, offset + 72, 8);
+        put_u64(&mut bytes, offset + 80, 100 + index as u64);
+        put_u64(&mut bytes, offset + 88, 50);
+        put_u32(&mut bytes, offset + 96, 12);
+        put_u32(&mut bytes, offset + 100, index as u32);
+        put_u64(&mut bytes, offset + 232, 1000);
+        put_u64(&mut bytes, offset + 240, 2000);
+        put_u32(&mut bytes, offset + 256 + 68, 5);
+        put_u32(&mut bytes, offset + 256 + 72, 5);
+        for (i, unit) in name.iter().enumerate() {
+            bytes[name_start + i * 2..name_start + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        offset += size;
+    }
+    bytes
+}
+
+#[test]
+fn layouts_match_the_x64_nt_abi() {
+    assert_eq!(size_of::<UnicodeString>(), 16);
+    assert_eq!(size_of::<SystemProcessInformation>(), 256);
+    assert_eq!(
+        offset_of!(SystemProcessInformation, working_set_private_size),
+        8
+    );
+    assert_eq!(offset_of!(SystemProcessInformation, create_time), 32);
+    assert_eq!(offset_of!(SystemProcessInformation, user_time), 40);
+    assert_eq!(offset_of!(SystemProcessInformation, kernel_time), 48);
+    assert_eq!(offset_of!(SystemProcessInformation, image_name), 56);
+    assert_eq!(offset_of!(SystemProcessInformation, base_priority), 72);
+    assert_eq!(offset_of!(SystemProcessInformation, unique_process_id), 80);
+    assert_eq!(
+        offset_of!(SystemProcessInformation, inherited_from_unique_process_id),
+        88
+    );
+    assert_eq!(offset_of!(SystemProcessInformation, handle_count), 96);
+    assert_eq!(
+        offset_of!(SystemProcessInformation, read_transfer_count),
+        232
+    );
+    assert_eq!(
+        offset_of!(SystemProcessInformation, write_transfer_count),
+        240
+    );
+    assert_eq!(size_of::<SystemThreadInformation>(), 80);
+    assert_eq!(offset_of!(SystemThreadInformation, thread_state), 68);
+    assert_eq!(offset_of!(SystemThreadInformation, wait_reason), 72);
+}
+
+#[test]
+fn parses_linked_records_and_replaces_invalid_utf16() {
+    let first: Vec<u16> = "测试.exe".encode_utf16().collect();
+    let bytes = fixture(&[&first, &[0xd800, b'A' as u16]]);
+    let records = parse_processes(&bytes).unwrap();
+    assert_eq!(records.len(), 2);
+    let (process, counters) = &records[0];
+    assert_eq!(process.pid, 100);
+    assert_eq!(process.ppid, 50);
+    assert_eq!(process.name, "测试.exe");
+    assert_eq!(process.group, ProcessGroup::Background);
+    assert_eq!(process.private_working_set, 4096);
+    assert_eq!(process.threads, 1);
+    assert_eq!(process.handles, 12);
+    assert_eq!(process.priority_base, 8);
+    assert!(process.is_suspended);
+    assert_eq!(counters.create_time, 1234);
+    assert_eq!(counters.cpu_time, 500);
+    assert_eq!(counters.read_bytes, 1000);
+    assert_eq!(counters.write_bytes, 2000);
+    assert_eq!(records[1].0.name, "\u{fffd}A");
+    assert_eq!(records[1].0.group, ProcessGroup::App);
+}
+
+#[test]
+fn unnamed_system_processes_are_identified() {
+    for (pid, name) in [(0, "System Idle Process"), (4, "System"), (100, "PID 100")] {
+        let mut bytes = fixture(&[&[]]);
+        put_u64(&mut bytes, 80, pid);
+        let records = parse_processes(&bytes).unwrap();
+        assert_eq!(records[0].0.name, name);
+        if pid <= 4 {
+            assert_eq!(records[0].0.group, ProcessGroup::System);
+        }
+    }
+}
+
+#[test]
+fn suspension_requires_all_threads_to_wait_for_suspension() {
+    let mut bytes = vec![0; 256 + 2 * 80];
+    put_u32(&mut bytes, 4, 2);
+    for offset in [256, 336] {
+        put_u32(&mut bytes, offset + 68, 5);
+        put_u32(&mut bytes, offset + 72, 12);
+    }
+    assert!(parse_processes(&bytes).unwrap()[0].0.is_suspended);
+    put_u32(&mut bytes, 336 + 68, 2);
+    assert!(!parse_processes(&bytes).unwrap()[0].0.is_suspended);
+    put_u32(&mut bytes, 4, 0);
+    assert!(!parse_processes(&bytes).unwrap()[0].0.is_suspended);
+}
+
+#[test]
+fn rejects_truncated_headers_threads_and_invalid_entry_offsets() {
+    assert!(parse_processes(&[]).is_err());
+    assert!(parse_processes(&vec![0; 255]).is_err());
+    for next_offset in [1, 255, 256, u32::MAX] {
+        let mut bytes = fixture(&[&[]]);
+        put_u32(&mut bytes, 0, next_offset);
+        assert!(parse_processes(&bytes).is_err());
+    }
+    let mut bytes = fixture(&[&[]]);
+    put_u32(&mut bytes, 4, u32::MAX);
+    assert!(parse_processes(&bytes).is_err());
+    put_u32(&mut bytes, 4, 1);
+    bytes.truncate(256 + 79);
+    assert!(parse_processes(&bytes).is_err());
+}
+
+#[test]
+fn rejects_names_outside_the_record_and_invalid_lengths() {
+    for address in [0, 1, u64::MAX] {
+        let mut bytes = fixture(&[&[65]]);
+        put_u64(&mut bytes, 64, address);
+        assert!(parse_processes(&bytes).is_err());
+    }
+    let mut bytes = fixture(&[&[65], &[66]]);
+    let header_address = bytes.as_ptr() as u64;
+    put_u64(&mut bytes, 64, header_address);
+    assert!(parse_processes(&bytes).is_err());
+    let other_name = header_address + 344 + 336;
+    put_u64(&mut bytes, 64, other_name);
+    assert!(parse_processes(&bytes).is_err());
+    let mut bytes = fixture(&[&[65]]);
+    bytes[56..58].copy_from_slice(&1_u16.to_le_bytes());
+    assert!(parse_processes(&bytes).is_err());
+    bytes[56..58].copy_from_slice(&6_u16.to_le_bytes());
+    assert!(parse_processes(&bytes).is_err());
+}
+
+#[test]
+fn query_grows_and_reuses_its_scratch_buffer() {
+    let mut bytes = vec![0; 1];
+    let length = query_processes(&mut bytes).unwrap();
+    assert!(length > 256);
+    assert!(!parse_processes(&bytes[..length]).unwrap().is_empty());
+    bytes.resize(bytes.len() * 2, 0);
+    let pointer = bytes.as_ptr();
+    let capacity = bytes.capacity();
+    let second_length = query_processes(&mut bytes).unwrap();
+    assert_eq!(bytes.as_ptr(), pointer);
+    assert_eq!(bytes.capacity(), capacity);
+    assert!(second_length <= bytes.len());
+}

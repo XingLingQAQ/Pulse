@@ -1,0 +1,411 @@
+use windows_numerics::Vector2;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_HARDWARE, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget,
+    ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows_core::{PCWSTR, w};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderBackend {
+    Hardware,
+    Software,
+}
+
+impl RenderBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hardware => "Direct2D",
+            Self::Software => "D2D 软光栅",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontStyle {
+    Body,
+    BodyMedium,
+    Small,
+    SmallMono,
+    KpiValue,
+    Brand,
+    Mono,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+
+    fn to_d2d(self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: self.x,
+            top: self.y,
+            right: self.x + self.w,
+            bottom: self.y + self.h,
+        }
+    }
+}
+
+pub struct Painter {
+    factory: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    target: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    backend: RenderBackend,
+    prefer_software: bool,
+    dpi: u32,
+    fmt_body: IDWriteTextFormat,
+    fmt_body_med: IDWriteTextFormat,
+    fmt_small: IDWriteTextFormat,
+    fmt_small_mono: IDWriteTextFormat,
+    fmt_kpi: IDWriteTextFormat,
+    fmt_brand: IDWriteTextFormat,
+    fmt_mono: IDWriteTextFormat,
+}
+
+fn make_format(
+    dwrite: &IDWriteFactory,
+    family: PCWSTR,
+    weight: DWRITE_FONT_WEIGHT,
+    size: f32,
+) -> windows_core::Result<IDWriteTextFormat> {
+    // SAFETY: DirectWrite factory creates immutable-layout text format with static font name.
+    unsafe {
+        let fmt = dwrite.CreateTextFormat(
+            family,
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!("zh-CN"),
+        )?;
+        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        Ok(fmt)
+    }
+}
+
+impl Painter {
+    pub fn new(dpi: u32) -> windows_core::Result<Self> {
+        // SAFETY: Standard D2D1 & DirectWrite factory initialization.
+        unsafe {
+            let factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+            let ui_font = w!("Microsoft YaHei UI");
+            let mono_font = w!("Cascadia Mono");
+
+            let fmt_body = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 13.0)?;
+            let fmt_body_med = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_MEDIUM, 13.0)?;
+            let fmt_small = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0)?;
+            let fmt_small_mono =
+                make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0)?;
+            let fmt_kpi = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 19.0)?;
+            let fmt_brand = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?;
+            let fmt_mono = make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 12.0)?;
+
+            Ok(Self {
+                factory,
+                dwrite,
+                target: None,
+                brush: None,
+                backend: RenderBackend::Hardware,
+                prefer_software: false,
+                dpi: dpi.max(96),
+                fmt_body,
+                fmt_body_med,
+                fmt_small,
+                fmt_small_mono,
+                fmt_kpi,
+                fmt_brand,
+                fmt_mono,
+            })
+        }
+    }
+
+    pub fn backend(&self) -> RenderBackend {
+        self.backend
+    }
+
+    pub fn toggle_software(&mut self) {
+        self.prefer_software = !self.prefer_software;
+        self.discard_resources();
+    }
+
+    pub fn discard_resources(&mut self) {
+        self.brush = None;
+        self.target = None;
+    }
+
+    pub fn set_dpi(&mut self, dpi: u32) {
+        self.dpi = dpi.max(96);
+        if let Some(target) = &self.target {
+            unsafe {
+                target.SetDpi(self.dpi as f32, self.dpi as f32);
+            }
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if let Some(target) = &self.target {
+            let size = D2D_SIZE_U { width, height };
+            unsafe {
+                if target.Resize(&size).is_err() {
+                    self.discard_resources();
+                }
+            }
+        }
+    }
+
+    pub fn ensure_target(&mut self, hwnd: HWND) -> windows_core::Result<()> {
+        if self.target.is_some() {
+            return Ok(());
+        }
+
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let width = (rc.right - rc.left).max(1) as u32;
+        let height = (rc.bottom - rc.top).max(1) as u32;
+
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd,
+            pixelSize: D2D_SIZE_U { width, height },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+
+        let make_props = |rt_type| D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: rt_type,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: self.dpi as f32,
+            dpiY: self.dpi as f32,
+            ..Default::default()
+        };
+
+        // Hardware first; automatically fall back to Direct2D software rasterization (headless Server / RDP).
+        let (target, backend) = if !self.prefer_software {
+            let hw = unsafe {
+                self.factory
+                    .CreateHwndRenderTarget(&make_props(D2D1_RENDER_TARGET_TYPE_HARDWARE), &hwnd_props)
+            };
+            match hw {
+                Ok(t) => (t, RenderBackend::Hardware),
+                Err(_) => {
+                    let sw = unsafe {
+                        self.factory.CreateHwndRenderTarget(
+                            &make_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE),
+                            &hwnd_props,
+                        )?
+                    };
+                    (sw, RenderBackend::Software)
+                }
+            }
+        } else {
+            let sw = unsafe {
+                self.factory.CreateHwndRenderTarget(
+                    &make_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE),
+                    &hwnd_props,
+                )?
+            };
+            (sw, RenderBackend::Software)
+        };
+
+        unsafe {
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        }
+        let brush = unsafe {
+            target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                None,
+            )?
+        };
+
+        self.target = Some(target);
+        self.brush = Some(brush);
+        self.backend = backend;
+        Ok(())
+    }
+
+    pub fn begin(&mut self, hwnd: HWND, clear_color: D2D1_COLOR_F) -> windows_core::Result<()> {
+        self.ensure_target(hwnd)?;
+        if let Some(target) = &self.target {
+            unsafe {
+                target.BeginDraw();
+                target.Clear(Some(&clear_color));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn end(&mut self) {
+        if let Some(target) = &self.target {
+            let res = unsafe { target.EndDraw(None, None) };
+            if res.is_err() {
+                self.discard_resources();
+            }
+        }
+    }
+
+    fn set_color(&self, color: D2D1_COLOR_F) -> Option<(&ID2D1HwndRenderTarget, &ID2D1SolidColorBrush)> {
+        let target = self.target.as_ref()?;
+        let brush = self.brush.as_ref()?;
+        unsafe {
+            brush.SetColor(&color);
+        }
+        Some((target, brush))
+    }
+
+    pub fn fill_rect(&self, rect: Rect, color: D2D1_COLOR_F) {
+        if let Some((target, brush)) = self.set_color(color) {
+            unsafe {
+                target.FillRectangle(&rect.to_d2d(), brush);
+            }
+        }
+    }
+
+    pub fn fill_rounded_rect(&self, rect: Rect, radius: f32, color: D2D1_COLOR_F) {
+        if let Some((target, brush)) = self.set_color(color) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect.to_d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe {
+                target.FillRoundedRectangle(&rr, brush);
+            }
+        }
+    }
+
+    pub fn stroke_rounded_rect(&self, rect: Rect, radius: f32, width: f32, color: D2D1_COLOR_F) {
+        if let Some((target, brush)) = self.set_color(color) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect.to_d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe {
+                target.DrawRoundedRectangle(&rr, brush, width, None);
+            }
+        }
+    }
+
+    pub fn draw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: D2D1_COLOR_F) {
+        if let Some((target, brush)) = self.set_color(color) {
+            unsafe {
+                target.DrawLine(
+                    Vector2 { X: x0, Y: y0 },
+                    Vector2 { X: x1, Y: y1 },
+                    brush,
+                    width,
+                    None,
+                );
+            }
+        }
+    }
+
+    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) {
+        if let Some((target, brush)) = self.set_color(color) {
+            let ellipse = D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: r,
+                radiusY: r,
+            };
+            unsafe {
+                target.FillEllipse(&ellipse, brush);
+            }
+        }
+    }
+
+    pub fn draw_text(
+        &self,
+        text: &str,
+        rect: Rect,
+        style: FontStyle,
+        align: TextAlign,
+        color: D2D1_COLOR_F,
+    ) {
+        let Some((target, brush)) = self.set_color(color) else {
+            return;
+        };
+        let fmt = match style {
+            FontStyle::Body => &self.fmt_body,
+            FontStyle::BodyMedium => &self.fmt_body_med,
+            FontStyle::Small => &self.fmt_small,
+            FontStyle::SmallMono => &self.fmt_small_mono,
+            FontStyle::KpiValue => &self.fmt_kpi,
+            FontStyle::Brand => &self.fmt_brand,
+            FontStyle::Mono => &self.fmt_mono,
+        };
+        let dwrite_align: DWRITE_TEXT_ALIGNMENT = match align {
+            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let _ = fmt.SetTextAlignment(dwrite_align);
+            target.DrawText(
+                &wide,
+                fmt,
+                &rect.to_d2d(),
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    pub fn dwrite(&self) -> &IDWriteFactory {
+        &self.dwrite
+    }
+}

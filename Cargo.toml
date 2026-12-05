@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pulse-core",
+    "crates/pulse-state",
+    "crates/pulse-win32",
+    "crates/pulse-ui",
+    "crates/pulse-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Pulse Contributors"]
+
+[workspace.dependencies]
+windows = "0.62"
+windows-core = "0.62"
+windows-numerics = "0.3"
+taffy = "0.7"
+
+pulse-core = { path = "crates/pulse-core" }
+pulse-state = { path = "crates/pulse-state" }
+pulse-win32 = { path = "crates/pulse-win32" }
+pulse-ui = { path = "crates/pulse-ui" }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

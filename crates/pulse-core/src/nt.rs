@@ -1,0 +1,231 @@
+use std::ffi::c_void;
+
+use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_NOT_ENOUGH_MEMORY};
+
+use crate::{CoreError, ProcessCounters, ProcessGroup, ProcessSample};
+
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xc0000004_u32 as i32;
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(
+        information_class: u32,
+        information: *mut c_void,
+        information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+// SYSTEM_PROCESS_INFORMATION, followed by NumberOfThreads thread records.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemProcessInformation {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: u64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: UnicodeString,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+    handle_count: u32,
+    session_id: u32,
+    unique_process_key: usize,
+    peak_virtual_size: usize,
+    virtual_size: usize,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_page_count: usize,
+    read_operation_count: i64,
+    write_operation_count: i64,
+    other_operation_count: i64,
+    read_transfer_count: i64,
+    write_transfer_count: i64,
+    other_transfer_count: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemThreadInformation {
+    kernel_time: i64,
+    user_time: i64,
+    create_time: i64,
+    wait_time: u32,
+    start_address: usize,
+    process_id: usize,
+    thread_id: usize,
+    priority: i32,
+    base_priority: i32,
+    context_switches: u32,
+    thread_state: u32,
+    wait_reason: u32,
+}
+
+fn invalid_data() -> CoreError {
+    CoreError::Win32(ERROR_INVALID_DATA.0)
+}
+
+pub(super) fn query_processes(buffer: &mut Vec<u8>) -> Result<usize, CoreError> {
+    loop {
+        let length =
+            u32::try_from(buffer.len()).map_err(|_| CoreError::Win32(ERROR_NOT_ENOUGH_MEMORY.0))?;
+        let mut returned = 0;
+        // SAFETY: buffer and returned are writable for the supplied lengths.
+        let status = unsafe {
+            NtQuerySystemInformation(5, buffer.as_mut_ptr().cast(), length, &mut returned)
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let new_length = u64::from(returned).max(u64::from(length) * 2);
+            let new_length = u32::try_from(new_length)
+                .map_err(|_| CoreError::Win32(ERROR_NOT_ENOUGH_MEMORY.0))?;
+            buffer.resize(new_length as usize, 0);
+            continue;
+        }
+        if status < 0 {
+            return Err(CoreError::NtStatus(status));
+        }
+        if returned == 0 || returned > length {
+            return Err(invalid_data());
+        }
+        return Ok(returned as usize);
+    }
+}
+
+pub(super) fn parse_processes(
+    buffer: &[u8],
+) -> Result<Vec<(ProcessSample, ProcessCounters)>, CoreError> {
+    let mut processes = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let remaining = buffer.get(offset..).ok_or_else(invalid_data)?;
+        let header = remaining
+            .get(..size_of::<SystemProcessInformation>())
+            .ok_or_else(invalid_data)?;
+        // SAFETY: header covers the integer/pointer-only layout; alignment is not assumed.
+        let info = unsafe {
+            header
+                .as_ptr()
+                .cast::<SystemProcessInformation>()
+                .read_unaligned()
+        };
+        let record_length = if info.next_entry_offset == 0 {
+            remaining.len()
+        } else {
+            info.next_entry_offset as usize
+        };
+        let record = remaining.get(..record_length).ok_or_else(invalid_data)?;
+        let thread_bytes = (info.number_of_threads as usize)
+            .checked_mul(size_of::<SystemThreadInformation>())
+            .ok_or_else(invalid_data)?;
+        let threads_end = size_of::<SystemProcessInformation>()
+            .checked_add(thread_bytes)
+            .ok_or_else(invalid_data)?;
+        let threads = record
+            .get(size_of::<SystemProcessInformation>()..threads_end)
+            .ok_or_else(invalid_data)?;
+        let is_suspended = info.number_of_threads != 0
+            && threads
+                .chunks_exact(size_of::<SystemThreadInformation>())
+                .all(|bytes| {
+                    // SAFETY: each chunk covers the integer-only thread layout.
+                    let thread = unsafe {
+                        bytes
+                            .as_ptr()
+                            .cast::<SystemThreadInformation>()
+                            .read_unaligned()
+                    };
+                    thread.thread_state == 5 && matches!(thread.wait_reason, 5 | 12)
+                });
+        let pid = u32::try_from(info.unique_process_id).map_err(|_| invalid_data())?;
+        let ppid =
+            u32::try_from(info.inherited_from_unique_process_id).map_err(|_| invalid_data())?;
+        let name = if info.image_name.length == 0 {
+            match pid {
+                0 => "System Idle Process".to_owned(),
+                4 => "System".to_owned(),
+                _ => format!("PID {pid}"),
+            }
+        } else {
+            decode_name(record, &info.image_name, threads_end)?
+        };
+        let group = if pid == 0 || pid == 4 {
+            ProcessGroup::System
+        } else if info.session_id == 0 {
+            ProcessGroup::Background
+        } else {
+            ProcessGroup::App
+        };
+        processes.push((
+            ProcessSample {
+                pid,
+                ppid,
+                name,
+                group,
+                cpu_percent: 0.0,
+                private_working_set: info.working_set_private_size,
+                disk_bytes_per_sec: 0,
+                threads: info.number_of_threads,
+                handles: info.handle_count,
+                priority_base: info.base_priority,
+                is_suspended,
+            },
+            ProcessCounters {
+                create_time: info.create_time,
+                cpu_time: info.user_time.max(0) as u64 + info.kernel_time.max(0) as u64,
+                read_bytes: info.read_transfer_count.max(0) as u64,
+                write_bytes: info.write_transfer_count.max(0) as u64,
+            },
+        ));
+        if info.next_entry_offset == 0 {
+            return Ok(processes);
+        }
+        offset = offset.checked_add(record_length).ok_or_else(invalid_data)?;
+    }
+}
+
+fn decode_name(
+    record: &[u8],
+    name: &UnicodeString,
+    threads_end: usize,
+) -> Result<String, CoreError> {
+    if name.length % 2 != 0 || name.length > name.maximum_length {
+        return Err(invalid_data());
+    }
+    let start = (name.buffer as usize)
+        .checked_sub(record.as_ptr() as usize)
+        .filter(|start| *start >= threads_end)
+        .ok_or_else(invalid_data)?;
+    let end = start
+        .checked_add(name.length as usize)
+        .ok_or_else(invalid_data)?;
+    let bytes = record.get(start..end).ok_or_else(invalid_data)?;
+    let units = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+    Ok(char::decode_utf16(units)
+        .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests;
