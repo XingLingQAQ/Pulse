@@ -60,6 +60,7 @@ pub const WM_APP_SNAPSHOT: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_ICON_READY: u32 = WM_APP + 3;
 const ANIM_TIMER_ID: usize = 1;
+const CARET_TIMER_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 1;
 const MENU_SHOW: usize = 1001;
 const MENU_EXIT: usize = 1002;
@@ -105,6 +106,7 @@ pub trait WindowHandler: 'static {
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool);
     fn on_char(&mut self, hwnd: HWND, ch: char);
     fn on_timer(&mut self, hwnd: HWND);
+    fn on_caret_timer(&mut self, _hwnd: HWND) {}
     fn on_files_dropped(&mut self, hwnd: HWND, paths: Vec<String>);
     fn on_snapshot_ready(&mut self, hwnd: HWND);
     fn on_icon_ready(&mut self, hwnd: HWND) {
@@ -134,6 +136,17 @@ pub fn set_animation_timer(hwnd: HWND, active: bool) {
             if ANIM_PERIOD_ACTIVE.swap(false, Ordering::Relaxed) {
                 let _ = timeEndPeriod(1);
             }
+        }
+    }
+}
+
+pub fn set_caret_timer(hwnd: HWND, active: bool) {
+    // SAFETY: SetTimer/KillTimer manage a 530ms caret blink timer only while a text input is focused.
+    unsafe {
+        if active {
+            let _ = SetTimer(Some(hwnd), CARET_TIMER_ID, 530, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), CARET_TIMER_ID);
         }
     }
 }
@@ -782,6 +795,8 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         WM_TIMER => {
             if wparam.0 == ANIM_TIMER_ID {
                 state.handler.on_timer(hwnd);
+            } else if wparam.0 == CARET_TIMER_ID {
+                state.handler.on_caret_timer(hwnd);
             }
             LRESULT(0)
         }
