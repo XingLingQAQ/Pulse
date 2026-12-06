@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/pulse-icon.svg" width="96" height="96" alt="Pulse Icon" />
+</p>
+
 # Pulse
 
 极简、原生、低占用的 Windows 任务管理器替代工具（Rust + `windows-rs` + `taffy` + Direct2D / DirectWrite）。

@@ -45,24 +45,26 @@ use windows::Win32::UI::Shell::{
     FileOpenDialog, HDROP, IFileOpenDialog, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH, Shell_NotifyIconW, ShellExecuteW,
 };
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
     CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DispatchMessageW, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect, GetCursorPos,
     GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICONINFO,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IsZoomed, KillTimer, LoadCursorW,
-    LoadIconW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SC_CLOSE,
-    SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CHAR, WM_CREATE,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON, IsZoomed, KillTimer,
+    LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -412,10 +414,36 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn load_app_icon(size: i32) -> HICON {
+    unsafe {
+        let Ok(hinstance) = GetModuleHandleW(None) else {
+            return LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        };
+        let flags = if size == 0 {
+            LR_DEFAULTSIZE | LR_DEFAULTCOLOR
+        } else {
+            LR_DEFAULTCOLOR
+        };
+        if let Ok(handle) = LoadImageW(
+            Some(hinstance.into()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            size,
+            size,
+            flags,
+        ) {
+            if !handle.is_invalid() {
+                return HICON(handle.0);
+            }
+        }
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+    }
+}
+
 fn add_tray_icon(hwnd: HWND) -> bool {
     // SAFETY: Registers a standard Win32 taskbar notification icon for this HWND.
     unsafe {
-        let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        let icon = load_app_icon(16);
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -647,15 +675,18 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
         let class_name = to_wide("PulseMainWindowClass");
         let title_wide = to_wide(&config.title);
 
-        let wc = WNDCLASSW {
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc::<H>),
             hInstance: hinstance.into(),
+            hIcon: load_app_icon(0),
+            hIconSm: load_app_icon(16),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
-        RegisterClassW(&wc);
+        RegisterClassExW(&wc);
 
         let state = Box::new(WindowState {
             handler,
