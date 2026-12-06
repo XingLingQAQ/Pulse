@@ -238,12 +238,10 @@ impl ProcessNetTracker {
                 is_v6: false,
             };
             let total = rod.DataBytesIn.saturating_add(rod.DataBytesOut);
-            if accumulate {
-                if let Some(&prev) = prev_conns.get(&key) {
-                    let delta = total.saturating_sub(prev);
-                    if delta > 0 {
-                        *bytes_by_pid.entry(row.dwOwningPid).or_insert(0) += delta;
-                    }
+            if accumulate && let Some(&prev) = prev_conns.get(&key) {
+                let delta = total.saturating_sub(prev);
+                if delta > 0 {
+                    *bytes_by_pid.entry(row.dwOwningPid).or_insert(0) += delta;
                 }
             }
             curr_conns.insert(key, total);
@@ -284,9 +282,12 @@ impl ProcessNetTracker {
             if row.dwState == MIB_TCP_STATE_LISTEN.0 as u32 || row.dwOwningPid == 0 {
                 continue;
             }
-            let mut tcp_row = MIB_TCP6ROW::default();
-            tcp_row.State =
-                windows::Win32::NetworkManagement::IpHelper::MIB_TCP_STATE(row.dwState as i32);
+            let mut tcp_row = MIB_TCP6ROW {
+                State: windows::Win32::NetworkManagement::IpHelper::MIB_TCP_STATE(
+                    row.dwState as i32,
+                ),
+                ..Default::default()
+            };
             tcp_row.LocalAddr.u.Byte = row.ucLocalAddr;
             tcp_row.dwLocalScopeId = row.dwLocalScopeId;
             tcp_row.dwLocalPort = row.dwLocalPort;
@@ -344,12 +345,10 @@ impl ProcessNetTracker {
                 is_v6: true,
             };
             let total = rod.DataBytesIn.saturating_add(rod.DataBytesOut);
-            if accumulate {
-                if let Some(&prev) = prev_conns.get(&key) {
-                    let delta = total.saturating_sub(prev);
-                    if delta > 0 {
-                        *bytes_by_pid.entry(row.dwOwningPid).or_insert(0) += delta;
-                    }
+            if accumulate && let Some(&prev) = prev_conns.get(&key) {
+                let delta = total.saturating_sub(prev);
+                if delta > 0 {
+                    *bytes_by_pid.entry(row.dwOwningPid).or_insert(0) += delta;
                 }
             }
             curr_conns.insert(key, total);

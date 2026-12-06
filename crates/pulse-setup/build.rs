@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn find_rc_exe() -> Option<PathBuf> {
-    if let Ok(output) = Command::new("rc.exe").arg("/?").output() {
-        if output.status.success() || !output.stdout.is_empty() || !output.stderr.is_empty() {
-            return Some(PathBuf::from("rc.exe"));
-        }
+    if let Ok(output) = Command::new("rc.exe").arg("/?").output()
+        && (output.status.success() || !output.stdout.is_empty() || !output.stderr.is_empty())
+    {
+        return Some(PathBuf::from("rc.exe"));
     }
     let kits_bin = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
     let Ok(entries) = std::fs::read_dir(kits_bin) else {

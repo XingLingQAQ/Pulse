@@ -1,3 +1,6 @@
+//! Safe Direct2D/DirectWrite drawing wrapper with hardware-first / software-fallback rendering,
+//! bounded bitmap & text-width caches, and reusable UTF-16 scratch buffers.
+
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
@@ -51,6 +54,13 @@ impl RenderBackend {
             Self::Software => "D2D 软光栅",
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct ChartColors {
+    pub stroke: D2D1_COLOR_F,
+    pub fill: D2D1_COLOR_F,
+    pub grid: D2D1_COLOR_F,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,6 +375,7 @@ impl Painter {
     pub fn set_dpi(&mut self, dpi: u32) {
         self.dpi = dpi.max(96);
         if let Some(target) = &self.target {
+            // SAFETY: target is a live ID2D1HwndRenderTarget owned by self; dpi >= 96.
             unsafe {
                 target.SetDpi(self.dpi as f32, self.dpi as f32);
             }
@@ -378,6 +389,7 @@ impl Painter {
         if let Some(target) = &self.target {
             self.pixel_size = (width, height);
             let size = D2D_SIZE_U { width, height };
+            // SAFETY: target is a live ID2D1HwndRenderTarget and size is non-zero.
             unsafe {
                 if target.Resize(&size).is_err() {
                     self.discard_resources();
@@ -392,6 +404,7 @@ impl Painter {
         }
 
         let mut rc = RECT::default();
+        // SAFETY: hwnd is a valid window handle and rc is a stack-allocated RECT.
         unsafe {
             let _ = GetClientRect(hwnd, &mut rc);
         }
@@ -418,6 +431,7 @@ impl Painter {
         // Hardware first; automatically fall back to Direct2D software rasterization (headless Server / RDP).
         let (target, backend) = match self.render_pref {
             RenderPreference::Software => {
+                // SAFETY: self.factory is a live ID2D1Factory; props and hwnd_props are valid stack structs.
                 let sw = unsafe {
                     self.factory.CreateHwndRenderTarget(
                         &make_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE),
@@ -427,6 +441,7 @@ impl Painter {
                 (sw, RenderBackend::Software)
             }
             RenderPreference::Hardware | RenderPreference::Auto => {
+                // SAFETY: self.factory is a live ID2D1Factory; props and hwnd_props are valid stack structs.
                 let hw = unsafe {
                     self.factory.CreateHwndRenderTarget(
                         &make_props(D2D1_RENDER_TARGET_TYPE_HARDWARE),
@@ -436,6 +451,7 @@ impl Painter {
                 match hw {
                     Ok(t) => (t, RenderBackend::Hardware),
                     Err(_) => {
+                        // SAFETY: self.factory is a live ID2D1Factory; software fallback uses valid stack structs.
                         let sw = unsafe {
                             self.factory.CreateHwndRenderTarget(
                                 &make_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE),
@@ -448,9 +464,11 @@ impl Painter {
             }
         };
 
+        // SAFETY: target was just created above and is valid on the UI thread.
         unsafe {
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
         }
+        // SAFETY: target is valid and the brush color struct lives for the duration of the call.
         let brush = unsafe {
             target.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
@@ -473,6 +491,7 @@ impl Painter {
     pub fn begin(&mut self, hwnd: HWND, clear_color: D2D1_COLOR_F) -> windows_core::Result<()> {
         self.ensure_target(hwnd)?;
         if let Some(target) = &self.target {
+            // SAFETY: target is a live ID2D1HwndRenderTarget; BeginDraw/Clear are paired with end().
             unsafe {
                 target.BeginDraw();
                 target.Clear(Some(&clear_color));
@@ -483,6 +502,7 @@ impl Painter {
 
     pub fn end(&mut self) {
         if let Some(target) = &self.target {
+            // SAFETY: target is a live ID2D1HwndRenderTarget with an active BeginDraw frame.
             let res = unsafe { target.EndDraw(None, None) };
             if res.is_err() {
                 self.discard_resources();
@@ -496,6 +516,7 @@ impl Painter {
     ) -> Option<(&ID2D1HwndRenderTarget, &ID2D1SolidColorBrush)> {
         let target = self.target.as_ref()?;
         let brush = self.brush.as_ref()?;
+        // SAFETY: brush is a live ID2D1SolidColorBrush owned by self.
         unsafe {
             brush.SetColor(&color);
         }
@@ -702,10 +723,9 @@ impl Painter {
         rect: Rect,
         values: &[f32],
         max_val: f32,
-        stroke: D2D1_COLOR_F,
-        fill: D2D1_COLOR_F,
-        grid: D2D1_COLOR_F,
+        colors: ChartColors,
     ) {
+        let ChartColors { stroke, fill, grid } = colors;
         for i in 1..=4 {
             let y = rect.y + (rect.h / 5.0) * i as f32;
             self.draw_line(rect.x, y, rect.x + rect.w, y, 1.0, grid);
@@ -855,10 +875,10 @@ impl Painter {
     ) {
         if !cache_key.is_empty() && !self.bitmap_cache.contains_key(cache_key) {
             let bmp = pixels.and_then(|px| self.upload_rgba_bitmap(px));
-            if self.bitmap_cache.len() == 128 {
-                if let Some(oldest) = self.bitmap_order.pop_front() {
-                    self.bitmap_cache.remove(&oldest);
-                }
+            if self.bitmap_cache.len() == 128
+                && let Some(oldest) = self.bitmap_order.pop_front()
+            {
+                self.bitmap_cache.remove(&oldest);
             }
             self.bitmap_order.push_back(cache_key.to_owned());
             self.bitmap_cache.insert(cache_key.to_owned(), bmp);
@@ -991,14 +1011,19 @@ mod tests {
             }
             let label = "进程 😀 e\u{301}";
             let values = [0.0, 50.0, 20.0, 100.0];
-            painter.draw_area_chart(0, 1, rect, &values, 100.0, color, color, color);
+            let colors = ChartColors {
+                stroke: color,
+                fill: color,
+                grid: color,
+            };
+            painter.draw_area_chart(0, 1, rect, &values, 100.0, colors);
             let first = painter.charts.borrow()[0].as_ref().map(|c| c.line.clone());
-            painter.draw_area_chart(0, 1, rect, &values, 100.0, color, color, color);
+            painter.draw_area_chart(0, 1, rect, &values, 100.0, colors);
             assert_eq!(
                 first,
                 painter.charts.borrow()[0].as_ref().map(|c| c.line.clone())
             );
-            painter.draw_area_chart(0, 2, rect, &values, 100.0, color, color, color);
+            painter.draw_area_chart(0, 2, rect, &values, 100.0, colors);
             assert_ne!(
                 first,
                 painter.charts.borrow()[0].as_ref().map(|c| c.line.clone())

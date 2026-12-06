@@ -1,3 +1,5 @@
+//! Win32 floating pill window management, monitor edge snapping, and taskbar docking.
+
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +69,7 @@ struct PillState<P: PillHandler> {
 }
 
 fn clamp_pos_to_nearest_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    // SAFETY: MonitorFromRect and GetMonitorInfoW read stack-allocated RECT/MONITORINFO with cbSize initialized.
     unsafe {
         let rc = RECT {
             left: x,
@@ -96,6 +99,7 @@ pub fn create_pill_window<P: PillHandler>(
     opacity_pct: u8,
     handler: P,
 ) -> windows_core::Result<HWND> {
+    // SAFETY: Registers the pill window class and creates a layered topmost tool window on the UI thread.
     unsafe {
         let hinstance = GetModuleHandleW(None)?;
         let class_name = to_wide("PulseFloatingPillClass");
@@ -197,6 +201,7 @@ pub fn set_pill_opacity(hwnd: HWND, opacity_pct: u8) {
 }
 
 pub fn set_pill_visible(hwnd: HWND, visible: bool) {
+    // SAFETY: hwnd is a valid pill window handle on the UI thread.
     unsafe {
         let currently_visible = IsWindowVisible(hwnd).as_bool();
         if visible && !currently_visible {
@@ -208,6 +213,7 @@ pub fn set_pill_visible(hwnd: HWND, visible: bool) {
 }
 
 pub fn destroy_pill_window(hwnd: HWND) {
+    // SAFETY: hwnd is checked non-invalid and destroyed on its owning UI thread.
     unsafe {
         if !hwnd.is_invalid() {
             let _ = DestroyWindow(hwnd);
@@ -216,6 +222,7 @@ pub fn destroy_pill_window(hwnd: HWND) {
 }
 
 pub fn resize_pill_window(hwnd: HWND, width: i32, height: i32) {
+    // SAFETY: hwnd is a valid pill window handle on the UI thread.
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -230,6 +237,7 @@ pub fn resize_pill_window(hwnd: HWND, width: i32, height: i32) {
 }
 
 pub fn compute_taskbar_dock_rect(pill_w: i32, pill_h: i32) -> Option<(i32, i32, i32, i32)> {
+    // SAFETY: Queries Shell_TrayWnd and TrayNotifyWnd rects via Win32 window handles.
     unsafe {
         let tray = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
         let mut tray_rc = RECT::default();
@@ -287,6 +295,7 @@ pub fn sync_pill_dock_position(
         };
         (fx, fy, pill_w, pill_h)
     };
+    // SAFETY: hwnd is a valid pill window handle; cur is a stack-allocated RECT.
     unsafe {
         let mut cur = RECT::default();
         let changed = GetWindowRect(hwnd, &mut cur).is_err()
@@ -311,6 +320,7 @@ pub fn sync_pill_dock_position(
 }
 
 pub fn toggle_main_window_visibility(hwnd: HWND) {
+    // SAFETY: hwnd is the main window handle on the UI thread.
     unsafe {
         if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -321,6 +331,7 @@ pub fn toggle_main_window_visibility(hwnd: HWND) {
 }
 
 pub fn is_foreground_fullscreen(main_hwnd: HWND, pill_hwnd: HWND) -> bool {
+    // SAFETY: Queries foreground/shell window rects and monitor bounds with valid stack structs.
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() || fg == main_hwnd || fg == pill_hwnd {
@@ -351,6 +362,7 @@ pub fn is_foreground_fullscreen(main_hwnd: HWND, pill_hwnd: HWND) -> bool {
 }
 
 fn default_pill_pos(width: i32, height: i32) -> (i32, i32) {
+    // SAFETY: Queries cursor position and nearest monitor work area with valid stack structs.
     unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -375,6 +387,7 @@ fn snap_to_monitor_edges(
     h: i32,
     snap_edge: bool,
 ) -> (i32, i32) {
+    // SAFETY: hwnd is a valid window handle and mi.cbSize is initialized for GetMonitorInfoW.
     unsafe {
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
@@ -413,8 +426,10 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_CREATE {
+        // SAFETY: Win32 passes a valid CREATESTRUCTW pointer in lparam during WM_CREATE.
         let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let state_ptr = cs.lpCreateParams as *mut PillState<P>;
+        // SAFETY: state_ptr was allocated via Box::into_raw in create_pill_window and stored in GWLP_USERDATA.
         unsafe {
             if let Some(st) = state_ptr.as_ref() {
                 st.adopted.store(true, Ordering::Release);
@@ -424,10 +439,13 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
         return LRESULT(0);
     }
 
+    // SAFETY: GWLP_USERDATA holds the PillState pointer from WM_CREATE until WM_DESTROY.
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PillState<P>;
     if state_ptr.is_null() {
+        // SAFETY: state_ptr is null before WM_CREATE / after WM_DESTROY; forward to DefWindowProcW.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+    // SAFETY: state_ptr is non-null and exclusively accessed on the UI thread until WM_DESTROY.
     let state = unsafe { &mut *state_ptr };
 
     match msg {
@@ -444,10 +462,12 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
+            // SAFETY: hwnd is a valid window handle in WM_PAINT; BeginPaint/EndPaint are paired.
             unsafe {
                 BeginPaint(hwnd, &mut ps);
             }
             state.handler.on_pill_paint(hwnd);
+            // SAFETY: ps was initialized by BeginPaint for hwnd above.
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
@@ -455,7 +475,9 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
         }
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xffff) as u32;
+            // SAFETY: Win32 passes a valid suggested RECT pointer in lparam for WM_DPICHANGED.
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            // SAFETY: hwnd is a valid window handle and suggested bounds are finite screen coordinates.
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -467,6 +489,7 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            // SAFETY: hwnd is a valid window handle on the UI thread.
             let actual_dpi = unsafe { GetDpiForWindow(hwnd) };
             let final_dpi = if actual_dpi > 0 { actual_dpi } else { dpi };
             state.dpi = final_dpi;
@@ -483,6 +506,7 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
             if !state.handler.is_pill_locked() {
                 let mut cursor = POINT::default();
                 let mut rect = RECT::default();
+                // SAFETY: hwnd is valid and cursor/rect are stack-allocated Win32 structs.
                 unsafe {
                     let _ = GetCursorPos(&mut cursor);
                     let _ = GetWindowRect(hwnd, &mut rect);
@@ -506,6 +530,7 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
                     hwndTrack: hwnd,
                     dwHoverTime: 0,
                 };
+                // SAFETY: hwnd is valid and tme.cbSize matches TRACKMOUSEEVENT.
                 unsafe {
                     if TrackMouseEvent(&mut tme).is_ok() {
                         state.tracking_leave = true;
@@ -519,6 +544,7 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
 
             if state.dragging {
                 let mut cursor = POINT::default();
+                // SAFETY: hwnd is valid and cursor is a stack-allocated POINT.
                 unsafe {
                     let _ = GetCursorPos(&mut cursor);
                     let dx = cursor.x - state.drag_start_cursor.x;
@@ -549,11 +575,13 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
         WM_LBUTTONUP => {
             if state.dragging {
                 state.dragging = false;
+                // SAFETY: Releases mouse capture acquired in WM_LBUTTONDOWN.
                 unsafe {
                     let _ = ReleaseCapture();
                 }
                 if state.moved_during_drag {
                     let mut rect = RECT::default();
+                    // SAFETY: hwnd is valid and rect is a stack-allocated RECT.
                     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
                         let w = rect.right - rect.left;
                         let h = rect.bottom - rect.top;
@@ -565,6 +593,7 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
                             h,
                             state.handler.pill_snap_edge(),
                         );
+                        // SAFETY: hwnd is a valid window handle on the UI thread.
                         unsafe {
                             let _ = SetWindowPos(
                                 hwnd,
@@ -585,6 +614,7 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
         WM_LBUTTONDBLCLK => {
             if state.dragging {
                 state.dragging = false;
+                // SAFETY: Releases mouse capture if a drag was active before double-click.
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -605,12 +635,14 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
             LRESULT(0)
         }
         WM_DESTROY => {
+            // SAFETY: state_ptr was allocated via Box::into_raw in create_pill_window; zero GWLP_USERDATA before freeing.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(state_ptr));
             }
             LRESULT(0)
         }
+        // SAFETY: Standard Win32 default window procedure for unhandled messages.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }

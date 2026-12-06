@@ -1,3 +1,5 @@
+//! Monochrome light/dark theme tokens and accent palettes for Pulse UI.
+
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

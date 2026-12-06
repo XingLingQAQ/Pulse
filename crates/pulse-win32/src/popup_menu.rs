@@ -1,3 +1,5 @@
+//! Win32 borderless popup menu window and modal message loop.
+
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,6 +59,7 @@ pub fn show_popup_menu<H: PopupMenuHandler>(
     prefer_above: bool,
     mut handler: H,
 ) -> Option<usize> {
+    // SAFETY: Win32 popup window creation, cursor/monitor queries, and modal message pump run on the owner UI thread.
     unsafe {
         let hinstance = GetModuleHandleW(None).ok()?;
         let class_name = to_wide("PulseD2DPopupMenuClass");
@@ -157,23 +160,23 @@ pub fn show_popup_menu<H: PopupMenuHandler>(
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
         let actual_dpi = GetDpiForWindow(hwnd);
-        if actual_dpi > 0 && actual_dpi != dpi {
-            if let Some(st) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MenuState<H>).as_mut()
-            {
-                st.dpi = actual_dpi;
-                st.handler.on_menu_dpi_changed(hwnd, actual_dpi);
-            }
+        if actual_dpi > 0
+            && actual_dpi != dpi
+            && let Some(st) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MenuState<H>).as_mut()
+        {
+            st.dpi = actual_dpi;
+            st.handler.on_menu_dpi_changed(hwnd, actual_dpi);
         }
         let mut client = RECT::default();
         if GetClientRect(hwnd, &mut client).is_ok() {
             let cw = (client.right - client.left).max(0) as u32;
             let ch = (client.bottom - client.top).max(0) as u32;
-            if cw > 0 && ch > 0 {
-                if let Some(st) =
+            if cw > 0
+                && ch > 0
+                && let Some(st) =
                     (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MenuState<H>).as_mut()
-                {
-                    st.handler.on_menu_size(hwnd, cw, ch);
-                }
+            {
+                st.handler.on_menu_size(hwnd, cw, ch);
             }
         }
 
@@ -220,8 +223,10 @@ unsafe extern "system" fn menu_wnd_proc<H: PopupMenuHandler>(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_CREATE {
+        // SAFETY: Win32 passes a valid CREATESTRUCTW pointer in lparam during WM_CREATE.
         let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let state_ptr = cs.lpCreateParams as *mut MenuState<H>;
+        // SAFETY: state_ptr was allocated via Box::into_raw in show_popup_menu and is stored in GWLP_USERDATA.
         unsafe {
             if let Some(st) = state_ptr.as_ref() {
                 st.adopted.store(true, Ordering::Release);
@@ -231,10 +236,13 @@ unsafe extern "system" fn menu_wnd_proc<H: PopupMenuHandler>(
         return LRESULT(0);
     }
 
+    // SAFETY: GWLP_USERDATA holds the MenuState pointer from WM_CREATE until WM_DESTROY.
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut MenuState<H>;
     if state_ptr.is_null() {
+        // SAFETY: state_ptr is null before WM_CREATE / after WM_DESTROY; forward to DefWindowProcW.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+    // SAFETY: state_ptr is non-null and exclusively accessed on the UI thread until WM_DESTROY.
     let state = unsafe { &mut *state_ptr };
 
     match msg {
@@ -257,12 +265,14 @@ unsafe extern "system" fn menu_wnd_proc<H: PopupMenuHandler>(
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
+            // SAFETY: hwnd is a valid window handle in WM_PAINT; BeginPaint/EndPaint are paired.
             unsafe {
                 BeginPaint(hwnd, &mut ps);
             }
             state
                 .handler
                 .on_menu_paint(hwnd, state.hover, state.pressed);
+            // SAFETY: ps was initialized by BeginPaint for hwnd above.
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
@@ -286,7 +296,9 @@ unsafe extern "system" fn menu_wnd_proc<H: PopupMenuHandler>(
                 .and_then(|(x, y)| state.handler.hit_test_command(x, y))
                 .is_some();
             let id = if over_cmd { IDC_HAND } else { IDC_ARROW };
+            // SAFETY: id is a standard system cursor resource ID.
             if let Ok(c) = unsafe { LoadCursorW(None, id) } {
+                // SAFETY: c is a valid HCURSOR returned by LoadCursorW.
                 unsafe {
                     SetCursor(Some(c));
                 }
@@ -301,6 +313,7 @@ unsafe extern "system" fn menu_wnd_proc<H: PopupMenuHandler>(
                     hwndTrack: hwnd,
                     dwHoverTime: 0,
                 };
+                // SAFETY: hwnd is valid and tme.cbSize matches TRACKMOUSEEVENT.
                 unsafe {
                     if TrackMouseEvent(&mut tme).is_ok() {
                         state.tracking_leave = true;
@@ -316,6 +329,7 @@ unsafe extern "system" fn menu_wnd_proc<H: PopupMenuHandler>(
             state.hover = Some((px, py));
             let next_cmd = state.handler.hit_test_command(px, py);
             if prev_cmd != next_cmd {
+                // SAFETY: hwnd is a live window handle.
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -326,6 +340,7 @@ unsafe extern "system" fn menu_wnd_proc<H: PopupMenuHandler>(
             state.tracking_leave = false;
             state.hover = None;
             state.pressed = false;
+            // SAFETY: hwnd is a live window handle.
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -333,6 +348,7 @@ unsafe extern "system" fn menu_wnd_proc<H: PopupMenuHandler>(
         }
         WM_LBUTTONDOWN => {
             state.pressed = true;
+            // SAFETY: hwnd is a live window handle.
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -347,6 +363,7 @@ unsafe extern "system" fn menu_wnd_proc<H: PopupMenuHandler>(
                 state.selected = Some(cmd);
                 state.done = true;
             } else {
+                // SAFETY: hwnd is a live window handle.
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -354,12 +371,14 @@ unsafe extern "system" fn menu_wnd_proc<H: PopupMenuHandler>(
             LRESULT(0)
         }
         WM_DESTROY => {
+            // SAFETY: state_ptr was allocated via Box::into_raw in show_popup_menu; zero GWLP_USERDATA before freeing.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(state_ptr));
             }
             LRESULT(0)
         }
+        // SAFETY: Standard Win32 default window procedure for unhandled messages.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }

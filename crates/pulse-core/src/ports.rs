@@ -293,6 +293,7 @@ pub fn disconnect_tcp_port_connections(
     let mut closed = 0usize;
     let mut last_err = None;
     for bytes in rows.chunks_exact(row_size) {
+        // SAFETY: chunks_exact(row_size) guarantees bytes has exact MIB_TCPROW_OWNER_PID length.
         let row = unsafe {
             bytes
                 .as_ptr()

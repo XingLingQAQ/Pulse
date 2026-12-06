@@ -1,3 +1,5 @@
+//! Direct2D popup context menu layout, hit-testing, and rendering.
+
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
@@ -51,10 +53,10 @@ impl PopupMenuLayout {
 
     pub fn hit_test(&self, entries: &[PopupMenuEntry], lx: f32, ly: f32) -> Option<usize> {
         for &(idx, r) in &self.rects {
-            if r.contains(lx, ly) {
-                if let PopupMenuEntry::Action { id, .. } = entries[idx] {
-                    return Some(id);
-                }
+            if r.contains(lx, ly)
+                && let PopupMenuEntry::Action { id, .. } = entries[idx]
+            {
+                return Some(id);
             }
         }
         None
@@ -163,8 +165,6 @@ impl PopupMenuView {
                     }
                     let fg = if *danger && is_hover {
                         t.danger
-                    } else if *checked {
-                        t.text_1
                     } else {
                         t.text_1
                     };

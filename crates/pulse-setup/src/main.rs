@@ -1,3 +1,5 @@
+//! Standalone Direct2D installer and uninstaller binary for Pulse.
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
@@ -77,7 +79,7 @@ fn main() {
 
         let icon = LoadImageW(
             Some(hinstance.into()),
-            PCWSTR(1 as *const u16),
+            PCWSTR(std::ptr::dangling::<u16>()),
             IMAGE_ICON,
             0,
             0,
@@ -185,8 +187,10 @@ unsafe extern "system" fn wnd_proc(
     // SAFETY: GWLP_USERDATA stores the WindowState pointer set in WM_CREATE until WM_DESTROY.
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState };
     if ptr.is_null() {
+        // SAFETY: GWLP_USERDATA is null before WM_CREATE / after WM_DESTROY; forward to DefWindowProcW.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+    // SAFETY: ptr was stored by Box::into_raw in WM_CREATE and is only accessed on the UI thread until WM_DESTROY.
     let state = unsafe { &mut *ptr };
 
     match msg {
@@ -203,7 +207,7 @@ unsafe extern "system" fn wnd_proc(
             }
             let x = pt.x as f32 * 96.0 / state.dpi.max(96) as f32;
             let y = pt.y as f32 * 96.0 / state.dpi.max(96) as f32;
-            if y >= 0.0 && y < TITLEBAR_H && state.ui.hit_test(x, y).is_none() {
+            if (0.0..TITLEBAR_H).contains(&y) && state.ui.hit_test(x, y).is_none() {
                 return LRESULT(HTCAPTION as isize);
             }
             LRESULT(HTCLIENT as isize)
@@ -223,6 +227,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             }
+            // SAFETY: Standard Win32 default cursor handling for unhandled WM_SETCURSOR.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_MOUSEMOVE => {
@@ -268,10 +273,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                if state.ui.on_char(ch) {
-                    invalidate(hwnd);
-                }
+            if let Some(ch) = char::from_u32(wparam.0 as u32)
+                && state.ui.on_char(ch)
+            {
+                invalidate(hwnd);
             }
             LRESULT(0)
         }
@@ -332,6 +337,7 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        // SAFETY: Standard Win32 default window procedure for unhandled messages.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }

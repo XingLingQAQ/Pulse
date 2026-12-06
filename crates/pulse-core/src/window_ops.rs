@@ -18,17 +18,21 @@ struct FindWindowCtx {
 }
 
 unsafe extern "system" fn enum_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lparam carries &mut FindWindowCtx from EnumWindows for the duration of this synchronous callback.
     let ctx = unsafe { &mut *(lparam.0 as *mut FindWindowCtx) };
     let mut pid = 0u32;
+    // SAFETY: hwnd is provided by EnumWindows and pid is a valid stack u32.
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
     if pid != ctx.target_pid {
         return BOOL(1);
     }
+    // SAFETY: hwnd is a valid window handle from EnumWindows.
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         return BOOL(1);
     }
+    // SAFETY: hwnd is a valid window handle from EnumWindows.
     let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }
         .map(|h| !h.is_invalid())
         .unwrap_or(false);
@@ -51,6 +55,7 @@ pub fn find_main_window_for_pid(pid: u32) -> Option<isize> {
         unowned: None,
         fallback: None,
     };
+    // SAFETY: enum_window_cb is a valid WNDENUMPROC and ctx lives on the stack for the synchronous call.
     unsafe {
         let _ = EnumWindows(Some(enum_window_cb), LPARAM(&mut ctx as *mut _ as isize));
     }
@@ -62,6 +67,7 @@ pub fn is_window_topmost(pid: u32) -> bool {
         return false;
     };
     let hwnd = HWND(raw as *mut _);
+    // SAFETY: GetWindowLongPtrW safely returns 0 if the HWND closed concurrently.
     let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     (ex & WS_EX_TOPMOST.0 as isize) != 0
 }
@@ -70,6 +76,7 @@ pub fn toggle_window_topmost(pid: u32) -> Result<bool, CoreError> {
     let raw = find_main_window_for_pid(pid).ok_or(CoreError::NotFound)?;
     let hwnd = HWND(raw as *mut _);
     let currently_topmost =
+        // SAFETY: GetWindowLongPtrW safely returns 0 if the HWND closed concurrently.
         (unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize) != 0;
     let next_topmost = !currently_topmost;
     let insert_after = if next_topmost {
@@ -77,6 +84,7 @@ pub fn toggle_window_topmost(pid: u32) -> Result<bool, CoreError> {
     } else {
         HWND_NOTOPMOST
     };
+    // SAFETY: hwnd is a top-level HWND; SetWindowPos returns Err if the window is no longer valid.
     unsafe {
         SetWindowPos(
             hwnd,
@@ -95,6 +103,7 @@ pub fn toggle_window_topmost(pid: u32) -> Result<bool, CoreError> {
 pub fn center_process_window(pid: u32) -> Result<(), CoreError> {
     let raw = find_main_window_for_pid(pid).ok_or(CoreError::NotFound)?;
     let hwnd = HWND(raw as *mut _);
+    // SAFETY: hwnd is a top-level HWND; Win32 window/monitor queries validate the handle and return errors on failure.
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);

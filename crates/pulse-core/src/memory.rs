@@ -452,6 +452,7 @@ fn empty_other_working_sets() -> Result<(), u32> {
         let cb = (pids.len() * size_of::<u32>()) as u32;
         // SAFETY: pids is a writable u32 buffer of size cb bytes.
         if unsafe { EnumProcesses(pids.as_mut_ptr(), cb, &mut bytes_returned) }.is_err() {
+            // SAFETY: GetLastError reads the calling thread's last Win32 error slot.
             return Err(unsafe { GetLastError().0 });
         }
         let count = bytes_returned as usize / size_of::<u32>();
@@ -480,6 +481,7 @@ fn empty_other_working_sets() -> Result<(), u32> {
             Ok(handle) => {
                 // SAFETY: handle is a valid process handle with PROCESS_SET_QUOTA.
                 let res = unsafe { EmptyWorkingSet(handle) };
+                // SAFETY: handle was opened by OpenProcess above and is closed exactly once here.
                 let _ = unsafe { CloseHandle(handle) };
                 if res.is_ok() {
                     ok_count += 1;
@@ -536,7 +538,6 @@ pub fn clean_system_memory_with_targets(
     if targets.combine_pages {
         apply_nt(combine_physical_memory());
     }
-    drop(apply_nt);
 
     if targets.working_sets {
         match empty_other_working_sets() {
