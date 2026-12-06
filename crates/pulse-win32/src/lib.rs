@@ -31,25 +31,34 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, ICONINFO, IDC_ARROW, IDI_APPLICATION, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
-    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SC_CLOSE, SC_MAXIMIZE,
-    SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
-    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    HTTOPRIGHT, ICONINFO, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IsZoomed, KillTimer,
+    LoadCursorW, LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP,
+    WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_core::{PCWSTR, w};
 
 pub const WM_APP_SNAPSHOT: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
+pub const WM_APP_ICON_READY: u32 = WM_APP + 3;
 const ANIM_TIMER_ID: usize = 1;
 const TRAY_ICON_ID: u32 = 1;
 const MENU_SHOW: usize = 1001;
 const MENU_EXIT: usize = 1002;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorKind {
+    Arrow,
+    Hand,
+    IBeam,
+}
 
 pub struct WindowConfig {
     pub title: String,
@@ -87,8 +96,14 @@ pub trait WindowHandler: 'static {
     fn on_timer(&mut self, hwnd: HWND);
     fn on_files_dropped(&mut self, hwnd: HWND, paths: Vec<String>);
     fn on_snapshot_ready(&mut self, hwnd: HWND);
+    fn on_icon_ready(&mut self, hwnd: HWND) {
+        let _ = hwnd;
+    }
     fn on_hidden_to_tray(&mut self);
     fn is_drag_region(&self, x: f32, y: f32) -> bool;
+    fn cursor_at(&self, _x: f32, _y: f32) -> CursorKind {
+        CursorKind::Arrow
+    }
     fn ime_position(&self) -> Option<(f32, f32)>;
 }
 
@@ -136,6 +151,16 @@ pub fn post_snapshot_ready(raw_hwnd: isize) {
         // SAFETY: PostMessageW with WM_APP_SNAPSHOT is thread-safe for a live window handle.
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_APP_SNAPSHOT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn post_icon_ready(raw_hwnd: isize) {
+    let hwnd = HWND(raw_hwnd as *mut c_void);
+    if !hwnd.0.is_null() {
+        // SAFETY: PostMessageW with WM_APP_ICON_READY is thread-safe for a live window handle.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_ICON_READY, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -700,8 +725,40 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            let hit = (lparam.0 & 0xFFFF) as u16 as isize;
+            if hit == HTCLIENT as isize {
+                let mut pt = POINT::default();
+                let kind = unsafe {
+                    if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                        let scale = state.dpi as f32 / 96.0;
+                        state
+                            .handler
+                            .cursor_at(pt.x as f32 / scale, pt.y as f32 / scale)
+                    } else {
+                        CursorKind::Arrow
+                    }
+                };
+                let cursor_id = match kind {
+                    CursorKind::Arrow => IDC_ARROW,
+                    CursorKind::Hand => IDC_HAND,
+                    CursorKind::IBeam => IDC_IBEAM,
+                };
+                unsafe {
+                    if let Ok(hcursor) = LoadCursorW(None, cursor_id) {
+                        SetCursor(Some(hcursor));
+                    }
+                }
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_APP_SNAPSHOT => {
             state.handler.on_snapshot_ready(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_ICON_READY => {
+            state.handler.on_icon_ready(hwnd);
             LRESULT(0)
         }
         WM_APP_TRAY => {

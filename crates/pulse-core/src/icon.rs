@@ -45,6 +45,21 @@ impl IconCache {
         self.entries.insert(key, extracted.clone());
         extracted
     }
+
+    pub fn get_cached(&self, exe_path: &str) -> Option<Option<Arc<IconPixels>>> {
+        if exe_path.is_empty() {
+            return Some(None);
+        }
+        self.entries.get(&exe_path.to_lowercase()).cloned()
+    }
+
+    pub fn insert(&mut self, exe_path: &str, pixels: Option<IconPixels>) {
+        if exe_path.is_empty() {
+            return;
+        }
+        self.entries
+            .insert(exe_path.to_lowercase(), pixels.map(Arc::new));
+    }
 }
 
 struct OwnedIcon(HICON);

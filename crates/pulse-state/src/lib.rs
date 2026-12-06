@@ -52,6 +52,7 @@ pub struct ProcessRow {
     pub ppid: u32,
     pub name: String,
     pub desc: String,
+    pub window_title: String,
     pub exe_path: String,
     pub user: String,
     pub session_id: u32,
@@ -71,7 +72,35 @@ pub struct ProcessRow {
     pub threads: u32,
     pub handles: u32,
     pub is_suspended: bool,
+    pub is_efficiency_mode: bool,
+    pub is_hung: bool,
     pub primary_port: Option<u16>,
+}
+
+impl ProcessRow {
+    pub fn display_name(&self) -> (&str, Option<&str>) {
+        let primary = if !self.window_title.is_empty() {
+            self.window_title.as_str()
+        } else if !self.desc.is_empty() {
+            self.desc.as_str()
+        } else {
+            self.name.as_str()
+        };
+        let secondary = (!primary.eq_ignore_ascii_case(&self.name)).then_some(self.name.as_str());
+        (primary, secondary)
+    }
+
+    pub fn status_label(&self) -> Option<&'static str> {
+        if self.is_hung {
+            Some("无响应")
+        } else if self.is_suspended {
+            Some("已挂起")
+        } else if self.is_efficiency_mode {
+            Some("效率模式")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +131,7 @@ impl From<&ProcessSample> for ProcessRow {
             ppid: process.ppid,
             name: process.name.clone(),
             desc: process.file_description.clone(),
+            window_title: process.window_title.clone(),
             exe_path: process.exe_path.clone(),
             user: process.user.clone(),
             session_id: process.session_id,
@@ -121,6 +151,8 @@ impl From<&ProcessSample> for ProcessRow {
             threads: process.threads,
             handles: process.handles,
             is_suspended: process.is_suspended,
+            is_efficiency_mode: process.is_efficiency_mode,
+            is_hung: process.is_hung,
             primary_port: None,
         }
     }
@@ -285,6 +317,7 @@ pub struct AppState {
     pub new_pids: HashMap<u32, u64>,
     pub exited_rows: Vec<(ProcessRow, u64)>,
     initialized_lifecycle: bool,
+    pub view_rev: u64,
     pub latest: Option<Arc<SystemSnapshot>>,
 }
 
@@ -315,6 +348,7 @@ impl AppState {
             new_pids: HashMap::new(),
             exited_rows: Vec::new(),
             initialized_lifecycle: false,
+            view_rev: 0,
             latest: None,
         }
     }
@@ -324,18 +358,21 @@ impl AppState {
         if !self.expanded_groups.remove(&key) {
             self.expanded_groups.insert(key);
         }
+        self.view_rev = self.view_rev.wrapping_add(1);
     }
 
     pub fn toggle_tree_node(&mut self, pid: u32) {
         if !self.collapsed_tree_pids.remove(&pid) {
             self.collapsed_tree_pids.insert(pid);
         }
+        self.view_rev = self.view_rev.wrapping_add(1);
     }
 
     pub fn apply_snapshot(&mut self, snapshot: Arc<SystemSnapshot>) {
         if self.paused {
             return;
         }
+        self.view_rev = self.view_rev.wrapping_add(1);
         let summary = &snapshot.summary;
         let memory_percent = if summary.memory_total_bytes == 0 {
             0.0
@@ -763,8 +800,12 @@ fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> 
                     row.pid = process.pid;
                     row.ppid = process.ppid;
                     row.name.clone_from(&process.name);
+                    row.desc.clone_from(&process.file_description);
                     row.group = process.group;
                     *largest_memory = process.private_working_set;
+                }
+                if row.window_title.is_empty() && !process.window_title.is_empty() {
+                    row.window_title.clone_from(&process.window_title);
                 }
                 row.child_count += 1;
                 row.cpu_percent += process.cpu_percent;
@@ -784,6 +825,8 @@ fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> 
                     .write_total_bytes
                     .saturating_add(process.write_total_bytes);
                 row.is_suspended &= process.is_suspended;
+                row.is_efficiency_mode &= process.is_efficiency_mode;
+                row.is_hung |= process.is_hung;
                 row.primary_port = row
                     .primary_port
                     .into_iter()

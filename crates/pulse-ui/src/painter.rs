@@ -19,9 +19,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -624,6 +624,35 @@ impl Painter {
 
     pub fn dwrite(&self) -> &IDWriteFactory {
         &self.dwrite
+    }
+
+    pub fn measure_text_width(&self, text: &str, style: FontStyle) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let fmt = match style {
+            FontStyle::Body => &self.fmt_body,
+            FontStyle::BodyMedium => &self.fmt_body_med,
+            FontStyle::Small => &self.fmt_small,
+            FontStyle::SmallMono => &self.fmt_small_mono,
+            FontStyle::SmallMonoWrap => &self.fmt_small_mono_wrap,
+            FontStyle::KpiValue => &self.fmt_kpi,
+            FontStyle::Brand => &self.fmt_brand,
+            FontStyle::Mono => &self.fmt_mono,
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: wide and fmt are valid; metrics is stack-allocated.
+        unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, fmt, 4096.0, 64.0) else {
+                return 0.0;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.widthIncludingTrailingWhitespace
+            } else {
+                0.0
+            }
+        }
     }
 
     pub fn draw_icon(

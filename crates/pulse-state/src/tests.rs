@@ -27,9 +27,12 @@ fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSample {
         create_time: 1000,
         exe_path: format!("C:\\App\\{name}"),
         file_description: format!("{name} Desc"),
+        window_title: String::new(),
         user: "Tester".to_owned(),
         arch: "x64".to_owned(),
         integrity: "中".to_owned(),
+        is_efficiency_mode: false,
+        is_hung: false,
     }
 }
 
@@ -740,4 +743,40 @@ fn lifecycle_flash_tracks_new_and_exited_processes_for_two_seconds() {
     let later = app.visible_process_items();
     assert_eq!(later.len(), 1);
     assert_eq!(later[0].lifecycle, LifecycleState::Normal);
+}
+
+#[test]
+fn process_row_display_name_and_status_label_prioritize_friendly_names_and_states() {
+    let mut sample = process(100, "chrome.exe", 1024, 2.0);
+    sample.file_description = "Google Chrome".to_owned();
+    sample.window_title = "Pulse - GitHub".to_owned();
+    sample.is_efficiency_mode = true;
+
+    let row = ProcessRow::from(&sample);
+    assert_eq!(row.display_name(), ("Pulse - GitHub", Some("chrome.exe")));
+    assert_eq!(row.status_label(), Some("效率模式"));
+
+    let mut hung_row = row.clone();
+    hung_row.is_hung = true;
+    assert_eq!(hung_row.status_label(), Some("无响应"));
+
+    let mut desc_only = process(101, "svchost.exe", 512, 0.5);
+    desc_only.file_description = "Windows 服务主进程".to_owned();
+    let row2 = ProcessRow::from(&desc_only);
+    assert_eq!(
+        row2.display_name(),
+        ("Windows 服务主进程", Some("svchost.exe"))
+    );
+    assert_eq!(row2.status_label(), None);
+}
+
+#[test]
+fn view_rev_increments_on_snapshot_and_expand_toggle() {
+    let mut state = AppState::new();
+    let initial = state.view_rev;
+    state.apply_snapshot(Arc::new(snapshot(vec![process(10, "a.exe", 100, 1.0)])));
+    assert_ne!(state.view_rev, initial);
+    let after_snap = state.view_rev;
+    state.toggle_group_expanded("a.exe");
+    assert_ne!(state.view_rev, after_snap);
 }

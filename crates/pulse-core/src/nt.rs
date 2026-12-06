@@ -266,9 +266,12 @@ pub(super) fn parse_processes(
                 create_time: info.create_time,
                 exe_path: String::new(),
                 file_description: String::new(),
+                window_title: String::new(),
                 user: String::new(),
                 arch: String::new(),
                 integrity: String::new(),
+                is_efficiency_mode: false,
+                is_hung: false,
             },
             ProcessCounters {
                 create_time: info.create_time,
