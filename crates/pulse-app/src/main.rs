@@ -16,12 +16,13 @@ use pulse_core::{
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::theme::Theme;
 use pulse_ui::{
-    ActiveTab, AffinityPreset, DoubleClickAction, PulseUi, UiAction, extract_exe_from_cmd,
+    ActiveTab, AffinityPreset, DoubleClickAction, HunterLockRow, HunterMode, PulseUi, UiAction,
+    extract_exe_from_cmd,
 };
 use pulse_win32::{
     WindowConfig, WindowHandler, close_window, copy_to_clipboard, hide_to_tray, invalidate,
-    open_file_location, post_snapshot_ready, relaunch_elevated, run_window, set_animation_timer,
-    toggle_maximize_window, update_tray_icon_metrics,
+    open_file_location, post_snapshot_ready, read_from_clipboard, relaunch_elevated, run_window,
+    set_animation_timer, toggle_maximize_window, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -212,31 +213,66 @@ impl PulseApp {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(trimmed);
-        match find_file_lockers(trimmed) {
-            Ok(lockers) if lockers.is_empty() => {
-                if let Some(ui) = &mut self.ui {
-                    ui.show_toast(format!("{file_name} 当前未被任何进程锁定"));
-                }
-            }
+        if let Some(ui) = &mut self.ui {
+            ui.active_tab = ActiveTab::Hunter;
+            ui.hunter_mode = HunterMode::File;
+            ui.hunter_file_input = trimmed.to_owned();
+            ui.hunter_file_focused = false;
+            ui.hunter_port_focused = false;
+            ui.search_focused = false;
+            ui.reset_scroll();
+        }
+        let res = find_file_lockers(trimmed);
+        match res {
             Ok(lockers) => {
-                let first = &lockers[0];
-                self.state.selected_pid = Some(first.pid);
-                self.state.mode = ViewMode::Pro;
+                let snap_procs = self
+                    .state
+                    .latest
+                    .as_ref()
+                    .map(|s| s.processes.as_slice())
+                    .unwrap_or(&[]);
+                let rows: Vec<HunterLockRow> = lockers
+                    .into_iter()
+                    .map(|info| {
+                        let sample = snap_procs.iter().find(|p| p.pid == info.pid);
+                        let exe_path = sample.map(|p| p.exe_path.clone()).unwrap_or_default();
+                        let is_suspended = sample.is_some_and(|p| p.is_suspended);
+                        let process_name = if info.process_name.is_empty() {
+                            sample.map_or_else(|| format!("PID {}", info.pid), |p| p.name.clone())
+                        } else {
+                            info.process_name
+                        };
+                        HunterLockRow {
+                            pid: info.pid,
+                            process_name,
+                            service_name: info.service_name,
+                            app_type: info.app_type,
+                            is_suspended,
+                            exe_path,
+                        }
+                    })
+                    .collect();
+                let cnt = rows.len();
+                let first_desc = rows
+                    .first()
+                    .map(|r| format!("{} (PID {})", r.process_name, r.pid))
+                    .unwrap_or_default();
                 if let Some(ui) = &mut self.ui {
-                    ui.active_tab = ActiveTab::Processes;
-                    ui.search_focused = false;
-                    self.state.search_query.clear();
-                    ui.show_toast(format!(
-                        "{file_name} 被 {} (PID {}) 等 {} 个进程占用",
-                        first.process_name,
-                        first.pid,
-                        lockers.len()
-                    ));
+                    ui.hunter_queried_path = Some(trimmed.to_owned());
+                    ui.hunter_lockers = rows;
+                    ui.hunter_error = None;
+                    if cnt == 0 {
+                        ui.show_toast(format!("{file_name} 当前无进程占用"));
+                    } else {
+                        ui.show_toast(format!("{file_name} 被 {first_desc} 等 {cnt} 个进程占用"));
+                    }
                 }
-                self.refresh_selected_detail();
             }
             Err(e) => {
                 if let Some(ui) = &mut self.ui {
+                    ui.hunter_queried_path = Some(trimmed.to_owned());
+                    ui.hunter_lockers.clear();
+                    ui.hunter_error = Some(e.to_string());
                     ui.show_toast(format!("查占用失败: {e}"));
                 }
             }
@@ -266,6 +302,14 @@ impl PulseApp {
         match cmd {
             PaletteCommand::Empty => {}
             PaletteCommand::KillPort(port) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.active_tab = ActiveTab::Hunter;
+                    ui.hunter_mode = HunterMode::Port;
+                    ui.hunter_port_input = format!(":{port}");
+                    ui.hunter_file_focused = false;
+                    ui.hunter_port_focused = false;
+                    ui.reset_scroll();
+                }
                 let pid = self
                     .state
                     .latest
@@ -459,6 +503,10 @@ impl WindowHandler for PulseApp {
             }
             ui.search_focused = action == UiAction::FocusSearch;
             ui.rule_input_focused = action == UiAction::FocusRuleInput;
+            if action != UiAction::FocusHunterInput {
+                ui.hunter_file_focused = false;
+                ui.hunter_port_focused = false;
+            }
             if ui.run_modal_open {
                 ui.run_input_focused = action == UiAction::FocusRunInput;
             }
@@ -493,6 +541,7 @@ impl WindowHandler for PulseApp {
             UiAction::SelectMetric(metric) => {
                 if let Some(ui) = &mut self.ui {
                     ui.active_metric = metric;
+                    ui.reset_scroll();
                 }
             }
             UiAction::SetMode(mode) => {
@@ -511,6 +560,99 @@ impl WindowHandler for PulseApp {
             UiAction::ToggleCpuGrid => {
                 if let Some(ui) = &mut self.ui {
                     ui.cpu_grid_mode = !ui.cpu_grid_mode;
+                    ui.reset_scroll();
+                }
+            }
+            UiAction::SetCpuGrid(grid) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.cpu_grid_mode = grid;
+                    ui.reset_scroll();
+                }
+            }
+            UiAction::SetHunterMode(mode) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.hunter_mode = mode;
+                    ui.hunter_file_focused = false;
+                    ui.hunter_port_focused = false;
+                    ui.reset_scroll();
+                }
+            }
+            UiAction::FocusHunterInput => {
+                if let Some(ui) = &mut self.ui {
+                    match ui.hunter_mode {
+                        HunterMode::File => {
+                            ui.hunter_file_focused = true;
+                            ui.hunter_port_focused = false;
+                        }
+                        HunterMode::Port => {
+                            ui.hunter_port_focused = true;
+                            ui.hunter_file_focused = false;
+                        }
+                    }
+                }
+            }
+            UiAction::RunHunterFileCheck => {
+                let path = self
+                    .ui
+                    .as_ref()
+                    .map(|u| u.hunter_file_input.clone())
+                    .unwrap_or_default();
+                if path.trim().is_empty() {
+                    if let Some(ui) = &mut self.ui {
+                        ui.show_toast("请输入或拖入文件/目录路径");
+                    }
+                } else {
+                    self.inspect_file_locks(&path);
+                }
+            }
+            UiAction::ClearHunterFile => {
+                if let Some(ui) = &mut self.ui {
+                    ui.hunter_file_input.clear();
+                    ui.hunter_queried_path = None;
+                    ui.hunter_lockers.clear();
+                    ui.hunter_error = None;
+                    ui.reset_scroll();
+                }
+            }
+            UiAction::RunHunterPortQuery => {
+                if let Some(ui) = &mut self.ui {
+                    ui.hunter_port_focused = false;
+                    ui.reset_scroll();
+                    let cnt = ui.hunter_filtered_ports(&self.state).len();
+                    ui.show_toast(format!("匹配到 {cnt} 个端口"));
+                }
+            }
+            UiAction::SelectQuickPort(port) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.hunter_mode = HunterMode::Port;
+                    ui.hunter_port_input = format!(":{port}");
+                    ui.hunter_port_focused = false;
+                    ui.reset_scroll();
+                }
+            }
+            UiAction::ClearHunterPort => {
+                if let Some(ui) = &mut self.ui {
+                    ui.hunter_port_input.clear();
+                    ui.reset_scroll();
+                }
+            }
+            UiAction::CopyHunterPortAddress(idx) => {
+                let addr = self
+                    .ui
+                    .as_ref()
+                    .and_then(|u| {
+                        u.hunter_filtered_ports(&self.state)
+                            .get(idx)
+                            .map(|p| format!("{}:{}", p.local_addr, p.local_port))
+                    })
+                    .unwrap_or_default();
+                let ok = !addr.is_empty() && copy_to_clipboard(hwnd, &addr);
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(if ok {
+                        "已复制本地地址"
+                    } else {
+                        "复制失败"
+                    });
                 }
             }
             UiAction::CycleSort => {
@@ -1217,6 +1359,7 @@ impl WindowHandler for PulseApp {
     fn on_mouse_wheel(&mut self, hwnd: HWND, delta: f32) {
         let count = match self.ui.as_ref().map(|u| u.active_tab) {
             Some(ActiveTab::Network) => self.state.visible_ports().len(),
+            Some(ActiveTab::Hunter) | Some(ActiveTab::Performance) => 0,
             Some(ActiveTab::Startup) => self.ui.as_ref().map_or(0, |u| u.startups.len()),
             Some(ActiveTab::Users) => self
                 .ui
@@ -1330,6 +1473,34 @@ impl WindowHandler for PulseApp {
             return;
         }
 
+        if ctrl && (vk == b'V' as u16) {
+            if let Some(clip) = read_from_clipboard(hwnd) {
+                let text = clip.lines().next().unwrap_or("").trim();
+                if !text.is_empty() {
+                    if let Some(ui) = &mut self.ui {
+                        if ui.palette_open {
+                            ui.palette_input.push_str(text);
+                            ui.palette_selected = 0;
+                        } else if ui.run_modal_open && ui.run_input_focused {
+                            ui.run_input.push_str(text);
+                        } else if ui.rule_input_focused {
+                            ui.rule_input.push_str(text);
+                        } else if ui.hunter_file_focused {
+                            ui.hunter_file_input.push_str(text);
+                        } else if ui.hunter_port_focused {
+                            ui.hunter_port_input.push_str(text);
+                            ui.reset_scroll();
+                        } else if ui.search_focused {
+                            self.state.search_query.push_str(text);
+                            ui.reset_scroll();
+                        }
+                    }
+                    invalidate(hwnd);
+                }
+            }
+            return;
+        }
+
         if ctrl && (vk == b'F' as u16) {
             if let Some(ui) = &mut self.ui {
                 ui.close_context_menu();
@@ -1348,6 +1519,10 @@ impl WindowHandler for PulseApp {
                     handled = true;
                 } else if ui.is_context_menu_open() {
                     ui.close_context_menu();
+                    handled = true;
+                } else if ui.hunter_file_focused || ui.hunter_port_focused {
+                    ui.hunter_file_focused = false;
+                    ui.hunter_port_focused = false;
                     handled = true;
                 } else if ui.search_focused || !self.state.search_query.is_empty() {
                     ui.search_focused = false;
@@ -1384,6 +1559,35 @@ impl WindowHandler for PulseApp {
             self.refresh_selected_detail();
             self.ensure_animating(hwnd);
             invalidate(hwnd);
+            return;
+        }
+
+        let hunter_file_focused = self.ui.as_ref().is_some_and(|u| u.hunter_file_focused);
+        if hunter_file_focused {
+            if vk == 0x0D {
+                let path = self
+                    .ui
+                    .as_ref()
+                    .map(|u| u.hunter_file_input.clone())
+                    .unwrap_or_default();
+                if !path.trim().is_empty() {
+                    self.inspect_file_locks(&path);
+                }
+                self.ensure_animating(hwnd);
+                invalidate(hwnd);
+            }
+            return;
+        }
+
+        let hunter_port_focused = self.ui.as_ref().is_some_and(|u| u.hunter_port_focused);
+        if hunter_port_focused {
+            if vk == 0x0D {
+                if let Some(ui) = &mut self.ui {
+                    ui.hunter_port_focused = false;
+                }
+                self.ensure_animating(hwnd);
+                invalidate(hwnd);
+            }
             return;
         }
 
@@ -1511,6 +1715,26 @@ impl WindowHandler for PulseApp {
                     ui.rule_input.pop();
                 } else if !ch.is_control() {
                     ui.rule_input.push(ch);
+                }
+                invalidate(hwnd);
+                return;
+            }
+            if ui.hunter_file_focused {
+                if ch == '\u{8}' {
+                    ui.hunter_file_input.pop();
+                } else if !ch.is_control() {
+                    ui.hunter_file_input.push(ch);
+                }
+                invalidate(hwnd);
+                return;
+            }
+            if ui.hunter_port_focused {
+                if ch == '\u{8}' {
+                    ui.hunter_port_input.pop();
+                    ui.reset_scroll();
+                } else if !ch.is_control() {
+                    ui.hunter_port_input.push(ch);
+                    ui.reset_scroll();
                 }
                 invalidate(hwnd);
                 return;

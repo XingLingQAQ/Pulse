@@ -26,6 +26,7 @@ pub enum ActiveTab {
     Details,
     Services,
     Network,
+    Hunter,
     Settings,
 }
 
@@ -39,6 +40,7 @@ impl ActiveTab {
             Self::Details => "详细信息",
             Self::Services => "服务",
             Self::Network => "端口与网络",
+            Self::Hunter => "占用猎手",
             Self::Settings => "设置",
         }
     }
@@ -52,9 +54,26 @@ impl ActiveTab {
             Self::Details => 4,
             Self::Services => 5,
             Self::Network => 6,
-            Self::Settings => 7,
+            Self::Hunter => 7,
+            Self::Settings => 8,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HunterMode {
+    File,
+    Port,
+}
+
+#[derive(Debug, Clone)]
+pub struct HunterLockRow {
+    pub pid: u32,
+    pub process_name: String,
+    pub service_name: String,
+    pub app_type: &'static str,
+    pub is_suspended: bool,
+    pub exe_path: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +101,15 @@ pub enum UiAction {
     SetFilter(ProcessFilter),
     ToggleTreeView,
     ToggleCpuGrid,
+    SetCpuGrid(bool),
+    SetHunterMode(HunterMode),
+    FocusHunterInput,
+    RunHunterFileCheck,
+    ClearHunterFile,
+    RunHunterPortQuery,
+    SelectQuickPort(u16),
+    ClearHunterPort,
+    CopyHunterPortAddress(usize),
     CycleSort,
     TogglePause,
     EndSelected,
@@ -178,6 +206,10 @@ enum ContextTarget {
         index: usize,
         pid: u32,
     },
+    HunterPort {
+        index: usize,
+        pid: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +285,14 @@ pub struct PulseUi {
     pub rule_input: String,
     pub rule_input_focused: bool,
     pub rule_action_idx: usize,
+    pub hunter_mode: HunterMode,
+    pub hunter_file_input: String,
+    pub hunter_file_focused: bool,
+    pub hunter_queried_path: Option<String>,
+    pub hunter_lockers: Vec<HunterLockRow>,
+    pub hunter_error: Option<String>,
+    pub hunter_port_input: String,
+    pub hunter_port_focused: bool,
     pub icon_cache: IconCache,
     painter: Painter,
     hit_regions: Vec<HitRegion>,
@@ -325,6 +365,14 @@ impl PulseUi {
             rule_input: String::new(),
             rule_input_focused: false,
             rule_action_idx: 0,
+            hunter_mode: HunterMode::File,
+            hunter_file_input: String::new(),
+            hunter_file_focused: false,
+            hunter_queried_path: None,
+            hunter_lockers: Vec::new(),
+            hunter_error: None,
+            hunter_port_input: String::new(),
+            hunter_port_focused: false,
             icon_cache: IconCache::new(),
             painter: Painter::new(dpi)?,
             hit_regions: Vec::with_capacity(180),
@@ -408,7 +456,7 @@ impl PulseUi {
     }
 
     pub fn scroll(&mut self, wheel_steps: f32, total_rows: usize) {
-        let content_h = (total_rows as f32) * (ROW_H + 1.0);
+        let content_h = self.list_content_h.max((total_rows as f32) * (ROW_H + 1.0));
         let max_scroll = (content_h - self.list_viewport.h).max(0.0);
         self.scroll_target = (self.scroll_target - wheel_steps * 64.0).clamp(0.0, max_scroll);
     }
@@ -509,8 +557,8 @@ impl PulseUi {
         let idx = self.active_tab.nav_index();
         if idx <= 5 {
             50.0 + idx as f32 * 35.0 + 7.5
-        } else if idx == 6 {
-            50.0 + 6.0 * 35.0 + 12.0 + 7.5
+        } else if idx <= 7 {
+            50.0 + idx as f32 * 35.0 + 12.0 + 7.5
         } else {
             (self.height - 53.0) + 10.0 + 7.5
         }
@@ -805,6 +853,40 @@ impl PulseUi {
                     action: UiAction::KillPortPid(pid),
                 },
             ],
+            ContextTarget::HunterPort { index, pid } => vec![
+                ContextMenuItem {
+                    label: "查看专业详情",
+                    hint: "双击",
+                    enabled: pid > 0,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::OpenProInspectorPid(pid),
+                },
+                ContextMenuItem {
+                    label: "定位到对应进程",
+                    hint: "",
+                    enabled: pid > 0,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::LocatePortPid(pid),
+                },
+                ContextMenuItem {
+                    label: "复制本地地址",
+                    hint: "",
+                    enabled: true,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::CopyHunterPortAddress(index),
+                },
+                ContextMenuItem {
+                    label: "释放端口 (结束进程)",
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: true,
+                    separator_before: true,
+                    action: UiAction::KillPortPid(pid),
+                },
+            ],
         };
 
         self.context_menu = ContextMenuState {
@@ -962,6 +1044,7 @@ impl PulseUi {
             ActiveTab::Details => self.draw_details_tab(body_r, state),
             ActiveTab::Services => self.draw_services_tab(body_r, state),
             ActiveTab::Network => self.draw_network_tab(body_r, state),
+            ActiveTab::Hunter => self.draw_hunter_tab(body_r, state),
             ActiveTab::Settings => self.draw_settings_tab(body_r, state),
         }
 
@@ -1099,6 +1182,17 @@ impl PulseUi {
             "◎",
             "端口与网络",
             port_count,
+        );
+        y += 35.0;
+        let hunter_badge = (self.hunter_mode == HunterMode::File
+            && !self.hunter_lockers.is_empty())
+        .then_some(self.hunter_lockers.len());
+        self.draw_nav_button(
+            Rect::new(r.x + 10.0, y, r.w - 20.0, 33.0),
+            ActiveTab::Hunter,
+            "◈",
+            "占用猎手",
+            hunter_badge,
         );
 
         let footer_y = (r.y + r.h - 53.0).round() + 0.5;
@@ -2746,42 +2840,100 @@ impl PulseUi {
             }
         };
 
-        self.painter.draw_text(
-            &title,
-            Rect::new(px, right_r.y + 22.0, pw - 240.0, 22.0),
-            FontStyle::Brand,
-            TextAlign::Left,
-            t.text_1,
-        );
-        self.painter.draw_text(
-            "60 秒定长环形缓冲 · 按需局部重绘",
-            Rect::new(px, right_r.y + 44.0, pw - 240.0, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
         if self.active_metric == PerfMetric::Cpu {
-            self.draw_outline_btn(
-                Rect::new(px + pw - 236.0, right_r.y + 22.0, 94.0, 26.0),
-                if self.cpu_grid_mode {
-                    "总览曲线"
-                } else {
-                    "逻辑核心"
-                },
-                self.cpu_grid_mode,
-                false,
-                UiAction::ToggleCpuGrid,
+            let s = state.latest.as_ref().map(|x| &x.summary);
+            let logical_cpus = s
+                .map(|x| x.logical_cpus as usize)
+                .filter(|&n| n > 0)
+                .unwrap_or_else(|| s.map_or(0, |x| x.per_core_cpu.len()));
+            let seg2_label = if logical_cpus > 0 {
+                format!("逻辑核心 ({logical_cpus})")
+            } else {
+                "逻辑核心".to_owned()
+            };
+            let seg1_w = 58.0;
+            let seg2_w = if logical_cpus >= 100 {
+                114.0
+            } else if logical_cpus > 0 {
+                104.0
+            } else {
+                78.0
+            };
+            let track_w = seg1_w + seg2_w + 8.0;
+            let seg_y = (right_r.y + 20.0 + (44.0 - 28.0) * 0.5).round();
+            let track_r = Rect::new((px + pw - track_w).round(), seg_y, track_w, 28.0);
+
+            self.painter.draw_text(
+                "CPU",
+                Rect::new(px, right_r.y + 20.0, 44.0, 26.0),
+                FontStyle::Brand,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.painter.draw_text(
+                &big_val,
+                Rect::new(
+                    px + 48.0,
+                    right_r.y + 18.0,
+                    (pw - track_w - 60.0).max(80.0),
+                    28.0,
+                ),
+                FontStyle::KpiValue,
+                TextAlign::Left,
+                t.text_1,
+            );
+            let sub = s
+                .map(|x| {
+                    if logical_cpus > 0 {
+                        format!("{} · {} 逻辑核心", x.cpu_name, logical_cpus)
+                    } else {
+                        x.cpu_name.clone()
+                    }
+                })
+                .unwrap_or_else(|| "正在采集处理器信息...".to_owned());
+            self.painter.draw_text(
+                &sub,
+                Rect::new(px, right_r.y + 48.0, (pw - track_w - 16.0).max(120.0), 16.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+
+            self.draw_segmented_two(
+                track_r,
+                seg1_w,
+                "总览",
+                &seg2_label,
+                !self.cpu_grid_mode,
+                UiAction::SetCpuGrid(false),
+                UiAction::SetCpuGrid(true),
+            );
+        } else {
+            self.painter.draw_text(
+                &title,
+                Rect::new(px, right_r.y + 22.0, pw - 150.0, 22.0),
+                FontStyle::Brand,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.painter.draw_text(
+                "60 秒定长环形缓冲 · 按需局部重绘",
+                Rect::new(px, right_r.y + 44.0, pw - 150.0, 16.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+            self.painter.draw_text(
+                &big_val,
+                Rect::new(px + pw - 134.0, right_r.y + 22.0, 134.0, 28.0),
+                FontStyle::KpiValue,
+                TextAlign::Right,
+                t.text_1,
             );
         }
-        self.painter.draw_text(
-            &big_val,
-            Rect::new(px + pw - 134.0, right_r.y + 22.0, 134.0, 28.0),
-            FontStyle::KpiValue,
-            TextAlign::Right,
-            t.text_1,
-        );
 
-        let chart_r = Rect::new(px, right_r.y + 78.0, pw, 260.0);
+        let chart_h = (right_r.h - 78.0 - 96.0).clamp(240.0, 340.0);
+        let chart_r = Rect::new(px, right_r.y + 78.0, pw, chart_h);
         self.painter.fill_rounded_rect(chart_r, 12.0, t.panel);
         self.painter
             .stroke_rounded_rect(chart_r, 12.0, 1.0, t.border);
@@ -2805,49 +2957,82 @@ impl PulseUi {
                     2
                 } else if cores.len() <= 16 {
                     4
+                } else if cores.len() <= 32 && pw < 720.0 {
+                    6
                 } else {
                     8
                 };
                 let rows_cnt = cores.len().div_ceil(cols).max(1);
                 let pad = 12.0;
                 let gap = 8.0;
-                let cell_w = (chart_r.w - pad * 2.0 - gap * (cols - 1) as f32) / cols as f32;
-                let cell_h = ((chart_r.h - pad * 2.0 - gap * (rows_cnt - 1) as f32)
-                    / rows_cnt as f32)
-                    .max(24.0);
+                let cell_w =
+                    ((chart_r.w - pad * 2.0 - gap * (cols - 1) as f32) / cols as f32).floor();
+                let avail_h = chart_r.h - pad * 2.0 - gap * (rows_cnt - 1) as f32;
+                let cell_h = (avail_h / rows_cnt as f32).clamp(46.0, 74.0).floor();
+                let grid_h = pad * 2.0 + rows_cnt as f32 * cell_h + (rows_cnt - 1) as f32 * gap;
+                self.list_viewport = chart_r;
+                self.list_content_h = grid_h;
+                let max_scroll = (grid_h - chart_r.h).max(0.0);
+                if self.scroll_offset > max_scroll {
+                    self.scroll_offset = max_scroll;
+                    self.scroll_target = max_scroll;
+                }
+
+                self.painter.push_clip(chart_r);
                 for (idx, &pct) in cores.iter().enumerate() {
                     let c = idx % cols;
                     let rr = idx / cols;
                     let cr = Rect::new(
-                        chart_r.x + pad + c as f32 * (cell_w + gap),
-                        chart_r.y + pad + rr as f32 * (cell_h + gap),
+                        (chart_r.x + pad + c as f32 * (cell_w + gap)).round(),
+                        (chart_r.y + pad + rr as f32 * (cell_h + gap) - self.scroll_offset).round(),
                         cell_w,
                         cell_h,
                     );
+                    if cr.y + cr.h < chart_r.y || cr.y > chart_r.y + chart_r.h {
+                        continue;
+                    }
                     self.painter.fill_rounded_rect(cr, 6.0, t.subtle);
-                    let fill_h = ((cr.h - 4.0) * (pct / 100.0)).max(2.0);
-                    let mut bar_c = t.ink;
-                    bar_c.a = 0.16;
-                    self.painter.fill_rounded_rect(
-                        Rect::new(cr.x + 2.0, cr.y + cr.h - 2.0 - fill_h, cr.w - 4.0, fill_h),
-                        4.0,
-                        bar_c,
-                    );
+                    self.painter.stroke_rounded_rect(cr, 6.0, 1.0, t.border);
                     self.painter.draw_text(
-                        &format!("C{idx}"),
-                        Rect::new(cr.x + 6.0, cr.y + 4.0, 28.0, 14.0),
+                        &format!("CPU {idx}"),
+                        Rect::new(cr.x + 8.0, cr.y + 6.0, (cr.w * 0.54).max(36.0), 16.0),
                         FontStyle::SmallMono,
                         TextAlign::Left,
                         t.text_3,
                     );
                     self.painter.draw_text(
                         &format!("{pct:.0}%"),
-                        Rect::new(cr.x + 6.0, cr.y + cr.h - 20.0, cr.w - 12.0, 16.0),
+                        Rect::new(
+                            cr.x + cr.w * 0.45,
+                            cr.y + 6.0,
+                            (cr.w * 0.55 - 8.0).max(28.0),
+                            16.0,
+                        ),
                         FontStyle::SmallMono,
                         TextAlign::Right,
                         t.text_1,
                     );
+                    let bar_w = (cr.w - 16.0).max(8.0);
+                    let bar_y = (cr.y + cr.h - 12.0).round();
+                    self.painter.fill_rounded_rect(
+                        Rect::new(cr.x + 8.0, bar_y, bar_w, 4.0),
+                        2.0,
+                        t.track,
+                    );
+                    let fill_w = (bar_w * (pct / 100.0).clamp(0.0, 1.0)).max(if pct > 0.5 {
+                        2.0
+                    } else {
+                        0.0
+                    });
+                    if fill_w > 0.0 {
+                        self.painter.fill_rounded_rect(
+                            Rect::new(cr.x + 8.0, bar_y, fill_w, 4.0),
+                            2.0,
+                            t.ink,
+                        );
+                    }
                 }
+                self.painter.pop_clip();
             }
         } else {
             let mut area_fill = t.ink;
@@ -3755,6 +3940,683 @@ impl PulseUi {
                     pid: p.pid,
                 },
             });
+        }
+    }
+
+    pub fn hunter_filtered_ports<'a>(&self, state: &'a AppState) -> Vec<&'a ListeningPort> {
+        let Some(snap) = &state.latest else {
+            return Vec::new();
+        };
+        let raw = self.hunter_port_input.trim().to_lowercase();
+        if raw.is_empty() {
+            return snap.ports.iter().collect();
+        }
+        if let Some(rest) = raw.strip_prefix(':') {
+            if rest.is_empty() {
+                return snap.ports.iter().collect();
+            }
+            if let Ok(exact_port) = rest.parse::<u16>() {
+                return snap
+                    .ports
+                    .iter()
+                    .filter(|p| p.local_port == exact_port)
+                    .collect();
+            }
+            return snap
+                .ports
+                .iter()
+                .filter(|p| p.local_port.to_string().starts_with(rest))
+                .collect();
+        }
+        snap.ports
+            .iter()
+            .filter(|p| {
+                let proto = match p.protocol {
+                    PortProtocol::Tcp => "tcp",
+                    PortProtocol::Udp => "udp",
+                };
+                p.local_port.to_string().contains(&raw)
+                    || proto.contains(&raw)
+                    || p.process_name.to_lowercase().contains(&raw)
+                    || p.local_addr.to_lowercase().contains(&raw)
+                    || p.pid.to_string().contains(&raw)
+            })
+            .collect()
+    }
+
+    fn draw_hunter_tab(&mut self, r: Rect, state: &AppState) {
+        let t = self.theme;
+        let filtered_ports = if self.hunter_mode == HunterMode::Port {
+            self.hunter_filtered_ports(state)
+        } else {
+            Vec::new()
+        };
+        let summary = match self.hunter_mode {
+            HunterMode::File => {
+                if self.hunter_queried_path.is_some() {
+                    format!("{} 个占用进程", self.hunter_lockers.len())
+                } else {
+                    "Restart Manager API".to_owned()
+                }
+            }
+            HunterMode::Port => format!("{} 个匹配端口", filtered_ports.len()),
+        };
+        let body = self.draw_page_header(
+            r,
+            "占用猎手",
+            "快速排查文件锁定进程与开发端口占用",
+            &summary,
+        );
+
+        let px = body.x + 20.0;
+        let pw = (body.w - 40.0).max(200.0);
+        let card_r = Rect::new(px, body.y + 8.0, pw, 126.0);
+        self.painter.fill_rounded_rect(card_r, 10.0, t.panel);
+        self.painter
+            .stroke_rounded_rect(card_r, 10.0, 1.0, t.border);
+
+        // Top-left segmented switch: 文件占用 | 端口速查
+        let seg_r = Rect::new(
+            (card_r.x + 14.0).round(),
+            (card_r.y + 12.0).round(),
+            168.0,
+            28.0,
+        );
+        self.draw_segmented_two(
+            seg_r,
+            79.0,
+            "文件占用",
+            "端口速查",
+            self.hunter_mode == HunterMode::File,
+            UiAction::SetHunterMode(HunterMode::File),
+            UiAction::SetHunterMode(HunterMode::Port),
+        );
+
+        let hint_txt = match self.hunter_mode {
+            HunterMode::File => "支持 Ctrl+V 粘贴路径 · Enter 立即检查",
+            HunterMode::Port => "支持 :8080 / 8080 / 协议关键字实时过滤",
+        };
+        self.painter.draw_text(
+            hint_txt,
+            Rect::new(
+                seg_r.x + seg_r.w + 12.0,
+                seg_r.y,
+                (pw - 210.0).max(80.0),
+                28.0,
+            ),
+            FontStyle::Small,
+            TextAlign::Right,
+            t.text_3,
+        );
+
+        let row_y = (card_r.y + 48.0).round();
+        let clear_w = 64.0;
+        let primary_w = 88.0;
+        let clear_r = Rect::new(
+            (card_r.x + card_r.w - 14.0 - clear_w).round(),
+            row_y,
+            clear_w,
+            32.0,
+        );
+        let primary_r = Rect::new(
+            (clear_r.x - 8.0 - primary_w).round(),
+            row_y,
+            primary_w,
+            32.0,
+        );
+        let inp_w = (primary_r.x - 8.0 - (card_r.x + 14.0)).max(100.0);
+        let inp_r = Rect::new((card_r.x + 14.0).round(), row_y, inp_w, 32.0);
+
+        match self.hunter_mode {
+            HunterMode::File => {
+                self.painter.fill_rounded_rect(inp_r, 7.0, t.subtle);
+                self.painter.stroke_rounded_rect(
+                    inp_r,
+                    7.0,
+                    1.0,
+                    if self.hunter_file_focused {
+                        t.ink
+                    } else {
+                        t.border
+                    },
+                );
+                let inp_txt = if self.hunter_file_input.is_empty() {
+                    if self.hunter_file_focused {
+                        "|".to_owned()
+                    } else {
+                        "输入或粘贴文件 / 目录路径，例如 D:\\logs\\app.log".to_owned()
+                    }
+                } else if self.hunter_file_focused {
+                    format!("{}|", self.hunter_file_input)
+                } else {
+                    self.hunter_file_input.clone()
+                };
+                self.painter.draw_text(
+                    &inp_txt,
+                    Rect::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 20.0, inp_r.h),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    if self.hunter_file_input.is_empty() && !self.hunter_file_focused {
+                        t.text_3
+                    } else {
+                        t.text_1
+                    },
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: inp_r,
+                    action: UiAction::FocusHunterInput,
+                });
+
+                self.draw_primary_btn(primary_r, "检查占用", UiAction::RunHunterFileCheck);
+                self.draw_outline_btn(clear_r, "清空", false, false, UiAction::ClearHunterFile);
+
+                let drop_r = Rect::new(
+                    (card_r.x + 14.0).round(),
+                    (card_r.y + 88.0).round(),
+                    (pw - 28.0).max(80.0),
+                    26.0,
+                );
+                self.painter
+                    .draw_dashed_rect(drop_r, 5.0, 4.0, 1.0, t.border_strong);
+                self.painter.draw_text(
+                    "将任意文件或目录拖入窗口任意位置，自动切至此页并立即查询占用",
+                    drop_r,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.text_3,
+                );
+            }
+            HunterMode::Port => {
+                self.painter.fill_rounded_rect(inp_r, 7.0, t.subtle);
+                self.painter.stroke_rounded_rect(
+                    inp_r,
+                    7.0,
+                    1.0,
+                    if self.hunter_port_focused {
+                        t.ink
+                    } else {
+                        t.border
+                    },
+                );
+                let inp_txt = if self.hunter_port_input.is_empty() {
+                    if self.hunter_port_focused {
+                        "|".to_owned()
+                    } else {
+                        "输入端口号 (如 8080 / :8080) 或协议关键字 (TCP / UDP)".to_owned()
+                    }
+                } else if self.hunter_port_focused {
+                    format!("{}|", self.hunter_port_input)
+                } else {
+                    self.hunter_port_input.clone()
+                };
+                self.painter.draw_text(
+                    &inp_txt,
+                    Rect::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 20.0, inp_r.h),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    if self.hunter_port_input.is_empty() && !self.hunter_port_focused {
+                        t.text_3
+                    } else {
+                        t.text_1
+                    },
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: inp_r,
+                    action: UiAction::FocusHunterInput,
+                });
+
+                self.draw_primary_btn(primary_r, "查询端口", UiAction::RunHunterPortQuery);
+                self.draw_outline_btn(clear_r, "清空", false, false, UiAction::ClearHunterPort);
+
+                // Quick dev port pills row
+                let pill_y = (card_r.y + 88.0).round();
+                self.painter.draw_text(
+                    "常用端口",
+                    Rect::new(card_r.x + 14.0, pill_y, 56.0, 24.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                let quick_ports: [u16; 7] = [80, 443, 3000, 5173, 8080, 5432, 6379];
+                let active_port_num = self
+                    .hunter_port_input
+                    .trim()
+                    .trim_start_matches(':')
+                    .parse::<u16>()
+                    .ok();
+                let mut qx = (card_r.x + 74.0).round();
+                for port in quick_ports {
+                    let pr = Rect::new(qx, pill_y, 54.0, 24.0);
+                    if pr.x + pr.w > card_r.x + card_r.w - 14.0 {
+                        break;
+                    }
+                    let active = active_port_num == Some(port);
+                    let hovered = !self.run_modal_open
+                        && !self.context_menu.open
+                        && pr.contains(self.hover_pos.0, self.hover_pos.1);
+                    if active {
+                        self.painter.fill_rounded_rect(pr, 12.0, t.ink);
+                    } else {
+                        self.painter.fill_rounded_rect(
+                            pr,
+                            12.0,
+                            if hovered { t.hover } else { t.subtle },
+                        );
+                        self.painter.stroke_rounded_rect(pr, 12.0, 1.0, t.border);
+                    }
+                    self.painter.draw_text(
+                        &format!(":{port}"),
+                        pr,
+                        FontStyle::SmallMono,
+                        TextAlign::Center,
+                        if active { t.ink_inv } else { t.text_2 },
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: pr,
+                        action: UiAction::SelectQuickPort(port),
+                    });
+                    qx += 60.0;
+                }
+            }
+        }
+
+        let table_top = card_r.y + card_r.h + 10.0;
+        let hdr = Rect::new(px, table_top + 4.0, pw, COLHDR_H - 4.0);
+        let list_y = table_top + COLHDR_H;
+        let list_h = (body.y + body.h - list_y).max(1.0);
+        self.list_viewport = Rect::new(body.x, list_y, body.w, list_h);
+
+        match self.hunter_mode {
+            HunterMode::File => {
+                let (pid_w, type_w, act_w) = (70.0, 120.0, 132.0);
+                let proc_w = ((hdr.w - pid_w - type_w - act_w) * 0.36).clamp(130.0, 240.0);
+                let path_w = (hdr.w - proc_w - pid_w - type_w - act_w).max(100.0);
+
+                self.painter.draw_text(
+                    "进程",
+                    Rect::new(hdr.x, hdr.y, proc_w, hdr.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                let mut cx = hdr.x + proc_w;
+                self.painter.draw_text(
+                    "PID",
+                    Rect::new(cx, hdr.y, pid_w, hdr.h),
+                    FontStyle::SmallMono,
+                    TextAlign::Right,
+                    t.text_3,
+                );
+                cx += pid_w;
+                self.painter.draw_text(
+                    "类型 / 状态",
+                    Rect::new(cx + 12.0, hdr.y, type_w - 12.0, hdr.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                cx += type_w;
+                self.painter.draw_text(
+                    "完整路径",
+                    Rect::new(cx, hdr.y, path_w, hdr.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                cx += path_w;
+                self.painter.draw_text(
+                    "操作",
+                    Rect::new(cx, hdr.y, act_w, hdr.h),
+                    FontStyle::Small,
+                    TextAlign::Right,
+                    t.text_3,
+                );
+
+                if let Some(err) = &self.hunter_error {
+                    self.painter.draw_text(
+                        &format!("查询失败: {err}"),
+                        self.list_viewport,
+                        FontStyle::Body,
+                        TextAlign::Center,
+                        t.danger,
+                    );
+                    return;
+                }
+                if self.hunter_queried_path.is_none() {
+                    self.painter.draw_text(
+                        "输入路径、拖入文件或使用 Ctrl+K lock <path> 开始检查",
+                        self.list_viewport,
+                        FontStyle::Small,
+                        TextAlign::Center,
+                        t.text_3,
+                    );
+                    return;
+                }
+                if self.hunter_lockers.is_empty() {
+                    let cy = self.list_viewport.y + self.list_viewport.h * 0.36;
+                    self.painter.draw_text(
+                        "当前无进程占用该文件",
+                        Rect::new(self.list_viewport.x, cy, self.list_viewport.w, 24.0),
+                        FontStyle::BodyMedium,
+                        TextAlign::Center,
+                        t.text_1,
+                    );
+                    if let Some(q) = &self.hunter_queried_path {
+                        self.painter.draw_text(
+                            q,
+                            Rect::new(
+                                self.list_viewport.x + 24.0,
+                                cy + 26.0,
+                                self.list_viewport.w - 48.0,
+                                20.0,
+                            ),
+                            FontStyle::SmallMono,
+                            TextAlign::Center,
+                            t.text_3,
+                        );
+                    }
+                    return;
+                }
+
+                let stride = ROW_H + 1.0;
+                self.list_content_h = self.hunter_lockers.len() as f32 * stride + 8.0;
+                let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
+                let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
+                let lockers = self.hunter_lockers.clone();
+
+                for (idx, row) in lockers.iter().enumerate().skip(first_idx).take(visible_cnt) {
+                    let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
+                    if ry + ROW_H < list_y || ry > body.y + body.h {
+                        continue;
+                    }
+                    let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
+                    if !self.run_modal_open
+                        && !self.context_menu.open
+                        && rr.contains(self.hover_pos.0, self.hover_pos.1)
+                    {
+                        self.painter.fill_rounded_rect(rr, 8.0, t.hover);
+                    }
+
+                    let vx = rr.x + 10.0;
+                    self.draw_process_icon(
+                        &row.exe_path,
+                        Rect::new(vx, rr.y + (ROW_H - 18.0) * 0.5, 18.0, 18.0),
+                    );
+                    self.painter.draw_text(
+                        &row.process_name,
+                        Rect::new(vx + 26.0, rr.y, proc_w - 32.0, rr.h),
+                        FontStyle::BodyMedium,
+                        TextAlign::Left,
+                        t.text_1,
+                    );
+
+                    let mut rx = vx + proc_w;
+                    self.painter.draw_text(
+                        &row.pid.to_string(),
+                        Rect::new(rx, rr.y, pid_w, rr.h),
+                        FontStyle::Mono,
+                        TextAlign::Right,
+                        t.text_3,
+                    );
+                    rx += pid_w;
+
+                    let status_txt = if row.is_suspended {
+                        "已挂起".to_owned()
+                    } else if !row.service_name.is_empty() {
+                        format!("{} · {}", row.app_type, row.service_name)
+                    } else {
+                        row.app_type.to_owned()
+                    };
+                    self.painter.draw_text(
+                        &status_txt,
+                        Rect::new(rx + 12.0, rr.y, type_w - 18.0, rr.h),
+                        FontStyle::Small,
+                        TextAlign::Left,
+                        t.text_2,
+                    );
+                    rx += type_w;
+
+                    let path_txt = if row.exe_path.is_empty() {
+                        "—"
+                    } else {
+                        row.exe_path.as_str()
+                    };
+                    self.painter.draw_text(
+                        path_txt,
+                        Rect::new(rx, rr.y, path_w - 10.0, rr.h),
+                        FontStyle::SmallMono,
+                        TextAlign::Left,
+                        t.text_3,
+                    );
+                    rx += path_w;
+
+                    let detail_r = Rect::new(rx + act_w - 122.0, rr.y, 56.0, rr.h);
+                    let kill_r = Rect::new(rx + act_w - 60.0, rr.y, 56.0, rr.h);
+                    self.painter.draw_text(
+                        "查看详情",
+                        detail_r,
+                        FontStyle::Small,
+                        TextAlign::Right,
+                        t.text_2,
+                    );
+                    self.painter.draw_text(
+                        "结束任务",
+                        kill_r,
+                        FontStyle::Small,
+                        TextAlign::Right,
+                        if row.pid > 4 { t.danger } else { t.text_3 },
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: detail_r,
+                        action: UiAction::OpenProInspectorPid(row.pid),
+                    });
+                    if row.pid > 4 {
+                        self.hit_regions.push(HitRegion {
+                            rect: kill_r,
+                            action: UiAction::EndProcessPid(row.pid),
+                        });
+                    }
+                    self.dbl_regions.push(DoubleClickRegion {
+                        rect: rr,
+                        action: DoubleClickAction::OpenProInspector(row.pid),
+                    });
+                    self.rclick_regions.push(RClickRegion {
+                        rect: rr,
+                        target: ContextTarget::Process {
+                            pid: row.pid,
+                            has_children: false,
+                            is_expanded: false,
+                            is_suspended: row.is_suspended,
+                            has_exe: !row.exe_path.is_empty(),
+                        },
+                    });
+                }
+            }
+            HunterMode::Port => {
+                let (proto_w, addr_w, state_w, pid_w, act_w) = (56.0, 178.0, 86.0, 68.0, 132.0);
+                let proc_w = (hdr.w - proto_w - addr_w - state_w - pid_w - act_w).max(100.0);
+
+                self.painter.draw_text(
+                    "协议",
+                    Rect::new(hdr.x, hdr.y, proto_w, hdr.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                let mut cx = hdr.x + proto_w;
+                self.painter.draw_text(
+                    "本地地址:端口",
+                    Rect::new(cx, hdr.y, addr_w, hdr.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                cx += addr_w;
+                self.painter.draw_text(
+                    "状态",
+                    Rect::new(cx, hdr.y, state_w, hdr.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                cx += state_w;
+                self.painter.draw_text(
+                    "所属进程",
+                    Rect::new(cx, hdr.y, proc_w, hdr.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                cx += proc_w;
+                self.painter.draw_text(
+                    "PID",
+                    Rect::new(cx, hdr.y, pid_w, hdr.h),
+                    FontStyle::SmallMono,
+                    TextAlign::Right,
+                    t.text_3,
+                );
+                cx += pid_w;
+                self.painter.draw_text(
+                    "操作",
+                    Rect::new(cx, hdr.y, act_w, hdr.h),
+                    FontStyle::Small,
+                    TextAlign::Right,
+                    t.text_3,
+                );
+
+                if filtered_ports.is_empty() {
+                    let msg = if self.hunter_port_input.trim().is_empty() {
+                        "当前没有监听中的 TCP/UDP 端口"
+                    } else {
+                        "未找到匹配的监听端口"
+                    };
+                    self.painter.draw_text(
+                        msg,
+                        self.list_viewport,
+                        FontStyle::Small,
+                        TextAlign::Center,
+                        t.text_3,
+                    );
+                    return;
+                }
+
+                let stride = ROW_H + 1.0;
+                self.list_content_h = filtered_ports.len() as f32 * stride + 8.0;
+                let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
+                let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
+
+                for (idx, p) in filtered_ports
+                    .iter()
+                    .enumerate()
+                    .skip(first_idx)
+                    .take(visible_cnt)
+                {
+                    let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
+                    if ry + ROW_H < list_y || ry > body.y + body.h {
+                        continue;
+                    }
+                    let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
+                    if !self.run_modal_open
+                        && !self.context_menu.open
+                        && rr.contains(self.hover_pos.0, self.hover_pos.1)
+                    {
+                        self.painter.fill_rounded_rect(rr, 8.0, t.hover);
+                    }
+
+                    let mut vx = rr.x + 10.0;
+                    let proto_txt = match p.protocol {
+                        PortProtocol::Tcp => "TCP",
+                        PortProtocol::Udp => "UDP",
+                    };
+                    self.draw_mini_badge(Rect::new(vx, rr.y + 8.0, 38.0, 20.0), proto_txt);
+                    vx += proto_w;
+
+                    let addr_port = format!("{}:{}", p.local_addr, p.local_port);
+                    self.painter.draw_text(
+                        &addr_port,
+                        Rect::new(vx, rr.y, addr_w - 8.0, rr.h),
+                        FontStyle::SmallMono,
+                        TextAlign::Left,
+                        t.text_1,
+                    );
+                    vx += addr_w;
+
+                    self.painter.draw_text(
+                        p.state,
+                        Rect::new(vx, rr.y, state_w - 8.0, rr.h),
+                        FontStyle::Small,
+                        TextAlign::Left,
+                        t.text_3,
+                    );
+                    vx += state_w;
+
+                    let exe_path = state
+                        .latest
+                        .as_ref()
+                        .and_then(|s| s.processes.iter().find(|proc| proc.pid == p.pid))
+                        .map(|proc| proc.exe_path.as_str())
+                        .unwrap_or("");
+                    self.draw_process_icon(
+                        exe_path,
+                        Rect::new(vx, rr.y + (ROW_H - 18.0) * 0.5, 18.0, 18.0),
+                    );
+                    self.painter.draw_text(
+                        &p.process_name,
+                        Rect::new(vx + 26.0, rr.y, proc_w - 32.0, rr.h),
+                        FontStyle::BodyMedium,
+                        TextAlign::Left,
+                        t.text_1,
+                    );
+                    vx += proc_w;
+
+                    self.painter.draw_text(
+                        &p.pid.to_string(),
+                        Rect::new(vx, rr.y, pid_w, rr.h),
+                        FontStyle::Mono,
+                        TextAlign::Right,
+                        t.text_3,
+                    );
+                    vx += pid_w;
+
+                    let detail_r = Rect::new(vx + act_w - 122.0, rr.y, 56.0, rr.h);
+                    let release_r = Rect::new(vx + act_w - 60.0, rr.y, 56.0, rr.h);
+                    self.painter.draw_text(
+                        "查看详情",
+                        detail_r,
+                        FontStyle::Small,
+                        TextAlign::Right,
+                        t.text_2,
+                    );
+                    self.painter.draw_text(
+                        "释放端口",
+                        release_r,
+                        FontStyle::Small,
+                        TextAlign::Right,
+                        if p.pid > 4 { t.danger } else { t.text_3 },
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: detail_r,
+                        action: UiAction::OpenProInspectorPid(p.pid),
+                    });
+                    if p.pid > 4 {
+                        self.hit_regions.push(HitRegion {
+                            rect: release_r,
+                            action: UiAction::KillPortPid(p.pid),
+                        });
+                    }
+                    self.dbl_regions.push(DoubleClickRegion {
+                        rect: rr,
+                        action: DoubleClickAction::OpenProInspector(p.pid),
+                    });
+                    self.rclick_regions.push(RClickRegion {
+                        rect: rr,
+                        target: ContextTarget::HunterPort {
+                            index: idx,
+                            pid: p.pid,
+                        },
+                    });
+                }
+            }
         }
     }
 
@@ -4747,6 +5609,81 @@ impl PulseUi {
             },
         );
         self.hit_regions.push(HitRegion { rect, action });
+    }
+
+    fn draw_primary_btn(&mut self, rect: Rect, label: &str, action: UiAction) {
+        let t = self.theme;
+        let hovered = !self.run_modal_open
+            && !self.context_menu.open
+            && rect.contains(self.hover_pos.0, self.hover_pos.1);
+        let mut bg = t.ink;
+        if hovered {
+            bg.a = 0.86;
+        }
+        self.painter.fill_rounded_rect(rect, 6.0, bg);
+        self.painter
+            .draw_text(label, rect, FontStyle::Small, TextAlign::Center, t.ink_inv);
+        self.hit_regions.push(HitRegion { rect, action });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_segmented_two(
+        &mut self,
+        track_r: Rect,
+        first_w: f32,
+        first_label: &str,
+        second_label: &str,
+        first_active: bool,
+        first_action: UiAction,
+        second_action: UiAction,
+    ) {
+        let t = self.theme;
+        let pad = 3.0;
+        let gap = 2.0;
+        let seg_h = (track_r.h - pad * 2.0).round();
+        let seg1_r = Rect::new(
+            (track_r.x + pad).round(),
+            (track_r.y + pad).round(),
+            first_w.round(),
+            seg_h,
+        );
+        let seg2_w = (track_r.w - pad * 2.0 - first_w - gap).max(20.0).round();
+        let seg2_r = Rect::new(
+            (seg1_r.x + seg1_r.w + gap).round(),
+            (track_r.y + pad).round(),
+            seg2_w,
+            seg_h,
+        );
+
+        self.painter.fill_rounded_rect(track_r, 7.0, t.track);
+        self.painter
+            .stroke_rounded_rect(track_r, 7.0, 1.0, t.border);
+
+        for (seg_r, label, active, action) in [
+            (seg1_r, first_label, first_active, first_action),
+            (seg2_r, second_label, !first_active, second_action),
+        ] {
+            let hovered = !self.run_modal_open
+                && !self.context_menu.open
+                && seg_r.contains(self.hover_pos.0, self.hover_pos.1);
+            if active {
+                self.painter.fill_rounded_rect(seg_r, 5.0, t.surface);
+                self.painter.stroke_rounded_rect(seg_r, 5.0, 1.0, t.border);
+            } else if hovered {
+                self.painter.fill_rounded_rect(seg_r, 5.0, t.hover);
+            }
+            self.painter.draw_text(
+                label,
+                seg_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                if active { t.text_1 } else { t.text_2 },
+            );
+            self.hit_regions.push(HitRegion {
+                rect: seg_r,
+                action,
+            });
+        }
     }
 
     fn draw_kv(&self, r: Rect, k: &str, v: &str, mono: bool) {
