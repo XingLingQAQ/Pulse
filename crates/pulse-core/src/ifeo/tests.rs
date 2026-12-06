@@ -33,7 +33,20 @@ fn needs_ifeo_sync_detects_unquoted_or_moved_pulse_paths() {
 }
 
 #[test]
+fn is_pulse_debugger_value_handles_quoted_unquoted_and_moved_paths() {
+    assert!(is_pulse_debugger_value(
+        r#""C:\Program Files\Pulse\pulse.exe""#
+    ));
+    assert!(is_pulse_debugger_value(r"  D:\Portable\PULSE.EXE  "));
+    assert!(!is_pulse_debugger_value(
+        r#""C:\Sysinternals\procexp64.exe""#
+    ));
+    assert!(!is_pulse_debugger_value(""));
+}
+
+#[test]
 fn elevation_and_ifeo_queries_are_read_only() {
     let _ = is_elevated();
     let _ = is_taskmgr_replaced();
+    let _ = is_taskmgr_replaced_by_any_pulse();
 }

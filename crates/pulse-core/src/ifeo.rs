@@ -3,7 +3,7 @@ use std::os::windows::ffi::OsStrExt;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegDeleteValueW,
+    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, RegDeleteValueW,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, w};
@@ -38,20 +38,40 @@ pub fn is_elevated() -> bool {
     result.is_ok() && elevation.TokenIsElevated != 0
 }
 
+fn query_ifeo_debugger() -> Option<String> {
+    let key = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, KEY_QUERY_VALUE)
+        .ok()
+        .flatten()?;
+    let (reg_type, data) = key.value("Debugger").ok().flatten()?;
+    if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ {
+        return None;
+    }
+    decode_string(&data).ok()
+}
+
 pub fn is_taskmgr_replaced() -> bool {
-    let Ok(Some(key)) = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, KEY_QUERY_VALUE) else {
-        return false;
-    };
-    let Ok(Some((REG_SZ, data))) = key.value("Debugger") else {
-        return false;
-    };
-    let Ok(debugger) = decode_string(&data) else {
+    let Some(debugger) = query_ifeo_debugger() else {
         return false;
     };
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     debugger_matches(&debugger, &exe.to_string_lossy())
+}
+
+pub fn is_pulse_debugger_value(debugger: &str) -> bool {
+    let trimmed = debugger.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    std::path::Path::new(unquoted)
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("pulse.exe"))
+}
+
+pub fn is_taskmgr_replaced_by_any_pulse() -> bool {
+    query_ifeo_debugger().is_some_and(|debugger| is_pulse_debugger_value(&debugger))
 }
 
 fn debugger_matches(debugger: &str, exe: &str) -> bool {
@@ -64,32 +84,18 @@ fn debugger_matches(debugger: &str, exe: &str) -> bool {
 }
 
 pub fn needs_ifeo_sync(debugger: &str, current_exe: &str) -> bool {
-    let trimmed = debugger.trim();
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|path| path.strip_suffix('"'))
-        .unwrap_or(trimmed);
-    let is_pulse = std::path::Path::new(unquoted)
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("pulse.exe"));
-    if !is_pulse {
+    if !is_pulse_debugger_value(debugger) {
         return false;
     }
     let expected = format!("\"{current_exe}\"");
-    trimmed != expected
+    debugger.trim() != expected
 }
 
 pub fn sync_taskmgr_replacement_if_needed() {
     if !is_elevated() {
         return;
     }
-    let Ok(Some(key)) = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, KEY_QUERY_VALUE) else {
-        return;
-    };
-    let Ok(Some((REG_SZ, data))) = key.value("Debugger") else {
-        return;
-    };
-    let Ok(debugger) = decode_string(&data) else {
+    let Some(debugger) = query_ifeo_debugger() else {
         return;
     };
     let Ok(exe) = std::env::current_exe() else {

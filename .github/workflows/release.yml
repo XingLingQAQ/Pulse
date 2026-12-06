@@ -222,7 +222,7 @@ jobs:
 
           lines.append("### 提示")
           lines.append(
-              "如果此前开启了「替换系统任务管理器（IFEO）」，需要恢复 Windows 原生任务管理器时，请以管理员身份运行 `pulse.exe --recover-taskmgr`。"
+              "如果此前开启了「替换系统任务管理器（IFEO）」，应用内更新、覆盖安装和卸载都会自动同步或恢复原生任务管理器；若遇到极端异常需要手动恢复，请以管理员身份运行 `pulse.exe --recover-taskmgr`。"
           )
           lines.append("")
 
