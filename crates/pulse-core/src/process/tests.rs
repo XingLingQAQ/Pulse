@@ -95,11 +95,11 @@ fn process(pid: u32, ppid: u32) -> ProcessSample {
         read_total_bytes: 0,
         write_total_bytes: 0,
         create_time: 0,
-        exe_path: String::new(),
-        file_description: String::new(),
+        exe_path: Default::default(),
+        file_description: Default::default(),
         window_title: String::new(),
         subprocess_role: String::new(),
-        user: String::new(),
+        user: Default::default(),
         arch: String::new(),
         integrity: String::new(),
         is_efficiency_mode: false,
@@ -228,6 +228,25 @@ fn inspects_current_process_path_command_line_and_masks() -> Result<(), Box<dyn 
         detail.affinity_mask & detail.system_affinity_mask,
         detail.affinity_mask
     );
+    Ok(())
+}
+
+#[test]
+fn sibling_metadata_shares_paths_descriptions_and_users() -> Result<(), Box<dyn std::error::Error>>
+{
+    let child = TestChild::spawn()?;
+    let mut descriptions = HashMap::new();
+    let mut users = HashSet::new();
+    let parent = query_process_meta(std::process::id(), &mut descriptions, &mut users);
+    let sibling = query_process_meta(child.pid(), &mut descriptions, &mut users);
+    assert!(!parent.exe_path.is_empty());
+    assert!(!parent.user.is_empty());
+    assert!(Arc::ptr_eq(&parent.exe_path, &sibling.exe_path));
+    assert!(Arc::ptr_eq(
+        &parent.file_description,
+        &sibling.file_description
+    ));
+    assert!(Arc::ptr_eq(&parent.user, &sibling.user));
     Ok(())
 }
 

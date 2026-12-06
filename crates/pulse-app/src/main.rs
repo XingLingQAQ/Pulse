@@ -18,7 +18,8 @@ use pulse_core::{
     restart_service, resume_process, run_new_task, save_rules, save_settings, set_efficiency_mode,
     set_process_affinity, set_process_priority, set_startup_enabled, set_taskmgr_replacement,
     start_service, stop_service, suspend_process, terminate_process, terminate_process_tree,
-    toggle_window_topmost, top3_from_processes, verify_process_trust, write_minidump,
+    toggle_window_topmost, top3_from_processes, trim_current_working_set, verify_process_trust,
+    write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::pill::{FloatingPillView, PILL_LOGICAL_H, PILL_LOGICAL_W, PILL_LOGICAL_W_GPU};
@@ -37,6 +38,7 @@ use pulse_win32::{
     toggle_maximize_window, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_MINIMIZE, ShowWindow};
 
 struct PillShared {
     settings: PulseSettings,
@@ -293,6 +295,10 @@ impl PulseApp {
     }
 
     fn ensure_animating(&mut self, hwnd: HWND) {
+        // SAFETY: hwnd is the live main window; both calls only inspect its visibility.
+        if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+            return;
+        }
         if !self.animating {
             self.animating = true;
             set_animation_timer(hwnd, true);
@@ -403,7 +409,7 @@ impl PulseApp {
             .latest
             .as_ref()
             .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
-            .map(|p| p.exe_path.clone())
+            .map(|p| p.exe_path.to_string())
             .filter(|p| !p.is_empty())
             .or_else(|| inspect_process(pid).ok().map(|d| d.exe_path))
             .unwrap_or_default()
@@ -520,7 +526,7 @@ impl PulseApp {
                     .into_iter()
                     .map(|info| {
                         let sample = snap_procs.iter().find(|p| p.pid == info.pid);
-                        let exe_path = sample.map(|p| p.exe_path.clone()).unwrap_or_default();
+                        let exe_path = sample.map(|p| p.exe_path.to_string()).unwrap_or_default();
                         let is_suspended = sample.is_some_and(|p| p.is_suspended);
                         let process_name = if info.process_name.is_empty() {
                             sample.map_or_else(|| format!("PID {}", info.pid), |p| p.name.clone())
@@ -787,6 +793,7 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_paint(&mut self, hwnd: HWND) {
+        self.sync_caret_timer(hwnd, false);
         let missing = if let Some(ui) = &mut self.ui {
             ui.paint(hwnd, &self.state);
             ui.take_pending_icons()
@@ -806,6 +813,7 @@ impl WindowHandler for PulseApp {
         if let Some(ui) = &mut self.ui {
             ui.resize(width, height, self.dpi);
         }
+        self.ensure_animating(hwnd);
         invalidate(hwnd);
     }
 
@@ -1847,12 +1855,14 @@ impl WindowHandler for PulseApp {
             UiAction::WinMinimize => {
                 let to_tray = self.ui.as_ref().is_some_and(|u| u.minimize_to_tray);
                 if to_tray {
-                    if let Some(ui) = &mut self.ui {
-                        ui.discard_resources();
-                    }
                     hide_to_tray(hwnd);
-                    return;
+                } else {
+                    // SAFETY: hwnd is the live main window; SW_MINIMIZE preserves its state.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
                 }
+                return;
             }
             UiAction::WinMaximize => toggle_maximize_window(hwnd),
             UiAction::WinClose => close_window(hwnd),
@@ -2464,6 +2474,7 @@ impl WindowHandler for PulseApp {
         if let Some(ui) = &mut self.ui {
             ui.discard_resources();
         }
+        let _ = trim_current_working_set();
     }
 
     fn is_drag_region(&self, x: f32, y: f32) -> bool {
@@ -2497,6 +2508,7 @@ impl WindowHandler for PulseApp {
         }
         if let Some(ui) = &mut self.ui {
             for (path, pixels) in ready {
+                self.icon_queued.remove(&path.to_lowercase());
                 ui.icon_cache.insert(&path, pixels);
             }
         }
