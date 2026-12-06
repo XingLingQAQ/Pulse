@@ -1,6 +1,79 @@
 use std::env;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const COMPRESS_ALGORITHM_LZMS: u32 = 5;
+
+#[link(name = "cabinet")]
+unsafe extern "system" {
+    fn CreateCompressor(
+        algorithm: u32,
+        allocation_routines: *const c_void,
+        compressor_handle: *mut *mut c_void,
+    ) -> i32;
+    fn Compress(
+        compressor_handle: *mut c_void,
+        uncompressed_data: *const c_void,
+        uncompressed_data_size: usize,
+        compressed_buffer: *mut c_void,
+        compressed_buffer_size: usize,
+        compressed_data_size: *mut usize,
+    ) -> i32;
+    fn CloseCompressor(compressor_handle: *mut c_void) -> i32;
+}
+
+struct CompressorGuard(*mut c_void);
+
+impl Drop for CompressorGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: self.0 is a valid compressor handle returned by CreateCompressor.
+            unsafe {
+                CloseCompressor(self.0);
+            }
+        }
+    }
+}
+
+fn compress_lzms(raw: &[u8]) -> Vec<u8> {
+    let mut handle: *mut c_void = std::ptr::null_mut();
+    // SAFETY: handle receives the newly created LZMS compressor handle.
+    let ok = unsafe { CreateCompressor(COMPRESS_ALGORITHM_LZMS, std::ptr::null(), &mut handle) };
+    assert!(ok != 0 && !handle.is_null(), "CreateCompressor failed");
+    let _guard = CompressorGuard(handle);
+
+    let mut needed = 0usize;
+    // SAFETY: Querying required compressed buffer size with null output buffer.
+    unsafe {
+        Compress(
+            handle,
+            raw.as_ptr().cast(),
+            raw.len(),
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    assert!(needed > 0, "Compress size query returned 0");
+
+    let mut out = vec![0u8; needed];
+    let mut written = 0usize;
+    // SAFETY: out has capacity `needed` bytes and raw is valid for `raw.len()` bytes.
+    let ok = unsafe {
+        Compress(
+            handle,
+            raw.as_ptr().cast(),
+            raw.len(),
+            out.as_mut_ptr().cast(),
+            out.len(),
+            &mut written,
+        )
+    };
+    assert!(ok != 0, "Compress failed");
+    out.truncate(written);
+    out
+}
 
 fn find_rc_exe() -> Option<PathBuf> {
     if let Ok(output) = Command::new("rc.exe").arg("/?").output()
@@ -62,14 +135,19 @@ fn main() {
 
     let embedded_rs = out_dir.join("embedded_payload.rs");
     if let Some(pulse_exe) = resolve_pulse_exe(&manifest_dir) {
-        let escaped = escape_path(&pulse_exe);
         println!("cargo:rerun-if-changed={}", pulse_exe.display());
+        let raw_bytes = std::fs::read(&pulse_exe).expect("failed to read pulse.exe");
+        let compressed = compress_lzms(&raw_bytes);
+        let compressed_path = out_dir.join("pulse.exe.lzms");
+        std::fs::write(&compressed_path, &compressed).expect("failed to write pulse.exe.lzms");
+        let escaped = escape_path(&compressed_path);
+        let raw_len = raw_bytes.len();
         let code = format!(
-            "pub const HAS_EMBEDDED_PULSE: bool = true;\npub static PULSE_EXE_BYTES: &[u8] = include_bytes!(\"{escaped}\");\n"
+            "pub const HAS_EMBEDDED_PULSE: bool = true;\npub const PULSE_EXE_RAW_LEN: usize = {raw_len};\npub static PULSE_EXE_COMPRESSED: &[u8] = include_bytes!(\"{escaped}\");\n"
         );
         std::fs::write(&embedded_rs, code).unwrap();
     } else {
-        let code = "pub const HAS_EMBEDDED_PULSE: bool = false;\npub static PULSE_EXE_BYTES: &[u8] = &[];\n";
+        let code = "pub const HAS_EMBEDDED_PULSE: bool = false;\npub const PULSE_EXE_RAW_LEN: usize = 0;\npub static PULSE_EXE_COMPRESSED: &[u8] = &[];\n";
         std::fs::write(&embedded_rs, code).unwrap();
     }
 

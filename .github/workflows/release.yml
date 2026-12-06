@@ -41,26 +41,30 @@ jobs:
           fi
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@nightly
         with:
           targets: ${{ matrix.target }}
+          components: rust-src
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: nightly-${{ matrix.target }}
 
       - name: Build portable pulse.exe (${{ matrix.arch }})
         shell: bash
+        env:
+          RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF -Clink-arg=/DEBUG:NONE"
         run: |
-          cargo build --release --target ${{ matrix.target }} -p pulse-app
+          cargo build --release --target ${{ matrix.target }} -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -p pulse-app
 
       - name: Build custom installer (${{ matrix.arch }})
         shell: bash
         env:
           PULSE_PAYLOAD_PATH: ${{ github.workspace }}/target/${{ matrix.target }}/release/pulse.exe
+          RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF -Clink-arg=/DEBUG:NONE"
         run: |
-          cargo build --release --target ${{ matrix.target }} -p pulse-setup
+          cargo build --release --target ${{ matrix.target }} -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -p pulse-setup
 
       - name: Stage release binaries
         shell: bash
