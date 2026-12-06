@@ -112,6 +112,8 @@ pub struct MemoryOverview {
     pub kernel_nonpaged_bytes: u64,
 }
 
+pub const MAX_CLEAN_LOG_ENTRIES: usize = 30;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryCleanLogEntry {
     pub timestamp_unix: u64,
@@ -119,6 +121,122 @@ pub struct MemoryCleanLogEntry {
     pub before_pct: u8,
     pub after_pct: u8,
     pub freed_bytes: u64,
+}
+
+pub fn clean_history_file_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| {
+        std::path::PathBuf::from(dir)
+            .join("Pulse")
+            .join("clean_history.json")
+    })
+}
+
+fn clean_trigger_from_token(token: &str) -> &'static str {
+    match token.trim().trim_matches('"') {
+        "手动" => "手动",
+        "托盘" => "托盘",
+        "阈值" => "阈值",
+        "定时" => "定时",
+        _ => "手动",
+    }
+}
+
+fn extract_json_token<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":");
+    let start = obj.find(&needle)? + needle.len();
+    let rest = obj[start..].trim_start();
+    let end = rest.find([',', '}', '\n', '\r']).unwrap_or(rest.len());
+    Some(rest[..end].trim())
+}
+
+pub(crate) fn serialize_clean_history(entries: &[MemoryCleanLogEntry]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("[\n");
+    for (i, e) in entries.iter().take(MAX_CLEAN_LOG_ENTRIES).enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
+        }
+        let _ = write!(
+            out,
+            "  {{\"t\":{},\"src\":\"{}\",\"before\":{},\"after\":{},\"freed\":{}}}",
+            e.timestamp_unix, e.trigger, e.before_pct, e.after_pct, e.freed_bytes
+        );
+    }
+    out.push_str("\n]\n");
+    out
+}
+
+pub(crate) fn parse_clean_history(content: &str) -> Vec<MemoryCleanLogEntry> {
+    let mut entries = Vec::new();
+    let mut rest = content;
+    while entries.len() < MAX_CLEAN_LOG_ENTRIES {
+        let Some(open) = rest.find('{') else {
+            break;
+        };
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            break;
+        };
+        let obj = &after_open[..close];
+        rest = &after_open[close + 1..];
+
+        let Some(timestamp_unix) = extract_json_token(obj, "t").and_then(|v| v.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let trigger = extract_json_token(obj, "src").map_or("手动", clean_trigger_from_token);
+        let before_pct = extract_json_token(obj, "before")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(100);
+        let after_pct = extract_json_token(obj, "after")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(100);
+        let freed_bytes = extract_json_token(obj, "freed")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        entries.push(MemoryCleanLogEntry {
+            timestamp_unix,
+            trigger,
+            before_pct,
+            after_pct,
+            freed_bytes,
+        });
+    }
+    entries
+}
+
+pub(crate) fn load_clean_history_from(path: &std::path::Path) -> Vec<MemoryCleanLogEntry> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_clean_history(&content)
+}
+
+pub(crate) fn save_clean_history_to(
+    path: &std::path::Path,
+    entries: &[MemoryCleanLogEntry],
+) -> Result<(), crate::CoreError> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, serialize_clean_history(entries))
+        .map_err(|e| crate::CoreError::Win32(e.raw_os_error().unwrap_or(5) as u32))
+}
+
+pub fn load_clean_history() -> Vec<MemoryCleanLogEntry> {
+    let Some(path) = clean_history_file_path() else {
+        return Vec::new();
+    };
+    load_clean_history_from(&path)
+}
+
+pub fn save_clean_history(entries: &[MemoryCleanLogEntry]) -> Result<(), crate::CoreError> {
+    let Some(path) = clean_history_file_path() else {
+        return Ok(());
+    };
+    save_clean_history_to(&path, entries)
 }
 
 pub fn query_memory_overview() -> MemoryOverview {
@@ -477,6 +595,37 @@ mod tests {
         let r = compute_report(MemoryCleanMode::Gentle, 1000, 1000, 2000, true);
         assert!(r.elevated_needed);
         assert!(r.message.contains("管理员"));
+    }
+
+    #[test]
+    fn clean_history_round_trip_and_cap_at_thirty_entries() {
+        let dir =
+            std::env::temp_dir().join(format!("pulse_clean_hist_test_{}", std::process::id()));
+        let path = dir.join("clean_history.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let entries: Vec<MemoryCleanLogEntry> = (0..35)
+            .map(|i| MemoryCleanLogEntry {
+                timestamp_unix: 1_733_456_700 + i,
+                trigger: match i % 4 {
+                    0 => "手动",
+                    1 => "托盘",
+                    2 => "阈值",
+                    _ => "定时",
+                },
+                before_pct: 80,
+                after_pct: 52,
+                freed_bytes: (i + 1) * 1024 * 1024,
+            })
+            .collect();
+
+        save_clean_history_to(&path, &entries).expect("save clean history");
+        let loaded = load_clean_history_from(&path);
+        assert_eq!(loaded.len(), MAX_CLEAN_LOG_ENTRIES);
+        assert_eq!(loaded, entries[..MAX_CLEAN_LOG_ENTRIES]);
+        assert!(parse_clean_history("invalid json").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

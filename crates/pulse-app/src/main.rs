@@ -9,19 +9,19 @@ use std::sync::{Arc, Mutex, mpsc};
 use worker::QueryWorker;
 
 use pulse_core::{
-    CloseBehavior, CoreError, HistoryPoint, HistoryStore, IconPixels, MemoryCleanLogEntry,
-    MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets, ONE_DAY_SECS, PaletteCommand,
-    PulseSettings, RuleEvaluator, SEVEN_DAYS_SECS, ServiceInfo, ServiceOp, TrustReport,
-    WaitChainReport, WatchdogRule, analyze_process_wait_chain, center_process_window,
+    CloseBehavior, CoreError, HistoryPoint, HistoryStore, IconPixels, MAX_CLEAN_LOG_ENTRIES,
+    MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets, ONE_DAY_SECS,
+    PaletteCommand, PulseSettings, RuleEvaluator, SEVEN_DAYS_SECS, ServiceInfo, ServiceOp,
+    TrustReport, WaitChainReport, WatchdogRule, analyze_process_wait_chain, center_process_window,
     clean_system_memory, clean_system_memory_with_targets, default_minidump_path,
     disconnect_session, disconnect_tcp_port_connections, empty_working_set, extract_exe_icon,
     find_lockers_for_paths, flush_dns_cache, inspect_process, inspect_process_env,
     inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
     is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
-    list_startup_items, list_user_sessions, load_rules, load_settings, logoff_session,
-    normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
-    query_memory_overview, restart_service, resume_process, run_new_task, save_rules,
-    save_settings, set_efficiency_mode, set_process_affinity, set_process_priority,
+    list_startup_items, list_user_sessions, load_clean_history, load_rules, load_settings,
+    logoff_session, normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
+    query_memory_overview, restart_service, resume_process, run_new_task, save_clean_history,
+    save_rules, save_settings, set_efficiency_mode, set_process_affinity, set_process_priority,
     set_run_at_startup, set_startup_enabled, set_taskmgr_replacement, start_service, stop_service,
     suspend_process, terminate_process, terminate_process_tree, toggle_window_topmost,
     top5_from_processes, trim_current_working_set, verify_process_trust, write_minidump,
@@ -42,11 +42,11 @@ use pulse_win32::{
     end_window_spy_at_cursor, force_close_window, get_window_bounds, hide_to_tray, invalidate,
     is_foreground_fullscreen, launch_native_taskmgr, open_file_location, pick_files_dialog,
     pick_folder_dialog, post_icon_ready, post_snapshot_ready, read_from_clipboard,
-    relaunch_elevated_with_args, release_capture, resize_pill_window, run_window,
-    set_animation_timer, set_capture, set_caret_timer, set_pill_opacity, set_pill_visible,
-    set_window_topmost, show_message_box, show_popup_menu, sync_pill_dock_position,
-    toggle_main_window_visibility, toggle_maximize_window, try_acquire_single_instance,
-    update_tray_icon_metrics,
+    relaunch_elevated_with_args, release_capture, resize_pill_window, restore_and_focus_window,
+    run_window, set_animation_timer, set_capture, set_caret_timer, set_pill_opacity,
+    set_pill_visible, set_window_topmost, show_message_box, show_popup_menu,
+    sync_pill_dock_position, toggle_main_window_visibility, toggle_maximize_window,
+    try_acquire_single_instance, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_MINIMIZE, ShowWindow};
@@ -922,9 +922,10 @@ impl PulseApp {
                         freed_bytes: report.freed_bytes,
                     },
                 );
-                if ui.mem_clean_logs.len() > 20 {
-                    ui.mem_clean_logs.truncate(20);
+                if ui.mem_clean_logs.len() > MAX_CLEAN_LOG_ENTRIES {
+                    ui.mem_clean_logs.truncate(MAX_CLEAN_LOG_ENTRIES);
                 }
+                let _ = save_clean_history(&ui.mem_clean_logs);
             }
         }
     }
@@ -1476,6 +1477,10 @@ impl WindowHandler for PulseApp {
                 ui.auto_clean_mem_threshold = settings_copy.auto_clean_mem_threshold;
                 ui.auto_clean_interval_mins = settings_copy.auto_clean_interval_mins;
                 ui.memory_overview = query_memory_overview();
+                ui.mem_clean_logs = load_clean_history();
+                if let Some(latest) = ui.mem_clean_logs.first() {
+                    ui.mem_last_freed_bytes = Some(latest.freed_bytes);
+                }
                 ui.active_tab = if let Some(tab_idx) = self.initial_tab {
                     ActiveTab::from_nav_index(tab_idx)
                 } else {
@@ -4005,6 +4010,7 @@ impl WindowHandler for PulseApp {
             }
             CloseBehavior::Ask => {
                 if let Some(ui) = &mut self.ui {
+                    restore_and_focus_window(hwnd);
                     ui.open_close_modal();
                     self.ensure_animating(hwnd);
                     invalidate(hwnd);
