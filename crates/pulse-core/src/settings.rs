@@ -66,6 +66,8 @@ pub struct PulseSettings {
     pub row_density: u8,
     pub font_scale_pct: u8,
     pub sample_interval_ms: u64,
+    pub auto_check_update: bool,
+    pub auto_update: bool,
 }
 
 impl Default for PulseSettings {
@@ -97,6 +99,8 @@ impl Default for PulseSettings {
             row_density: 1,
             font_scale_pct: 100,
             sample_interval_ms: 1000,
+            auto_check_update: true,
+            auto_update: false,
         }
     }
 }
@@ -152,7 +156,7 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
     };
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -184,7 +188,9 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
         s.accent_color,
         s.row_density,
         s.font_scale_pct,
-        s.sample_interval_ms
+        s.sample_interval_ms,
+        s.auto_check_update,
+        s.auto_update
     )
 }
 
@@ -281,6 +287,10 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| matches!(v, 500 | 1000 | 2000))
         .unwrap_or(def.sample_interval_ms);
+    let auto_check_update =
+        extract_token(content, "auto_check_update").map_or(def.auto_check_update, |v| v == "true");
+    let auto_update =
+        extract_token(content, "auto_update").map_or(def.auto_update, |v| v == "true");
 
     PulseSettings {
         auto_clean_mem_threshold,
@@ -309,6 +319,8 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
         row_density,
         font_scale_pct,
         sample_interval_ms,
+        auto_check_update,
+        auto_update,
     }
 }
 
@@ -377,6 +389,8 @@ mod tests {
             row_density: 0,
             font_scale_pct: 110,
             sample_interval_ms: 500,
+            auto_check_update: false,
+            auto_update: true,
         };
         let raw = serialize_settings(&s);
         assert_eq!(parse_settings(&raw), s);
@@ -426,6 +440,8 @@ mod tests {
             row_density: 2,
             font_scale_pct: 95,
             sample_interval_ms: 2000,
+            auto_check_update: false,
+            auto_update: true,
         };
 
         save_settings_to(&path, &custom).expect("save settings");

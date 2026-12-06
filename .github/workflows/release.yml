@@ -81,6 +81,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Resolve release tag
         shell: bash
         run: |
@@ -103,14 +108,135 @@ jobs:
           sha256sum *.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate Release Notes
+        shell: bash
+        run: |
+          python3 - << 'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+
+          def run_git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL).strip()
+
+          prev_tag = ""
+          try:
+              prev_tag = run_git("describe", "--tags", "--abbrev=0", "--match", "v*", f"{tag}^")
+          except subprocess.CalledProcessError:
+              pass
+
+          if not prev_tag:
+              try:
+                  all_tags = run_git("tag", "--list", "v*", "--sort=-v:refname").splitlines()
+                  for t in all_tags:
+                      if t and t != tag:
+                          prev_tag = t
+                          break
+              except subprocess.CalledProcessError:
+                  prev_tag = ""
+
+          rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+          log_output = run_git("log", "--no-merges", "--pretty=format:%h%x09%s", rev_range)
+
+          groups = {
+              "feat": [],
+              "fix": [],
+              "perf": [],
+              "other": [],
+          }
+          pattern = re.compile(r"^(feat|fix|perf)(?:\([^)]*\))?!?:\s*(.+)$", re.IGNORECASE)
+
+          for line in log_output.splitlines():
+              if not line.strip() or "\t" not in line:
+                  continue
+              short_hash, subject = line.split("\t", 1)
+              m = pattern.match(subject)
+              if m:
+                  kind = m.group(1).lower()
+                  desc = m.group(2).strip()
+                  groups[kind].append(f"- {desc} (`{short_hash}`)")
+              else:
+                  groups["other"].append(f"- {subject.strip()} (`{short_hash}`)")
+
+          lines = []
+          if prev_tag:
+              lines.append(f"## 更新内容（{prev_tag} -> {tag}）")
+          else:
+              lines.append(f"## 更新内容（{tag}）")
+          lines.append("")
+
+          sections = [
+              ("新功能", groups["feat"]),
+              ("问题修复", groups["fix"]),
+              ("性能优化", groups["perf"]),
+              ("文档与其他", groups["other"]),
+          ]
+          has_commits = False
+          for title, items in sections:
+              if items:
+                  has_commits = True
+                  lines.append(f"### {title}")
+                  lines.extend(items)
+                  lines.append("")
+
+          if not has_commits:
+              lines.append("暂无新增非合并提交记录。")
+              lines.append("")
+
+          assets_dir = Path("release-assets")
+          expected_files = [
+              (f"pulse-{tag}-x64.exe", "Windows x64 便携版（单文件直接运行）"),
+              (f"pulse-{tag}-x64-setup.exe", "Windows x64 安装包（含卸载程序与任务管理器替换向导）"),
+              (f"pulse-{tag}-arm64.exe", "Windows ARM64 便携版（单文件直接运行）"),
+              (f"pulse-{tag}-arm64-setup.exe", "Windows ARM64 安装包（含卸载程序与任务管理器替换向导）"),
+          ]
+
+          def fmt_size(num_bytes: int) -> str:
+              if num_bytes >= 1024 * 1024:
+                  return f"{num_bytes / (1024 * 1024):.2f} MB"
+              return f"{num_bytes / 1024:.1f} KB"
+
+          lines.append("### 安装包与校验文件")
+          for fname, desc in expected_files:
+              fpath = assets_dir / fname
+              size_str = fmt_size(fpath.stat().st_size) if fpath.exists() else "未知大小"
+              lines.append(f"- `{fname}` ({size_str}) — {desc}")
+          sums_path = assets_dir / "SHA256SUMS.txt"
+          sums_size = fmt_size(sums_path.stat().st_size) if sums_path.exists() else "未知大小"
+          lines.append(f"- `SHA256SUMS.txt` ({sums_size}) — SHA-256 校验摘要")
+          lines.append("")
+
+          if sums_path.exists():
+              lines.append("### SHA256SUMS.txt 摘要")
+              lines.append("```text")
+              lines.append(sums_path.read_text(encoding="utf-8").strip())
+              lines.append("```")
+              lines.append("")
+
+          lines.append("### 提示")
+          lines.append(
+              "如果此前开启了「替换系统任务管理器（IFEO）」，需要恢复 Windows 原生任务管理器时，请以管理员身份运行 `pulse.exe --recover-taskmgr`。"
+          )
+          lines.append("")
+
+          Path("release_notes.md").write_text("\n".join(lines), encoding="utf-8")
+          print("Generated release_notes.md:")
+          print(Path("release_notes.md").read_text(encoding="utf-8"))
+          PY
+
       - name: Upload assets to GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" release-assets/*.exe release-assets/SHA256SUMS.txt --clobber
+          TAG="${RELEASE_TAG}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --notes-file release_notes.md
+            gh release upload "${TAG}" release-assets/*.exe release-assets/SHA256SUMS.txt --clobber
           else
-            gh release create "${RELEASE_TAG}" release-assets/*.exe release-assets/SHA256SUMS.txt --title "Pulse ${RELEASE_TAG}" --generate-notes
+            gh release create "${TAG}" release-assets/*.exe release-assets/SHA256SUMS.txt --title "Pulse ${TAG}" --notes-file release_notes.md
           fi

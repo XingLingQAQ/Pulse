@@ -17,6 +17,7 @@ mod session;
 mod settings;
 mod startup;
 mod trust;
+mod updater;
 mod wait_chain;
 mod window_ops;
 
@@ -63,6 +64,10 @@ pub use settings::{
 };
 pub use startup::{StartupItem, StartupSource, list_startup_items, set_startup_enabled};
 pub use trust::{SignatureStatus, TrustReport, verify_process_trust};
+pub use updater::{
+    ReleaseInfo, SemVer, check_latest_release, download_and_apply_update, is_newer_version,
+    parse_semver,
+};
 pub use wait_chain::{
     WaitChainNode, WaitChainReport, analyze_process_wait_chain, analyze_wait_chain,
 };

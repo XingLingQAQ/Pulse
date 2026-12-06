@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-app"
-version = "0.1.0"
+version = "0.1.10"
 dependencies = [
  "pulse-core",
  "pulse-state",
@@ -36,21 +36,30 @@ dependencies = [
 
 [[package]]
 name = "pulse-core"
-version = "0.1.0"
+version = "0.1.10"
 dependencies = [
  "windows",
 ]
 
 [[package]]
+name = "pulse-setup"
+version = "0.1.10"
+dependencies = [
+ "windows",
+ "windows-core",
+ "windows-numerics",
+]
+
+[[package]]
 name = "pulse-state"
-version = "0.1.0"
+version = "0.1.10"
 dependencies = [
  "pulse-core",
 ]
 
 [[package]]
 name = "pulse-ui"
-version = "0.1.0"
+version = "0.1.10"
 dependencies = [
  "pulse-core",
  "pulse-state",
@@ -62,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-win32"
-version = "0.1.0"
+version = "0.1.10"
 dependencies = [
  "windows",
  "windows-core",

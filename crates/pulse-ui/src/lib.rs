@@ -122,6 +122,29 @@ pub enum AffinityPreset {
     ECores,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        latest_tag: String,
+    },
+    Available {
+        latest_tag: String,
+        html_url: String,
+        download_url: Option<String>,
+        summary: String,
+    },
+    Downloading {
+        latest_tag: String,
+    },
+    ReadyToRestart {
+        latest_tag: String,
+    },
+    Error(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAction {
     None,
@@ -241,6 +264,11 @@ pub enum UiAction {
     AddRule,
     CycleRuleAction,
     FocusRuleInput,
+    ToggleAutoCheckUpdate,
+    ToggleAutoUpdate,
+    CheckForUpdates,
+    InstallUpdate,
+    OpenReleasePage,
     WinMinimize,
     WinMaximize,
     WinClose,
@@ -418,6 +446,9 @@ pub struct PulseUi {
     pub history_window_7d: bool,
     pub history_chart_io: bool,
     pub history_pinned_idx: Option<usize>,
+    pub auto_check_update: bool,
+    pub auto_update: bool,
+    pub update_status: UpdateStatus,
     pub col_menu_open: bool,
     col_menu_anchor: Rect,
     pub show_col_status: bool,
@@ -738,6 +769,9 @@ impl PulseUi {
             label_buf: String::with_capacity(256),
             context_titles: String::with_capacity(2048),
             hit_regions: Vec::with_capacity(180),
+            auto_check_update: true,
+            auto_update: false,
+            update_status: UpdateStatus::Idle,
             dbl_regions: Vec::with_capacity(64),
             rclick_regions: Vec::with_capacity(64),
             text_input_rects: Vec::with_capacity(8),
@@ -2462,6 +2496,25 @@ impl PulseUi {
             active_indicator_y = Some(settings_btn.y + 7.5);
         }
         self.draw_nav_button(settings_btn, ActiveTab::Settings, "⚙", "设置", None);
+        if matches!(
+            self.update_status,
+            UpdateStatus::Available { .. } | UpdateStatus::ReadyToRestart { .. }
+        ) {
+            let pill_r = Rect::new(
+                settings_btn.x + settings_btn.w - 52.0,
+                settings_btn.y + 8.0,
+                42.0,
+                17.0,
+            );
+            self.painter.fill_rounded_rect(pill_r, 8.5, t.accent_soft);
+            self.painter.draw_text(
+                "新版本",
+                pill_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                t.accent,
+            );
+        }
 
         let fallback_y = self.target_nav_indicator_y();
         let indicator_y = *self
@@ -8418,7 +8471,10 @@ impl PulseUi {
         self.painter.draw_text(
             format_text(
                 &mut label_buf,
-                format_args!("v0.1.0 · 自身专用工作集 {self_mem} · 原生 Direct2D / DirectWrite"),
+                format_args!(
+                    "v{} · 自身专用工作集 {self_mem} · 原生 Direct2D / DirectWrite",
+                    env!("CARGO_PKG_VERSION")
+                ),
             ),
             Rect::new(
                 about_row.x + 16.0,
@@ -8448,6 +8504,227 @@ impl PulseUi {
             t.text_3,
         );
         y += card3_h + 18.0;
+
+        // Group: 版本与更新
+        self.painter.draw_text(
+            "版本与更新",
+            Rect::new(px, y, pw, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        y += 22.0;
+
+        let (upd_desc, upd_ctrl_w): (&str, f32) = match &self.update_status {
+            UpdateStatus::Idle => (
+                concat!("当前版本 v", env!("CARGO_PKG_VERSION"), " · 尚未检查更新"),
+                104.0,
+            ),
+            UpdateStatus::Checking => (
+                concat!(
+                    "当前版本 v",
+                    env!("CARGO_PKG_VERSION"),
+                    " · 正在检查更新..."
+                ),
+                84.0,
+            ),
+            UpdateStatus::UpToDate { latest_tag } => (
+                format_text(
+                    &mut label_buf,
+                    format_args!(
+                        "当前版本 v{} · 已是最新版本 ({latest_tag})",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                ),
+                104.0,
+            ),
+            UpdateStatus::Available {
+                latest_tag,
+                download_url,
+                summary,
+                ..
+            } => {
+                let desc = if summary.is_empty() {
+                    format_text(&mut label_buf, format_args!("发现新版本 {latest_tag}"))
+                } else {
+                    format_text(
+                        &mut label_buf,
+                        format_args!("发现新版本 {latest_tag} · {summary}"),
+                    )
+                };
+                let cw = if download_url.is_some() {
+                    84.0 + 8.0 + 92.0
+                } else {
+                    92.0 + 8.0 + 84.0
+                };
+                (desc, cw)
+            }
+            UpdateStatus::Downloading { latest_tag } => (
+                format_text(&mut label_buf, format_args!("正在下载更新 {latest_tag}...")),
+                84.0,
+            ),
+            UpdateStatus::ReadyToRestart { latest_tag } => (
+                format_text(
+                    &mut label_buf,
+                    format_args!("更新 {latest_tag} 已就绪，正在重启..."),
+                ),
+                84.0,
+            ),
+            UpdateStatus::Error(err) => (
+                format_text(&mut label_buf, format_args!("检查或更新失败：{err}")),
+                104.0,
+            ),
+        };
+        let upd_r0_h = Self::setting_seg_row_h(pw, upd_ctrl_w, 240.0);
+        let upd_card_h = upd_r0_h + 58.0 + 58.0;
+        let upd_card = Rect::new(px, y, pw, upd_card_h);
+        self.painter.fill_rounded_rect(upd_card, 10.0, t.panel);
+        self.painter
+            .stroke_rounded_rect(upd_card, 10.0, 1.0, t.border);
+
+        let mut uy = y;
+        let upd_row = Rect::new(px, uy, pw, upd_r0_h);
+        let upd_stacked = upd_r0_h > 60.0;
+        let upd_text_w = if upd_stacked {
+            upd_row.w - 32.0
+        } else {
+            upd_row.w - upd_ctrl_w - 48.0
+        };
+        self.painter.draw_text(
+            "Pulse 版本更新",
+            Rect::new(upd_row.x + 16.0, upd_row.y + 10.0, upd_text_w, 18.0),
+            FontStyle::BodyMedium,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            upd_desc,
+            Rect::new(upd_row.x + 16.0, upd_row.y + 30.0, upd_text_w, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        let (mut ubx, uby) = if upd_stacked {
+            (upd_row.x + 16.0, upd_row.y + 50.0)
+        } else {
+            (upd_row.x + upd_row.w - 16.0 - upd_ctrl_w, upd_row.y + 15.0)
+        };
+        let upd_btn_kind = match &self.update_status {
+            UpdateStatus::Checking => 1,
+            UpdateStatus::Downloading { .. } => 2,
+            UpdateStatus::ReadyToRestart { .. } => 3,
+            UpdateStatus::Available { download_url, .. } => {
+                if download_url.is_some() {
+                    4
+                } else {
+                    5
+                }
+            }
+            UpdateStatus::Idle | UpdateStatus::UpToDate { .. } | UpdateStatus::Error(_) => 0,
+        };
+        match upd_btn_kind {
+            1 => {
+                let br = Rect::new(ubx, uby, 84.0, 28.0);
+                self.painter.fill_rounded_rect(br, 7.0, t.subtle);
+                self.painter.stroke_rounded_rect(br, 7.0, 1.0, t.border);
+                self.painter.draw_text(
+                    "检查中...",
+                    br,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.text_3,
+                );
+            }
+            2 => {
+                let br = Rect::new(ubx, uby, 84.0, 28.0);
+                self.painter.fill_rounded_rect(br, 7.0, t.subtle);
+                self.painter.stroke_rounded_rect(br, 7.0, 1.0, t.border);
+                self.painter.draw_text(
+                    "下载中...",
+                    br,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.text_3,
+                );
+            }
+            3 => {
+                let br = Rect::new(ubx, uby, 84.0, 28.0);
+                self.painter.fill_rounded_rect(br, 7.0, t.accent_soft);
+                self.painter.draw_text(
+                    "即将重启",
+                    br,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.accent,
+                );
+            }
+            4 => {
+                self.draw_outline_btn(
+                    Rect::new(ubx, uby, 84.0, 28.0),
+                    "立即更新",
+                    true,
+                    false,
+                    UiAction::InstallUpdate,
+                );
+                ubx += 92.0;
+                self.draw_outline_btn(
+                    Rect::new(ubx, uby, 92.0, 28.0),
+                    "打开发布页",
+                    false,
+                    false,
+                    UiAction::OpenReleasePage,
+                );
+            }
+            5 => {
+                self.draw_outline_btn(
+                    Rect::new(ubx, uby, 92.0, 28.0),
+                    "打开发布页",
+                    false,
+                    false,
+                    UiAction::OpenReleasePage,
+                );
+                ubx += 100.0;
+                self.draw_outline_btn(
+                    Rect::new(ubx, uby, 84.0, 28.0),
+                    "重新检查",
+                    false,
+                    false,
+                    UiAction::CheckForUpdates,
+                );
+            }
+            _ => {
+                self.draw_outline_btn(
+                    Rect::new(ubx, uby, 104.0, 28.0),
+                    "立即检查更新",
+                    false,
+                    false,
+                    UiAction::CheckForUpdates,
+                );
+            }
+        }
+        uy += upd_r0_h;
+        self.painter
+            .draw_line(px, uy + 0.5, px + pw, uy + 0.5, 1.0, t.border);
+
+        self.draw_setting_row_switch(
+            Rect::new(px, uy, pw, 58.0),
+            "启动时自动检查更新",
+            "启动后延迟几秒在后台静默检查一次，绝不拖慢启动",
+            self.auto_check_update,
+            UiAction::ToggleAutoCheckUpdate,
+        );
+        uy += 58.0;
+        self.painter
+            .draw_line(px, uy + 0.5, px + pw, uy + 0.5, 1.0, t.border);
+
+        self.draw_setting_row_switch(
+            Rect::new(px, uy, pw, 58.0),
+            "发现新版本时自动更新",
+            "开启后检测到对应架构新版本时自动下载并重启更新",
+            self.auto_update,
+            UiAction::ToggleAutoUpdate,
+        );
+        y += upd_card_h + 18.0;
 
         // Group 4: 自动规则 (Watchdog)
         self.painter.draw_text(
