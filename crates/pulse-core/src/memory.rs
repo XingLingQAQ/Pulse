@@ -48,6 +48,53 @@ pub enum MemoryCleanMode {
     Deep,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryCleanTargets {
+    pub working_sets: bool,
+    pub low_priority_standby: bool,
+    pub standby_list: bool,
+    pub system_file_cache: bool,
+    pub modified_page_list: bool,
+    pub combine_pages: bool,
+}
+
+impl Default for MemoryCleanTargets {
+    fn default() -> Self {
+        Self::gentle()
+    }
+}
+
+impl MemoryCleanTargets {
+    pub const fn gentle() -> Self {
+        Self {
+            working_sets: true,
+            low_priority_standby: true,
+            standby_list: false,
+            system_file_cache: false,
+            modified_page_list: false,
+            combine_pages: true,
+        }
+    }
+
+    pub const fn deep() -> Self {
+        Self {
+            working_sets: true,
+            low_priority_standby: false,
+            standby_list: true,
+            system_file_cache: true,
+            modified_page_list: true,
+            combine_pages: true,
+        }
+    }
+
+    pub const fn from_mode(mode: MemoryCleanMode) -> Self {
+        match mode {
+            MemoryCleanMode::Gentle => Self::gentle(),
+            MemoryCleanMode::Deep => Self::deep(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryCleanReport {
     pub mode: MemoryCleanMode,
@@ -217,6 +264,13 @@ pub(crate) fn format_freed_bytes(bytes: u64) -> String {
 }
 
 pub fn clean_system_memory(mode: MemoryCleanMode) -> MemoryCleanReport {
+    clean_system_memory_with_targets(mode, MemoryCleanTargets::from_mode(mode))
+}
+
+pub fn clean_system_memory_with_targets(
+    mode: MemoryCleanMode,
+    targets: MemoryCleanTargets,
+) -> MemoryCleanReport {
     let (before_used, total_phys) = query_memory_usage();
     let _ = enable_privilege(SE_PROF_SINGLE_PROCESS_NAME);
     let _ = enable_privilege(SE_INCREASE_QUOTA_NAME);
@@ -232,28 +286,35 @@ pub fn clean_system_memory(mode: MemoryCleanMode) -> MemoryCleanReport {
         Err(_) => {}
     };
 
-    match mode {
-        MemoryCleanMode::Gentle => {
-            apply_nt(set_memory_list(MEMORY_EMPTY_WORKING_SETS));
-            apply_nt(set_memory_list(MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST));
-            apply_nt(combine_physical_memory());
-        }
-        MemoryCleanMode::Deep => {
-            let cache_res = flush_system_file_cache();
-            apply_nt(set_memory_list(MEMORY_EMPTY_WORKING_SETS));
-            apply_nt(set_memory_list(MEMORY_FLUSH_MODIFIED_LIST));
-            apply_nt(set_memory_list(MEMORY_PURGE_STANDBY_LIST));
-            apply_nt(combine_physical_memory());
-            drop(apply_nt);
-            match cache_res {
-                Ok(()) => succeeded += 1,
-                Err(code)
-                    if code == ERROR_PRIVILEGE_NOT_HELD.0 || code == ERROR_ACCESS_DENIED.0 =>
-                {
-                    privilege_denied = true;
-                }
-                Err(_) => {}
+    let cache_res = if targets.system_file_cache {
+        Some(flush_system_file_cache())
+    } else {
+        None
+    };
+
+    if targets.working_sets {
+        apply_nt(set_memory_list(MEMORY_EMPTY_WORKING_SETS));
+    }
+    if targets.modified_page_list {
+        apply_nt(set_memory_list(MEMORY_FLUSH_MODIFIED_LIST));
+    }
+    if targets.standby_list {
+        apply_nt(set_memory_list(MEMORY_PURGE_STANDBY_LIST));
+    } else if targets.low_priority_standby {
+        apply_nt(set_memory_list(MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST));
+    }
+    if targets.combine_pages {
+        apply_nt(combine_physical_memory());
+    }
+    drop(apply_nt);
+
+    if let Some(res) = cache_res {
+        match res {
+            Ok(()) => succeeded += 1,
+            Err(code) if code == ERROR_PRIVILEGE_NOT_HELD.0 || code == ERROR_ACCESS_DENIED.0 => {
+                privilege_denied = true;
             }
+            Err(_) => {}
         }
     }
 
@@ -302,5 +363,20 @@ mod tests {
         assert!(report.before_pct <= 100);
         assert!(report.after_pct <= 100);
         assert!(!report.message.is_empty());
+    }
+
+    #[test]
+    fn clean_targets_presets_match_expected_flags() {
+        let g = MemoryCleanTargets::gentle();
+        assert!(g.working_sets && g.low_priority_standby && g.combine_pages);
+        assert!(!g.standby_list && !g.system_file_cache && !g.modified_page_list);
+        let d = MemoryCleanTargets::deep();
+        assert!(
+            d.working_sets
+                && d.standby_list
+                && d.system_file_cache
+                && d.modified_page_list
+                && d.combine_pages
+        );
     }
 }

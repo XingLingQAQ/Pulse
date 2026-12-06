@@ -34,6 +34,7 @@ fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSample {
         integrity: "中".to_owned(),
         is_efficiency_mode: false,
         is_hung: false,
+        gpu_percent: 0.0,
     }
 }
 

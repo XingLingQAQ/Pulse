@@ -21,8 +21,9 @@ mod wait_chain;
 mod window_ops;
 
 pub use history::{
-    HistoryPoint, HistoryStore, ONE_DAY_SECS, SEVEN_DAYS_SECS, TopProcessStat, format_unix_local,
-    now_unix_secs, top3_from_processes,
+    HistoryPoint, HistoryStore, HistorySummary, ONE_DAY_SECS, SEVEN_DAYS_SECS, TopProcessStat,
+    format_filetime_local, format_process_uptime, format_unix_local, now_unix_secs,
+    summarize_history, top5_from_processes,
 };
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{is_elevated, is_taskmgr_replaced, set_taskmgr_replacement};
@@ -30,7 +31,10 @@ pub use lock::{
     FileLockerInfo, find_file_lockers, find_file_lockers_with_processes, find_lockers_for_paths,
     format_lock_error, normalize_lock_path, parse_lock_paths,
 };
-pub use memory::{MemoryCleanMode, MemoryCleanReport, clean_system_memory};
+pub use memory::{
+    MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets, clean_system_memory,
+    clean_system_memory_with_targets,
+};
 pub use net::flush_dns_cache;
 pub use peb::{ProcessEnvInfo, inspect_process_env};
 pub use ports::{ListeningPort, PortProtocol, disconnect_tcp_port_connections};
@@ -52,7 +56,9 @@ pub use service::{
 pub use session::{
     SessionState, UserSession, disconnect_session, list_user_sessions, logoff_session,
 };
-pub use settings::{PulseSettings, load_settings, save_settings};
+pub use settings::{
+    PulseSettings, is_run_at_startup, load_settings, save_settings, set_run_at_startup,
+};
 pub use startup::{StartupItem, StartupSource, list_startup_items, set_startup_enabled};
 pub use trust::{SignatureStatus, TrustReport, verify_process_trust};
 pub use wait_chain::{
@@ -111,6 +117,7 @@ pub struct ProcessSample {
     pub integrity: String,
     pub is_efficiency_mode: bool,
     pub is_hung: bool,
+    pub gpu_percent: f32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -280,7 +287,7 @@ impl SystemCollector {
         let curr_cores = nt::query_core_counters(self.logical_cpus);
         let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
         self.previous_cores = curr_cores;
-        let gpu_utilization_percent = self.gpu.sample_utilization();
+        let (gpu_utilization_percent, gpu_per_pid) = self.gpu.sample_with_processes();
         let mut summary = SystemSummary {
             memory_used_bytes: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
             memory_total_bytes: memory.ullTotalPhys,
@@ -322,6 +329,7 @@ impl SystemCollector {
                 process.user_percent = user_pct;
             }
             process.disk_bytes_per_sec = disk;
+            process.gpu_percent = gpu_per_pid.get(&process.pid).copied().unwrap_or(0.0);
 
             if process.pid > 4 {
                 let key = (process.pid, process.create_time);

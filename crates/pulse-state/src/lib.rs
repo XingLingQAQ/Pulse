@@ -76,6 +76,8 @@ pub struct ProcessRow {
     pub is_efficiency_mode: bool,
     pub is_hung: bool,
     pub primary_port: Option<u16>,
+    pub create_time: i64,
+    pub gpu_percent: f32,
 }
 
 impl ProcessRow {
@@ -158,6 +160,8 @@ impl From<&ProcessSample> for ProcessRow {
             is_efficiency_mode: process.is_efficiency_mode,
             is_hung: process.is_hung,
             primary_port: None,
+            create_time: process.create_time,
+            gpu_percent: process.gpu_percent,
         }
     }
 }
@@ -813,6 +817,7 @@ fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> 
                 }
                 row.child_count += 1;
                 row.cpu_percent += process.cpu_percent;
+                row.gpu_percent = (row.gpu_percent + process.gpu_percent).min(100.0);
                 row.memory_bytes = row.memory_bytes.saturating_add(process.private_working_set);
                 row.disk_bytes_per_sec = row
                     .disk_bytes_per_sec

@@ -394,6 +394,7 @@ mod tests {
             integrity: String::new(),
             is_efficiency_mode: false,
             is_hung: false,
+            gpu_percent: 0.0,
         };
         let first = eval.evaluate(&rules, &[sample.clone()]);
         assert_eq!(first.len(), 1);

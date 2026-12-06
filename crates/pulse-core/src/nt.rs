@@ -273,6 +273,7 @@ pub(super) fn parse_processes(
                 integrity: String::new(),
                 is_efficiency_mode: false,
                 is_hung: false,
+                gpu_percent: 0.0,
             },
             ProcessCounters {
                 create_time: info.create_time,

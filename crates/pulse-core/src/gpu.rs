@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -46,6 +47,13 @@ struct PdhFmtCounterValue {
     double_value: f64,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct PdhFmtCounterValueItemW {
+    name: *const u16,
+    fmt_value: PdhFmtCounterValue,
+}
+
 type PdhOpenQueryWFn = unsafe extern "system" fn(
     data_source: PCWSTR,
     user_data: usize,
@@ -64,6 +72,13 @@ type PdhGetFormattedCounterValueFn = unsafe extern "system" fn(
     counter_type: *mut u32,
     value: *mut PdhFmtCounterValue,
 ) -> u32;
+type PdhGetFormattedCounterArrayWFn = unsafe extern "system" fn(
+    counter: *mut c_void,
+    format: u32,
+    buffer_size: *mut u32,
+    item_count: *mut u32,
+    item_buffer: *mut PdhFmtCounterValueItemW,
+) -> u32;
 type PdhCloseQueryFn = unsafe extern "system" fn(query: *mut c_void) -> u32;
 
 pub(crate) struct GpuCollector {
@@ -74,7 +89,9 @@ pub(crate) struct GpuCollector {
     counter: *mut c_void,
     collect_fn: Option<PdhCollectQueryDataFn>,
     get_val_fn: Option<PdhGetFormattedCounterValueFn>,
+    get_arr_fn: Option<PdhGetFormattedCounterArrayWFn>,
     close_fn: Option<PdhCloseQueryFn>,
+    array_buf: Vec<u8>,
     primed: bool,
 }
 
@@ -111,7 +128,9 @@ impl GpuCollector {
             counter: std::ptr::null_mut(),
             collect_fn: None,
             get_val_fn: None,
+            get_arr_fn: None,
             close_fn: None,
+            array_buf: Vec::new(),
             primed: false,
         };
         collector.init_pdh();
@@ -142,6 +161,9 @@ impl GpuCollector {
             let add_fn: PdhAddEnglishCounterWFn = std::mem::transmute(add);
             let collect_fn: PdhCollectQueryDataFn = std::mem::transmute(collect);
             let get_val_fn: PdhGetFormattedCounterValueFn = std::mem::transmute(get_val);
+            let get_arr_fn: Option<PdhGetFormattedCounterArrayWFn> =
+                GetProcAddress(lib, s!("PdhGetFormattedCounterArrayW"))
+                    .map(|p| std::mem::transmute(p));
             let close_fn: PdhCloseQueryFn = std::mem::transmute(close);
 
             let mut query: *mut c_void = std::ptr::null_mut();
@@ -164,36 +186,111 @@ impl GpuCollector {
             self.counter = counter;
             self.collect_fn = Some(collect_fn);
             self.get_val_fn = Some(get_val_fn);
+            self.get_arr_fn = get_arr_fn;
             self.close_fn = Some(close_fn);
         }
     }
 
-    pub fn sample_utilization(&mut self) -> f32 {
+    pub fn sample_with_processes(&mut self) -> (f32, HashMap<u32, f32>) {
+        let mut per_pid = HashMap::new();
         let (Some(collect), Some(get_val)) = (self.collect_fn, self.get_val_fn) else {
-            return 0.0;
+            return (0.0, per_pid);
         };
         if self.query.is_null() || self.counter.is_null() {
-            return 0.0;
+            return (0.0, per_pid);
         }
         // SAFETY: query and counter are open PDH handles.
         if unsafe { collect(self.query) } != 0 {
-            return 0.0;
+            return (0.0, per_pid);
         }
         if !self.primed {
             self.primed = true;
-            return 0.0;
+            return (0.0, per_pid);
         }
         const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+        const PDH_MORE_DATA: u32 = 0x8000_07D2;
         let mut val = PdhFmtCounterValue::default();
         // SAFETY: val is writable PdhFmtCounterValue.
-        if unsafe { get_val(self.counter, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut val) } == 0
+        let total = if unsafe {
+            get_val(self.counter, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut val)
+        } == 0
             && val.status == 0
         {
             (val.double_value as f32).clamp(0.0, 100.0)
         } else {
             0.0
+        };
+
+        if let Some(get_arr) = self.get_arr_fn {
+            let mut buf_size = self.array_buf.len() as u32;
+            let mut item_count = 0u32;
+            let mut status = unsafe {
+                get_arr(
+                    self.counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buf_size,
+                    &mut item_count,
+                    if self.array_buf.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        self.array_buf.as_mut_ptr().cast()
+                    },
+                )
+            };
+            if status == PDH_MORE_DATA && buf_size as usize > self.array_buf.len() {
+                self.array_buf.resize(buf_size as usize, 0);
+                status = unsafe {
+                    get_arr(
+                        self.counter,
+                        PDH_FMT_DOUBLE,
+                        &mut buf_size,
+                        &mut item_count,
+                        self.array_buf.as_mut_ptr().cast(),
+                    )
+                };
+            }
+            if status == 0 && item_count > 0 {
+                let items_len = item_count as usize;
+                let needed = items_len.saturating_mul(size_of::<PdhFmtCounterValueItemW>());
+                if needed <= self.array_buf.len() {
+                    let items = unsafe {
+                        std::slice::from_raw_parts(
+                            self.array_buf.as_ptr().cast::<PdhFmtCounterValueItemW>(),
+                            items_len,
+                        )
+                    };
+                    for item in items {
+                        if item.fmt_value.status != 0 || item.name.is_null() {
+                            continue;
+                        }
+                        if let Some(pid) = parse_pid_from_instance(item.name) {
+                            let pct = (item.fmt_value.double_value as f32).clamp(0.0, 100.0);
+                            if pct > 0.05 {
+                                let entry = per_pid.entry(pid).or_insert(0.0);
+                                *entry = (*entry + pct).min(100.0);
+                            }
+                        }
+                    }
+                }
+            }
         }
+        (total, per_pid)
     }
+}
+
+fn parse_pid_from_instance(name_ptr: *const u16) -> Option<u32> {
+    let mut len = 0usize;
+    while len < 256 {
+        if unsafe { *name_ptr.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name_ptr, len) });
+    let start = s.find("pid_")? + 4;
+    let rest = &s[start..];
+    let end = rest.find('_').unwrap_or(rest.len());
+    rest[..end].parse::<u32>().ok()
 }
 
 #[cfg(test)]
@@ -203,8 +300,8 @@ mod tests {
     #[test]
     fn gpu_collector_initializes_and_samples_without_panic() {
         let mut gpu = GpuCollector::new();
-        let u1 = gpu.sample_utilization();
-        let u2 = gpu.sample_utilization();
+        let u1 = gpu.sample_with_processes().0;
+        let u2 = gpu.sample_with_processes().0;
         assert!((0.0..=100.0).contains(&u1));
         assert!((0.0..=100.0).contains(&u2));
     }
