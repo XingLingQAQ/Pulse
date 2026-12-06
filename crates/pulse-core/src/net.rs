@@ -22,6 +22,15 @@ pub(super) struct NetworkCounters {
     tx_bytes: u64,
 }
 
+pub(super) struct CollectedAdapter {
+    pub(super) luid: u64,
+    pub(super) name: String,
+    pub(super) description: String,
+    pub(super) is_hardware: bool,
+    pub(super) counters: NetworkCounters,
+    pub(super) link_speed_bps: u64,
+}
+
 impl NetworkCounters {
     pub(super) fn rates(&self, previous: Option<&Self>, elapsed_secs: f64) -> (u64, u64) {
         let Some(previous) = previous else {
@@ -37,7 +46,7 @@ impl NetworkCounters {
     }
 }
 
-pub(super) fn collect() -> Result<(NetworkCounters, String), CoreError> {
+pub(super) fn collect_adapters() -> Result<Vec<CollectedAdapter>, CoreError> {
     let mut table = std::ptr::null_mut();
     // SAFETY: table is writable; success returns an owned MIB_IF_TABLE2 allocation.
     unsafe { GetIfTable2(&mut table) }
@@ -50,34 +59,51 @@ pub(super) fn collect() -> Result<(NetworkCounters, String), CoreError> {
             (*table).NumEntries as usize,
         )
     };
-    let sample = summarize_interfaces(rows);
+    let adapters = summarize_adapters(rows);
     // SAFETY: table is owned here, no longer borrowed, and freed exactly once.
     unsafe { FreeMibTable(table.cast()) };
-    Ok(sample)
+    Ok(adapters)
 }
 
-fn summarize_interfaces(rows: &[MIB_IF_ROW2]) -> (NetworkCounters, String) {
-    let active = rows.iter().filter(|row| {
-        row.OperStatus == IfOperStatusUp
-            && row.Type != IF_TYPE_SOFTWARE_LOOPBACK
-            && row.Type != IF_TYPE_TUNNEL
-            && (row.InterfaceAndOperStatusFlags._bitfield & FILTER_INTERFACE == 0)
+fn summarize_adapters(rows: &[MIB_IF_ROW2]) -> Vec<CollectedAdapter> {
+    let mut adapters: Vec<CollectedAdapter> = rows
+        .iter()
+        .filter(|row| {
+            row.OperStatus == IfOperStatusUp
+                && row.Type != IF_TYPE_SOFTWARE_LOOPBACK
+                && row.Type != IF_TYPE_TUNNEL
+                && (row.InterfaceAndOperStatusFlags._bitfield & FILTER_INTERFACE == 0)
+        })
+        .map(|row| {
+            // SAFETY: NET_LUID_LH is a POD C union whose Value field is always valid to read.
+            let luid = unsafe { row.InterfaceLuid.Value };
+            let description = decode_utf16_nul(&row.Description);
+            let alias = decode_utf16_nul(&row.Alias);
+            let name = if alias.is_empty() {
+                description.clone()
+            } else {
+                alias
+            };
+            CollectedAdapter {
+                luid,
+                name,
+                description,
+                is_hardware: row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0,
+                counters: NetworkCounters {
+                    rx_bytes: row.InOctets,
+                    tx_bytes: row.OutOctets,
+                },
+                link_speed_bps: row.ReceiveLinkSpeed.max(row.TransmitLinkSpeed),
+            }
+        })
+        .collect();
+    adapters.sort_by(|a, b| {
+        b.is_hardware
+            .cmp(&a.is_hardware)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.luid.cmp(&b.luid))
     });
-    let mut counters = NetworkCounters::default();
-    let mut first_hw = None;
-    let mut first_any = None;
-    for row in active {
-        first_any.get_or_insert(row);
-        if row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0 {
-            first_hw.get_or_insert(row);
-        }
-        counters.rx_bytes = counters.rx_bytes.saturating_add(row.InOctets);
-        counters.tx_bytes = counters.tx_bytes.saturating_add(row.OutOctets);
-    }
-    let name = first_hw
-        .or(first_any)
-        .map_or_else(String::new, |row| decode_utf16_nul(&row.Description));
-    (counters, name)
+    adapters
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

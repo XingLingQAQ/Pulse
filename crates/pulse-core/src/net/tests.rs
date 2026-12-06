@@ -5,41 +5,65 @@ use windows::Win32::NetworkManagement::Ndis::{
 
 use super::*;
 
-fn interface(name: &str, hardware: bool, rx: u64, tx: u64) -> MIB_IF_ROW2 {
+fn interface(luid: u64, alias: &str, desc: &str, hardware: bool, rx: u64, tx: u64) -> MIB_IF_ROW2 {
     let mut row = MIB_IF_ROW2 {
         Type: 6,
         OperStatus: IfOperStatusUp,
         InOctets: rx,
         OutOctets: tx,
+        ReceiveLinkSpeed: 1_000_000_000,
+        TransmitLinkSpeed: 1_000_000_000,
         ..Default::default()
     };
+    row.InterfaceLuid.Value = luid;
     row.InterfaceAndOperStatusFlags._bitfield = if hardware { HARDWARE_INTERFACE } else { 0 };
-    for (slot, unit) in row.Description.iter_mut().zip(name.encode_utf16()) {
+    for (slot, unit) in row.Alias.iter_mut().zip(alias.encode_utf16()) {
+        *slot = unit;
+    }
+    for (slot, unit) in row.Description.iter_mut().zip(desc.encode_utf16()) {
         *slot = unit;
     }
     row
 }
 
 #[test]
-fn physical_and_virtual_adapters_count_while_filters_are_excluded() {
-    let mut filter = interface("filter", false, 1000, 2000);
+fn physical_and_virtual_adapters_sort_hardware_first_and_exclude_filters() {
+    let mut filter = interface(99, "filter", "Filter", false, 1000, 2000);
     filter.InterfaceAndOperStatusFlags._bitfield = FILTER_INTERFACE;
     let rows = [
-        interface("vEthernet (Hyper-V)", false, 500, 700),
+        interface(
+            10,
+            "vEthernet (Hyper-V)",
+            "Hyper-V Virtual Adapter",
+            false,
+            500,
+            700,
+        ),
         filter,
-        interface("以太网 🖧\0ignored", true, 100, 200),
-        interface("Wi-Fi", true, 300, 400),
+        interface(20, "WLAN", "Wi-Fi", true, 300, 400),
+        interface(15, "", "以太网 🖧\0ignored", true, 100, 200),
     ];
-    let (counters, name) = summarize_interfaces(&rows);
-    assert_eq!((counters.rx_bytes, counters.tx_bytes), (900, 1300));
-    assert_eq!(name, "以太网 🖧");
+    let adapters = summarize_adapters(&rows);
+    assert_eq!(adapters.len(), 3);
+    assert_eq!(adapters[0].luid, 20);
+    assert_eq!(adapters[0].name, "WLAN");
+    assert!(adapters[0].is_hardware);
+    assert_eq!(adapters[1].luid, 15);
+    assert_eq!(adapters[1].name, "以太网 🖧");
+    assert!(adapters[1].is_hardware);
+    assert_eq!(adapters[2].luid, 10);
+    assert!(!adapters[2].is_hardware);
+    assert_eq!(
+        (adapters[2].counters.rx_bytes, adapters[2].counters.tx_bytes),
+        (500, 700)
+    );
 }
 
 #[test]
 fn loopback_tunnels_and_non_up_interfaces_are_excluded() {
     let mut rows = Vec::new();
     for kind in [IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL] {
-        let mut row = interface("excluded", true, 1000, 2000);
+        let mut row = interface(1, "excluded", "excluded", true, 1000, 2000);
         row.Type = kind;
         rows.push(row);
     }
@@ -51,38 +75,36 @@ fn loopback_tunnels_and_non_up_interfaces_are_excluded() {
         IfOperStatusTesting,
         IfOperStatusUnknown,
     ] {
-        let mut row = interface("excluded", true, 1000, 2000);
+        let mut row = interface(2, "excluded", "excluded", true, 1000, 2000);
         row.OperStatus = status;
         rows.push(row);
     }
-    let (counters, name) = summarize_interfaces(&rows);
-    assert_eq!((counters.rx_bytes, counters.tx_bytes), (0, 0));
-    assert!(name.is_empty());
-    rows.push(interface("virtual", false, 10, 20));
-    rows.push(interface("virtual 2", false, 30, 40));
-    let (counters, name) = summarize_interfaces(&rows);
-    assert_eq!((counters.rx_bytes, counters.tx_bytes), (40, 60));
-    assert_eq!(name, "virtual");
+    assert!(summarize_adapters(&rows).is_empty());
+    rows.push(interface(3, "virtual", "Virtual Adapter", false, 10, 20));
+    rows.push(interface(
+        4,
+        "virtual 2",
+        "Virtual Adapter 2",
+        false,
+        30,
+        40,
+    ));
+    let adapters = summarize_adapters(&rows);
+    assert_eq!(adapters.len(), 2);
+    assert_eq!(adapters[0].name, "virtual");
+    assert_eq!(adapters[1].name, "virtual 2");
 }
 
 #[test]
 fn empty_and_idle_tables_have_zero_counters() {
-    let (counters, name) = summarize_interfaces(&[]);
-    assert_eq!((counters.rx_bytes, counters.tx_bytes), (0, 0));
-    assert!(name.is_empty());
-    let (counters, name) = summarize_interfaces(&[interface("idle", true, 0, 0)]);
-    assert_eq!((counters.rx_bytes, counters.tx_bytes), (0, 0));
-    assert_eq!(name, "idle");
-}
-
-#[test]
-fn interface_totals_saturate() {
-    let (counters, _) = summarize_interfaces(&[
-        interface("one", true, u64::MAX, u64::MAX - 1),
-        interface("two", true, 1, 2),
-    ]);
-    assert_eq!(counters.rx_bytes, u64::MAX);
-    assert_eq!(counters.tx_bytes, u64::MAX);
+    assert!(summarize_adapters(&[]).is_empty());
+    let adapters = summarize_adapters(&[interface(5, "idle", "Idle NIC", true, 0, 0)]);
+    assert_eq!(adapters.len(), 1);
+    assert_eq!(
+        (adapters[0].counters.rx_bytes, adapters[0].counters.tx_bytes),
+        (0, 0)
+    );
+    assert_eq!(adapters[0].name, "idle");
 }
 
 #[test]
@@ -131,9 +153,9 @@ fn counter_resets_saturate_each_direction_independently() {
 
 #[test]
 fn adapter_description_replaces_invalid_utf16_and_handles_full_buffers() {
-    let mut row = interface("", true, 0, 0);
+    let mut row = interface(7, "", "", true, 0, 0);
     row.Description[..4].copy_from_slice(&[0xd800, b'A' as u16, 0, b'B' as u16]);
-    assert_eq!(summarize_interfaces(&[row]).1, "\u{fffd}A");
+    assert_eq!(summarize_adapters(&[row])[0].description, "\u{fffd}A");
     row.Description.fill(b'X' as u16);
-    assert_eq!(summarize_interfaces(&[row]).1, "X".repeat(257));
+    assert_eq!(summarize_adapters(&[row])[0].description, "X".repeat(257));
 }

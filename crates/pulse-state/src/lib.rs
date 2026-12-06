@@ -278,6 +278,7 @@ enum CollectorCommand {
     Stop,
     Ports(bool),
     SetInterval(u64),
+    SetNetAdapter(Option<u64>),
     Refresh,
 }
 
@@ -321,6 +322,9 @@ impl CollectorLoop {
                             Ok(CollectorCommand::SetInterval(ms)) => {
                                 interval = Duration::from_millis(ms.max(100));
                             }
+                            Ok(CollectorCommand::SetNetAdapter(luid)) => {
+                                collector.set_net_adapter(luid);
+                            }
                             Ok(CollectorCommand::Refresh) => {}
                             Err(mpsc::TryRecvError::Empty) => break,
                         }
@@ -333,6 +337,9 @@ impl CollectorLoop {
                         Ok(CollectorCommand::Ports(enabled)) => collect_ports = enabled,
                         Ok(CollectorCommand::SetInterval(ms)) => {
                             interval = Duration::from_millis(ms.max(100));
+                        }
+                        Ok(CollectorCommand::SetNetAdapter(luid)) => {
+                            collector.set_net_adapter(luid);
                         }
                         Ok(CollectorCommand::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Ok(CollectorCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -360,6 +367,13 @@ impl CollectorLoop {
         let _ = self
             .command_sender
             .send(CollectorCommand::SetInterval(interval_ms));
+    }
+
+    pub fn set_net_adapter(&self, luid: Option<u64>) {
+        let _ = self
+            .command_sender
+            .send(CollectorCommand::SetNetAdapter(luid));
+        let _ = self.command_sender.send(CollectorCommand::Refresh);
     }
 
     pub fn refresh(&self) {
@@ -450,6 +464,11 @@ impl AppState {
         if !self.collapsed_tree_pids.remove(&pid) {
             self.collapsed_tree_pids.insert(pid);
         }
+        self.view_rev = self.view_rev.wrapping_add(1);
+    }
+
+    pub fn clear_net_history(&mut self) {
+        self.net_history = RingBuffer::new();
         self.view_rev = self.view_rev.wrapping_add(1);
     }
 

@@ -68,6 +68,7 @@ pub struct PulseSettings {
     pub sample_interval_ms: u64,
     pub auto_check_update: bool,
     pub auto_update: bool,
+    pub selected_net_adapter_luid: Option<u64>,
 }
 
 impl Default for PulseSettings {
@@ -101,6 +102,7 @@ impl Default for PulseSettings {
             sample_interval_ms: 1000,
             auto_check_update: true,
             auto_update: false,
+            selected_net_adapter_luid: None,
         }
     }
 }
@@ -154,9 +156,12 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
         Some((x, y)) => (x.to_string(), y.to_string()),
         None => ("null".to_owned(), "null".to_owned()),
     };
+    let net_luid = s
+        .selected_net_adapter_luid
+        .map_or_else(|| "null".to_owned(), |v| v.to_string());
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -190,7 +195,8 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
         s.font_scale_pct,
         s.sample_interval_ms,
         s.auto_check_update,
-        s.auto_update
+        s.auto_update,
+        net_luid
     )
 }
 
@@ -291,6 +297,8 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
         extract_token(content, "auto_check_update").map_or(def.auto_check_update, |v| v == "true");
     let auto_update =
         extract_token(content, "auto_update").map_or(def.auto_update, |v| v == "true");
+    let selected_net_adapter_luid =
+        extract_token(content, "selected_net_adapter_luid").and_then(|v| v.parse::<u64>().ok());
 
     PulseSettings {
         auto_clean_mem_threshold,
@@ -321,6 +329,7 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
         sample_interval_ms,
         auto_check_update,
         auto_update,
+        selected_net_adapter_luid,
     }
 }
 
@@ -391,6 +400,7 @@ mod tests {
             sample_interval_ms: 500,
             auto_check_update: false,
             auto_update: true,
+            selected_net_adapter_luid: Some(0x0006_0000_0001_0000),
         };
         let raw = serialize_settings(&s);
         assert_eq!(parse_settings(&raw), s);
@@ -442,6 +452,7 @@ mod tests {
             sample_interval_ms: 2000,
             auto_check_update: false,
             auto_update: true,
+            selected_net_adapter_luid: Some(123456789),
         };
 
         save_settings_to(&path, &custom).expect("save settings");

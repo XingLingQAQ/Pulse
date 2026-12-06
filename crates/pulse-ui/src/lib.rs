@@ -155,6 +155,7 @@ pub enum UiAction {
     None,
     SelectTab(ActiveTab),
     SelectMetric(PerfMetric),
+    SelectNetAdapter(Option<u64>),
     SetMode(ViewMode),
     SetFilter(ProcessFilter),
     ToggleTreeView,
@@ -432,6 +433,7 @@ pub struct PulseUi {
     pub row_density: u8,
     pub font_scale_pct: u8,
     pub sample_interval_ms: u64,
+    pub selected_net_adapter: Option<u64>,
     pub mem_clean_deep: bool,
     pub mem_targets: MemoryCleanTargets,
     pub memory_overview: MemoryOverview,
@@ -733,6 +735,7 @@ impl PulseUi {
             row_density: 1,
             font_scale_pct: 100,
             sample_interval_ms: 1000,
+            selected_net_adapter: None,
             mem_clean_deep: false,
             mem_targets: MemoryCleanTargets::gentle(),
             memory_overview: MemoryOverview::default(),
@@ -4915,6 +4918,11 @@ impl PulseUi {
                         .unwrap_or_else(|| "网络".to_owned());
                     let big = format!("{:.1} MB/s", state.net_history.latest());
                     let stats = if let Some(x) = s {
+                        let fourth = if self.selected_net_adapter.is_some() {
+                            ("链路速率", format_link_speed(x.net_link_speed_bps))
+                        } else {
+                            ("活动网卡", format!("{} 个", x.net_adapters.len()))
+                        };
                         [
                             (
                                 "接收",
@@ -4931,14 +4939,14 @@ impl PulseUi {
                                 ),
                             ),
                             ("60s 峰值", format!("{peak:.2} MB/s")),
-                            ("采集方式", "IP Helper".to_owned()),
+                            fourth,
                         ]
                     } else {
                         [
                             ("接收", "—".into()),
                             ("发送", "—".into()),
                             ("60s 峰值", "—".into()),
-                            ("采集方式", "—".into()),
+                            ("活动网卡", "—".into()),
                         ]
                     };
                     (title, big, vals, (peak * 1.2).max(2.0), stats)
@@ -5142,8 +5150,13 @@ impl PulseUi {
                 TextAlign::Left,
                 t.text_1,
             );
+            let net_sub = if self.selected_net_adapter.is_some() {
+                "60 秒定长环形缓冲 · 单网卡监控"
+            } else {
+                "60 秒定长环形缓冲 · 全部活动网卡聚合"
+            };
             self.painter.draw_text(
-                "60 秒定长环形缓冲 · 按需局部重绘",
+                net_sub,
                 Rect::new(px, right_r.y + 44.0, (pw - btn_w - 140.0).max(120.0), 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -5181,7 +5194,7 @@ impl PulseUi {
             );
         }
 
-        let chart_h = if self.active_metric == PerfMetric::Memory {
+        let chart_h = if matches!(self.active_metric, PerfMetric::Memory | PerfMetric::Network) {
             (right_r.h - 78.0 - 208.0).clamp(150.0, 240.0)
         } else {
             (right_r.h - 78.0 - 96.0).clamp(180.0, 340.0)
@@ -5426,6 +5439,172 @@ impl PulseUi {
                     rect: ir,
                     action: UiAction::ToggleMemTarget(idx),
                 });
+            }
+        } else if self.active_metric == PerfMetric::Network {
+            let panel_y = stats_y + 52.0;
+            let panel_h = (right_r.y + right_r.h - panel_y - 12.0).max(112.0);
+            let panel_r = Rect::new(px, panel_y, pw, panel_h);
+            self.painter.fill_rounded_rect(panel_r, 10.0, t.panel);
+            self.painter
+                .stroke_rounded_rect(panel_r, 10.0, 1.0, t.border);
+
+            self.painter.draw_text(
+                "网络适配器",
+                Rect::new(panel_r.x + 14.0, panel_r.y + 10.0, 88.0, 18.0),
+                FontStyle::BodyMedium,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.painter.draw_text(
+                "点击切换单卡或全部活动网卡聚合",
+                Rect::new(
+                    panel_r.x + 104.0,
+                    panel_r.y + 10.0,
+                    (panel_r.w - 216.0).max(40.0),
+                    18.0,
+                ),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+            let all_r = Rect::new(panel_r.x + panel_r.w - 98.0, panel_r.y + 8.0, 84.0, 26.0);
+            self.draw_outline_btn(
+                all_r,
+                "全部网卡",
+                self.selected_net_adapter.is_none(),
+                false,
+                UiAction::SelectNetAdapter(None),
+            );
+
+            let list_r = Rect::new(
+                panel_r.x + 10.0,
+                panel_r.y + 40.0,
+                (panel_r.w - 20.0).max(120.0),
+                (panel_r.h - 48.0).max(40.0),
+            );
+            let adapters = state
+                .latest
+                .as_ref()
+                .map(|s| s.summary.net_adapters.as_slice())
+                .unwrap_or(&[]);
+            if adapters.is_empty() {
+                self.painter.draw_text(
+                    "未检测到活动网络适配器",
+                    list_r,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.text_3,
+                );
+            } else {
+                let row_h = 30.0;
+                let gap = 4.0;
+                let content_h = adapters.len() as f32 * (row_h + gap) - gap;
+                self.list_viewport = list_r;
+                self.list_content_h = content_h;
+                self.clamp_list_scroll(list_r.h, content_h);
+                self.painter.push_clip(list_r);
+                let overlay_open = self.any_overlay_open();
+                for (idx, adapter) in adapters.iter().enumerate() {
+                    let ry = (list_r.y + idx as f32 * (row_h + gap) - self.scroll_offset).round();
+                    let rr = Rect::new(list_r.x, ry, list_r.w, row_h);
+                    if rr.y + rr.h < list_r.y || rr.y > list_r.y + list_r.h {
+                        continue;
+                    }
+                    let selected = self.selected_net_adapter == Some(adapter.luid);
+                    let hovered = !overlay_open && rr.contains(self.hover_pos.0, self.hover_pos.1);
+                    if selected {
+                        self.painter.fill_rounded_rect(rr, 7.0, t.nav_active);
+                        self.painter
+                            .stroke_rounded_rect(rr, 7.0, 1.0, t.border_strong);
+                    } else if hovered {
+                        self.painter.fill_rounded_rect(rr, 7.0, t.hover);
+                    } else {
+                        self.painter.fill_rounded_rect(rr, 7.0, t.subtle);
+                    }
+
+                    let dot_r = Rect::new(rr.x + 10.0, rr.y + (row_h - 8.0) * 0.5, 8.0, 8.0);
+                    if selected {
+                        self.painter.fill_rounded_rect(dot_r, 4.0, t.accent);
+                    } else {
+                        self.painter
+                            .stroke_rounded_rect(dot_r, 4.0, 1.0, t.border_strong);
+                    }
+
+                    let rates_w = 184.0;
+                    let link_w = if rr.w > 520.0 { 72.0 } else { 0.0 };
+                    let kind_w = 34.0;
+                    let left_avail = (rr.w - 28.0 - rates_w - link_w - kind_w - 16.0).max(80.0);
+                    let show_desc = left_avail > 240.0
+                        && !adapter.description.is_empty()
+                        && adapter.description != adapter.name;
+                    let name_w = if show_desc {
+                        (left_avail * 0.42).clamp(90.0, 160.0)
+                    } else {
+                        left_avail
+                    };
+                    self.painter.draw_text(
+                        &adapter.name,
+                        Rect::new(rr.x + 26.0, rr.y + 6.0, name_w, 18.0),
+                        if selected {
+                            FontStyle::BodyMedium
+                        } else {
+                            FontStyle::Body
+                        },
+                        TextAlign::Left,
+                        t.text_1,
+                    );
+                    self.painter.draw_text(
+                        if adapter.is_hardware {
+                            "物理"
+                        } else {
+                            "虚拟"
+                        },
+                        Rect::new(rr.x + 26.0 + name_w + 6.0, rr.y + 7.0, kind_w, 16.0),
+                        FontStyle::Small,
+                        TextAlign::Left,
+                        t.text_3,
+                    );
+                    if show_desc {
+                        let desc_x = rr.x + 26.0 + name_w + 6.0 + kind_w + 4.0;
+                        let desc_w = (rr.w - rates_w - link_w - (desc_x - rr.x) - 10.0).max(40.0);
+                        self.painter.draw_text(
+                            &adapter.description,
+                            Rect::new(desc_x, rr.y + 7.0, desc_w, 16.0),
+                            FontStyle::Small,
+                            TextAlign::Left,
+                            t.text_3,
+                        );
+                    }
+                    if link_w > 0.0 {
+                        let link_x = rr.x + rr.w - rates_w - link_w - 12.0;
+                        let link_txt =
+                            format_link_speed_into(&mut self.fmt_buf, adapter.link_speed_bps);
+                        self.painter.draw_text(
+                            link_txt,
+                            Rect::new(link_x, rr.y + 7.0, link_w, 16.0),
+                            FontStyle::SmallMono,
+                            TextAlign::Right,
+                            t.text_3,
+                        );
+                    }
+                    let rate_txt = format_net_pair_into(
+                        &mut self.fmt_buf,
+                        adapter.rx_bytes_per_sec,
+                        adapter.tx_bytes_per_sec,
+                    );
+                    self.painter.draw_text(
+                        rate_txt,
+                        Rect::new(rr.x + rr.w - rates_w - 10.0, rr.y + 7.0, rates_w, 16.0),
+                        FontStyle::SmallMono,
+                        TextAlign::Right,
+                        if selected { t.text_1 } else { t.text_2 },
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: rr,
+                        action: UiAction::SelectNetAdapter(Some(adapter.luid)),
+                    });
+                }
+                self.painter.pop_clip();
             }
         }
         self.perf_text = Some((title, big_val, max_val, stats));
@@ -10413,6 +10592,51 @@ fn format_mem(bytes: u64) -> String {
     buf
 }
 
+fn format_link_speed_into(buf: &mut String, bps: u64) -> &str {
+    buf.clear();
+    if bps == 0 {
+        buf.push('—');
+    } else if bps >= 1_000_000_000 {
+        let gbps = bps as f64 / 1_000_000_000.0;
+        if (gbps - gbps.round()).abs() < 0.05 {
+            let _ = write!(buf, "{:.0} Gbps", gbps.round());
+        } else {
+            let _ = write!(buf, "{gbps:.1} Gbps");
+        }
+    } else if bps >= 1_000_000 {
+        let _ = write!(buf, "{:.0} Mbps", bps as f64 / 1_000_000.0);
+    } else {
+        let _ = write!(buf, "{:.0} Kbps", bps as f64 / 1_000.0);
+    }
+    buf
+}
+
+fn format_link_speed(bps: u64) -> String {
+    let mut buf = String::new();
+    format_link_speed_into(&mut buf, bps);
+    buf
+}
+
+fn write_net_rate(buf: &mut String, bps: u64) {
+    if bps >= 1024 * 1024 {
+        let _ = write!(buf, "{:.2} MB/s", bps as f64 / (1024.0 * 1024.0));
+    } else if bps >= 1024 {
+        let _ = write!(buf, "{:.0} KB/s", bps as f64 / 1024.0);
+    } else {
+        let _ = write!(buf, "{bps} B/s");
+    }
+}
+
+fn format_net_pair_into(buf: &mut String, rx_bps: u64, tx_bps: u64) -> &str {
+    buf.clear();
+    buf.push('↓');
+    buf.push(' ');
+    write_net_rate(buf, rx_bps);
+    buf.push_str("  ↑ ");
+    write_net_rate(buf, tx_bps);
+    buf
+}
+
 fn format_uptime(secs: u64) -> String {
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3600;
@@ -11519,6 +11743,97 @@ mod tests {
                 ),
                 UiAction::ClearPaletteInput
             );
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn network_adapter_panel_emits_all_and_single_adapter_hit_regions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pulse_core::{NetworkAdapterSample, SystemSnapshot, SystemSummary};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+        // SAFETY: CreateWindowExW creates a temporary hidden STATIC popup window for offscreen UI testing.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("PulseUiNetAdapterTest"),
+                WS_POPUP,
+                0,
+                0,
+                1240,
+                780,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut state = AppState::new();
+            state.apply_snapshot(Arc::new(SystemSnapshot {
+                timestamp_ms: 1_000,
+                summary: SystemSummary {
+                    net_adapter_name: "全部网卡 (2)".to_owned(),
+                    net_rx_bytes_per_sec: 1_500_000,
+                    net_tx_bytes_per_sec: 300_000,
+                    net_adapters: vec![
+                        NetworkAdapterSample {
+                            luid: 101,
+                            name: "Ethernet".to_owned(),
+                            description: "Intel I225-V".to_owned(),
+                            is_hardware: true,
+                            rx_bytes_per_sec: 1_000_000,
+                            tx_bytes_per_sec: 200_000,
+                            link_speed_bps: 2_500_000_000,
+                        },
+                        NetworkAdapterSample {
+                            luid: 202,
+                            name: "VPN".to_owned(),
+                            description: "WireGuard Tunnel".to_owned(),
+                            is_hardware: false,
+                            rx_bytes_per_sec: 500_000,
+                            tx_bytes_per_sec: 100_000,
+                            link_speed_bps: 1_000_000_000,
+                        },
+                    ],
+                    ..SystemSummary::default()
+                },
+                processes: Vec::new(),
+                ports: Vec::new(),
+            }));
+
+            let mut ui = PulseUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.set_active_tab(ActiveTab::Performance);
+            ui.active_metric = PerfMetric::Network;
+            ui.paint(hwnd, &state);
+
+            for expected in [
+                UiAction::SelectNetAdapter(None),
+                UiAction::SelectNetAdapter(Some(101)),
+                UiAction::SelectNetAdapter(Some(202)),
+            ] {
+                let rect = ui
+                    .hit_regions
+                    .iter()
+                    .find(|r| r.action == expected)
+                    .map(|r| r.rect)
+                    .expect("network adapter hit region missing");
+                assert_eq!(
+                    ui.hit_test(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
+                    expected
+                );
+            }
+
+            ui.selected_net_adapter = Some(101);
+            ui.paint(hwnd, &state);
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.

@@ -1093,6 +1093,10 @@ impl PulseApp {
             include_ports,
             Box::new(move || post_snapshot_ready(raw_hwnd)),
         ) {
+            let net_luid = self.pill_shared.borrow().settings.selected_net_adapter_luid;
+            if net_luid.is_some() {
+                loop_handle.set_net_adapter(net_luid);
+            }
             self.collector = Some(loop_handle);
         }
     }
@@ -1749,6 +1753,7 @@ impl WindowHandler for PulseApp {
                 ui.row_density = settings_copy.row_density;
                 ui.set_font_scale_pct(settings_copy.font_scale_pct);
                 ui.sample_interval_ms = settings_copy.sample_interval_ms;
+                ui.selected_net_adapter = settings_copy.selected_net_adapter_luid;
                 ui.close_behavior = settings_copy.close_behavior;
                 ui.always_on_top = settings_copy.always_on_top;
                 ui.auto_check_update = settings_copy.auto_check_update;
@@ -2772,6 +2777,32 @@ impl WindowHandler for PulseApp {
                     ui.show_toast(format!("刷新频率已设为 {ms} ms"));
                 }
                 self.restart_collector(ms);
+            }
+            UiAction::SelectNetAdapter(luid) => {
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.selected_net_adapter_luid = luid;
+                    let _ = save_settings(&st.settings);
+                }
+                let label = if let Some(target) = luid {
+                    self.state
+                        .latest
+                        .as_ref()
+                        .and_then(|s| s.summary.net_adapters.iter().find(|a| a.luid == target))
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "所选网卡".to_owned())
+                } else {
+                    "全部活动网卡".to_owned()
+                };
+                self.state.clear_net_history();
+                if let Some(collector) = &self.collector {
+                    collector.set_net_adapter(luid);
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.selected_net_adapter = luid;
+                    ui.show_toast(format!("网络监控已切换为: {label}"));
+                }
+                self.ensure_animating(hwnd);
             }
             UiAction::SetCloseBehavior(behavior) => {
                 {
