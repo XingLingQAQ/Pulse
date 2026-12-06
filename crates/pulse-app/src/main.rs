@@ -3188,14 +3188,10 @@ impl WindowHandler for PulseApp {
                 return;
             }
         }
-        let count = match self.ui.as_ref().map(|u| u.active_tab) {
-            Some(ActiveTab::Settings) | Some(ActiveTab::MemoryCleaner) => 36,
-            _ => 0,
-        };
         let moved = self
             .ui
             .as_mut()
-            .is_some_and(|ui| ui.scroll_at(x, y, delta, count));
+            .is_some_and(|ui| ui.scroll_at(x, y, delta, 0));
         if moved {
             invalidate(hwnd);
         }
