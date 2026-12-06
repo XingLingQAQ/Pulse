@@ -6,6 +6,7 @@ members = [
     "crates/pulse-win32",
     "crates/pulse-ui",
     "crates/pulse-app",
+    "crates/pulse-setup",
 ]
 
 [workspace.package]
