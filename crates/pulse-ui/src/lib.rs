@@ -1231,8 +1231,11 @@ impl PulseUi {
     }
 
     fn draw_row_accent(&self, rr: Rect) {
-        self.painter
-            .fill_rounded_rect(rr, 6.0, self.theme.accent_soft);
+        self.painter.fill_rounded_rect(
+            Rect::new(rr.x + 2.0, rr.y + 6.0, 2.5, rr.h - 12.0),
+            1.25,
+            self.theme.ink,
+        );
     }
 
     pub fn reset_scroll(&mut self) {
@@ -2703,12 +2706,6 @@ impl PulseUi {
         ];
 
         let mut active_indicator_y = None;
-        let fallback_nav_y = self.target_nav_indicator_y();
-        let nav_y = *self.nav_indicator_y.get_or_insert(fallback_nav_y);
-        let nav_pill = Rect::new(r.x + 10.0, (nav_y - 7.5).round(), r.w - 20.0, 33.0);
-        self.painter.fill_rounded_rect(nav_pill, 8.0, t.accent_soft);
-        self.painter
-            .stroke_rounded_rect(nav_pill, 8.0, 1.0, fade_color(t.accent, 0.20));
 
         self.painter.draw_text(
             "系统监控",
@@ -2791,9 +2788,16 @@ impl PulseUi {
         }
 
         let fallback_y = self.target_nav_indicator_y();
-        let _ = *self
+        let indicator_y = *self
             .nav_indicator_y
             .get_or_insert(active_indicator_y.unwrap_or(fallback_y));
+
+        // Classic sliding 3px active indicator bar
+        self.painter.fill_rounded_rect(
+            Rect::new(r.x + 12.0, indicator_y, 3.0, 18.0),
+            1.5,
+            t.accent,
+        );
     }
 
     fn draw_nav_button(
@@ -2810,7 +2814,9 @@ impl PulseUi {
             && !self.context_menu.open
             && btn.contains(self.hover_pos.0, self.hover_pos.1);
 
-        if !active && hovered {
+        if active {
+            self.painter.fill_rounded_rect(btn, 8.0, t.nav_active);
+        } else if hovered {
             self.painter.fill_rounded_rect(btn, 8.0, t.hover);
         }
 
@@ -5340,47 +5346,36 @@ impl PulseUi {
             };
             let metric_col = t.metric_color(mkind);
             if active {
-                let soft_a = if t.mode == ThemeMode::Dark {
-                    0.20
-                } else {
-                    0.13
-                };
+                self.painter.fill_rounded_rect(cr, 8.0, t.nav_active);
                 self.painter
-                    .fill_rounded_rect(cr, 9.0, fade_color(metric_col, soft_a));
-                self.painter
-                    .stroke_rounded_rect(cr, 9.0, 1.5, fade_color(metric_col, 0.55));
-                self.painter.fill_circle(
-                    cr.x + 12.0,
-                    cr.y + 16.0,
-                    6.0,
-                    fade_color(metric_col, 0.22),
+                    .stroke_rounded_rect(cr, 8.0, 1.0, t.border_strong);
+                self.painter.fill_rounded_rect(
+                    Rect::new(cr.x + 3.0, cr.y + 10.0, 3.0, cr.h - 20.0),
+                    1.5,
+                    metric_col,
                 );
-                self.painter
-                    .fill_circle(cr.x + 12.0, cr.y + 16.0, 3.5, metric_col);
             } else {
                 self.painter
-                    .fill_rounded_rect(cr, 9.0, if hovered { t.hover } else { t.panel });
-                self.painter.stroke_rounded_rect(cr, 9.0, 1.0, t.border);
-                self.painter
-                    .fill_circle(cr.x + 12.0, cr.y + 16.0, 2.8, t.text_3);
+                    .fill_rounded_rect(cr, 8.0, if hovered { t.hover } else { t.panel });
+                self.painter.stroke_rounded_rect(cr, 8.0, 1.0, t.border);
             }
             self.painter.draw_text(
                 title,
-                Rect::new(cr.x + 21.0, cr.y + 6.0, 62.0, 20.0),
+                Rect::new(cr.x + 14.0, cr.y + 6.0, 68.0, 20.0),
                 if active {
                     FontStyle::BodyMedium
                 } else {
                     FontStyle::Body
                 },
                 TextAlign::Left,
-                if active { metric_col } else { t.text_2 },
+                if active { t.text_1 } else { t.text_2 },
             );
             self.painter.draw_text(
                 val,
                 Rect::new(cr.x + 76.0, cr.y + 6.0, cr.w - 88.0, 20.0),
                 FontStyle::SmallMono,
                 TextAlign::Right,
-                if active { metric_col } else { t.text_2 },
+                if active { t.text_1 } else { t.text_2 },
             );
             self.painter.draw_text(
                 sub,
@@ -9058,7 +9053,7 @@ impl PulseUi {
         y += 22.0;
 
         let c1_r0_h = Self::setting_seg_row_h(pw, 152.0, 240.0);
-        let c1_r1_h = Self::accent_pills_row_h(pw);
+        let c1_r1_h = Self::setting_seg_row_h(pw, 366.0, 260.0);
         let c1_r2_h = Self::setting_seg_row_h(pw, 234.0, 240.0);
         let c1_r3_h = Self::setting_seg_row_h(pw, 168.0, 240.0);
         let c1_r4_h = Self::setting_seg_row_h(pw, 162.0, 200.0);
@@ -9104,7 +9099,44 @@ impl PulseUi {
         self.painter
             .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
 
-        self.draw_accent_pills_row(Rect::new(px, cy, pw, c1_r1_h));
+        self.draw_setting_row_seg(
+            Rect::new(px, cy, pw, c1_r1_h),
+            "主题强调色",
+            "默认纯黑白，可切换低饱和多色或单色强调",
+            &[
+                (
+                    "纯黑白",
+                    self.accent_color == AccentColor::Mono,
+                    UiAction::SetAccentColor(0),
+                ),
+                (
+                    "多色",
+                    self.accent_color == AccentColor::Multi,
+                    UiAction::SetAccentColor(4),
+                ),
+                (
+                    "电光蓝",
+                    self.accent_color == AccentColor::Cobalt,
+                    UiAction::SetAccentColor(1),
+                ),
+                (
+                    "翡翠绿",
+                    self.accent_color == AccentColor::Emerald,
+                    UiAction::SetAccentColor(2),
+                ),
+                (
+                    "博朗朱橙",
+                    self.accent_color == AccentColor::Orange,
+                    UiAction::SetAccentColor(3),
+                ),
+                (
+                    "极光紫",
+                    self.accent_color == AccentColor::Violet,
+                    UiAction::SetAccentColor(5),
+                ),
+            ],
+            366.0,
+        );
         cy += c1_r1_h;
         self.painter
             .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
@@ -11071,207 +11103,6 @@ impl PulseUi {
             88.0
         } else {
             58.0
-        }
-    }
-
-    fn accent_pills_row_h(row_w: f32) -> f32 {
-        let avail = (row_w - 32.0).max(120.0);
-        let widths = [64.0_f32, 64.0, 64.0, 64.0, 64.0, 76.0, 76.0];
-        let mut rows = 1usize;
-        let mut x = 0.0_f32;
-        for w in widths {
-            if x > 0.0 && x + w > avail {
-                rows += 1;
-                x = 0.0;
-            }
-            x += w + 6.0;
-        }
-        54.0 + rows as f32 * 34.0
-    }
-
-    fn draw_accent_pills_row(&mut self, row: Rect) {
-        let t = self.theme;
-        self.painter.draw_text(
-            "主题强调色",
-            Rect::new(row.x + 16.0, row.y + 10.0, row.w - 32.0, 18.0),
-            FontStyle::BodyMedium,
-            TextAlign::Left,
-            t.text_1,
-        );
-        self.painter.draw_text(
-            "默认极简黑白，可选瑞士多色、单色或自定义强调色",
-            Rect::new(row.x + 16.0, row.y + 30.0, row.w - 32.0, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-
-        let custom_dot = if let Some(hex) = self.custom_accent_hex {
-            D2D1_COLOR_F {
-                r: ((hex >> 16) & 0xFF) as f32 / 255.0,
-                g: ((hex >> 8) & 0xFF) as f32 / 255.0,
-                b: (hex & 0xFF) as f32 / 255.0,
-                a: 1.0,
-            }
-        } else {
-            D2D1_COLOR_F {
-                r: 0.23,
-                g: 0.51,
-                b: 0.96,
-                a: 1.0,
-            }
-        };
-        let pills = [
-            ("黑白", AccentColor::Mono, 0u8, 64.0_f32, t.ink),
-            (
-                "多色",
-                AccentColor::Multi,
-                4,
-                64.0,
-                D2D1_COLOR_F {
-                    r: 0.23,
-                    g: 0.41,
-                    b: 0.60,
-                    a: 1.0,
-                },
-            ),
-            (
-                "钢蓝",
-                AccentColor::Cobalt,
-                1,
-                64.0,
-                D2D1_COLOR_F {
-                    r: 0.15,
-                    g: 0.39,
-                    b: 0.92,
-                    a: 1.0,
-                },
-            ),
-            (
-                "翠绿",
-                AccentColor::Emerald,
-                2,
-                64.0,
-                D2D1_COLOR_F {
-                    r: 0.02,
-                    g: 0.59,
-                    b: 0.41,
-                    a: 1.0,
-                },
-            ),
-            (
-                "琥珀",
-                AccentColor::Orange,
-                3,
-                64.0,
-                D2D1_COLOR_F {
-                    r: 0.85,
-                    g: 0.47,
-                    b: 0.02,
-                    a: 1.0,
-                },
-            ),
-            (
-                "紫罗兰",
-                AccentColor::Violet,
-                5,
-                76.0,
-                D2D1_COLOR_F {
-                    r: 0.49,
-                    g: 0.23,
-                    b: 0.93,
-                    a: 1.0,
-                },
-            ),
-            ("自定义", AccentColor::Custom, 6, 76.0, custom_dot),
-        ];
-
-        let max_x = row.x + row.w - 16.0;
-        let mut px = row.x + 16.0;
-        let mut py = row.y + 52.0;
-        for (lbl, variant, code, pw, dot_col) in pills {
-            if px > row.x + 16.0 && px + pw > max_x {
-                px = row.x + 16.0;
-                py += 34.0;
-            }
-            let pr = Rect::new(px, py, pw, 28.0);
-            let active = self.accent_color == variant;
-            let hovered =
-                !self.any_overlay_open() && pr.contains(self.hover_pos.0, self.hover_pos.1);
-
-            if active {
-                self.painter.fill_rounded_rect(pr, 14.0, t.accent_soft);
-                self.painter.stroke_rounded_rect(pr, 14.0, 1.5, t.accent);
-            } else {
-                self.painter
-                    .fill_rounded_rect(pr, 14.0, if hovered { t.hover } else { t.subtle });
-                self.painter.stroke_rounded_rect(
-                    pr,
-                    14.0,
-                    1.0,
-                    if hovered { t.border_strong } else { t.border },
-                );
-            }
-
-            let dot_cx = pr.x + 13.0;
-            let dot_cy = pr.y + 14.0;
-            if variant == AccentColor::Multi {
-                let c1 = D2D1_COLOR_F {
-                    r: 0.23,
-                    g: 0.41,
-                    b: 0.60,
-                    a: 1.0,
-                };
-                let c2 = D2D1_COLOR_F {
-                    r: 0.42,
-                    g: 0.36,
-                    b: 0.58,
-                    a: 1.0,
-                };
-                let c3 = D2D1_COLOR_F {
-                    r: 0.18,
-                    g: 0.48,
-                    b: 0.41,
-                    a: 1.0,
-                };
-                let c4 = D2D1_COLOR_F {
-                    r: 0.70,
-                    g: 0.42,
-                    b: 0.22,
-                    a: 1.0,
-                };
-                self.painter
-                    .fill_circle(dot_cx - 2.3, dot_cy - 2.3, 2.2, c1);
-                self.painter
-                    .fill_circle(dot_cx + 2.3, dot_cy - 2.3, 2.2, c2);
-                self.painter
-                    .fill_circle(dot_cx - 2.3, dot_cy + 2.3, 2.2, c3);
-                self.painter
-                    .fill_circle(dot_cx + 2.3, dot_cy + 2.3, 2.2, c4);
-            } else {
-                self.painter.fill_circle(dot_cx, dot_cy, 4.8, dot_col);
-                if variant == AccentColor::Mono {
-                    self.painter
-                        .fill_circle(dot_cx + 1.5, dot_cy, 2.2, t.ink_inv);
-                }
-            }
-
-            self.painter.draw_text(
-                lbl,
-                Rect::new(pr.x + 22.0, pr.y, pr.w - 28.0, pr.h),
-                if active {
-                    FontStyle::BodyMedium
-                } else {
-                    FontStyle::Small
-                },
-                TextAlign::Left,
-                if active { t.text_1 } else { t.text_2 },
-            );
-            self.hit_regions.push(HitRegion {
-                rect: pr,
-                action: UiAction::SetAccentColor(code),
-            });
-            px += pw + 6.0;
         }
     }
 
