@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex, mpsc};
 use pulse_core::{
     CoreError, IconPixels, PaletteCommand, RuleEvaluator, ServiceOp, TrustReport, WatchdogRule,
     analyze_process_wait_chain, default_minidump_path, disconnect_session, empty_working_set,
-    extract_exe_icon, find_file_lockers_with_processes, inspect_process, inspect_process_env,
+    extract_exe_icon, find_lockers_for_paths, inspect_process, inspect_process_env,
     inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
     is_taskmgr_replaced, list_services, list_startup_items, list_user_sessions, load_rules,
-    logoff_session, normalize_lock_path, parse_palette_command, restart_service, resume_process,
-    run_new_task, save_rules, set_efficiency_mode, set_process_affinity, set_process_priority,
-    set_startup_enabled, set_taskmgr_replacement, start_service, stop_service, suspend_process,
-    terminate_process, terminate_process_tree, verify_process_trust, write_minidump,
+    logoff_session, normalize_lock_path, parse_lock_paths, parse_palette_command, restart_service,
+    resume_process, run_new_task, save_rules, set_efficiency_mode, set_process_affinity,
+    set_process_priority, set_startup_enabled, set_taskmgr_replacement, start_service,
+    stop_service, suspend_process, terminate_process, terminate_process_tree, verify_process_trust,
+    write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::theme::Theme;
@@ -22,9 +23,9 @@ use pulse_ui::{
 };
 use pulse_win32::{
     CursorKind, WindowConfig, WindowHandler, close_window, copy_to_clipboard, hide_to_tray,
-    invalidate, open_file_location, post_icon_ready, post_snapshot_ready, read_from_clipboard,
-    relaunch_elevated, run_window, set_animation_timer, toggle_maximize_window,
-    update_tray_icon_metrics,
+    invalidate, open_file_location, pick_files_dialog, pick_folder_dialog, post_icon_ready,
+    post_snapshot_ready, read_from_clipboard, relaunch_elevated, run_window, set_animation_timer,
+    toggle_maximize_window, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -216,16 +217,60 @@ impl PulseApp {
     }
 
     fn inspect_file_locks(&mut self, path: &str) {
-        let trimmed = normalize_lock_path(path);
-        let file_name = std::path::Path::new(&trimmed)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&trimmed)
-            .to_owned();
+        let paths = parse_lock_paths(path);
+        self.inspect_lock_paths(&paths);
+    }
+
+    fn inspect_lock_paths(&mut self, raw_paths: &[String]) {
+        let paths: Vec<String> = raw_paths
+            .iter()
+            .map(|p| normalize_lock_path(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if paths.is_empty() {
+            if let Some(ui) = &mut self.ui {
+                ui.show_toast("请输入或选择有效的文件 / 文件夹路径");
+            }
+            return;
+        }
+
+        let mut dir_cnt = 0usize;
+        let mut file_cnt = 0usize;
+        for p in &paths {
+            if std::path::Path::new(p).is_dir() {
+                dir_cnt += 1;
+            } else {
+                file_cnt += 1;
+            }
+        }
+        let summary = if paths.len() > 1 {
+            Some(format!(
+                "已选 {} 项（{} 个文件，{} 个文件夹）",
+                paths.len(),
+                file_cnt,
+                dir_cnt
+            ))
+        } else if dir_cnt == 1 {
+            Some("当前目标为文件夹：已启用目录内文件 + 工作目录/映像句柄联合检测".to_owned())
+        } else {
+            None
+        };
+        let display_input = paths.join("; ");
+        let short_label = if paths.len() == 1 {
+            std::path::Path::new(&paths[0])
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&paths[0])
+                .to_owned()
+        } else {
+            format!("{} 个目标", paths.len())
+        };
+
         if let Some(ui) = &mut self.ui {
             ui.active_tab = ActiveTab::Hunter;
             ui.hunter_mode = HunterMode::File;
-            ui.hunter_file_input = trimmed.clone();
+            ui.hunter_file_input = display_input.clone();
+            ui.hunter_selected_summary = summary;
             ui.hunter_file_focused = false;
             ui.hunter_port_focused = false;
             ui.search_focused = false;
@@ -238,7 +283,7 @@ impl PulseApp {
             .as_ref()
             .map(|s| s.processes.as_slice())
             .unwrap_or(&[]);
-        let res = find_file_lockers_with_processes(&trimmed, snap_procs);
+        let res = find_lockers_for_paths(&paths, snap_procs);
         match res {
             Ok(lockers) => {
                 let rows: Vec<HunterLockRow> = lockers
@@ -259,6 +304,7 @@ impl PulseApp {
                             app_type: info.app_type,
                             is_suspended,
                             exe_path,
+                            matched_target: info.matched_target,
                         }
                     })
                     .collect();
@@ -268,19 +314,19 @@ impl PulseApp {
                     .map(|r| format!("{} (PID {})", r.process_name, r.pid))
                     .unwrap_or_default();
                 if let Some(ui) = &mut self.ui {
-                    ui.hunter_queried_path = Some(trimmed);
+                    ui.hunter_queried_path = Some(display_input);
                     ui.hunter_lockers = rows;
                     ui.hunter_error = None;
                     if cnt == 0 {
-                        ui.show_toast(format!("{file_name} 当前无进程占用"));
+                        ui.show_toast(format!("{short_label} 当前无进程占用"));
                     } else {
-                        ui.show_toast(format!("{file_name} 被 {first_desc} 等 {cnt} 个进程占用"));
+                        ui.show_toast(format!("{short_label} 被 {first_desc} 等 {cnt} 个进程占用"));
                     }
                 }
             }
             Err(err_msg) => {
                 if let Some(ui) = &mut self.ui {
-                    ui.hunter_queried_path = Some(trimmed);
+                    ui.hunter_queried_path = Some(display_input);
                     ui.hunter_lockers.clear();
                     ui.hunter_error = Some(err_msg.clone());
                     ui.show_toast(err_msg);
@@ -656,9 +702,21 @@ impl WindowHandler for PulseApp {
                 if let Some(ui) = &mut self.ui {
                     ui.hunter_file_input.clear();
                     ui.hunter_queried_path = None;
+                    ui.hunter_selected_summary = None;
                     ui.hunter_lockers.clear();
                     ui.hunter_error = None;
                     ui.reset_scroll();
+                }
+            }
+            UiAction::PickHunterFiles => {
+                let files = pick_files_dialog(hwnd);
+                if !files.is_empty() {
+                    self.inspect_lock_paths(&files);
+                }
+            }
+            UiAction::PickHunterFolder => {
+                if let Some(folder) = pick_folder_dialog(hwnd) {
+                    self.inspect_lock_paths(&[folder]);
                 }
             }
             UiAction::RunHunterPortQuery => {
@@ -1808,8 +1866,8 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_files_dropped(&mut self, hwnd: HWND, paths: Vec<String>) {
-        if let Some(first) = paths.first() {
-            self.inspect_file_locks(first);
+        if !paths.is_empty() {
+            self.inspect_lock_paths(&paths);
             self.ensure_animating(hwnd);
             invalidate(hwnd);
         }

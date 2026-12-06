@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use pulse_core::IconPixels;
@@ -8,11 +9,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_BITMAP_PROPERTIES, D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_HARDWARE,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_HARDWARE, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory,
+    ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -101,7 +103,9 @@ pub struct Painter {
     dwrite: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
+    dashed_style: Option<ID2D1StrokeStyle>,
     bitmap_cache: HashMap<String, Option<ID2D1Bitmap>>,
+    text_width_cache: RefCell<HashMap<(String, u8), f32>>,
     backend: RenderBackend,
     render_pref: RenderPreference,
     dpi: u32,
@@ -175,12 +179,21 @@ impl Painter {
             let fmt_mono =
                 make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 12.0, false)?;
 
+            let dashed_props = D2D1_STROKE_STYLE_PROPERTIES {
+                dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                ..Default::default()
+            };
+            let dashed_style = factory
+                .CreateStrokeStyle(&dashed_props, Some(&[5.0, 4.0]))
+                .ok();
             Ok(Self {
                 factory,
                 dwrite,
                 target: None,
                 brush: None,
+                dashed_style,
                 bitmap_cache: HashMap::new(),
+                text_width_cache: RefCell::new(HashMap::with_capacity(512)),
                 backend: RenderBackend::Hardware,
                 render_pref: RenderPreference::Auto,
                 dpi: dpi.max(96),
@@ -263,7 +276,7 @@ impl Painter {
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
             pixelSize: D2D_SIZE_U { width, height },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
 
         let make_props = |rt_type| D2D1_RENDER_TARGET_PROPERTIES {
@@ -435,30 +448,27 @@ impl Painter {
     pub fn draw_dashed_rect(
         &self,
         rect: Rect,
-        dash: f32,
-        gap: f32,
+        _dash: f32,
+        _gap: f32,
         width: f32,
         color: D2D1_COLOR_F,
     ) {
-        let step = (dash + gap).max(2.0);
-        let x0 = rect.x.round() + 0.5;
-        let y0 = rect.y.round() + 0.5;
-        let x1 = (rect.x + rect.w).round() - 0.5;
-        let y1 = (rect.y + rect.h).round() - 0.5;
-
-        let mut x = x0;
-        while x < x1 {
-            let end = (x + dash).min(x1);
-            self.draw_line(x, y0, end, y0, width, color);
-            self.draw_line(x, y1, end, y1, width, color);
-            x += step;
-        }
-        let mut y = y0;
-        while y < y1 {
-            let end = (y + dash).min(y1);
-            self.draw_line(x0, y, x0, end, width, color);
-            self.draw_line(x1, y, x1, end, width, color);
-            y += step;
+        if let Some((target, brush)) = self.set_color(color) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: Rect::new(
+                    rect.x + 0.5,
+                    rect.y + 0.5,
+                    (rect.w - 1.0).max(1.0),
+                    (rect.h - 1.0).max(1.0),
+                )
+                .to_d2d(),
+                radiusX: 7.0,
+                radiusY: 7.0,
+            };
+            // SAFETY: target and brush are active; dashed_style is an immutable factory resource.
+            unsafe {
+                target.DrawRoundedRectangle(&rr, brush, width, self.dashed_style.as_ref());
+            }
         }
     }
 
@@ -630,6 +640,14 @@ impl Painter {
         if text.is_empty() {
             return 0.0;
         }
+        let style_id = style as u8;
+        if let Some(&w) = self
+            .text_width_cache
+            .borrow()
+            .get(&(text.to_owned(), style_id))
+        {
+            return w;
+        }
         let fmt = match style {
             FontStyle::Body => &self.fmt_body,
             FontStyle::BodyMedium => &self.fmt_body_med,
@@ -642,7 +660,7 @@ impl Painter {
         };
         let wide: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: wide and fmt are valid; metrics is stack-allocated.
-        unsafe {
+        let width = unsafe {
             let Ok(layout) = self.dwrite.CreateTextLayout(&wide, fmt, 4096.0, 64.0) else {
                 return 0.0;
             };
@@ -652,7 +670,13 @@ impl Painter {
             } else {
                 0.0
             }
+        };
+        let mut cache = self.text_width_cache.borrow_mut();
+        if cache.len() >= 2048 {
+            cache.clear();
         }
+        cache.insert((text.to_owned(), style_id), width);
+        width
     }
 
     pub fn draw_icon(

@@ -267,6 +267,7 @@ pub(super) fn parse_processes(
                 exe_path: String::new(),
                 file_description: String::new(),
                 window_title: String::new(),
+                subprocess_role: String::new(),
                 user: String::new(),
                 arch: String::new(),
                 integrity: String::new(),

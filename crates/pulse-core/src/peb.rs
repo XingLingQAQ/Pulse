@@ -113,6 +113,49 @@ pub(crate) fn parse_env_block(units: &[u16]) -> Vec<(String, String)> {
     vars
 }
 
+pub(crate) fn read_process_cwd(pid: u32) -> Option<String> {
+    if pid <= 4 {
+        return None;
+    }
+    // SAFETY: OpenProcess requests query + vm_read to inspect PEB CurrentDirectory.
+    let raw_handle =
+        unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }.ok()?;
+    // SAFETY: raw_handle is a newly opened process handle.
+    let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle.0) };
+    let handle = HANDLE(owned.as_raw_handle());
+
+    let mut proc_machine = IMAGE_FILE_MACHINE::default();
+    let mut native_machine = IMAGE_FILE_MACHINE::default();
+    if unsafe { IsWow64Process2(handle, &mut proc_machine, Some(&mut native_machine)) }.is_ok()
+        && proc_machine != IMAGE_FILE_MACHINE_UNKNOWN
+    {
+        return None;
+    }
+
+    let mut pbi = ProcessBasicInformation::default();
+    let mut ret_len = 0u32;
+    // SAFETY: querying ProcessBasicInformation (0) into pbi.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            0,
+            (&mut pbi as *mut ProcessBasicInformation).cast(),
+            size_of::<ProcessBasicInformation>() as u32,
+            &mut ret_len,
+        )
+    };
+    if nt::process_status(status).is_err() || pbi.peb_base_address == 0 {
+        return None;
+    }
+    let params_ptr = read_remote_usize(handle, pbi.peb_base_address + 0x20).ok()?;
+    if params_ptr == 0 {
+        return None;
+    }
+    let cwd = read_remote_unicode_string(handle, params_ptr + 0x38).ok()?;
+    let trimmed = cwd.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 pub fn inspect_process_env(pid: u32) -> Result<ProcessEnvInfo, CoreError> {
     if pid == 0 || pid == 4 {
         return Err(CoreError::AccessDenied);

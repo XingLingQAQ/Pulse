@@ -28,6 +28,7 @@ fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSample {
         exe_path: format!("C:\\App\\{name}"),
         file_description: format!("{name} Desc"),
         window_title: String::new(),
+        subprocess_role: String::new(),
         user: "Tester".to_owned(),
         arch: "x64".to_owned(),
         integrity: "中".to_owned(),
@@ -768,6 +769,12 @@ fn process_row_display_name_and_status_label_prioritize_friendly_names_and_state
         ("Windows 服务主进程", Some("svchost.exe"))
     );
     assert_eq!(row2.status_label(), None);
+
+    let mut gpu_child = process(102, "msedge.exe", 512, 0.5);
+    gpu_child.file_description = "Microsoft Edge".to_owned();
+    gpu_child.subprocess_role = "GPU 进程".to_owned();
+    let row3 = ProcessRow::from(&gpu_child);
+    assert_eq!(row3.display_name(), ("GPU 进程", Some("msedge.exe")));
 }
 
 #[test]
