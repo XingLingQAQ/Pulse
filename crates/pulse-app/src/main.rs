@@ -4,13 +4,14 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, mpsc};
 
 use pulse_core::{
-    CoreError, IconPixels, PaletteCommand, RuleEvaluator, ServiceOp, TrustReport, WaitChainReport,
-    WatchdogRule, analyze_process_wait_chain, default_minidump_path, disconnect_session,
-    empty_working_set, extract_exe_icon, find_lockers_for_paths, inspect_process,
-    inspect_process_env, inspect_process_handles, inspect_process_modules, inspect_process_threads,
-    is_elevated, is_taskmgr_replaced, list_services, list_startup_items, list_user_sessions,
-    load_rules, logoff_session, normalize_lock_path, parse_lock_paths, parse_palette_command,
-    restart_service, resume_process, run_new_task, save_rules, set_efficiency_mode,
+    CoreError, IconPixels, MemoryCleanMode, PaletteCommand, PulseSettings, RuleEvaluator,
+    ServiceOp, TrustReport, WaitChainReport, WatchdogRule, analyze_process_wait_chain,
+    clean_system_memory, default_minidump_path, disconnect_session, empty_working_set,
+    extract_exe_icon, find_lockers_for_paths, inspect_process, inspect_process_env,
+    inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
+    is_taskmgr_replaced, list_services, list_startup_items, list_user_sessions, load_rules,
+    load_settings, logoff_session, normalize_lock_path, parse_lock_paths, parse_palette_command,
+    restart_service, resume_process, run_new_task, save_rules, save_settings, set_efficiency_mode,
     set_process_affinity, set_process_priority, set_startup_enabled, set_taskmgr_replacement,
     start_service, stop_service, suspend_process, terminate_process, terminate_process_tree,
     verify_process_trust, write_minidump,
@@ -38,6 +39,8 @@ struct PulseApp {
     icon_ready: Arc<Mutex<Vec<(String, Option<IconPixels>)>>>,
     icon_queued: HashSet<String>,
     rule_evaluator: RuleEvaluator,
+    settings: PulseSettings,
+    last_auto_clean: Option<std::time::Instant>,
     collector: Option<CollectorLoop>,
     ui: Option<PulseUi>,
     hwnd: Option<HWND>,
@@ -57,12 +60,24 @@ impl PulseApp {
             icon_ready: Arc::new(Mutex::new(Vec::new())),
             icon_queued: HashSet::new(),
             rule_evaluator: RuleEvaluator::new(),
+            settings: load_settings(),
+            last_auto_clean: None,
             collector: None,
             ui: None,
             hwnd: None,
             dpi: 96,
             animating: false,
             caret_timer_on: false,
+        }
+    }
+
+    fn run_memory_clean(&mut self, mode: MemoryCleanMode) {
+        let report = clean_system_memory(mode);
+        if let Some(ui) = &mut self.ui {
+            ui.show_toast(report.message);
+        }
+        if let Some(hwnd) = self.hwnd {
+            self.ensure_animating(hwnd);
         }
     }
 
@@ -442,6 +457,14 @@ impl PulseApp {
                     ui.show_toast(format!("已清理 {ok_cnt} 个进程工作集"));
                 }
             }
+            PaletteCommand::CleanMemory { deep } => {
+                let mode = if deep {
+                    MemoryCleanMode::Deep
+                } else {
+                    MemoryCleanMode::Gentle
+                };
+                self.run_memory_clean(mode);
+            }
             PaletteCommand::SetThemeDark(dark) => {
                 if let Some(ui) = &mut self.ui {
                     ui.theme = if dark { Theme::dark() } else { Theme::light() };
@@ -515,6 +538,7 @@ impl WindowHandler for PulseApp {
             ui.sessions = list_user_sessions().unwrap_or_default();
             ui.services = list_services().unwrap_or_default();
             ui.rules = load_rules();
+            ui.auto_clean_mem_threshold = self.settings.auto_clean_mem_threshold;
             self.ui = Some(ui);
         }
         self.restart_collector(1000);
@@ -1330,6 +1354,32 @@ impl WindowHandler for PulseApp {
                     ui.set_render_preference(pref);
                 }
             }
+            UiAction::SetMemoryCleanMode(deep) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.mem_clean_deep = deep;
+                }
+                self.ensure_animating(hwnd);
+            }
+            UiAction::CleanSystemMemory => {
+                let deep = self.ui.as_ref().is_some_and(|u| u.mem_clean_deep);
+                let mode = if deep {
+                    MemoryCleanMode::Deep
+                } else {
+                    MemoryCleanMode::Gentle
+                };
+                self.run_memory_clean(mode);
+            }
+            UiAction::SetAutoCleanThreshold(val) => {
+                self.settings.auto_clean_mem_threshold = val;
+                let _ = save_settings(&self.settings);
+                if let Some(ui) = &mut self.ui {
+                    ui.auto_clean_mem_threshold = val;
+                    ui.show_toast(match val {
+                        Some(t) => format!("已开启物理内存 ≥ {t}% 自动温和清理"),
+                        None => "已关闭物理内存自动清理".to_owned(),
+                    });
+                }
+            }
             UiAction::OpenRunModal => {
                 if let Some(ui) = &mut self.ui {
                     ui.run_modal_open = true;
@@ -1966,6 +2016,22 @@ impl WindowHandler for PulseApp {
             if let (Some(first_alert), Some(ui)) = (alerts.first(), &mut self.ui) {
                 ui.show_toast(first_alert.message.clone());
                 self.ensure_animating(hwnd);
+            }
+            if let Some(thresh) = self.settings.auto_clean_mem_threshold {
+                if mem_pct >= f32::from(thresh)
+                    && self
+                        .last_auto_clean
+                        .is_none_or(|t| t.elapsed().as_secs() >= 300)
+                {
+                    self.last_auto_clean = Some(std::time::Instant::now());
+                    let report = clean_system_memory(MemoryCleanMode::Gentle);
+                    if !report.elevated_needed && report.freed_bytes > 0 {
+                        if let Some(ui) = &mut self.ui {
+                            ui.show_toast(format!("自动内存清理: {}", report.message));
+                            self.ensure_animating(hwnd);
+                        }
+                    }
+                }
             }
             if self.state.mode == ViewMode::Pro
                 && self

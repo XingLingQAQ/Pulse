@@ -1,0 +1,306 @@
+use std::ffi::c_void;
+
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOT_ALL_ASSIGNED, ERROR_PRIVILEGE_NOT_HELD,
+    GetLastError, HANDLE, LUID,
+};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_INCREASE_QUOTA_NAME,
+    SE_PRIVILEGE_ENABLED, SE_PROF_SINGLE_PROCESS_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    TOKEN_QUERY,
+};
+use windows::Win32::System::Memory::SetSystemFileCacheSize;
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::PCWSTR;
+
+const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;
+const SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION: u32 = 130;
+
+const MEMORY_EMPTY_WORKING_SETS: u32 = 2;
+const MEMORY_FLUSH_MODIFIED_LIST: u32 = 3;
+const MEMORY_PURGE_STANDBY_LIST: u32 = 4;
+const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: u32 = 5;
+
+const STATUS_ACCESS_DENIED: i32 = 0xc0000022_u32 as i32;
+const STATUS_PRIVILEGE_NOT_HELD: i32 = 0xc0000061_u32 as i32;
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSetSystemInformation(
+        information_class: u32,
+        information: *mut c_void,
+        information_length: u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryCombineInformationEx {
+    handle: usize,
+    pages_combined: usize,
+    flags: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryCleanMode {
+    Gentle,
+    Deep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryCleanReport {
+    pub mode: MemoryCleanMode,
+    pub before_used: u64,
+    pub after_used: u64,
+    pub freed_bytes: u64,
+    pub before_pct: u8,
+    pub after_pct: u8,
+    pub elevated_needed: bool,
+    pub message: String,
+}
+
+fn query_memory_usage() -> (u64, u64) {
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: dwLength is initialized to the exact struct size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
+        let total = mem.ullTotalPhys;
+        let used = total.saturating_sub(mem.ullAvailPhys);
+        (used, total)
+    } else {
+        (0, 0)
+    }
+}
+
+fn enable_privilege(name: PCWSTR) -> bool {
+    let mut token = HANDLE::default();
+    // SAFETY: current process pseudo-handle is valid; token receives the opened handle.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+
+    let mut luid = LUID::default();
+    // SAFETY: name is a static NUL-terminated UTF-16 privilege constant.
+    let lookup_ok = unsafe { LookupPrivilegeValueW(None, name, &mut luid) }.is_ok();
+    let ok = if lookup_ok {
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // SAFETY: token has TOKEN_ADJUST_PRIVILEGES and tp points to a 1-element struct.
+        let adj_ok =
+            unsafe { AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None) }.is_ok();
+        // SAFETY: reading thread-local Win32 error code immediately after AdjustTokenPrivileges.
+        adj_ok && unsafe { GetLastError() } != ERROR_NOT_ALL_ASSIGNED
+    } else {
+        false
+    };
+
+    // SAFETY: token was opened by OpenProcessToken and is closed once.
+    let _ = unsafe { CloseHandle(token) };
+    ok
+}
+
+fn set_memory_list(mut command: u32) -> Result<(), i32> {
+    // SAFETY: command is a valid 4-byte SYSTEM_MEMORY_LIST_COMMAND value.
+    let status = unsafe {
+        NtSetSystemInformation(
+            SYSTEM_MEMORY_LIST_INFORMATION,
+            (&mut command as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if status >= 0 { Ok(()) } else { Err(status) }
+}
+
+fn combine_physical_memory() -> Result<(), i32> {
+    let mut info = MemoryCombineInformationEx::default();
+    // SAFETY: info is zero-initialized with its exact struct size.
+    let status = unsafe {
+        NtSetSystemInformation(
+            SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION,
+            (&mut info as *mut MemoryCombineInformationEx).cast(),
+            size_of::<MemoryCombineInformationEx>() as u32,
+        )
+    };
+    if status >= 0 { Ok(()) } else { Err(status) }
+}
+
+fn flush_system_file_cache() -> Result<(), u32> {
+    // SAFETY: passing (usize::MAX, usize::MAX, 0) flushes the Windows system file cache.
+    unsafe { SetSystemFileCacheSize(usize::MAX, usize::MAX, 0) }.map_err(|e| e.code().0 as u32)
+}
+
+pub(crate) fn compute_report(
+    mode: MemoryCleanMode,
+    before_used: u64,
+    after_used: u64,
+    total_phys: u64,
+    elevated_needed: bool,
+) -> MemoryCleanReport {
+    let freed_bytes = before_used.saturating_sub(after_used);
+    let pct = |used: u64| -> u8 {
+        if total_phys == 0 {
+            0
+        } else {
+            ((used as f64 / total_phys as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8
+        }
+    };
+    let before_pct = pct(before_used);
+    let after_pct = pct(after_used);
+    let message = if elevated_needed {
+        "权限不足，请以管理员身份运行 Pulse 后再清理系统内存".to_owned()
+    } else if freed_bytes > 0 {
+        format!(
+            "已释放 {}（{}% → {}%）",
+            format_freed_bytes(freed_bytes),
+            before_pct,
+            after_pct
+        )
+    } else {
+        format!(
+            "已完成{}内存清理（当前占用 {}%）",
+            mode_label(mode),
+            after_pct
+        )
+    };
+
+    MemoryCleanReport {
+        mode,
+        before_used,
+        after_used,
+        freed_bytes,
+        before_pct,
+        after_pct,
+        elevated_needed,
+        message,
+    }
+}
+
+fn mode_label(mode: MemoryCleanMode) -> &'static str {
+    match mode {
+        MemoryCleanMode::Gentle => "温和",
+        MemoryCleanMode::Deep => "深度",
+    }
+}
+
+pub(crate) fn format_freed_bytes(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.0} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn clean_system_memory(mode: MemoryCleanMode) -> MemoryCleanReport {
+    let (before_used, total_phys) = query_memory_usage();
+    let _ = enable_privilege(SE_PROF_SINGLE_PROCESS_NAME);
+    let _ = enable_privilege(SE_INCREASE_QUOTA_NAME);
+
+    let mut succeeded = 0u32;
+    let mut privilege_denied = false;
+
+    let mut apply_nt = |res: Result<(), i32>| match res {
+        Ok(()) => succeeded += 1,
+        Err(code) if code == STATUS_PRIVILEGE_NOT_HELD || code == STATUS_ACCESS_DENIED => {
+            privilege_denied = true;
+        }
+        Err(_) => {}
+    };
+
+    match mode {
+        MemoryCleanMode::Gentle => {
+            apply_nt(set_memory_list(MEMORY_EMPTY_WORKING_SETS));
+            apply_nt(set_memory_list(MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST));
+            apply_nt(combine_physical_memory());
+        }
+        MemoryCleanMode::Deep => {
+            let cache_res = flush_system_file_cache();
+            apply_nt(set_memory_list(MEMORY_EMPTY_WORKING_SETS));
+            apply_nt(set_memory_list(MEMORY_FLUSH_MODIFIED_LIST));
+            apply_nt(set_memory_list(MEMORY_PURGE_STANDBY_LIST));
+            apply_nt(combine_physical_memory());
+            drop(apply_nt);
+            match cache_res {
+                Ok(()) => succeeded += 1,
+                Err(code)
+                    if code == ERROR_PRIVILEGE_NOT_HELD.0 || code == ERROR_ACCESS_DENIED.0 =>
+                {
+                    privilege_denied = true;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    let (after_used, _) = query_memory_usage();
+    let elevated_needed = succeeded == 0 && privilege_denied;
+    compute_report(mode, before_used, after_used, total_phys, elevated_needed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_report_calculates_freed_bytes_and_percentages() {
+        let total = 16 * 1024 * 1024 * 1024_u64;
+        let before = 12 * 1024 * 1024 * 1024_u64;
+        let after = 9 * 1024 * 1024 * 1024_u64;
+        let r = compute_report(MemoryCleanMode::Gentle, before, after, total, false);
+        assert_eq!(r.before_pct, 75);
+        assert_eq!(r.after_pct, 56);
+        assert_eq!(r.freed_bytes, 3 * 1024 * 1024 * 1024);
+        assert!(!r.elevated_needed);
+        assert!(r.message.contains("3.00 GB"));
+        assert!(r.message.contains("75% → 56%"));
+    }
+
+    #[test]
+    fn compute_report_handles_zero_total_and_rebound_usage() {
+        let r = compute_report(MemoryCleanMode::Deep, 100, 150, 0, false);
+        assert_eq!(r.freed_bytes, 0);
+        assert_eq!(r.before_pct, 0);
+        assert_eq!(r.after_pct, 0);
+        assert!(r.message.contains("深度"));
+    }
+
+    #[test]
+    fn compute_report_formats_elevation_needed_message() {
+        let r = compute_report(MemoryCleanMode::Gentle, 1000, 1000, 2000, true);
+        assert!(r.elevated_needed);
+        assert!(r.message.contains("管理员"));
+    }
+
+    #[test]
+    fn clean_system_memory_gentle_executes_without_panic() {
+        let report = clean_system_memory(MemoryCleanMode::Gentle);
+        assert!(report.before_pct <= 100);
+        assert!(report.after_pct <= 100);
+        assert!(!report.message.is_empty());
+    }
+}
