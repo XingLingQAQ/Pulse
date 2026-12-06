@@ -7,6 +7,42 @@ use std::time::Duration;
 use super::*;
 
 #[test]
+fn optional_port_collection_releases_scratch_and_preserves_default_api()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    let mut collector = SystemCollector::new()?;
+    let first = collector.collect_with_ports(false)?;
+    assert!(first.ports.is_empty());
+    assert_eq!(collector.port_buffer.capacity(), 0);
+    assert!(!first.processes.is_empty());
+    let full = collector.collect()?;
+    assert!(
+        full.ports
+            .iter()
+            .any(|p| p.local_port == port && p.pid == std::process::id())
+    );
+    assert!(collector.port_buffer.capacity() > 0);
+    let without_ports = collector.collect_with_ports(false)?;
+    assert!(without_ports.ports.is_empty());
+    assert_eq!(collector.port_buffer.capacity(), 0);
+    let queried = list_listening_ports(&without_ports.processes)?;
+    assert!(
+        queried
+            .iter()
+            .any(|p| p.local_port == port && p.pid == std::process::id())
+    );
+    assert!(
+        without_ports
+            .processes
+            .iter()
+            .all(|p| p.name.capacity() == p.name.len()
+                && p.window_title.capacity() == p.window_title.len())
+    );
+    Ok(())
+}
+
+#[test]
 fn rates_use_elapsed_time_and_all_logical_cpus() {
     let previous = ProcessCounters {
         create_time: 1,

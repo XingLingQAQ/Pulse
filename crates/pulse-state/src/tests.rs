@@ -5,6 +5,88 @@ use pulse_core::SystemSummary;
 
 use super::*;
 
+#[test]
+fn taking_publication_transfers_ownership_and_releases_previous_snapshot() {
+    let shared = SharedSnapshot::new();
+    shared.publish(snapshot(vec![process(1, "first", 1, 1.0)]));
+    let first = shared.take().unwrap();
+    let previous = Arc::downgrade(&first);
+    assert_eq!(Arc::strong_count(&first), 1);
+    assert!(shared.load().is_none());
+    let mut app = AppState::new();
+    app.apply_snapshot(first);
+    shared.publish(snapshot(vec![process(1, "second", 2, 2.0)]));
+    app.apply_snapshot(shared.take().unwrap());
+    assert!(previous.upgrade().is_none());
+    assert_eq!(Arc::strong_count(app.latest.as_ref().unwrap()), 1);
+}
+
+#[test]
+fn collector_demand_changes_wake_worker_and_drop_ports() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    let shared = SharedSnapshot::new();
+    let (tx, rx) = mpsc::channel();
+    let mut collector = CollectorLoop::start_with_ports(
+        shared.clone(),
+        60_000,
+        false,
+        Box::new(move || {
+            let _ = tx.send(());
+        }),
+    )?;
+    rx.recv_timeout(Duration::from_secs(10))?;
+    assert!(shared.take().unwrap().ports.is_empty());
+    collector.set_collect_ports(true);
+    rx.recv_timeout(Duration::from_secs(10))?;
+    assert!(
+        shared
+            .take()
+            .unwrap()
+            .ports
+            .iter()
+            .any(|p| p.local_port == port && p.pid == std::process::id())
+    );
+    collector.set_collect_ports(false);
+    rx.recv_timeout(Duration::from_secs(10))?;
+    assert!(shared.take().unwrap().ports.is_empty());
+    collector.refresh();
+    rx.recv_timeout(Duration::from_secs(10))?;
+    assert!(shared.take().unwrap().ports.is_empty());
+    collector.stop();
+    Ok(())
+}
+
+#[test]
+fn detail_indices_preserve_sorting_filtering_and_shared_row_strings() {
+    let mut app = state(vec![
+        process(1, "zebra", 30, 1.0),
+        process(2, "Beta", 20, 3.0),
+        process(3, "alpha", 10, 2.0),
+    ]);
+    for (sort, expected) in [
+        (SortColumn::Memory, vec![0, 1, 2]),
+        (SortColumn::Cpu, vec![1, 2, 0]),
+        (SortColumn::Name, vec![2, 1, 0]),
+    ] {
+        app.sort = sort;
+        assert_eq!(app.visible_detail_indices(), expected);
+        let rows = app.visible_detail_rows();
+        let snap = app.latest.as_ref().unwrap();
+        for (row, index) in rows.iter().zip(expected) {
+            assert_eq!(row.pid, snap.processes[index].pid);
+            assert!(Arc::ptr_eq(&row.exe_path, &snap.processes[index].exe_path));
+            assert!(Arc::ptr_eq(
+                &row.desc,
+                &snap.processes[index].file_description
+            ));
+            assert!(Arc::ptr_eq(&row.user, &snap.processes[index].user));
+        }
+    }
+    app.search_query = "beta".to_owned();
+    assert_eq!(app.visible_detail_indices(), vec![1]);
+}
+
 fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSample {
     ProcessSample {
         pid,
