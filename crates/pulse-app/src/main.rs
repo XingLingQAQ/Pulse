@@ -3226,6 +3226,28 @@ impl WindowHandler for PulseApp {
             UiAction::FlushDnsCache => {
                 self.run_flush_dns();
             }
+            UiAction::ToggleNetMenu => {
+                if let Some(ui) = &mut self.ui {
+                    ui.net_menu_open = !ui.net_menu_open;
+                }
+                self.ensure_animating(hwnd);
+            }
+            UiAction::SetNetMode(mode) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.net_menu_open = false;
+                }
+                if self.state.net_mode != mode {
+                    self.state.toggle_net_mode();
+                }
+                self.ensure_animating(hwnd);
+            }
+            UiAction::SelectNetScope(scope) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.net_menu_open = false;
+                }
+                self.state.select_net_scope(scope);
+                self.ensure_animating(hwnd);
+            }
             UiAction::SetHistoryWindow7d(is_7d) => {
                 if let Some(ui) = &mut self.ui {
                     ui.history_window_7d = is_7d;

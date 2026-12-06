@@ -20,21 +20,27 @@ use std::time::Instant;
 
 use painter::{ChartColors, FontStyle, Painter, Rect, RenderPreference, TextAlign};
 use pulse_core::{
-    CloseBehavior, HistoryPoint, IconCache, ListeningPort, MemoryCleanLogEntry, MemoryCleanTargets,
-    MemoryOverview, ModuleInfo, ONE_DAY_SECS, PortProtocol, PriorityClass, ProcessDetail,
-    ProcessEnvInfo, ProcessHandleItem, RuleAction, SEVEN_DAYS_SECS, ServiceInfo, ServiceStartType,
-    ServiceStatus, SessionState, SignatureStatus, StartupItem, StartupSource, ThreadInfo,
-    ThreadState, TrustReport, UserSession, WaitChainReport, WatchdogRule, format_filetime_local,
-    format_freed_bytes, format_process_uptime, format_unix_local, now_unix_secs, summarize_history,
+    AdapterKind, CloseBehavior, HistoryPoint, IconCache, ListeningPort, MemoryCleanLogEntry,
+    MemoryCleanTargets, MemoryOverview, ModuleInfo, ONE_DAY_SECS, PortProtocol, PriorityClass,
+    ProcessDetail, ProcessEnvInfo, ProcessHandleItem, RuleAction, SEVEN_DAYS_SECS, ServiceInfo,
+    ServiceStartType, ServiceStatus, SessionState, SignatureStatus, StartupItem, StartupSource,
+    ThreadInfo, ThreadState, TrustReport, UserSession, WaitChainReport, WatchdogRule,
+    format_filetime_local, format_freed_bytes, format_process_uptime, format_unix_local,
+    now_unix_secs, summarize_history,
 };
 use pulse_state::{
-    AppState, DrawerTab, LifecycleState, ProcessFilter, ProcessListItem, ProcessRow, SortColumn,
-    UserSessionRow, ViewMode,
+    AppState, DrawerTab, LifecycleState, NetMode, NetScope, ProcessFilter, ProcessListItem,
+    ProcessRow, SortColumn, UserSessionRow, ViewMode,
 };
 use taffy::prelude::*;
 use theme::{AccentColor, Theme, ThemeMode};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+
+/// Adapters drawn at once in the multi-card chart.
+const NET_LINE_LIMIT: usize = 5;
+/// Extra line colours; index 0 is the theme accent.
+const NET_PALETTE: [u32; 5] = [0x2E9E63, 0xD08C34, 0x8B5CF6, 0x2F9FB5, 0xC2554F];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -236,6 +242,9 @@ pub enum UiAction {
     CenterWindowPid(u32),
     DisconnectHunterTcp(usize),
     FlushDnsCache,
+    ToggleNetMenu,
+    SetNetMode(NetMode),
+    SelectNetScope(NetScope),
     SetHistoryWindow7d(bool),
     TogglePinHistoryPoint,
     SetHistoryChartIo(bool),
@@ -385,6 +394,8 @@ pub struct PulseUi {
     pub active_tab: ActiveTab,
     pub page_generation: u64,
     pub active_metric: PerfMetric,
+    pub net_menu_open: bool,
+    net_anchor: Rect,
     pub cpu_grid_mode: bool,
     pub search_focused: bool,
     pub text_selected_all: bool,
@@ -687,6 +698,8 @@ impl PulseUi {
             active_tab: ActiveTab::Processes,
             page_generation: 0,
             active_metric: PerfMetric::Cpu,
+            net_menu_open: false,
+            net_anchor: Rect::new(0.0, 0.0, 0.0, 0.0),
             cpu_grid_mode: false,
             search_focused: false,
             text_selected_all: false,
@@ -875,6 +888,7 @@ impl PulseUi {
         self.page_generation = self.page_generation.wrapping_add(1);
         self.clear_text_focus();
         self.col_menu_open = false;
+        self.net_menu_open = false;
         self.release_inactive_tab_data();
         self.close_context_menu();
         self.hit_regions.clear();
@@ -1247,6 +1261,7 @@ impl PulseUi {
     pub fn open_close_modal(&mut self) {
         self.context_menu.open = false;
         self.col_menu_open = false;
+        self.net_menu_open = false;
         self.clear_text_focus();
         self.close_modal_open = true;
         self.close_modal_remember = false;
@@ -2402,6 +2417,14 @@ impl PulseUi {
             && self.col_menu_anchor.w > 0.0
         {
             self.draw_col_menu();
+        }
+
+        if self.active_tab == ActiveTab::Performance
+            && self.active_metric == PerfMetric::Network
+            && self.net_menu_open
+            && self.net_anchor.w > 0.0
+        {
+            self.draw_net_menu(state);
         }
 
         if self.modal_progress > 0.01 {
@@ -3683,6 +3706,457 @@ impl PulseUi {
         self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
     }
 
+    /// Single-card / multi-card segmented control on the network tab.
+    fn draw_net_mode_segment(&mut self, r: Rect, mode: NetMode) {
+        let t = self.theme;
+        self.painter.fill_rounded_rect(r, 6.0, t.subtle);
+        self.painter.stroke_rounded_rect(r, 6.0, 1.0, t.border);
+        let half = (r.w * 0.5).floor();
+        for (idx, (label, value)) in [("单卡", NetMode::Single), ("多卡", NetMode::Multi)]
+            .iter()
+            .enumerate()
+        {
+            let seg = Rect::new(r.x + idx as f32 * half, r.y, half, r.h);
+            let active = mode == *value;
+            let hovered = seg.contains(self.hover_pos.0, self.hover_pos.1);
+            if active {
+                self.painter.fill_rounded_rect(
+                    Rect::new(
+                        seg.x + 2.0,
+                        seg.y + 2.0,
+                        (seg.w - 4.0).max(1.0),
+                        seg.h - 4.0,
+                    ),
+                    5.0,
+                    t.accent_soft,
+                );
+            } else if hovered {
+                self.painter.fill_rounded_rect(
+                    Rect::new(
+                        seg.x + 2.0,
+                        seg.y + 2.0,
+                        (seg.w - 4.0).max(1.0),
+                        seg.h - 4.0,
+                    ),
+                    5.0,
+                    t.hover,
+                );
+            }
+            self.painter.draw_text(
+                label,
+                seg,
+                FontStyle::Small,
+                TextAlign::Center,
+                if active { t.accent } else { t.text_2 },
+            );
+            self.hit_regions.push(HitRegion {
+                rect: seg,
+                action: UiAction::SetNetMode(*value),
+            });
+        }
+    }
+
+    /// Overlaid per-adapter lines for the multi-card view.
+    fn draw_net_multi_chart(&mut self, chart_r: Rect, state: &AppState) {
+        let t = self.theme;
+        self.painter.fill_rounded_rect(chart_r, 12.0, t.panel);
+        self.painter
+            .stroke_rounded_rect(chart_r, 12.0, 1.0, t.border);
+        let Some(snapshot) = &state.latest else {
+            return;
+        };
+        let adapters = &snapshot.summary.net_adapters;
+        if adapters.is_empty() {
+            return;
+        }
+        let plot = Rect::new(
+            chart_r.x + 12.0,
+            chart_r.y + 10.0,
+            chart_r.w - 24.0,
+            chart_r.h - 20.0,
+        );
+        for i in 1..=4 {
+            let y = plot.y + (plot.h / 5.0) * i as f32;
+            self.painter
+                .draw_line(plot.x, y, plot.x + plot.w, y, 1.0, t.border);
+        }
+
+        // Physical adapters first so lines and colours stay put while the list reorders.
+        let mut order = [None; NET_LINE_LIMIT];
+        let mut count = 0;
+        for adapter in adapters
+            .iter()
+            .filter(|adapter| adapter.kind == AdapterKind::Physical)
+        {
+            if count == order.len() {
+                break;
+            }
+            order[count] = Some(adapter.index);
+            count += 1;
+        }
+        if let NetScope::Adapter(selected) = state.net_scope
+            && !order[..count].contains(&Some(selected))
+            && count < order.len()
+        {
+            order[count] = Some(selected);
+            count += 1;
+        }
+        if count == 0 {
+            return;
+        }
+
+        let mut buf = [0.0f32; 60];
+        let mut peak = 0.0f32;
+        for index in order[..count].iter().flatten() {
+            if let Some(history) = state.net_adapter_history.get(index) {
+                peak = history
+                    .copy_values(&mut buf)
+                    .iter()
+                    .copied()
+                    .fold(peak, f32::max);
+            }
+        }
+        let max_val = (peak * 1.2).max(0.5);
+        let revision = state.view_rev.wrapping_mul(8);
+        for (slot, index) in order[..count].iter().flatten().enumerate() {
+            let Some(history) = state.net_adapter_history.get(index) else {
+                continue;
+            };
+            let values = history.copy_values(&mut buf);
+            let color = if slot == 0 {
+                t.accent
+            } else {
+                theme::rgb(NET_PALETTE[slot.min(NET_PALETTE.len() - 1)])
+            };
+            self.painter.draw_line_series(
+                slot,
+                revision.wrapping_add(slot as u64),
+                plot,
+                values,
+                max_val,
+                color,
+            );
+        }
+        if adapters.len() > count {
+            self.painter.draw_text(
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!("另有 {} 张网卡未绘制", adapters.len() - count),
+                ),
+                Rect::new(plot.x + plot.w - 170.0, plot.y, 170.0, 16.0),
+                FontStyle::Small,
+                TextAlign::Right,
+                t.text_3,
+            );
+        }
+    }
+
+    /// Adapter list: scope picker in single mode, colour legend in multi mode.
+    fn draw_net_adapter_list(
+        &mut self,
+        px: f32,
+        pw: f32,
+        stats_y: f32,
+        right_r: Rect,
+        state: &AppState,
+    ) {
+        let t = self.theme;
+        let Some(snapshot) = &state.latest else {
+            return;
+        };
+        let adapters = &snapshot.summary.net_adapters;
+        let panel_y = stats_y + 52.0;
+        let avail = right_r.y + right_r.h - panel_y - 10.0;
+        if avail < 54.0 {
+            return;
+        }
+        let visible = (((avail - 12.0) / 26.0) as usize).clamp(2, 6);
+        let panel_h = 12.0 + visible as f32 * 26.0;
+        let panel_r = Rect::new(px, panel_y, pw, panel_h.min(avail));
+        self.painter.fill_rounded_rect(panel_r, 10.0, t.panel);
+        self.painter
+            .stroke_rounded_rect(panel_r, 10.0, 1.0, t.border);
+
+        let adapter_rows = visible.saturating_sub(2);
+        let overflow = adapters.len().saturating_sub(adapter_rows);
+        let multi = state.net_mode == NetMode::Multi;
+        let mut y = panel_r.y + 6.0;
+        for row in 0..visible {
+            if row >= 2 && row - 2 >= adapter_rows {
+                break;
+            }
+            let (label, scope, rate, badge): (&str, NetScope, (u64, u64), _) = match row {
+                0 => (
+                    "全部网卡（合计）",
+                    NetScope::All,
+                    (
+                        snapshot.summary.net_rx_bytes_per_sec,
+                        snapshot.summary.net_tx_bytes_per_sec,
+                    ),
+                    None,
+                ),
+                1 => {
+                    let mut totals = (0u64, 0u64);
+                    for adapter in adapters
+                        .iter()
+                        .filter(|adapter| adapter.kind == AdapterKind::Physical)
+                    {
+                        totals.0 = totals.0.saturating_add(adapter.rx_bytes_per_sec);
+                        totals.1 = totals.1.saturating_add(adapter.tx_bytes_per_sec);
+                    }
+                    ("仅物理网卡", NetScope::Physical, totals, None)
+                }
+                _ => {
+                    let Some(adapter) = adapters.get(row - 2) else {
+                        break;
+                    };
+                    (
+                        adapter.name.as_str(),
+                        NetScope::Adapter(adapter.index),
+                        (adapter.rx_bytes_per_sec, adapter.tx_bytes_per_sec),
+                        Some(adapter),
+                    )
+                }
+            };
+            let row_r = Rect::new(panel_r.x + 6.0, y, (panel_r.w - 12.0).max(1.0), 24.0);
+            let selected = state.net_scope == scope;
+            let hovered = row_r.contains(self.hover_pos.0, self.hover_pos.1);
+            if selected {
+                self.painter.fill_rounded_rect(row_r, 6.0, t.accent_soft);
+                self.painter.fill_rounded_rect(
+                    Rect::new(row_r.x, row_r.y + 4.0, 2.0, 16.0),
+                    1.0,
+                    t.accent,
+                );
+            } else if hovered {
+                self.painter.fill_rounded_rect(row_r, 6.0, t.hover);
+            }
+            if let Some(adapter) = badge {
+                let color = if multi {
+                    self.net_legend_color(state, adapter.index)
+                        .unwrap_or(t.text_3)
+                } else if adapter.kind == AdapterKind::Virtual {
+                    t.text_3
+                } else {
+                    t.accent
+                };
+                self.painter.fill_rounded_rect(
+                    Rect::new(row_r.x + 8.0, row_r.y + 9.0, 7.0, 7.0),
+                    3.5,
+                    color,
+                );
+            }
+            self.painter.draw_text(
+                label,
+                Rect::new(
+                    row_r.x + 22.0,
+                    row_r.y,
+                    (row_r.w - 190.0).max(40.0),
+                    row_r.h,
+                ),
+                FontStyle::Small,
+                TextAlign::Left,
+                if selected { t.text_1 } else { t.text_2 },
+            );
+            if let Some(adapter) = badge {
+                let badge_text = if adapter.is_default_route {
+                    Some(("默认", t.accent))
+                } else if adapter.kind == AdapterKind::Virtual {
+                    Some(("虚拟", t.text_3))
+                } else {
+                    None
+                };
+                if let Some((text, color)) = badge_text {
+                    self.painter.draw_text(
+                        text,
+                        Rect::new(row_r.x + row_r.w - 176.0, row_r.y, 46.0, row_r.h),
+                        FontStyle::Small,
+                        TextAlign::Right,
+                        color,
+                    );
+                }
+            }
+            self.painter.draw_text(
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!(
+                        "↓{:.2}  ↑{:.2} MB/s",
+                        rate.0 as f64 / (1024.0 * 1024.0),
+                        rate.1 as f64 / (1024.0 * 1024.0)
+                    ),
+                ),
+                Rect::new(row_r.x + row_r.w - 128.0, row_r.y, 120.0, row_r.h),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                if selected { t.text_1 } else { t.text_3 },
+            );
+            self.hit_regions.push(HitRegion {
+                rect: row_r,
+                action: UiAction::SelectNetScope(scope),
+            });
+            y += 26.0;
+        }
+
+        if overflow > 0 && y + 20.0 <= panel_r.y + panel_r.h {
+            self.painter.draw_text(
+                format_text(&mut self.fmt_buf, format_args!("另有 {overflow} 张网卡")),
+                Rect::new(panel_r.x + 28.0, y, panel_r.w - 40.0, 20.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+        }
+    }
+
+    /// Palette colour a given adapter uses in the multi-card chart, if it is drawn.
+    fn net_legend_color(
+        &self,
+        state: &AppState,
+        index: u32,
+    ) -> Option<windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F> {
+        let adapters = &state.latest.as_ref()?.summary.net_adapters;
+        let slot = adapters
+            .iter()
+            .filter(|adapter| adapter.kind == AdapterKind::Physical)
+            .position(|adapter| adapter.index == index)?;
+        if slot == 0 {
+            return Some(self.theme.accent);
+        }
+        Some(theme::rgb(NET_PALETTE[slot.min(NET_PALETTE.len() - 1)]))
+    }
+
+    /// Adapter dropdown anchored under the network title.
+    fn draw_net_menu(&mut self, state: &AppState) {
+        let t = self.theme;
+        let anchor = self.net_anchor;
+        self.hit_regions.push(HitRegion {
+            rect: Rect::new(0.0, 0.0, self.width, self.height),
+            action: UiAction::ToggleNetMenu,
+        });
+        let adapters: &[pulse_core::AdapterSample] = state
+            .latest
+            .as_ref()
+            .map_or(&[], |snapshot| snapshot.summary.net_adapters.as_slice());
+        let shown = adapters.len().min(6);
+        let pop_w: f32 = 300.0;
+        let pop_h =
+            12.0 + (2 + shown) as f32 * 30.0 + if adapters.len() > shown { 22.0 } else { 0.0 };
+        let mut pop_y = anchor.y + anchor.h + 4.0;
+        if pop_y + pop_h > self.height - 8.0 {
+            pop_y = (anchor.y - pop_h - 4.0).max(8.0);
+        }
+        let pop_r = Rect::new(
+            anchor.x,
+            pop_y,
+            pop_w.min(self.width - anchor.x - 8.0),
+            pop_h,
+        );
+        self.painter.draw_shadow_rounded_rect(pop_r, 10.0, 0.8);
+        self.painter.fill_rounded_rect(pop_r, 10.0, t.surface);
+        self.painter
+            .stroke_rounded_rect(pop_r, 10.0, 1.0, t.border_strong);
+        self.hit_regions.push(HitRegion {
+            rect: pop_r,
+            action: UiAction::None,
+        });
+
+        let mut y = pop_r.y + 6.0;
+        for (label, scope) in [
+            ("全部网卡（合计）", NetScope::All),
+            ("仅物理网卡（合计）", NetScope::Physical),
+        ] {
+            self.draw_net_menu_row(
+                Rect::new(pop_r.x + 6.0, y, pop_r.w - 12.0, 28.0),
+                label,
+                state.net_scope == scope,
+                "",
+                false,
+                UiAction::SelectNetScope(scope),
+            );
+            y += 30.0;
+        }
+        for adapter in adapters.iter().take(shown) {
+            let row_r = Rect::new(pop_r.x + 6.0, y, pop_r.w - 12.0, 28.0);
+            self.draw_net_menu_row(
+                row_r,
+                &adapter.name,
+                state.net_scope == NetScope::Adapter(adapter.index),
+                "",
+                adapter.kind == AdapterKind::Virtual,
+                UiAction::SelectNetScope(NetScope::Adapter(adapter.index)),
+            );
+            self.painter.draw_text(
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!(
+                        "↓{:.1} ↑{:.1}",
+                        adapter.rx_bytes_per_sec as f64 / 1_048_576.0,
+                        adapter.tx_bytes_per_sec as f64 / 1_048_576.0
+                    ),
+                ),
+                Rect::new(row_r.x + row_r.w - 110.0, row_r.y, 104.0, row_r.h),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                t.text_3,
+            );
+            y += 30.0;
+        }
+        if adapters.len() > shown {
+            self.painter.draw_text(
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!("另有 {} 张网卡", adapters.len() - shown),
+                ),
+                Rect::new(pop_r.x + 16.0, y, pop_r.w - 32.0, 18.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+        }
+    }
+
+    fn draw_net_menu_row(
+        &mut self,
+        r: Rect,
+        label: &str,
+        selected: bool,
+        right: &str,
+        dim: bool,
+        action: UiAction,
+    ) {
+        let t = self.theme;
+        let hovered = r.contains(self.hover_pos.0, self.hover_pos.1);
+        if hovered {
+            self.painter.fill_rounded_rect(r, 6.0, t.hover);
+        }
+        if selected {
+            self.painter
+                .fill_rounded_rect(Rect::new(r.x, r.y + 5.0, 2.0, 18.0), 1.0, t.accent);
+            self.painter.draw_text(
+                "✓",
+                Rect::new(r.x + 6.0, r.y, 16.0, r.h),
+                FontStyle::Small,
+                TextAlign::Center,
+                t.accent,
+            );
+        }
+        self.painter.draw_text(
+            label,
+            Rect::new(r.x + 26.0, r.y, (r.w - 130.0).max(40.0), r.h),
+            FontStyle::Small,
+            TextAlign::Left,
+            if dim { t.text_3 } else { t.text_1 },
+        );
+        self.painter.draw_text(
+            right,
+            Rect::new(r.x + r.w - 104.0, r.y, 100.0, r.h),
+            FontStyle::Small,
+            TextAlign::Right,
+            t.text_3,
+        );
+        self.hit_regions.push(HitRegion { rect: r, action });
+    }
+
     fn draw_col_menu(&mut self) {
         let t = self.theme;
         let cols_r = self.col_menu_anchor;
@@ -4901,47 +5375,42 @@ impl PulseUi {
                     )
                 }
                 PerfMetric::Network => {
-                    let vals = state.net_history.copy_values(&mut series_buf);
-                    let peak = vals.iter().copied().fold(1.0_f32, f32::max);
-                    let s = state.latest.as_ref().map(|x| &x.summary);
-                    let title = s
-                        .map(|x| {
-                            if x.net_adapter_name.is_empty() {
-                                "网络".to_owned()
-                            } else {
-                                format!("网络 · {}", x.net_adapter_name)
-                            }
-                        })
-                        .unwrap_or_else(|| "网络".to_owned());
-                    let big = format!("{:.1} MB/s", state.net_history.latest());
-                    let stats = if let Some(x) = s {
+                    let history = state.net_series();
+                    let vals = history.copy_values(&mut series_buf);
+                    let peak = vals.iter().copied().fold(0.0_f32, f32::max);
+                    let (rx, tx) = state.net_scope_rates();
+                    let title = format!("网络 · {}", state.net_scope_label());
+                    let big = format!("{:.1} MB/s", history.latest());
+                    let stats = if let Some(x) = state.latest.as_ref().map(|x| &x.summary) {
+                        let adapters = &x.net_adapters;
                         [
-                            (
-                                "接收",
-                                format!(
-                                    "{:.2} MB/s",
-                                    x.net_rx_bytes_per_sec as f64 / (1024.0 * 1024.0)
-                                ),
-                            ),
-                            (
-                                "发送",
-                                format!(
-                                    "{:.2} MB/s",
-                                    x.net_tx_bytes_per_sec as f64 / (1024.0 * 1024.0)
-                                ),
-                            ),
+                            ("接收", format!("{:.2} MB/s", rx as f64 / (1024.0 * 1024.0))),
+                            ("发送", format!("{:.2} MB/s", tx as f64 / (1024.0 * 1024.0))),
                             ("60s 峰值", format!("{peak:.2} MB/s")),
-                            ("采集方式", "IP Helper".to_owned()),
+                            if state.net_mode == NetMode::Multi {
+                                ("在线网卡", format!("{} 张", adapters.len()))
+                            } else {
+                                (
+                                    "链路速率",
+                                    adapters
+                                        .iter()
+                                        .find(|adapter| adapter.index == net_scope_index(state))
+                                        .map_or_else(
+                                            || "—".to_owned(),
+                                            |adapter| format_link_speed(adapter.link_speed_bps),
+                                        ),
+                                )
+                            },
                         ]
                     } else {
                         [
                             ("接收", "—".into()),
                             ("发送", "—".into()),
                             ("60s 峰值", "—".into()),
-                            ("采集方式", "—".into()),
+                            ("链路速率", "—".into()),
                         ]
                     };
-                    (title, big, vals, (peak * 1.2).max(2.0), stats)
+                    (title, big, vals, (peak * 1.2).max(0.5), stats)
                 }
                 PerfMetric::Gpu => {
                     let vals = state.gpu_history.copy_values(&mut series_buf);
@@ -4995,7 +5464,7 @@ impl PulseUi {
             PerfMetric::Cpu => &state.cpu_history,
             PerfMetric::Memory => &state.mem_history,
             PerfMetric::Disk => &state.disk_history,
-            PerfMetric::Network => &state.net_history,
+            PerfMetric::Network => state.net_series(),
             _ => &state.gpu_history,
         }
         .copy_values(&mut series_buf);
@@ -5135,27 +5604,67 @@ impl PulseUi {
             let btn_w = 84.0;
             let ctrl_y = (right_r.y + 20.0 + (44.0 - 28.0) * 0.5).round();
             let dns_r = Rect::new((px + pw - btn_w).round(), ctrl_y, btn_w, 28.0);
+            let seg_w = 96.0;
+            let seg_r = Rect::new(dns_r.x - seg_w - 8.0, ctrl_y, seg_w, 28.0);
+            let header_w = (seg_r.x - px - 12.0).max(120.0);
+
+            // Title doubles as the adapter dropdown trigger.
+            let title_r = Rect::new(px, right_r.y + 18.0, header_w, 30.0);
+            let text_w = self
+                .painter
+                .measure_text_width(&title, FontStyle::Brand)
+                .min(header_w - 24.0);
+            let trigger_r = Rect::new(title_r.x, title_r.y, text_w + 26.0, title_r.h);
+            if trigger_r.contains(self.hover_pos.0, self.hover_pos.1) || self.net_menu_open {
+                self.painter.fill_rounded_rect(
+                    Rect::new(
+                        trigger_r.x - 6.0,
+                        trigger_r.y + 2.0,
+                        trigger_r.w + 6.0,
+                        26.0,
+                    ),
+                    6.0,
+                    t.hover,
+                );
+            }
             self.painter.draw_text(
                 &title,
-                Rect::new(px, right_r.y + 22.0, (pw - btn_w - 140.0).max(120.0), 22.0),
+                Rect::new(px, right_r.y + 22.0, text_w, 22.0),
                 FontStyle::Brand,
                 TextAlign::Left,
                 t.text_1,
             );
             self.painter.draw_text(
+                "▾",
+                Rect::new(px + text_w + 6.0, right_r.y + 22.0, 18.0, 22.0),
+                FontStyle::Small,
+                TextAlign::Center,
+                if self.net_menu_open {
+                    t.accent
+                } else {
+                    t.text_3
+                },
+            );
+            self.net_anchor = trigger_r;
+            self.hit_regions.push(HitRegion {
+                rect: trigger_r,
+                action: UiAction::ToggleNetMenu,
+            });
+            self.painter.draw_text(
                 "60 秒定长环形缓冲 · 按需局部重绘",
-                Rect::new(px, right_r.y + 44.0, (pw - btn_w - 140.0).max(120.0), 16.0),
+                Rect::new(px, right_r.y + 48.0, header_w, 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 t.text_3,
             );
             self.painter.draw_text(
                 &big_val,
-                Rect::new(dns_r.x - 138.0, right_r.y + 22.0, 128.0, 28.0),
+                Rect::new(seg_r.x - 148.0, right_r.y + 22.0, 138.0, 28.0),
                 FontStyle::KpiValue,
                 TextAlign::Right,
                 t.text_1,
             );
+            self.draw_net_mode_segment(seg_r, state.net_mode);
             self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
         } else {
             self.painter.draw_text(
@@ -5285,6 +5794,8 @@ impl PulseUi {
                 }
                 self.painter.pop_clip();
             }
+        } else if self.active_metric == PerfMetric::Network && state.net_mode == NetMode::Multi {
+            self.draw_net_multi_chart(chart_r, state);
         } else {
             let mut area_fill = t.accent;
             area_fill.a = if t.mode == ThemeMode::Dark {
@@ -5340,6 +5851,10 @@ impl PulseUi {
                 TextAlign::Left,
                 t.text_1,
             );
+        }
+
+        if self.active_metric == PerfMetric::Network {
+            self.draw_net_adapter_list(px, pw, stats_y, right_r, state);
         }
 
         if self.active_metric == PerfMetric::Memory {
@@ -10422,6 +10937,36 @@ fn format_uptime(secs: u64) -> String {
     } else {
         format!("{hours:02}h {mins:02}m")
     }
+}
+
+/// Link rate of the adapter the network card is currently focused on.
+fn format_link_speed(bps: u64) -> String {
+    if bps >= 1_000_000_000 {
+        format!("{:.1} Gbps", bps as f64 / 1_000_000_000.0)
+    } else if bps >= 1_000_000 {
+        format!("{} Mbps", bps / 1_000_000)
+    } else {
+        "—".to_owned()
+    }
+}
+
+/// Interface index in focus: the selected adapter, else the default-route adapter.
+fn net_scope_index(state: &AppState) -> u32 {
+    if let NetScope::Adapter(index) = state.net_scope {
+        return index;
+    }
+    state
+        .latest
+        .as_ref()
+        .and_then(|snapshot| {
+            snapshot
+                .summary
+                .net_adapters
+                .iter()
+                .find(|adapter| adapter.is_default_route)
+                .map(|adapter| adapter.index)
+        })
+        .unwrap_or(u32::MAX)
 }
 
 pub fn extract_exe_from_cmd(cmd: &str) -> String {

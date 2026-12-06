@@ -62,7 +62,7 @@ pub struct Theme {
     pub danger: D2D1_COLOR_F,
 }
 
-const fn rgb(hex: u32) -> D2D1_COLOR_F {
+pub const fn rgb(hex: u32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: ((hex >> 16) & 0xFF) as f32 / 255.0,
         g: ((hex >> 8) & 0xFF) as f32 / 255.0,

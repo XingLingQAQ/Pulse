@@ -896,3 +896,112 @@ fn view_rev_increments_on_snapshot_and_expand_toggle() {
     state.toggle_group_expanded("a.exe");
     assert_ne!(state.view_rev, after_snap);
 }
+
+fn adapter(
+    index: u32,
+    name: &str,
+    kind: AdapterKind,
+    default: bool,
+    rx: u64,
+    tx: u64,
+) -> pulse_core::AdapterSample {
+    pulse_core::AdapterSample {
+        index,
+        name: name.to_owned(),
+        kind,
+        is_default_route: default,
+        link_speed_bps: 1_000_000_000,
+        rx_bytes_per_sec: rx,
+        tx_bytes_per_sec: tx,
+    }
+}
+
+fn snapshot_with_adapters() -> Arc<SystemSnapshot> {
+    let mut next = snapshot(vec![]);
+    next.summary.net_rx_bytes_per_sec = 300;
+    next.summary.net_tx_bytes_per_sec = 400;
+    next.summary.net_adapters = vec![
+        adapter(1, "WLAN", AdapterKind::Physical, true, 100, 200),
+        adapter(2, "vEthernet (WSL)", AdapterKind::Virtual, false, 200, 200),
+    ];
+    Arc::new(next)
+}
+
+#[test]
+fn net_scope_rates_follow_the_selected_scope() {
+    let mut state = AppState::new();
+    state.apply_snapshot(snapshot_with_adapters());
+
+    assert_eq!(state.net_scope_rates(), (300, 400));
+    state.select_net_scope(NetScope::Physical);
+    assert_eq!(state.net_scope_rates(), (100, 200));
+    state.select_net_scope(NetScope::Adapter(2));
+    assert_eq!(state.net_scope_rates(), (200, 200));
+    assert_eq!(state.net_series().len(), 1);
+    assert_eq!(state.net_scope_label(), "vEthernet (WSL)");
+}
+
+#[test]
+fn each_adapter_keeps_its_own_history() {
+    let mut state = AppState::new();
+    state.apply_snapshot(snapshot_with_adapters());
+    state.apply_snapshot(snapshot_with_adapters());
+
+    state.select_net_scope(NetScope::Adapter(1));
+    let index = state.latest.as_ref().unwrap().summary.net_adapters[0].index;
+    assert_eq!(
+        state.net_adapter_history.get(&index).map(RingBuffer::len),
+        Some(2)
+    );
+    assert_eq!(state.net_physical_history.len(), 2);
+    assert_eq!(state.net_history.len(), 2);
+    assert_eq!(state.net_scope_label(), "WLAN");
+}
+
+#[test]
+fn cycling_scopes_walks_aggregates_then_each_adapter() {
+    let mut state = AppState::new();
+    state.apply_snapshot(snapshot_with_adapters());
+
+    state.cycle_net_scope();
+    assert_eq!(state.net_scope, NetScope::Physical);
+    state.cycle_net_scope();
+    assert_eq!(state.net_scope, NetScope::Adapter(1));
+    state.cycle_net_scope();
+    assert_eq!(state.net_scope, NetScope::Adapter(2));
+    state.cycle_net_scope();
+    assert_eq!(state.net_scope, NetScope::All);
+}
+
+#[test]
+fn reselecting_the_active_adapter_returns_to_the_aggregate() {
+    let mut state = AppState::new();
+    state.apply_snapshot(snapshot_with_adapters());
+
+    state.select_net_scope(NetScope::Adapter(1));
+    state.select_net_scope(NetScope::Adapter(1));
+    assert_eq!(state.net_scope, NetScope::All);
+}
+
+#[test]
+fn unplugging_the_selected_adapter_falls_back_to_all() {
+    let mut state = AppState::new();
+    state.apply_snapshot(snapshot_with_adapters());
+    state.select_net_scope(NetScope::Adapter(2));
+
+    let mut next = snapshot(vec![]);
+    next.summary.net_adapters = vec![adapter(1, "WLAN", AdapterKind::Physical, true, 0, 0)];
+    state.apply_snapshot(Arc::new(next));
+
+    assert_eq!(state.net_scope, NetScope::All);
+}
+
+#[test]
+fn net_mode_toggles_between_single_and_multi() {
+    let mut state = AppState::new();
+    assert_eq!(state.net_mode, NetMode::Single);
+    state.toggle_net_mode();
+    assert_eq!(state.net_mode, NetMode::Multi);
+    state.toggle_net_mode();
+    assert_eq!(state.net_mode, NetMode::Single);
+}

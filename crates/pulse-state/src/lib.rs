@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use pulse_core::{
-    CoreError, ListeningPort, ProcessGroup, ProcessSample, ServiceInfo, SessionState,
+    AdapterKind, CoreError, ListeningPort, ProcessGroup, ProcessSample, ServiceInfo, SessionState,
     SystemCollector, SystemSnapshot, UserSession,
 };
 
@@ -47,6 +47,26 @@ pub enum LifecycleState {
     Normal,
     New,
     Exited,
+}
+
+/// Which adapters the network card, its history, and its statistics follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetScope {
+    /// Every eligible interface, including virtual miniports.
+    #[default]
+    All,
+    /// Physical adapters only.
+    Physical,
+    /// A single adapter, identified by its interface index.
+    Adapter(u32),
+}
+
+/// Single-card waveform or one line per adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetMode {
+    #[default]
+    Single,
+    Multi,
 }
 
 #[derive(Debug, Clone)]
@@ -382,6 +402,10 @@ impl Drop for CollectorLoop {
     }
 }
 
+fn net_megabytes(rx: u64, tx: u64) -> f32 {
+    rx.saturating_add(tx) as f32 / (1024.0 * 1024.0)
+}
+
 /// UI-thread state store holding process rows, history rings, filters, sort order, and selection.
 pub struct AppState {
     pub mode: ViewMode,
@@ -398,6 +422,10 @@ pub struct AppState {
     pub mem_history: RingBuffer<60>,
     pub disk_history: RingBuffer<60>,
     pub net_history: RingBuffer<60>,
+    pub net_physical_history: RingBuffer<60>,
+    pub net_adapter_history: HashMap<u32, RingBuffer<60>>,
+    pub net_scope: NetScope,
+    pub net_mode: NetMode,
     pub gpu_history: RingBuffer<60>,
     pub new_pids: HashMap<u32, u64>,
     pub exited_rows: Vec<(ProcessRow, u64)>,
@@ -409,6 +437,115 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl AppState {
+    /// Label for the current network scope, e.g. `全部网卡` or `WLAN`.
+    pub fn net_scope_label(&self) -> String {
+        match self.net_scope {
+            NetScope::All => "全部网卡".to_owned(),
+            NetScope::Physical => "仅物理网卡".to_owned(),
+            NetScope::Adapter(index) => self
+                .latest
+                .as_ref()
+                .and_then(|snapshot| {
+                    snapshot
+                        .summary
+                        .net_adapters
+                        .iter()
+                        .find(|adapter| adapter.index == index)
+                })
+                .map_or_else(|| "全部网卡".to_owned(), |adapter| adapter.name.clone()),
+        }
+    }
+
+    /// Receive/send rates for the selected scope, in bytes per second.
+    pub fn net_scope_rates(&self) -> (u64, u64) {
+        let Some(snapshot) = &self.latest else {
+            return (0, 0);
+        };
+        let summary = &snapshot.summary;
+        match self.net_scope {
+            NetScope::All => (summary.net_rx_bytes_per_sec, summary.net_tx_bytes_per_sec),
+            NetScope::Physical => summary
+                .net_adapters
+                .iter()
+                .filter(|adapter| adapter.kind == AdapterKind::Physical)
+                .fold((0u64, 0u64), |total, adapter| {
+                    (
+                        total.0.saturating_add(adapter.rx_bytes_per_sec),
+                        total.1.saturating_add(adapter.tx_bytes_per_sec),
+                    )
+                }),
+            NetScope::Adapter(index) => summary
+                .net_adapters
+                .iter()
+                .find(|adapter| adapter.index == index)
+                .map_or((0, 0), |adapter| {
+                    (adapter.rx_bytes_per_sec, adapter.tx_bytes_per_sec)
+                }),
+        }
+    }
+
+    /// Ring buffer backing the waveform for the current scope.
+    pub fn net_series(&self) -> &RingBuffer<60> {
+        match self.net_scope {
+            NetScope::All => &self.net_history,
+            NetScope::Physical => &self.net_physical_history,
+            NetScope::Adapter(index) => self
+                .net_adapter_history
+                .get(&index)
+                .unwrap_or(&self.net_history),
+        }
+    }
+
+    /// Switches between the single-card waveform and one line per adapter.
+    pub fn toggle_net_mode(&mut self) {
+        self.net_mode = match self.net_mode {
+            NetMode::Single => NetMode::Multi,
+            NetMode::Multi => NetMode::Single,
+        };
+        self.view_rev = self.view_rev.wrapping_add(1);
+    }
+
+    /// Selects a network scope; re-selecting the active adapter returns to the aggregate.
+    pub fn select_net_scope(&mut self, scope: NetScope) {
+        self.net_scope = if self.net_scope == scope && matches!(scope, NetScope::Adapter(_)) {
+            NetScope::All
+        } else {
+            scope
+        };
+        self.view_rev = self.view_rev.wrapping_add(1);
+    }
+
+    /// Cycles `全部网卡 → 仅物理网卡 → 每张卡 → 全部网卡`.
+    pub fn cycle_net_scope(&mut self) {
+        let indices: Vec<u32> = self
+            .latest
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .summary
+                    .net_adapters
+                    .iter()
+                    .map(|adapter| adapter.index)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.net_scope = match self.net_scope {
+            NetScope::All => NetScope::Physical,
+            NetScope::Physical => indices
+                .first()
+                .copied()
+                .map_or(NetScope::All, NetScope::Adapter),
+            NetScope::Adapter(current) => indices
+                .iter()
+                .position(|index| *index == current)
+                .and_then(|position| indices.get(position + 1).copied())
+                .map_or(NetScope::All, NetScope::Adapter),
+        };
+        self.view_rev = self.view_rev.wrapping_add(1);
     }
 }
 
@@ -429,6 +566,10 @@ impl AppState {
             mem_history: RingBuffer::new(),
             disk_history: RingBuffer::new(),
             net_history: RingBuffer::new(),
+            net_physical_history: RingBuffer::new(),
+            net_adapter_history: HashMap::new(),
+            net_scope: NetScope::All,
+            net_mode: NetMode::Single,
             gpu_history: RingBuffer::new(),
             new_pids: HashMap::new(),
             exited_rows: Vec::new(),
@@ -468,12 +609,45 @@ impl AppState {
         self.mem_history.push(memory_percent);
         self.disk_history
             .push(summary.disk_total_bytes_per_sec as f32 / (1024.0 * 1024.0));
-        self.net_history.push(
-            summary
-                .net_rx_bytes_per_sec
-                .saturating_add(summary.net_tx_bytes_per_sec) as f32
-                / (1024.0 * 1024.0),
-        );
+        self.net_history.push(net_megabytes(
+            summary.net_rx_bytes_per_sec,
+            summary.net_tx_bytes_per_sec,
+        ));
+        let mut physical = (0u64, 0u64);
+        for adapter in &summary.net_adapters {
+            if adapter.kind == AdapterKind::Physical {
+                physical.0 = physical.0.saturating_add(adapter.rx_bytes_per_sec);
+                physical.1 = physical.1.saturating_add(adapter.tx_bytes_per_sec);
+            }
+            self.net_adapter_history
+                .entry(adapter.index)
+                .or_default()
+                .push(net_megabytes(
+                    adapter.rx_bytes_per_sec,
+                    adapter.tx_bytes_per_sec,
+                ));
+        }
+        self.net_physical_history
+            .push(net_megabytes(physical.0, physical.1));
+        if let NetScope::Adapter(index) = self.net_scope
+            && !summary
+                .net_adapters
+                .iter()
+                .any(|adapter| adapter.index == index)
+        {
+            self.net_scope = NetScope::All;
+        }
+        let selected = match self.net_scope {
+            NetScope::Adapter(index) => Some(index),
+            _ => None,
+        };
+        self.net_adapter_history.retain(|index, _| {
+            Some(*index) == selected
+                || summary
+                    .net_adapters
+                    .iter()
+                    .any(|adapter| adapter.index == *index)
+        });
         self.gpu_history.push(summary.gpu_utilization_percent);
 
         let now = snapshot.timestamp_ms;

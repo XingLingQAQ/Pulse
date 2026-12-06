@@ -127,8 +127,14 @@ struct ChartGeometry {
     line: ID2D1PathGeometry,
 }
 
+struct LineGeometry {
+    key: (u64, [u32; 5]),
+    path: ID2D1PathGeometry,
+}
+
 pub struct Painter {
     charts: RefCell<[Option<ChartGeometry>; 3]>,
+    lines: RefCell<[Option<LineGeometry>; 8]>,
     pixel_size: (u32, u32),
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
@@ -277,6 +283,7 @@ impl Painter {
                 .ok();
             Ok(Self {
                 charts: RefCell::new(std::array::from_fn(|_| None)),
+                lines: RefCell::new(std::array::from_fn(|_| None)),
                 pixel_size: (0, 0),
                 factory,
                 dwrite,
@@ -813,6 +820,77 @@ impl Painter {
                 }
                 brush.SetColor(&stroke);
                 target.DrawGeometry(&chart.line, brush, 1.6, None);
+            }
+        }
+    }
+
+    /// Strokes a single unfilled series, used to overlay several adapters on one chart.
+    pub fn draw_line_series(
+        &self,
+        slot: usize,
+        revision: u64,
+        rect: Rect,
+        values: &[f32],
+        max_val: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        if values.len() < 2 || max_val <= 0.0 || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let Some(brush) = self.brush.as_ref() else {
+            return;
+        };
+        let pad_y = 10.0;
+        let usable_h = (rect.h - pad_y * 2.0).max(1.0);
+        let slots = (values.len() - 1).max(1) as f32;
+        let step_x = rect.w / slots;
+        let point_at = |idx: usize, val: f32| -> Vector2 {
+            let norm = (val / max_val).clamp(0.0, 1.0);
+            Vector2 {
+                X: rect.x + idx as f32 * step_x,
+                Y: rect.y + rect.h - pad_y - norm * usable_h,
+            }
+        };
+        let key = (
+            revision,
+            [
+                rect.x.to_bits(),
+                rect.y.to_bits(),
+                rect.w.to_bits(),
+                rect.h.to_bits(),
+                max_val.to_bits(),
+            ],
+        );
+        let mut lines = self.lines.borrow_mut();
+        let Some(cached) = lines.get_mut(slot) else {
+            return;
+        };
+        if cached.as_ref().is_none_or(|line| line.key != key) {
+            // SAFETY: factory owns the path; the sink is closed before rendering.
+            let path = unsafe {
+                (|| -> windows_core::Result<ID2D1PathGeometry> {
+                    let geometry = self.factory.CreatePathGeometry()?;
+                    let sink = geometry.Open()?;
+                    sink.BeginFigure(point_at(0, values[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+                    for (idx, &value) in values.iter().enumerate().skip(1) {
+                        sink.AddLine(point_at(idx, value));
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink.Close()?;
+                    Ok(geometry)
+                })()
+            };
+            *cached = path.ok().map(|path| LineGeometry { key, path });
+        }
+        if let Some(line) = cached {
+            // SAFETY: the path is closed and target/brush belong to this painter.
+            unsafe {
+                brush.SetColor(&D2D1_COLOR_F { a: 1.0, ..color });
+                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                target.DrawGeometry(&line.path, brush, 1.6, None);
             }
         }
     }

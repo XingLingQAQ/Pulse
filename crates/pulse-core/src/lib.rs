@@ -45,6 +45,7 @@ pub use memory::{
     format_freed_bytes, load_clean_history, query_memory_overview, save_clean_history,
 };
 pub use net::flush_dns_cache;
+pub use net::{AdapterKind, AdapterSample};
 pub use peb::{ProcessEnvInfo, inspect_process_env};
 pub use ports::{ListeningPort, PortProtocol, disconnect_tcp_port_connections};
 pub use process::{
@@ -145,6 +146,7 @@ pub struct SystemSummary {
     pub disk_total_bytes_per_sec: u64,
     pub net_rx_bytes_per_sec: u64,
     pub net_tx_bytes_per_sec: u64,
+    pub net_adapters: Vec<AdapterSample>,
     pub cpu_name: String,
     pub cpu_mhz: u32,
     pub net_adapter_name: String,
@@ -255,7 +257,7 @@ pub struct SystemCollector {
     cpu_mhz: u32,
     previous_cores: Vec<nt::CorePerfCounters>,
     gpu: gpu::GpuCollector,
-    previous_network: Option<net::NetworkCounters>,
+    net_sampler: net::NetSampler,
     net_tracker: net::ProcessNetTracker,
 }
 
@@ -279,7 +281,7 @@ impl SystemCollector {
             cpu_mhz,
             previous_cores: Vec::new(),
             gpu: gpu::GpuCollector::new(),
-            previous_network: None,
+            net_sampler: net::NetSampler::default(),
             net_tracker: net::ProcessNetTracker::default(),
         })
     }
@@ -307,9 +309,13 @@ impl SystemCollector {
         let elapsed_secs = self
             .last_sample
             .map_or(0.0, |last| sampled_at.duration_since(last).as_secs_f64());
-        let (network, net_adapter_name) = net::collect()?;
-        let (net_rx_bytes_per_sec, net_tx_bytes_per_sec) =
-            network.rates(self.previous_network.as_ref(), elapsed_secs);
+        let net_sample = self.net_sampler.sample(elapsed_secs)?;
+        let net_adapter_name = net_sample
+            .adapters
+            .iter()
+            .find(|adapter| adapter.is_default_route)
+            .or_else(|| net_sample.adapters.first())
+            .map_or_else(String::new, |adapter| adapter.name.clone());
         let curr_cores = nt::query_core_counters(self.logical_cpus);
         let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
         self.previous_cores = curr_cores;
@@ -322,8 +328,9 @@ impl SystemCollector {
                 .ullTotalPageFile
                 .saturating_sub(memory.ullAvailPageFile),
             memory_commit_limit_bytes: memory.ullTotalPageFile,
-            net_rx_bytes_per_sec,
-            net_tx_bytes_per_sec,
+            net_rx_bytes_per_sec: net_sample.rx_bytes_per_sec,
+            net_tx_bytes_per_sec: net_sample.tx_bytes_per_sec,
+            net_adapters: net_sample.adapters,
             cpu_name: self.cpu_name.clone(),
             cpu_mhz: self.cpu_mhz,
             net_adapter_name,
@@ -414,7 +421,6 @@ impl SystemCollector {
         };
         std::mem::swap(&mut self.previous, &mut self.current);
         self.last_sample = Some(sampled_at);
-        self.previous_network = Some(network);
         Ok(SystemSnapshot {
             timestamp_ms,
             summary,

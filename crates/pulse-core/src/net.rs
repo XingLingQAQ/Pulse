@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ENOUGH_MEMORY};
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetExtendedTcpTable, GetIfTable2, GetPerTcp6ConnectionEStats,
+    FreeMibTable, GetBestInterfaceEx, GetExtendedTcpTable, GetIfTable2, GetPerTcp6ConnectionEStats,
     GetPerTcpConnectionEStats, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2,
     MIB_TCP_STATE_LISTEN, MIB_TCP6ROW, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
     MIB_TCPROW_LH, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, SetPerTcp6ConnectionEStats,
@@ -9,75 +9,202 @@ use windows::Win32::NetworkManagement::IpHelper::{
     TCP_TABLE_OWNER_PID_CONNECTIONS, TcpConnectionEstatsData,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows::Win32::Networking::WinSock::{
+    ADDRESS_FAMILY, AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, SOCKADDR, SOCKADDR_IN,
+};
 
 use crate::{CoreError, decode_utf16_nul, win32_error};
 
 const HARDWARE_INTERFACE: u8 = 1;
 const FILTER_INTERFACE: u8 = 2;
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct NetworkCounters {
-    rx_bytes: u64,
-    tx_bytes: u64,
+/// Adapter names that identify virtual miniports even when Windows reports the hardware flag.
+const VIRTUAL_HINTS: [&str; 7] = [
+    "vethernet",
+    "virtual",
+    "wsl",
+    "vmware",
+    "hyper-v",
+    "wi-fi direct",
+    "hosted network",
+];
+
+/// Whether a link is a physical NIC or a virtual miniport layered on top of one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdapterKind {
+    #[default]
+    Physical,
+    Virtual,
 }
 
-impl NetworkCounters {
-    pub(super) fn rates(&self, previous: Option<&Self>, elapsed_secs: f64) -> (u64, u64) {
-        let Some(previous) = previous else {
-            return (0, 0);
+/// One network adapter, with throughput measured independently of every other adapter.
+#[derive(Clone, Debug, Default)]
+pub struct AdapterSample {
+    pub index: u32,
+    pub name: String,
+    pub kind: AdapterKind,
+    pub is_default_route: bool,
+    pub link_speed_bps: u64,
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+}
+
+/// System-level network sample: per-adapter rows plus the aggregate across all eligible adapters.
+#[derive(Clone, Debug, Default)]
+pub struct NetSample {
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+    pub adapters: Vec<AdapterSample>,
+}
+
+/// Samples every eligible interface once per tick, keeping a per-adapter counter baseline.
+#[derive(Default)]
+pub(super) struct NetSampler {
+    previous: HashMap<u32, (u64, u64)>,
+    next: HashMap<u32, (u64, u64)>,
+}
+
+impl NetSampler {
+    pub(super) fn sample(&mut self, elapsed_secs: f64) -> Result<NetSample, CoreError> {
+        let mut table = std::ptr::null_mut();
+        // SAFETY: table is writable; success returns an owned MIB_IF_TABLE2 allocation.
+        unsafe { GetIfTable2(&mut table) }
+            .ok()
+            .map_err(win32_error)?;
+        // SAFETY: GetIfTable2 supplies NumEntries aligned rows; the allocation is still live.
+        let rows = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
+                (*table).NumEntries as usize,
+            )
         };
-        if elapsed_secs <= 0.0 {
-            return (0, 0);
-        }
-        (
-            (self.rx_bytes.saturating_sub(previous.rx_bytes) as f64 / elapsed_secs) as u64,
-            (self.tx_bytes.saturating_sub(previous.tx_bytes) as f64 / elapsed_secs) as u64,
-        )
+        let best = best_interface_index();
+        let sample = summarize_interfaces(rows, best, elapsed_secs, &self.previous, &mut self.next);
+        // SAFETY: table is owned here, no longer borrowed, and freed exactly once.
+        unsafe { FreeMibTable(table.cast()) };
+        std::mem::swap(&mut self.previous, &mut self.next);
+        Ok(sample)
     }
 }
 
-pub(super) fn collect() -> Result<(NetworkCounters, String), CoreError> {
-    let mut table = std::ptr::null_mut();
-    // SAFETY: table is writable; success returns an owned MIB_IF_TABLE2 allocation.
-    unsafe { GetIfTable2(&mut table) }
-        .ok()
-        .map_err(win32_error)?;
-    // SAFETY: GetIfTable2 supplies NumEntries aligned rows; the allocation is still live.
-    let rows = unsafe {
-        std::slice::from_raw_parts(
-            std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
-            (*table).NumEntries as usize,
+/// Builds per-adapter rows with their rates and refreshes the baseline map for the next tick.
+fn summarize_interfaces(
+    rows: &[MIB_IF_ROW2],
+    best_index: Option<u32>,
+    elapsed_secs: f64,
+    previous: &HashMap<u32, (u64, u64)>,
+    next: &mut HashMap<u32, (u64, u64)>,
+) -> NetSample {
+    let mut adapters = Vec::new();
+    let mut total_rx = 0u64;
+    let mut total_tx = 0u64;
+    next.clear();
+    for row in rows {
+        if !is_eligible(row) {
+            continue;
+        }
+        let index = row.InterfaceIndex;
+        next.insert(index, (row.InOctets, row.OutOctets));
+        // A newly appearing adapter starts from its own counter, so it adds no phantom burst.
+        let (prev_rx, prev_tx) = previous
+            .get(&index)
+            .copied()
+            .unwrap_or((row.InOctets, row.OutOctets));
+        let rx = row.InOctets.saturating_sub(prev_rx);
+        let tx = row.OutOctets.saturating_sub(prev_tx);
+        total_rx = total_rx.saturating_add(rx);
+        total_tx = total_tx.saturating_add(tx);
+        let name = adapter_name(row);
+        adapters.push(AdapterSample {
+            kind: adapter_kind(row, &name),
+            name,
+            index,
+            is_default_route: best_index == Some(index),
+            link_speed_bps: row.ReceiveLinkSpeed.max(row.TransmitLinkSpeed),
+            rx_bytes_per_sec: per_second(rx, elapsed_secs),
+            tx_bytes_per_sec: per_second(tx, elapsed_secs),
+        });
+    }
+    if !adapters.iter().any(|a| a.is_default_route)
+        && let Some(first) = adapters
+            .iter_mut()
+            .find(|a| a.kind == AdapterKind::Physical)
+    {
+        first.is_default_route = true;
+    }
+    NetSample {
+        rx_bytes_per_sec: per_second(total_rx, elapsed_secs),
+        tx_bytes_per_sec: per_second(total_tx, elapsed_secs),
+        adapters,
+    }
+}
+
+fn is_eligible(row: &MIB_IF_ROW2) -> bool {
+    row.InterfaceIndex != 0
+        && row.OperStatus == IfOperStatusUp
+        && row.Type != IF_TYPE_SOFTWARE_LOOPBACK
+        && row.Type != IF_TYPE_TUNNEL
+        && row.InterfaceAndOperStatusFlags._bitfield & FILTER_INTERFACE == 0
+}
+
+fn adapter_kind(row: &MIB_IF_ROW2, name: &str) -> AdapterKind {
+    let hardware = row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0;
+    if hardware && !has_virtual_hint(name) {
+        AdapterKind::Physical
+    } else {
+        AdapterKind::Virtual
+    }
+}
+
+/// Prefers the connection name ("WLAN", "以太网") users recognise over the driver description.
+fn adapter_name(row: &MIB_IF_ROW2) -> String {
+    let alias = decode_utf16_nul(&row.Alias);
+    if alias.is_empty() {
+        decode_utf16_nul(&row.Description)
+    } else {
+        alias
+    }
+}
+
+fn has_virtual_hint(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    VIRTUAL_HINTS.iter().any(|hint| {
+        let hint = hint.as_bytes();
+        bytes
+            .windows(hint.len())
+            .any(|window| window.eq_ignore_ascii_case(hint))
+    })
+}
+
+/// Index of the interface Windows would use for internet traffic; `None` when offline.
+fn best_interface_index() -> Option<u32> {
+    let destination = SOCKADDR_IN {
+        sin_family: ADDRESS_FAMILY(AF_INET.0),
+        sin_port: 0,
+        // 1.1.1.1 in network byte order; identical under either endianness.
+        sin_addr: IN_ADDR {
+            S_un: IN_ADDR_0 {
+                S_addr: 0x0101_0101,
+            },
+        },
+        sin_zero: [0; 8],
+    };
+    let mut index = 0u32;
+    // SAFETY: destination is a fully initialized AF_INET SOCKADDR_IN and index is writable.
+    let status = unsafe {
+        GetBestInterfaceEx(
+            std::ptr::from_ref(&destination).cast::<SOCKADDR>(),
+            &mut index,
         )
     };
-    let sample = summarize_interfaces(rows);
-    // SAFETY: table is owned here, no longer borrowed, and freed exactly once.
-    unsafe { FreeMibTable(table.cast()) };
-    Ok(sample)
+    (status == 0 && index != 0).then_some(index)
 }
 
-fn summarize_interfaces(rows: &[MIB_IF_ROW2]) -> (NetworkCounters, String) {
-    let active = rows.iter().filter(|row| {
-        row.OperStatus == IfOperStatusUp
-            && row.Type != IF_TYPE_SOFTWARE_LOOPBACK
-            && row.Type != IF_TYPE_TUNNEL
-            && (row.InterfaceAndOperStatusFlags._bitfield & FILTER_INTERFACE == 0)
-    });
-    let mut counters = NetworkCounters::default();
-    let mut first_hw = None;
-    let mut first_any = None;
-    for row in active {
-        first_any.get_or_insert(row);
-        if row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0 {
-            first_hw.get_or_insert(row);
-        }
-        counters.rx_bytes = counters.rx_bytes.saturating_add(row.InOctets);
-        counters.tx_bytes = counters.tx_bytes.saturating_add(row.OutOctets);
+fn per_second(bytes: u64, elapsed_secs: f64) -> u64 {
+    if elapsed_secs <= 0.0 {
+        return 0;
     }
-    let name = first_hw
-        .or(first_any)
-        .map_or_else(String::new, |row| decode_utf16_nul(&row.Description));
-    (counters, name)
+    (bytes as f64 / elapsed_secs) as u64
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

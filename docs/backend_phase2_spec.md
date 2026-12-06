@@ -40,8 +40,8 @@ pub struct SystemSummary {
 4. **系统级实时网络吞吐与网卡名**：
    - 使用 `GetIfTable2` / `FreeMibTable`（`Win32::NetworkManagement::IpHelper`）遍历 `MIB_IF_ROW2`。
    - 过滤掉软件环回（`IF_TYPE_SOFTWARE_LOOPBACK = 24`）、隧道（`IF_TYPE_TUNNEL = 131`）与非 `IfOperStatusUp` 的网卡，以及过滤器/虚拟子接口（`InterfaceAndOperStatusFlags` 中的 `HardwareInterface` 为 true，或无硬件网卡时退化为非环回非隧道 Up 网卡）。
-   - 汇总 `InOctets` 与 `OutOctets`，与上次采样做 `saturating_sub` 差值并除以 `elapsed_secs` 得到 `net_rx_bytes_per_sec` 和 `net_tx_bytes_per_sec`；首次采样为 `0`。
-   - `net_adapter_name` 取流量最大或首个活跃网卡的 `Description`（UTF-16 解码并截断到首个 `\0`），没有则为空字符串。
+   - 逐张网卡按 `InterfaceIndex` 维护独立基线，输出 `AdapterSample`（名称取 `MIB_IF_ROW2.Alias`，为空时退回 `Description`；`HardwareInterface` 位为 0 或命中 `vEthernet` / `virtual` / `wsl` / `Hyper-V` 等名字特征时标记为虚拟网卡；用 `GetBestInterfaceEx` 标记默认路由网卡）。
+   - 系统合计 = 所有合格网卡增量之和，与上次采样做 `saturating_sub` 差值并除以 `elapsed_secs` 得到 `net_rx_bytes_per_sec` 和 `net_tx_bytes_per_sec`；首次采样与新增网卡首帧均为 `0`，不会出现生命周期计数造成的尖峰。
 
 ## `crates/pulse-state` 增量需求
 
