@@ -307,6 +307,12 @@ pub struct PulseUi {
     cached_ports: Vec<ListeningPort>,
     detail_cache_key: Option<(u64, String)>,
     cached_details: Vec<ProcessRow>,
+    svc_cache_key: Option<(usize, String)>,
+    cached_svc_indices: Vec<usize>,
+    layout_cache_key: Option<(u32, u32)>,
+    cached_shell_layout: (Rect, Rect, Rect),
+    last_hover_action: UiAction,
+    last_hover_row: Option<isize>,
     header_rect: Rect,
     search_rect: Rect,
     list_viewport: Rect,
@@ -402,6 +408,12 @@ impl PulseUi {
             cached_ports: Vec::new(),
             detail_cache_key: None,
             cached_details: Vec::new(),
+            svc_cache_key: None,
+            cached_svc_indices: Vec::new(),
+            layout_cache_key: None,
+            cached_shell_layout: (Rect::default(), Rect::default(), Rect::default()),
+            last_hover_action: UiAction::None,
+            last_hover_row: None,
             header_rect: Rect::default(),
             search_rect: Rect::default(),
             list_viewport: Rect::default(),
@@ -495,10 +507,30 @@ impl PulseUi {
         }
     }
 
-    pub fn scroll(&mut self, wheel_steps: f32, total_rows: usize) {
+    pub fn update_hover(&mut self, x: f32, y: f32) -> bool {
+        self.hover_pos = (x, y);
+        if self.drag_scrollbar(y) {
+            return true;
+        }
+        let action = self.hit_test(x, y);
+        let row_idx = if self.list_viewport.contains(x, y) {
+            let stride = ROW_H + 1.0;
+            Some(((y - self.list_viewport.y + self.scroll_offset) / stride).floor() as isize)
+        } else {
+            None
+        };
+        let changed = action != self.last_hover_action || row_idx != self.last_hover_row;
+        self.last_hover_action = action;
+        self.last_hover_row = row_idx;
+        changed
+    }
+
+    pub fn scroll(&mut self, wheel_steps: f32, total_rows: usize) -> bool {
         let content_h = self.list_content_h.max((total_rows as f32) * (ROW_H + 1.0));
         let max_scroll = (content_h - self.list_viewport.h).max(0.0);
-        self.scroll_target = (self.scroll_target - wheel_steps * 64.0).clamp(0.0, max_scroll);
+        let prev = self.scroll_target;
+        self.scroll_target = (self.scroll_target - wheel_steps * 84.0).clamp(0.0, max_scroll);
+        (self.scroll_target - prev).abs() > 0.1
     }
 
     pub fn ensure_row_visible(&mut self, row_index: usize) {
@@ -549,8 +581,8 @@ impl PulseUi {
             .clamp(0.001, 0.05);
         self.last_tick = Some(now);
 
-        let scroll_decay = 1.0 - (-20.0 * dt).exp();
-        let fast_decay = 1.0 - (-24.0 * dt).exp();
+        let scroll_decay = 1.0 - (-38.0 * dt).exp();
+        let fast_decay = 1.0 - (-26.0 * dt).exp();
         let mut active = false;
 
         let drawer_target =
@@ -591,7 +623,7 @@ impl PulseUi {
 
         active |= step_toward(&mut self.tab_fade, 1.0, fast_decay);
 
-        if (self.scroll_offset - self.scroll_target).abs() > 0.35 {
+        if (self.scroll_offset - self.scroll_target).abs() > 1.5 {
             self.scroll_offset += (self.scroll_target - self.scroll_offset) * scroll_decay;
             active = true;
         } else {
@@ -948,7 +980,11 @@ impl PulseUi {
         self.hit_test(x, y) == UiAction::None
     }
 
-    fn compute_shell_layout(&self) -> (Rect, Rect, Rect) {
+    fn compute_shell_layout(&mut self) -> (Rect, Rect, Rect) {
+        let key = (self.width.round() as u32, self.height.round() as u32);
+        if self.layout_cache_key == Some(key) {
+            return self.cached_shell_layout;
+        }
         let mut taffy: TaffyTree<()> = TaffyTree::new();
         let sidebar = taffy
             .new_leaf(Style {
@@ -1018,7 +1054,7 @@ impl PulseUi {
                         taffy.layout(hd),
                         taffy.layout(bd),
                     ) {
-                        return (
+                        let res = (
                             Rect::new(
                                 sb_l.location.x,
                                 sb_l.location.y,
@@ -1038,12 +1074,15 @@ impl PulseUi {
                                 bd_l.size.height,
                             ),
                         );
+                        self.layout_cache_key = Some(key);
+                        self.cached_shell_layout = res;
+                        return res;
                     }
                 }
             }
         }
 
-        (
+        let fallback = (
             Rect::new(0.0, 0.0, SIDEBAR_W, self.height),
             Rect::new(SIDEBAR_W, 0.0, (self.width - SIDEBAR_W).max(1.0), HEADER_H),
             Rect::new(
@@ -1052,7 +1091,10 @@ impl PulseUi {
                 (self.width - SIDEBAR_W).max(1.0),
                 (self.height - HEADER_H).max(1.0),
             ),
-        )
+        );
+        self.layout_cache_key = Some(key);
+        self.cached_shell_layout = fallback;
+        fallback
     }
 
     pub fn paint(&mut self, hwnd: HWND, state: &AppState) {
@@ -1845,11 +1887,7 @@ impl PulseUi {
                 t.text_1
             };
             let primary_measured = self.painter.measure_text_width(&primary, primary_style);
-            let primary_draw_w = if secondary_exe.is_some() {
-                primary_measured.min(label_w * 0.72)
-            } else {
-                label_w
-            };
+            let primary_draw_w = primary_measured.min(label_w);
             self.painter.draw_text(
                 &primary,
                 Rect::new(label_x, rr.y, primary_draw_w, rr.h),
@@ -3305,10 +3343,11 @@ impl PulseUi {
         let list_y = body.y + COLHDR_H;
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
         let stride = ROW_H + 1.0;
-        let startups = self.startups.clone();
-        self.list_content_h = startups.len() as f32 * stride + 8.0;
+        self.list_content_h = self.startups.len() as f32 * stride + 8.0;
+        let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
+        let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
 
-        for (idx, item) in startups.iter().enumerate() {
+        for idx in first_idx..(first_idx + visible_cnt).min(self.startups.len()) {
             let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
             if ry + ROW_H < list_y || ry > body.y + body.h {
                 continue;
@@ -3320,23 +3359,32 @@ impl PulseUi {
             {
                 self.painter.fill_rounded_rect(rr, 8.0, t.hover);
             }
-            let exe = extract_exe_from_cmd(&item.command);
+            let (name, cmd, source, enabled) = {
+                let item = &self.startups[idx];
+                (
+                    item.name.clone(),
+                    item.command.clone(),
+                    item.source,
+                    item.enabled,
+                )
+            };
+            let exe = extract_exe_from_cmd(&cmd);
             self.draw_process_icon(&exe, Rect::new(rr.x + 10.0, rr.y + 9.0, 18.0, 18.0));
             self.painter.draw_text(
-                &item.name,
+                &name,
                 Rect::new(rr.x + 36.0, rr.y, name_w - 40.0, rr.h),
                 FontStyle::BodyMedium,
                 TextAlign::Left,
                 t.text_1,
             );
             self.painter.draw_text(
-                &item.command,
+                &cmd,
                 Rect::new(rr.x + 10.0 + name_w, rr.y, cmd_w - 12.0, rr.h),
                 FontStyle::SmallMono,
                 TextAlign::Left,
                 t.text_3,
             );
-            let src_label = match item.source {
+            let src_label = match source {
                 StartupSource::RegistryCurrentUser => "HKCU\\Run",
                 StartupSource::RegistryLocalMachine => "HKLM\\Run",
                 StartupSource::StartupFolder => "启动目录",
@@ -3349,13 +3397,13 @@ impl PulseUi {
                 t.text_3,
             );
             let sw_r = Rect::new(rr.x + rr.w - 42.0, rr.y + 9.0, 32.0, 18.0);
-            self.draw_pill_switch(sw_r, item.enabled, UiAction::ToggleStartup(idx));
+            self.draw_pill_switch(sw_r, enabled, UiAction::ToggleStartup(idx));
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
                 target: ContextTarget::Startup {
                     index: idx,
-                    enabled: item.enabled,
-                    has_cmd: !item.command.is_empty(),
+                    enabled,
+                    has_cmd: !cmd.is_empty(),
                 },
             });
         }
@@ -3798,20 +3846,25 @@ impl PulseUi {
             t.text_3,
         );
 
-        let matching_indices: Vec<usize> = self
-            .services
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                let q = state.search_query.to_lowercase();
-                q.is_empty()
-                    || s.name.to_lowercase().contains(&q)
-                    || s.display_name.to_lowercase().contains(&q)
-                    || s.description.to_lowercase().contains(&q)
-                    || s.pid.is_some_and(|p| p.to_string().contains(&q))
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let skey = (self.services.len(), state.search_query.clone());
+        if self.svc_cache_key.as_ref() != Some(&skey) {
+            let q = state.search_query.to_lowercase();
+            self.cached_svc_indices = self
+                .services
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    q.is_empty()
+                        || s.name.to_lowercase().contains(&q)
+                        || s.display_name.to_lowercase().contains(&q)
+                        || s.description.to_lowercase().contains(&q)
+                        || s.pid.is_some_and(|p| p.to_string().contains(&q))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            self.svc_cache_key = Some(skey);
+        }
+        let matching_indices = std::mem::take(&mut self.cached_svc_indices);
 
         let list_y = body.y + COLHDR_H;
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
@@ -3933,6 +3986,7 @@ impl PulseUi {
                 },
             });
         }
+        self.cached_svc_indices = matching_indices;
     }
 
     pub fn hunter_filtered_ports<'a>(&self, state: &'a AppState) -> Vec<&'a ListeningPort> {
