@@ -52,25 +52,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect, GetCursorPos,
     GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICONINFO,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON, IsZoomed, KillTimer,
-    LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-    WindowFromPoint,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON, IsIconic,
+    IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LoadCursorW, LoadIconW,
+    LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SC_CLOSE,
+    SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP,
+    WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
 pub const WM_APP_SNAPSHOT: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_ICON_READY: u32 = WM_APP + 3;
+const WM_APP_VISIBILITY: u32 = WM_APP + 4;
 const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 1;
@@ -270,6 +271,7 @@ struct WindowState<H: WindowHandler> {
     min_height: i32,
     dpi: u32,
     tray_added: bool,
+    resources_released: bool,
 }
 
 pub fn post_snapshot_ready(raw_hwnd: isize) {
@@ -694,6 +696,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             min_height: config.min_height,
             dpi: 96,
             tray_added: false,
+            resources_released: true,
         });
         let state_ptr = Box::into_raw(state);
 
@@ -838,9 +841,44 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             }
         }
         WM_SIZE => {
-            let width = (lparam.0 & 0xFFFF) as u32;
-            let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            state.handler.on_resize(hwnd, width, height);
+            // SAFETY: defer cleanup until ShowWindow and any active handler have returned.
+            unsafe {
+                let hidden =
+                    wparam.0 == SIZE_MINIMIZED as usize || !IsWindowVisible(hwnd).as_bool();
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_APP_VISIBILITY,
+                    WPARAM(hidden as usize),
+                    LPARAM(0),
+                );
+            }
+            if wparam.0 != SIZE_MINIMIZED as usize {
+                let width = (lparam.0 & 0xFFFF) as u32;
+                let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                state.handler.on_resize(hwnd, width, height);
+            }
+            LRESULT(0)
+        }
+        WM_SHOWWINDOW => {
+            // SAFETY: hwnd owns this message queue; cleanup runs after ShowWindow returns.
+            unsafe {
+                let hidden = wparam.0 == 0 || IsIconic(hwnd).as_bool();
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_APP_VISIBILITY,
+                    WPARAM(hidden as usize),
+                    LPARAM(0),
+                );
+            }
+            LRESULT(0)
+        }
+        WM_APP_VISIBILITY => {
+            if wparam.0 == 0 {
+                state.resources_released = false;
+            } else if !state.resources_released {
+                state.resources_released = true;
+                state.handler.on_hidden_to_tray();
+            }
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -873,7 +911,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
             }
-            state.handler.on_paint(hwnd);
+            // SAFETY: only a visible, restored window needs a render target.
+            if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
+                state.handler.on_paint(hwnd);
+            }
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }

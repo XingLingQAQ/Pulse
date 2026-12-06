@@ -155,7 +155,21 @@ fn collects_real_windows_snapshots() -> Result<(), Box<dyn std::error::Error>> {
             .all(|p| p.cpu_percent == 0.0 && p.disk_bytes_per_sec == 0)
     );
     thread::sleep(Duration::from_millis(30));
+    collector
+        .meta_cache
+        .insert((u32::MAX, 1), process::ProcessMeta::default());
+    collector
+        .meta_cache
+        .insert((std::process::id(), -1), process::ProcessMeta::default());
+    collector
+        .desc_cache
+        .insert(Arc::from("exited.exe"), Arc::from("Exited"));
+    collector.user_cache.insert(Arc::from("exited-user"));
     let second = collector.collect()?;
+    assert!(!collector.meta_cache.contains_key(&(u32::MAX, 1)));
+    assert!(!collector.meta_cache.contains_key(&(std::process::id(), -1)));
+    assert!(!collector.desc_cache.contains_key("exited.exe"));
+    assert!(!collector.user_cache.contains("exited-user"));
     assert!(second.timestamp_ms >= first.timestamp_ms);
     assert_eq!(second.summary.uptime_secs, second.timestamp_ms / 1000);
     assert!(second.summary.logical_cpus > 0);
@@ -206,6 +220,17 @@ fn collects_real_windows_snapshots() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(second.summary.self_private_bytes, own.private_working_set);
     assert!(own.private_working_set > 0);
     assert!(!own.name.is_empty());
+    let previous_own = first
+        .processes
+        .iter()
+        .find(|p| p.pid == own.pid)
+        .ok_or_else(|| io::Error::other("first snapshot omitted its own process"))?;
+    assert!(Arc::ptr_eq(&own.exe_path, &previous_own.exe_path));
+    assert!(Arc::ptr_eq(
+        &own.file_description,
+        &previous_own.file_description
+    ));
+    assert!(Arc::ptr_eq(&own.user, &previous_own.user));
     Ok(())
 }
 

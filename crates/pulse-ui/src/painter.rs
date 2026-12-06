@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use pulse_core::IconPixels;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -8,13 +8,14 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_HARDWARE, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory,
-    ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DASH_STYLE_CUSTOM,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_HARDWARE,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
+    ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -105,7 +106,9 @@ pub struct Painter {
     brush: Option<ID2D1SolidColorBrush>,
     dashed_style: Option<ID2D1StrokeStyle>,
     bitmap_cache: HashMap<String, Option<ID2D1Bitmap>>,
-    text_width_cache: RefCell<HashMap<(String, u8), f32>>,
+    bitmap_order: VecDeque<String>,
+    text_width_cache: RefCell<[HashMap<String, f32>; 8]>,
+    utf16_buf: RefCell<Vec<u16>>,
     backend: RenderBackend,
     render_pref: RenderPreference,
     dpi: u32,
@@ -193,7 +196,9 @@ impl Painter {
                 brush: None,
                 dashed_style,
                 bitmap_cache: HashMap::new(),
-                text_width_cache: RefCell::new(HashMap::with_capacity(512)),
+                bitmap_order: VecDeque::new(),
+                text_width_cache: RefCell::new(std::array::from_fn(|_| HashMap::new())),
+                utf16_buf: RefCell::new(Vec::with_capacity(512)),
                 backend: RenderBackend::Hardware,
                 render_pref: RenderPreference::Auto,
                 dpi: dpi.max(96),
@@ -234,6 +239,16 @@ impl Painter {
 
     pub fn discard_resources(&mut self) {
         self.bitmap_cache.clear();
+        self.bitmap_cache.shrink_to_fit();
+        self.bitmap_order.clear();
+        self.bitmap_order.shrink_to_fit();
+        for cache in self.text_width_cache.get_mut() {
+            cache.clear();
+            cache.shrink_to_fit();
+        }
+        let wide = self.utf16_buf.get_mut();
+        wide.clear();
+        wide.shrink_to(512);
         self.brush = None;
         self.target = None;
     }
@@ -378,7 +393,9 @@ impl Painter {
 
     pub fn fill_rect(&self, rect: Rect, color: D2D1_COLOR_F) {
         if let Some((target, brush)) = self.set_color(color) {
+            // SAFETY: target and brush are live resources from the same render target.
             unsafe {
+                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
                 target.FillRectangle(&rect.to_d2d(), brush);
             }
         }
@@ -391,7 +408,9 @@ impl Painter {
                 radiusX: radius,
                 radiusY: radius,
             };
+            // SAFETY: target and brush are live; rr contains finite UI coordinates.
             unsafe {
+                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 target.FillRoundedRectangle(&rr, brush);
             }
         }
@@ -404,7 +423,9 @@ impl Painter {
                 radiusX: radius,
                 radiusY: radius,
             };
+            // SAFETY: target and brush are live; rr contains finite UI coordinates.
             unsafe {
+                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 target.DrawRoundedRectangle(&rr, brush, width, None);
             }
         }
@@ -433,7 +454,13 @@ impl Painter {
 
     pub fn draw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: D2D1_COLOR_F) {
         if let Some((target, brush)) = self.set_color(color) {
+            // SAFETY: target and brush are live resources from the same render target.
             unsafe {
+                target.SetAntialiasMode(if x0 == x1 || y0 == y1 {
+                    D2D1_ANTIALIAS_MODE_ALIASED
+                } else {
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
+                });
                 target.DrawLine(
                     Vector2 { X: x0, Y: y0 },
                     Vector2 { X: x1, Y: y1 },
@@ -467,6 +494,7 @@ impl Painter {
             };
             // SAFETY: target and brush are active; dashed_style is an immutable factory resource.
             unsafe {
+                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 target.DrawRoundedRectangle(&rr, brush, width, self.dashed_style.as_ref());
             }
         }
@@ -483,7 +511,7 @@ impl Painter {
                         right: rect.x + rect.w,
                         bottom: rect.y + rect.h,
                     },
-                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    D2D1_ANTIALIAS_MODE_ALIASED,
                 );
             }
         }
@@ -505,7 +533,9 @@ impl Painter {
                 radiusX: r,
                 radiusY: r,
             };
+            // SAFETY: target and brush are live; ellipse contains UI coordinates.
             unsafe {
+                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 target.FillEllipse(&ellipse, brush);
             }
         }
@@ -537,7 +567,10 @@ impl Painter {
             TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
             TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
         };
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut wide = self.utf16_buf.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
+        // SAFETY: wide remains borrowed through DrawText; target, format and brush are live.
         unsafe {
             let _ = fmt.SetTextAlignment(dwrite_align);
             target.DrawText(
@@ -589,6 +622,7 @@ impl Painter {
 
         // SAFETY: Path geometry is created from the same D2D1Factory and closed before draw.
         unsafe {
+            target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             if let Ok(area_geo) = self.factory.CreatePathGeometry() {
                 if let Ok(sink) = area_geo.Open() {
                     let first = point_at(0, values[0]);
@@ -640,12 +674,8 @@ impl Painter {
         if text.is_empty() {
             return 0.0;
         }
-        let style_id = style as u8;
-        if let Some(&w) = self
-            .text_width_cache
-            .borrow()
-            .get(&(text.to_owned(), style_id))
-        {
+        let style_id = style as usize;
+        if let Some(&w) = self.text_width_cache.borrow()[style_id].get(text) {
             return w;
         }
         let fmt = match style {
@@ -658,7 +688,9 @@ impl Painter {
             FontStyle::Brand => &self.fmt_brand,
             FontStyle::Mono => &self.fmt_mono,
         };
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut wide = self.utf16_buf.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
         // SAFETY: wide and fmt are valid; metrics is stack-allocated.
         let width = unsafe {
             let Ok(layout) = self.dwrite.CreateTextLayout(&wide, fmt, 4096.0, 64.0) else {
@@ -672,10 +704,12 @@ impl Painter {
             }
         };
         let mut cache = self.text_width_cache.borrow_mut();
-        if cache.len() >= 2048 {
-            cache.clear();
+        if cache.iter().map(HashMap::len).sum::<usize>() >= 2048 {
+            for widths in cache.iter_mut() {
+                widths.clear();
+            }
         }
-        cache.insert((text.to_owned(), style_id), width);
+        cache[style_id].insert(text.to_owned(), width);
         width
     }
 
@@ -690,6 +724,12 @@ impl Painter {
     ) {
         if !cache_key.is_empty() && !self.bitmap_cache.contains_key(cache_key) {
             let bmp = pixels.and_then(|px| self.upload_rgba_bitmap(px));
+            if self.bitmap_cache.len() == 256 {
+                if let Some(oldest) = self.bitmap_order.pop_front() {
+                    self.bitmap_cache.remove(&oldest);
+                }
+            }
+            self.bitmap_order.push_back(cache_key.to_owned());
             self.bitmap_cache.insert(cache_key.to_owned(), bmp);
         }
 
@@ -748,5 +788,133 @@ impl Painter {
         };
         // SAFETY: bgra has exact size width*height*4 matching pitch width*4.
         unsafe { target.CreateBitmap(size, Some(bgra.as_ptr().cast()), px.width * 4, &props) }.ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+    #[test]
+    fn software_resources_are_bounded_reused_and_recreated() -> windows_core::Result<()> {
+        // SAFETY: STATIC is a built-in class; this test owns the hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("Pulse painter test"),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> windows_core::Result<()> {
+            let mut painter = Painter::new(96)?;
+            painter.set_render_preference(RenderPreference::Software);
+            let color = D2D1_COLOR_F {
+                r: 0.3,
+                g: 0.4,
+                b: 0.5,
+                a: 1.0,
+            };
+            let rect = Rect::new(1.0, 1.0, 100.0, 24.0);
+            painter.begin(hwnd, color)?;
+            painter.fill_rect(rect, color);
+            // SAFETY: begin created a live render target; reads only inspect its draw state.
+            unsafe {
+                assert_eq!(
+                    painter.target.as_ref().map(|t| t.GetAntialiasMode()),
+                    Some(D2D1_ANTIALIAS_MODE_ALIASED)
+                );
+            }
+            painter.fill_rounded_rect(rect, 4.0, color);
+            // SAFETY: target remains live between begin and end.
+            unsafe {
+                assert_eq!(
+                    painter.target.as_ref().map(|t| t.GetAntialiasMode()),
+                    Some(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+                );
+            }
+            painter.draw_line(0.0, 0.0, 100.0, 0.0, 1.0, color);
+            // SAFETY: target remains live between begin and end.
+            unsafe {
+                assert_eq!(
+                    painter.target.as_ref().map(|t| t.GetAntialiasMode()),
+                    Some(D2D1_ANTIALIAS_MODE_ALIASED)
+                );
+            }
+            painter.draw_line(0.0, 0.0, 100.0, 100.0, 1.0, color);
+            // SAFETY: target remains live between begin and end.
+            unsafe {
+                assert_eq!(
+                    painter.target.as_ref().map(|t| t.GetAntialiasMode()),
+                    Some(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+                );
+            }
+            let label = "进程 😀 e\u{301}";
+            let width = painter.measure_text_width(label, FontStyle::Body);
+            assert!(width > 0.0);
+            let buffer_ptr = painter.utf16_buf.borrow().as_ptr();
+            for _ in 0..60 {
+                assert_eq!(painter.measure_text_width(label, FontStyle::Body), width);
+                painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, color);
+                assert_eq!(painter.utf16_buf.borrow().as_ptr(), buffer_ptr);
+            }
+            for idx in 0..2050 {
+                painter.measure_text_width(&idx.to_string(), FontStyle::Small);
+            }
+            assert!(
+                painter
+                    .text_width_cache
+                    .borrow()
+                    .iter()
+                    .map(HashMap::len)
+                    .sum::<usize>()
+                    <= 2048
+            );
+            let pixels = IconPixels {
+                width: 1,
+                height: 1,
+                rgba: vec![255; 4],
+            };
+            for idx in 0..257 {
+                painter.draw_icon(&idx.to_string(), Some(&pixels), rect, color, color, color);
+            }
+            assert_eq!(painter.bitmap_cache.len(), 256);
+            assert!(!painter.bitmap_cache.contains_key("0"));
+            assert!(painter.bitmap_cache.get("256").is_some_and(Option::is_some));
+            painter.end();
+            painter.discard_resources();
+            assert!(painter.target.is_none());
+            assert!(painter.brush.is_none());
+            assert!(painter.bitmap_cache.is_empty());
+            assert!(painter.bitmap_order.is_empty());
+            assert!(
+                painter
+                    .text_width_cache
+                    .borrow()
+                    .iter()
+                    .all(HashMap::is_empty)
+            );
+            assert!(painter.utf16_buf.borrow().capacity() <= 512);
+            painter.begin(hwnd, color)?;
+            painter.draw_icon("0", Some(&pixels), rect, color, color, color);
+            painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, color);
+            assert!(painter.bitmap_cache.get("0").is_some_and(Option::is_some));
+            painter.end();
+            Ok(())
+        })();
+        // SAFETY: hwnd was created above and is no longer used by the painter.
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        result
     }
 }
