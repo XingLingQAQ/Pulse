@@ -44,7 +44,9 @@ pub use session::{
 };
 pub use startup::{StartupItem, StartupSource, list_startup_items, set_startup_enabled};
 pub use trust::{SignatureStatus, TrustReport, verify_process_trust};
-pub use wait_chain::{WaitChainNode, WaitChainReport, analyze_process_wait_chain};
+pub use wait_chain::{
+    WaitChainNode, WaitChainReport, analyze_process_wait_chain, analyze_wait_chain,
+};
 
 use std::collections::HashMap;
 use std::fmt;

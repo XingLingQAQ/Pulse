@@ -13,7 +13,7 @@ use pulse_core::{
 };
 use pulse_state::{
     AppState, DrawerTab, LifecycleState, ProcessFilter, ProcessListItem, ProcessRow, SortColumn,
-    ViewMode,
+    UserSessionRow, ViewMode,
 };
 use taffy::prelude::*;
 use theme::{Theme, ThemeMode};
@@ -309,6 +309,8 @@ pub struct PulseUi {
     cached_details: Vec<ProcessRow>,
     svc_cache_key: Option<(usize, String)>,
     cached_svc_indices: Vec<usize>,
+    user_cache_key: Option<(u64, usize)>,
+    cached_users: Vec<UserSessionRow>,
     layout_cache_key: Option<(u32, u32)>,
     cached_shell_layout: (Rect, Rect, Rect),
     last_hover_action: UiAction,
@@ -317,6 +319,10 @@ pub struct PulseUi {
     search_rect: Rect,
     list_viewport: Rect,
     list_content_h: f32,
+    drawer_viewport: Rect,
+    drawer_content_h: f32,
+    drawer_scroll_offset: f32,
+    drawer_scroll_target: f32,
     scrollbar_thumb: Rect,
     scrollbar_dragging: bool,
     scrollbar_drag_offset: f32,
@@ -410,6 +416,8 @@ impl PulseUi {
             cached_details: Vec::new(),
             svc_cache_key: None,
             cached_svc_indices: Vec::new(),
+            user_cache_key: None,
+            cached_users: Vec::new(),
             layout_cache_key: None,
             cached_shell_layout: (Rect::default(), Rect::default(), Rect::default()),
             last_hover_action: UiAction::None,
@@ -418,6 +426,10 @@ impl PulseUi {
             search_rect: Rect::default(),
             list_viewport: Rect::default(),
             list_content_h: 0.0,
+            drawer_viewport: Rect::default(),
+            drawer_content_h: 0.0,
+            drawer_scroll_offset: 0.0,
+            drawer_scroll_target: 0.0,
             scrollbar_thumb: Rect::default(),
             scrollbar_dragging: false,
             scrollbar_drag_offset: 0.0,
@@ -484,6 +496,11 @@ impl PulseUi {
         self.scroll_target = 0.0;
     }
 
+    pub fn reset_drawer_scroll(&mut self) {
+        self.drawer_scroll_offset = 0.0;
+        self.drawer_scroll_target = 0.0;
+    }
+
     pub fn trigger_tab_fade(&mut self) {
         self.tab_fade = 0.25;
     }
@@ -531,6 +548,17 @@ impl PulseUi {
         let prev = self.scroll_target;
         self.scroll_target = (self.scroll_target - wheel_steps * 84.0).clamp(0.0, max_scroll);
         (self.scroll_target - prev).abs() > 0.1
+    }
+
+    pub fn scroll_at(&mut self, x: f32, y: f32, wheel_steps: f32, total_rows: usize) -> bool {
+        if self.drawer_viewport.w > 0.0 && self.drawer_viewport.contains(x, y) {
+            let max_scroll = (self.drawer_content_h - self.drawer_viewport.h).max(0.0);
+            let prev = self.drawer_scroll_target;
+            self.drawer_scroll_target =
+                (self.drawer_scroll_target - wheel_steps * 72.0).clamp(0.0, max_scroll);
+            return (self.drawer_scroll_target - prev).abs() > 0.1;
+        }
+        self.scroll(wheel_steps, total_rows)
     }
 
     pub fn ensure_row_visible(&mut self, row_index: usize) {
@@ -628,6 +656,14 @@ impl PulseUi {
             active = true;
         } else {
             self.scroll_offset = self.scroll_target;
+        }
+
+        if (self.drawer_scroll_offset - self.drawer_scroll_target).abs() > 1.5 {
+            self.drawer_scroll_offset +=
+                (self.drawer_scroll_target - self.drawer_scroll_offset) * scroll_decay;
+            active = true;
+        } else {
+            self.drawer_scroll_offset = self.drawer_scroll_target;
         }
 
         if self.status_toast.is_some() {
@@ -1111,6 +1147,8 @@ impl PulseUi {
         self.pending_icon_set.clear();
         self.scrollbar_thumb = Rect::default();
         self.list_content_h = 0.0;
+        self.drawer_viewport = Rect::default();
+        self.drawer_content_h = 0.0;
 
         let (sidebar_r, header_r, body_r) = self.compute_shell_layout();
         self.header_rect = header_r;
@@ -2203,7 +2241,24 @@ impl PulseUi {
         }
     }
 
-    fn draw_drawer_environment(&self, r: Rect) {
+    fn draw_drawer_scrollbar(&self, list_r: Rect, content_h: f32) {
+        if list_r.h <= 0.0 || content_h <= list_r.h + 1.0 {
+            return;
+        }
+        let t = self.theme;
+        let max_scroll = (content_h - list_r.h).max(1.0);
+        let offset = self.drawer_scroll_offset.clamp(0.0, max_scroll);
+        let ratio = (list_r.h / content_h).clamp(0.08, 1.0);
+        let thumb_h = (list_r.h * ratio).max(24.0);
+        let track_h = (list_r.h - thumb_h).max(1.0);
+        let thumb_y = list_r.y + (offset / max_scroll) * track_h;
+        let thumb = Rect::new(list_r.x + list_r.w - 4.0, thumb_y, 3.5, thumb_h);
+        let mut color = t.border_strong;
+        color.a = 0.6;
+        self.painter.fill_rounded_rect(thumb, 2.0, color);
+    }
+
+    fn draw_drawer_environment(&mut self, r: Rect) {
         let t = self.theme;
         let Some(env) = &self.selected_env else {
             self.painter.draw_text(
@@ -2260,28 +2315,51 @@ impl PulseUi {
         );
         y += 22.0;
 
-        for (k, v) in &env.env_vars {
-            if y + 32.0 > r.y + r.h {
-                break;
+        let list_r = Rect::new(r.x, y, r.w, (r.y + r.h - y).max(1.0));
+        let stride = 33.0;
+        let content_h = env.env_vars.len() as f32 * stride + 4.0;
+        self.drawer_viewport = list_r;
+        self.drawer_content_h = content_h;
+        let max_scroll = (content_h - list_r.h).max(0.0);
+        if self.drawer_scroll_offset > max_scroll {
+            self.drawer_scroll_offset = max_scroll;
+            self.drawer_scroll_target = max_scroll;
+        }
+        let first_idx = (self.drawer_scroll_offset / stride).floor().max(0.0) as usize;
+        let visible_cnt = ((list_r.h / stride).ceil() as usize) + 2;
+
+        self.painter.push_clip(list_r);
+        for (idx, (k, v)) in env
+            .env_vars
+            .iter()
+            .enumerate()
+            .skip(first_idx)
+            .take(visible_cnt)
+        {
+            let ry = (list_r.y + idx as f32 * stride - self.drawer_scroll_offset).round();
+            if ry + 30.0 < list_r.y || ry > list_r.y + list_r.h {
+                continue;
             }
-            let mr = Rect::new(r.x, y, r.w, 30.0);
+            let mr = Rect::new(list_r.x, ry, list_r.w - 6.0, 30.0);
             self.painter.fill_rounded_rect(mr, 6.0, t.subtle);
+            let key_w = (mr.w * 0.36).clamp(96.0, 128.0);
             self.painter.draw_text(
                 k,
-                Rect::new(mr.x + 8.0, mr.y, 110.0, mr.h),
+                Rect::new(mr.x + 8.0, mr.y, key_w, mr.h),
                 FontStyle::SmallMono,
                 TextAlign::Left,
                 t.text_1,
             );
             self.painter.draw_text(
                 v,
-                Rect::new(mr.x + 122.0, mr.y, mr.w - 130.0, mr.h),
+                Rect::new(mr.x + key_w + 12.0, mr.y, mr.w - key_w - 20.0, mr.h),
                 FontStyle::SmallMono,
                 TextAlign::Left,
                 t.text_3,
             );
-            y += 33.0;
         }
+        self.painter.pop_clip();
+        self.draw_drawer_scrollbar(list_r, content_h);
     }
 
     fn draw_drawer_overview(&mut self, r: Rect, row: &ProcessRow) {
@@ -2548,7 +2626,7 @@ impl PulseUi {
         }
     }
 
-    fn draw_drawer_threads(&self, r: Rect, row: &ProcessRow) {
+    fn draw_drawer_threads(&mut self, r: Rect, row: &ProcessRow) {
         let t = self.theme;
         self.painter.draw_text(
             &format!("活跃线程 ({})", row.threads),
@@ -2564,12 +2642,32 @@ impl PulseUi {
             TextAlign::Right,
             t.text_3,
         );
-        let mut y = r.y + 24.0;
-        for th in &self.selected_threads {
-            if y + 40.0 > r.y + r.h {
-                break;
+        let list_r = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(1.0));
+        let stride = 42.0;
+        let content_h = self.selected_threads.len() as f32 * stride + 4.0;
+        self.drawer_viewport = list_r;
+        self.drawer_content_h = content_h;
+        let max_scroll = (content_h - list_r.h).max(0.0);
+        if self.drawer_scroll_offset > max_scroll {
+            self.drawer_scroll_offset = max_scroll;
+            self.drawer_scroll_target = max_scroll;
+        }
+        let first_idx = (self.drawer_scroll_offset / stride).floor().max(0.0) as usize;
+        let visible_cnt = ((list_r.h / stride).ceil() as usize) + 2;
+
+        self.painter.push_clip(list_r);
+        for (idx, th) in self
+            .selected_threads
+            .iter()
+            .enumerate()
+            .skip(first_idx)
+            .take(visible_cnt)
+        {
+            let ry = (list_r.y + idx as f32 * stride - self.drawer_scroll_offset).round();
+            if ry + 38.0 < list_r.y || ry > list_r.y + list_r.h {
+                continue;
             }
-            let mr = Rect::new(r.x, y, r.w, 38.0);
+            let mr = Rect::new(list_r.x, ry, list_r.w - 6.0, 38.0);
             self.painter.fill_rounded_rect(mr, 7.0, t.subtle);
             let st = match th.state {
                 ThreadState::Running => "Running",
@@ -2610,11 +2708,12 @@ impl PulseUi {
                 TextAlign::Right,
                 t.text_3,
             );
-            y += 42.0;
         }
+        self.painter.pop_clip();
+        self.draw_drawer_scrollbar(list_r, content_h);
     }
 
-    fn draw_drawer_handles(&self, r: Rect, row: &ProcessRow) {
+    fn draw_drawer_handles(&mut self, r: Rect, row: &ProcessRow) {
         let t = self.theme;
         self.painter.draw_text(
             &format!("监听端口与内核句柄 ({})", row.handles),
@@ -2623,22 +2722,42 @@ impl PulseUi {
             TextAlign::Left,
             t.text_3,
         );
-        let mut y = r.y + 24.0;
+        let list_r = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(1.0));
         if self.selected_handles.is_empty() {
             self.painter.draw_text(
                 "无可用句柄或无权限访问",
-                Rect::new(r.x, y + 16.0, r.w, 24.0),
+                Rect::new(list_r.x, list_r.y + 16.0, list_r.w, 24.0),
                 FontStyle::Small,
                 TextAlign::Center,
                 t.text_3,
             );
             return;
         }
-        for h in &self.selected_handles {
-            if y + 32.0 > r.y + r.h {
-                break;
+        let stride = 34.0;
+        let content_h = self.selected_handles.len() as f32 * stride + 4.0;
+        self.drawer_viewport = list_r;
+        self.drawer_content_h = content_h;
+        let max_scroll = (content_h - list_r.h).max(0.0);
+        if self.drawer_scroll_offset > max_scroll {
+            self.drawer_scroll_offset = max_scroll;
+            self.drawer_scroll_target = max_scroll;
+        }
+        let first_idx = (self.drawer_scroll_offset / stride).floor().max(0.0) as usize;
+        let visible_cnt = ((list_r.h / stride).ceil() as usize) + 2;
+
+        self.painter.push_clip(list_r);
+        for (idx, h) in self
+            .selected_handles
+            .iter()
+            .enumerate()
+            .skip(first_idx)
+            .take(visible_cnt)
+        {
+            let ry = (list_r.y + idx as f32 * stride - self.drawer_scroll_offset).round();
+            if ry + 30.0 < list_r.y || ry > list_r.y + list_r.h {
+                continue;
             }
-            let mr = Rect::new(r.x, y, r.w, 30.0);
+            let mr = Rect::new(list_r.x, ry, list_r.w - 6.0, 30.0);
             self.painter.fill_rounded_rect(mr, 7.0, t.subtle);
             let badge_r = Rect::new(mr.x + 8.0, mr.y + 5.0, 52.0, 20.0);
             self.draw_mini_badge(badge_r, &h.kind);
@@ -2649,11 +2768,12 @@ impl PulseUi {
                 TextAlign::Left,
                 t.text_2,
             );
-            y += 34.0;
         }
+        self.painter.pop_clip();
+        self.draw_drawer_scrollbar(list_r, content_h);
     }
 
-    fn draw_drawer_modules(&self, r: Rect) {
+    fn draw_drawer_modules(&mut self, r: Rect) {
         let t = self.theme;
         self.painter.draw_text(
             &format!("已加载模块 ({})", self.selected_modules.len()),
@@ -2669,26 +2789,47 @@ impl PulseUi {
             TextAlign::Right,
             t.text_3,
         );
-        let mut y = r.y + 24.0;
+        let list_r = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(1.0));
         if self.selected_modules.is_empty() {
             self.painter.draw_text(
                 "无权限读取模块列表或进程已退出",
-                Rect::new(r.x, y + 16.0, r.w, 24.0),
+                Rect::new(list_r.x, list_r.y + 16.0, list_r.w, 24.0),
                 FontStyle::Small,
                 TextAlign::Center,
                 t.text_3,
             );
             return;
         }
-        for m in &self.selected_modules {
-            if y + 32.0 > r.y + r.h {
-                break;
+        let stride = 34.0;
+        let content_h = self.selected_modules.len() as f32 * stride + 4.0;
+        self.drawer_viewport = list_r;
+        self.drawer_content_h = content_h;
+        let max_scroll = (content_h - list_r.h).max(0.0);
+        if self.drawer_scroll_offset > max_scroll {
+            self.drawer_scroll_offset = max_scroll;
+            self.drawer_scroll_target = max_scroll;
+        }
+        let first_idx = (self.drawer_scroll_offset / stride).floor().max(0.0) as usize;
+        let visible_cnt = ((list_r.h / stride).ceil() as usize) + 2;
+
+        self.painter.push_clip(list_r);
+        for (idx, m) in self
+            .selected_modules
+            .iter()
+            .enumerate()
+            .skip(first_idx)
+            .take(visible_cnt)
+        {
+            let ry = (list_r.y + idx as f32 * stride - self.drawer_scroll_offset).round();
+            if ry + 30.0 < list_r.y || ry > list_r.y + list_r.h {
+                continue;
             }
-            let mr = Rect::new(r.x, y, r.w, 30.0);
+            let mr = Rect::new(list_r.x, ry, list_r.w - 6.0, 30.0);
             self.painter.fill_rounded_rect(mr, 7.0, t.subtle);
+            let meta_w = 132.0;
             self.painter.draw_text(
                 &m.name,
-                Rect::new(mr.x + 9.0, mr.y, 140.0, mr.h),
+                Rect::new(mr.x + 9.0, mr.y, (mr.w - meta_w - 18.0).max(60.0), mr.h),
                 FontStyle::SmallMono,
                 TextAlign::Left,
                 t.text_1,
@@ -2699,13 +2840,14 @@ impl PulseUi {
                     m.base_addr,
                     format_mem(u64::from(m.size_bytes))
                 ),
-                Rect::new(mr.x + 150.0, mr.y, mr.w - 159.0, mr.h),
+                Rect::new(mr.x + mr.w - meta_w - 8.0, mr.y, meta_w, mr.h),
                 FontStyle::SmallMono,
                 TextAlign::Right,
                 t.text_3,
             );
-            y += 34.0;
         }
+        self.painter.pop_clip();
+        self.draw_drawer_scrollbar(list_r, content_h);
     }
 
     fn draw_performance_tab(&mut self, r: Rect, state: &AppState) {
@@ -3411,7 +3553,12 @@ impl PulseUi {
 
     fn draw_users_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
-        let rows = state.aggregate_user_sessions(&self.sessions);
+        let ukey = (state.view_rev, self.sessions.len());
+        if self.user_cache_key.as_ref() != Some(&ukey) {
+            self.cached_users = state.aggregate_user_sessions(&self.sessions);
+            self.user_cache_key = Some(ukey);
+        }
+        let rows = std::mem::take(&mut self.cached_users);
         let body = self.draw_page_header(
             r,
             "用户与会话",
@@ -3475,8 +3622,10 @@ impl PulseUi {
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
         let stride = ROW_H + 1.0;
         self.list_content_h = rows.len() as f32 * stride + 8.0;
+        let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
+        let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
 
-        for (idx, u) in rows.iter().enumerate() {
+        for (idx, u) in rows.iter().enumerate().skip(first_idx).take(visible_cnt) {
             let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
             if ry + ROW_H < list_y || ry > body.y + body.h {
                 continue;
@@ -3568,6 +3717,7 @@ impl PulseUi {
                 },
             });
         }
+        self.cached_users = rows;
     }
 
     fn draw_details_tab(&mut self, r: Rect, state: &AppState) {
@@ -3586,8 +3736,8 @@ impl PulseUi {
         );
 
         let hdr = Rect::new(body.x + 20.0, body.y + 4.0, body.w - 40.0, COLHDR_H - 4.0);
-        let (name_w, pid_w, st_w, user_w, cpu_w, mem_w, arch_w) =
-            (185.0, 62.0, 72.0, 115.0, 62.0, 86.0, 52.0);
+        let name_w = (hdr.w * 0.22).clamp(185.0, 280.0);
+        let (pid_w, st_w, user_w, cpu_w, mem_w, arch_w) = (62.0, 72.0, 115.0, 62.0, 86.0, 52.0);
         let desc_w = (hdr.w - name_w - pid_w - st_w - user_w - cpu_w - mem_w - arch_w).max(80.0);
 
         self.painter.draw_text(
@@ -4412,7 +4562,7 @@ impl PulseUi {
                 self.list_content_h = self.hunter_lockers.len() as f32 * stride + 8.0;
                 let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
                 let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
-                let lockers = self.hunter_lockers.clone();
+                let lockers = std::mem::take(&mut self.hunter_lockers);
 
                 for (idx, row) in lockers.iter().enumerate().skip(first_idx).take(visible_cnt) {
                     let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
@@ -4523,6 +4673,7 @@ impl PulseUi {
                         },
                     });
                 }
+                self.hunter_lockers = lockers;
             }
             HunterMode::Port => {
                 let (proto_w, addr_w, state_w, pid_w, act_w) = (56.0, 178.0, 86.0, 68.0, 132.0);
@@ -5015,40 +5166,48 @@ impl PulseUi {
             );
             ry += 46.0;
         } else {
-            let rules = self.rules.clone();
+            let rules = std::mem::take(&mut self.rules);
             for (idx, rule) in rules.iter().enumerate() {
-                if idx > 0 {
-                    self.painter
-                        .draw_line(px, ry + 0.5, px + pw, ry + 0.5, 1.0, t.border);
+                if ry + 46.0 >= body.y && ry <= body.y + body.h {
+                    if idx > 0 {
+                        self.painter
+                            .draw_line(px, ry + 0.5, px + pw, ry + 0.5, 1.0, t.border);
+                    }
+                    self.painter.draw_text(
+                        &rule.process_pattern,
+                        Rect::new(px + 16.0, ry, 180.0, 46.0),
+                        FontStyle::Mono,
+                        TextAlign::Left,
+                        t.text_1,
+                    );
+                    self.painter.draw_text(
+                        &rule.action.label(),
+                        Rect::new(px + 200.0, ry, pw - 310.0, 46.0),
+                        FontStyle::Small,
+                        TextAlign::Left,
+                        t.text_2,
+                    );
+                    self.draw_pill_switch(
+                        Rect::new(px + pw - 92.0, ry + 14.0, 32.0, 18.0),
+                        rule.enabled,
+                        UiAction::ToggleRule(idx),
+                    );
+                    let del_r = Rect::new(px + pw - 52.0, ry, 36.0, 46.0);
+                    self.painter.draw_text(
+                        "删除",
+                        del_r,
+                        FontStyle::Small,
+                        TextAlign::Right,
+                        t.danger,
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: del_r,
+                        action: UiAction::DeleteRule(idx),
+                    });
                 }
-                self.painter.draw_text(
-                    &rule.process_pattern,
-                    Rect::new(px + 16.0, ry, 180.0, 46.0),
-                    FontStyle::Mono,
-                    TextAlign::Left,
-                    t.text_1,
-                );
-                self.painter.draw_text(
-                    &rule.action.label(),
-                    Rect::new(px + 200.0, ry, pw - 310.0, 46.0),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    t.text_2,
-                );
-                self.draw_pill_switch(
-                    Rect::new(px + pw - 92.0, ry + 14.0, 32.0, 18.0),
-                    rule.enabled,
-                    UiAction::ToggleRule(idx),
-                );
-                let del_r = Rect::new(px + pw - 52.0, ry, 36.0, 46.0);
-                self.painter
-                    .draw_text("删除", del_r, FontStyle::Small, TextAlign::Right, t.danger);
-                self.hit_regions.push(HitRegion {
-                    rect: del_r,
-                    action: UiAction::DeleteRule(idx),
-                });
                 ry += 46.0;
             }
+            self.rules = rules;
         }
         self.list_content_h = (ry + 24.0) - (body.y - self.scroll_offset);
     }
@@ -5183,6 +5342,7 @@ impl PulseUi {
         });
 
         let inp = Rect::new(card.x + 14.0, card.y + 14.0, pw - 28.0, 36.0);
+        self.text_input_rects.push(inp);
         self.painter.fill_rounded_rect(inp, 8.0, t.subtle);
         self.painter
             .stroke_rounded_rect(inp, 8.0, 1.0, t.border_strong);
