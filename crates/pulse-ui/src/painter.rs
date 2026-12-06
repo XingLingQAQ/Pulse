@@ -688,16 +688,13 @@ impl Painter {
         box_border: D2D1_COLOR_F,
         fallback_fg: D2D1_COLOR_F,
     ) {
-        self.fill_rounded_rect(rect, 5.0, box_bg);
-        self.stroke_rounded_rect(rect, 5.0, 1.0, box_border);
-
         if !cache_key.is_empty() && !self.bitmap_cache.contains_key(cache_key) {
             let bmp = pixels.and_then(|px| self.upload_rgba_bitmap(px));
             self.bitmap_cache.insert(cache_key.to_owned(), bmp);
         }
 
         if let (Some(target), Some(Some(bmp))) = (&self.target, self.bitmap_cache.get(cache_key)) {
-            let dest = Rect::new(rect.x + 2.0, rect.y + 2.0, rect.w - 4.0, rect.h - 4.0).to_d2d();
+            let dest = Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, rect.h - 2.0).to_d2d();
             // SAFETY: bmp was created by this render target; dest is a valid D2D rect.
             unsafe {
                 target.DrawBitmap(
@@ -711,6 +708,8 @@ impl Painter {
             return;
         }
 
+        self.fill_rounded_rect(rect, 5.0, box_bg);
+        self.stroke_rounded_rect(rect, 5.0, 1.0, box_border);
         let inner = Rect::new(rect.x + 4.5, rect.y + 4.5, rect.w - 9.0, rect.h - 9.0);
         self.stroke_rounded_rect(inner, 2.0, 1.2, fallback_fg);
         self.fill_circle(

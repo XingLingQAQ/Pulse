@@ -541,11 +541,10 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_mouse_move(&mut self, hwnd: HWND, x: f32, y: f32) {
-        if let Some(ui) = &mut self.ui {
-            ui.hover_pos = (x, y);
-            let _ = ui.drag_scrollbar(y);
+        let dirty = self.ui.as_mut().is_some_and(|ui| ui.update_hover(x, y));
+        if dirty {
+            invalidate(hwnd);
         }
-        invalidate(hwnd);
     }
 
     fn on_mouse_up(&mut self, hwnd: HWND, _x: f32, _y: f32) {
@@ -1447,25 +1446,14 @@ impl WindowHandler for PulseApp {
 
     fn on_mouse_wheel(&mut self, hwnd: HWND, delta: f32) {
         let count = match self.ui.as_ref().map(|u| u.active_tab) {
-            Some(ActiveTab::Hunter) | Some(ActiveTab::Performance) => 0,
-            Some(ActiveTab::Startup) => self.ui.as_ref().map_or(0, |u| u.startups.len()),
-            Some(ActiveTab::Users) => self
-                .ui
-                .as_ref()
-                .map_or(0, |u| self.state.aggregate_user_sessions(&u.sessions).len()),
-            Some(ActiveTab::Details) => self.state.visible_detail_rows().len(),
-            Some(ActiveTab::Services) => self
-                .ui
-                .as_ref()
-                .map_or(0, |u| self.state.visible_services(&u.services).len()),
             Some(ActiveTab::Settings) => 24,
-            _ => self.state.visible_process_items().len(),
+            _ => 0,
         };
-        if let Some(ui) = &mut self.ui {
-            ui.scroll(delta, count);
+        let moved = self.ui.as_mut().is_some_and(|ui| ui.scroll(delta, count));
+        if moved {
+            self.ensure_animating(hwnd);
+            invalidate(hwnd);
         }
-        self.ensure_animating(hwnd);
-        invalidate(hwnd);
     }
 
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool) {
