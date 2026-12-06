@@ -6,20 +6,20 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
 use pulse_core::{
-    CoreError, HistoryPoint, HistoryStore, IconPixels, MemoryCleanMode, ONE_DAY_SECS,
-    PaletteCommand, PulseSettings, RuleEvaluator, SEVEN_DAYS_SECS, ServiceOp, TrustReport,
-    WaitChainReport, WatchdogRule, analyze_process_wait_chain, center_process_window,
-    clean_system_memory, default_minidump_path, disconnect_session,
-    disconnect_tcp_port_connections, empty_working_set, extract_exe_icon, find_lockers_for_paths,
-    flush_dns_cache, inspect_process, inspect_process_env, inspect_process_handles,
-    inspect_process_modules, inspect_process_threads, is_elevated, is_taskmgr_replaced,
-    list_services, list_startup_items, list_user_sessions, load_rules, load_settings,
-    logoff_session, normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
-    restart_service, resume_process, run_new_task, save_rules, save_settings, set_efficiency_mode,
-    set_process_affinity, set_process_priority, set_startup_enabled, set_taskmgr_replacement,
-    start_service, stop_service, suspend_process, terminate_process, terminate_process_tree,
-    toggle_window_topmost, top3_from_processes, trim_current_working_set, verify_process_trust,
-    write_minidump,
+    CoreError, HistoryPoint, HistoryStore, IconPixels, MemoryCleanMode, MemoryCleanTargets,
+    ONE_DAY_SECS, PaletteCommand, PulseSettings, RuleEvaluator, SEVEN_DAYS_SECS, ServiceOp,
+    TrustReport, WaitChainReport, WatchdogRule, analyze_process_wait_chain, center_process_window,
+    clean_system_memory, clean_system_memory_with_targets, default_minidump_path,
+    disconnect_session, disconnect_tcp_port_connections, empty_working_set, extract_exe_icon,
+    find_lockers_for_paths, flush_dns_cache, inspect_process, inspect_process_env,
+    inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
+    is_run_at_startup, is_taskmgr_replaced, list_services, list_startup_items, list_user_sessions,
+    load_rules, load_settings, logoff_session, normalize_lock_path, now_unix_secs,
+    parse_lock_paths, parse_palette_command, restart_service, resume_process, run_new_task,
+    save_rules, save_settings, set_efficiency_mode, set_process_affinity, set_process_priority,
+    set_run_at_startup, set_startup_enabled, set_taskmgr_replacement, start_service, stop_service,
+    suspend_process, terminate_process, terminate_process_tree, toggle_window_topmost,
+    top5_from_processes, trim_current_working_set, verify_process_trust, write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::pill::{FloatingPillView, PILL_LOGICAL_H, PILL_LOGICAL_W, PILL_LOGICAL_W_GPU};
@@ -29,13 +29,14 @@ use pulse_ui::{
     extract_exe_from_cmd,
 };
 use pulse_win32::{
-    CursorKind, PillHandler, PillMenuCmd, WindowConfig, WindowHandler, begin_window_spy,
-    close_window, copy_to_clipboard, create_pill_window, end_window_spy_at_cursor, hide_to_tray,
-    invalidate, is_foreground_fullscreen, launch_native_taskmgr, open_file_location,
-    pick_files_dialog, pick_folder_dialog, post_icon_ready, post_snapshot_ready,
-    read_from_clipboard, relaunch_elevated, resize_pill_window, run_window, set_animation_timer,
-    set_caret_timer, set_pill_visible, show_message_box, toggle_main_window_visibility,
-    toggle_maximize_window, update_tray_icon_metrics,
+    CursorKind, PillHandler, PillMenuCmd, TrayIconStyle, TrayMenuCmd, TrayMenuState, WindowConfig,
+    WindowHandler, begin_window_spy, close_window, copy_to_clipboard, create_pill_window,
+    end_window_spy_at_cursor, hide_to_tray, invalidate, is_foreground_fullscreen,
+    launch_native_taskmgr, open_file_location, pick_files_dialog, pick_folder_dialog,
+    post_icon_ready, post_snapshot_ready, read_from_clipboard, relaunch_elevated,
+    resize_pill_window, run_window, set_animation_timer, set_caret_timer, set_pill_visible,
+    set_window_topmost, show_message_box, toggle_main_window_visibility, toggle_maximize_window,
+    update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_MINIMIZE, ShowWindow};
@@ -267,6 +268,18 @@ impl PulseApp {
     fn run_memory_clean(&mut self, mode: MemoryCleanMode) {
         let report = clean_system_memory(mode);
         if let Some(ui) = &mut self.ui {
+            ui.last_mem_clean_summary = Some(report.message.clone());
+            ui.show_toast(report.message);
+        }
+        if let Some(hwnd) = self.hwnd {
+            self.ensure_animating(hwnd);
+        }
+    }
+
+    fn run_memory_clean_targets(&mut self, targets: MemoryCleanTargets) {
+        let report = clean_system_memory_with_targets(MemoryCleanMode::Gentle, targets);
+        if let Some(ui) = &mut self.ui {
+            ui.last_mem_clean_summary = Some(report.message.clone());
             ui.show_toast(report.message);
         }
         if let Some(hwnd) = self.hwnd {
@@ -738,15 +751,68 @@ impl WindowHandler for PulseApp {
         self.hwnd = Some(hwnd);
         self.dpi = dpi;
         self.pill_shared.borrow_mut().main_hwnd = Some(hwnd);
-        let (auto_thresh, pill_enabled) = {
-            let st = self.pill_shared.borrow();
+        let (
+            auto_thresh,
+            pill_enabled,
+            pill_show_gpu,
+            pill_auto_hide,
+            theme_dark,
+            sample_ms,
+            min_to_tray,
+            always_on_top,
+            default_tab,
+            tray_style,
+        ) = {
+            let mut st = self.pill_shared.borrow_mut();
+            let theme = if st.settings.theme_dark {
+                Theme::dark()
+            } else {
+                Theme::light()
+            };
+            st.theme = theme;
+            let s = &st.settings;
             (
-                st.settings.auto_clean_mem_threshold,
-                st.settings.floating_pill_enabled,
+                s.auto_clean_mem_threshold,
+                s.floating_pill_enabled,
+                s.floating_pill_show_gpu,
+                s.floating_pill_auto_hide_fullscreen,
+                s.theme_dark,
+                s.sample_interval_ms,
+                s.minimize_to_tray,
+                s.always_on_top,
+                s.default_tab,
+                s.tray_icon_style,
             )
         };
+        let startup_on = is_run_at_startup();
+        self.pill_shared.borrow_mut().settings.launch_at_startup = startup_on;
+        if always_on_top {
+            set_window_topmost(hwnd, true);
+        }
         match PulseUi::new(dpi) {
             Ok(mut ui) => {
+                ui.theme = if theme_dark {
+                    Theme::dark()
+                } else {
+                    Theme::light()
+                };
+                ui.sample_interval_ms = sample_ms;
+                ui.minimize_to_tray = min_to_tray;
+                ui.always_on_top = always_on_top;
+                ui.default_tab = default_tab;
+                ui.tray_icon_style = tray_style;
+                ui.launch_at_startup = startup_on;
+                ui.floating_pill_show_gpu = pill_show_gpu;
+                ui.floating_pill_auto_hide_fullscreen = pill_auto_hide;
+                ui.active_tab = match default_tab {
+                    1 => ActiveTab::Performance,
+                    2 => ActiveTab::Startup,
+                    3 => ActiveTab::Users,
+                    4 => ActiveTab::Details,
+                    5 => ActiveTab::Services,
+                    6 => ActiveTab::Hunter,
+                    _ => ActiveTab::Processes,
+                };
                 ui.ifeo_enabled = is_taskmgr_replaced();
                 ui.is_elevated = is_elevated();
                 ui.sessions = list_user_sessions().unwrap_or_default();
@@ -773,10 +839,11 @@ impl WindowHandler for PulseApp {
         }
         if pill_enabled {
             if let Some(ph) = self.ensure_pill_created() {
-                set_pill_visible(ph, !is_foreground_fullscreen(hwnd, ph));
+                let hide_fs = pill_auto_hide && is_foreground_fullscreen(hwnd, ph);
+                set_pill_visible(ph, !hide_fs);
             }
         }
-        self.restart_collector(1000);
+        self.restart_collector(sample_ms);
         let (tx, rx) = mpsc::channel::<String>();
         let ready = self.icon_ready.clone();
         let raw_hwnd = hwnd.0 as isize;
@@ -826,6 +893,10 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_mouse_move(&mut self, hwnd: HWND, x: f32, y: f32) {
+        if self.ui.as_mut().is_some_and(|ui| ui.update_resize_drag(x)) {
+            invalidate(hwnd);
+            return;
+        }
         let dirty = self.ui.as_mut().is_some_and(|ui| ui.update_hover(x, y));
         if dirty {
             invalidate(hwnd);
@@ -863,6 +934,7 @@ impl WindowHandler for PulseApp {
         if let Some(ui) = &mut self.ui {
             ui.mouse_down = false;
             ui.stop_scrollbar_drag();
+            ui.stop_resize_drag();
         }
         invalidate(hwnd);
     }
@@ -887,7 +959,7 @@ impl WindowHandler for PulseApp {
     fn on_mouse_down(&mut self, hwnd: HWND, x: f32, y: f32) {
         if let Some(ui) = &mut self.ui {
             ui.mouse_down = true;
-            if ui.start_scrollbar_drag(x, y) {
+            if ui.start_scrollbar_drag(x, y) || ui.start_resize_drag(x, y) {
                 invalidate(hwnd);
                 return;
             }
@@ -897,6 +969,24 @@ impl WindowHandler for PulseApp {
             Some(ui) => ui.hit_test(x, y),
             None => UiAction::None,
         };
+
+        if self.ui.as_ref().is_some_and(|u| u.is_context_menu_open())
+            && action == UiAction::CloseContextMenu
+        {
+            if let Some(ui) = &mut self.ui {
+                ui.close_context_menu();
+            }
+            invalidate(hwnd);
+            return;
+        }
+
+        if let Some(ui) = &mut self.ui {
+            if ui.col_menu_open
+                && !matches!(action, UiAction::ToggleColMenu | UiAction::ToggleProcCol(_))
+            {
+                ui.col_menu_open = false;
+            }
+        }
 
         if action == UiAction::StartWindowSpy {
             self.window_spy_active = true;
@@ -1573,7 +1663,12 @@ impl WindowHandler for PulseApp {
             }
             UiAction::SetThemeDark(dark) => {
                 let theme = if dark { Theme::dark() } else { Theme::light() };
-                self.pill_shared.borrow_mut().theme = theme;
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.theme = theme;
+                    st.settings.theme_dark = dark;
+                    let _ = save_settings(&st.settings);
+                }
                 if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
                     invalidate(ph);
                 }
@@ -1582,6 +1677,11 @@ impl WindowHandler for PulseApp {
                 }
             }
             UiAction::SetSampleInterval(ms) => {
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.sample_interval_ms = ms;
+                    let _ = save_settings(&st.settings);
+                }
                 if let Some(ui) = &mut self.ui {
                     ui.sample_interval_ms = ms;
                     ui.show_toast(format!("刷新频率已设为 {ms} ms"));
@@ -1589,8 +1689,152 @@ impl WindowHandler for PulseApp {
                 self.restart_collector(ms);
             }
             UiAction::ToggleMinimizeToTray => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.minimize_to_tray = !st.settings.minimize_to_tray;
+                    let _ = save_settings(&st.settings);
+                    st.settings.minimize_to_tray
+                };
                 if let Some(ui) = &mut self.ui {
-                    ui.minimize_to_tray = !ui.minimize_to_tray;
+                    ui.minimize_to_tray = next;
+                }
+            }
+            UiAction::ToggleAlwaysOnTop => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.always_on_top = !st.settings.always_on_top;
+                    let _ = save_settings(&st.settings);
+                    st.settings.always_on_top
+                };
+                set_window_topmost(hwnd, next);
+                if let Some(ui) = &mut self.ui {
+                    ui.always_on_top = next;
+                    ui.show_toast(if next {
+                        "已开启主窗口始终置顶"
+                    } else {
+                        "已取消主窗口置顶"
+                    });
+                }
+            }
+            UiAction::CycleDefaultTab => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.default_tab = (st.settings.default_tab + 1) % 7;
+                    let _ = save_settings(&st.settings);
+                    st.settings.default_tab
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.default_tab = next;
+                }
+            }
+            UiAction::SetTrayIconStyle(style) => {
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.tray_icon_style = style;
+                    let _ = save_settings(&st.settings);
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.tray_icon_style = style;
+                }
+                let (cpu, mem) = {
+                    let st = self.pill_shared.borrow();
+                    (st.cpu_pct, st.mem_pct)
+                };
+                update_tray_icon_metrics(hwnd, cpu, mem, TrayIconStyle::from_u8(style));
+            }
+            UiAction::ToggleFloatingPillShowGpu => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.floating_pill_show_gpu = !st.settings.floating_pill_show_gpu;
+                    let _ = save_settings(&st.settings);
+                    st.settings.floating_pill_show_gpu
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.floating_pill_show_gpu = next;
+                }
+                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                    invalidate(ph);
+                }
+            }
+            UiAction::ToggleFloatingPillAutoHide => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.floating_pill_auto_hide_fullscreen =
+                        !st.settings.floating_pill_auto_hide_fullscreen;
+                    let _ = save_settings(&st.settings);
+                    st.settings.floating_pill_auto_hide_fullscreen
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.floating_pill_auto_hide_fullscreen = next;
+                }
+            }
+            UiAction::ToggleLaunchAtStartup => {
+                let target = !is_run_at_startup();
+                match set_run_at_startup(target) {
+                    Ok(()) => {
+                        let actual = is_run_at_startup();
+                        {
+                            let mut st = self.pill_shared.borrow_mut();
+                            st.settings.launch_at_startup = actual;
+                            let _ = save_settings(&st.settings);
+                        }
+                        if let Some(ui) = &mut self.ui {
+                            ui.launch_at_startup = actual;
+                            ui.show_toast(if actual {
+                                "已开启开机自启动"
+                            } else {
+                                "已关闭开机自启动"
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(ui) = &mut self.ui {
+                            ui.show_toast(format!("设置开机自启动失败: {e}"));
+                        }
+                    }
+                }
+            }
+            UiAction::ToggleMemTarget(idx) => {
+                if let Some(ui) = &mut self.ui {
+                    match idx {
+                        0 => ui.mem_targets.working_sets = !ui.mem_targets.working_sets,
+                        1 => {
+                            ui.mem_targets.low_priority_standby =
+                                !ui.mem_targets.low_priority_standby;
+                        }
+                        2 => ui.mem_targets.standby_list = !ui.mem_targets.standby_list,
+                        3 => ui.mem_targets.system_file_cache = !ui.mem_targets.system_file_cache,
+                        4 => ui.mem_targets.modified_page_list = !ui.mem_targets.modified_page_list,
+                        5 => ui.mem_targets.combine_pages = !ui.mem_targets.combine_pages,
+                        _ => {}
+                    }
+                }
+            }
+            UiAction::CleanMemoryCustom => {
+                if let Some(targets) = self.ui.as_ref().map(|u| u.mem_targets) {
+                    self.run_memory_clean_targets(targets);
+                }
+            }
+            UiAction::SetHistoryChartIo(io) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.history_chart_io = io;
+                }
+            }
+            UiAction::ToggleColMenu => {
+                if let Some(ui) = &mut self.ui {
+                    ui.col_menu_open = !ui.col_menu_open;
+                }
+            }
+            UiAction::ToggleProcCol(idx) => {
+                if let Some(ui) = &mut self.ui {
+                    match idx {
+                        0 => ui.show_col_status = !ui.show_col_status,
+                        1 => ui.show_col_gpu = !ui.show_col_gpu,
+                        2 => ui.show_col_disk = !ui.show_col_disk,
+                        3 => ui.show_col_net = !ui.show_col_net,
+                        4 => ui.show_col_threads = !ui.show_col_threads,
+                        _ => {}
+                    }
                 }
             }
             UiAction::ToggleFloatingPill => {
@@ -1884,6 +2128,10 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_mouse_double_click(&mut self, hwnd: HWND, x: f32, y: f32) {
+        if self.ui.as_mut().is_some_and(|ui| ui.reset_divider_at(x, y)) {
+            invalidate(hwnd);
+            return;
+        }
         let dbl = self.ui.as_ref().and_then(|ui| ui.double_click_at(x, y));
         let Some(action) = dbl else {
             return;
@@ -1909,8 +2157,25 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_mouse_wheel(&mut self, hwnd: HWND, delta: f32) {
+        if let Some(ui) = &mut self.ui {
+            if ui.palette_open {
+                let len = ui.palette_suggestions(&self.state).len();
+                if len > 0 {
+                    if delta < 0.0 {
+                        ui.palette_selected = (ui.palette_selected + 1).min(len - 1);
+                    } else {
+                        ui.palette_selected = ui.palette_selected.saturating_sub(1);
+                    }
+                    invalidate(hwnd);
+                }
+                return;
+            }
+            if ui.any_overlay_open() {
+                return;
+            }
+        }
         let count = match self.ui.as_ref().map(|u| u.active_tab) {
-            Some(ActiveTab::Settings) => 24,
+            Some(ActiveTab::Settings) => 36,
             _ => 0,
         };
         let moved = self
@@ -2169,6 +2434,31 @@ impl WindowHandler for PulseApp {
         }
 
         let active_tab = self.ui.as_ref().map(|u| u.active_tab);
+        if matches!(vk, 0x21 | 0x22 | 0x23 | 0x24)
+            && !self.ui.as_ref().is_some_and(|u| u.any_overlay_open())
+        {
+            let total = match active_tab {
+                Some(ActiveTab::Settings) => 36,
+                Some(ActiveTab::Details) => self.state.visible_detail_rows().len(),
+                Some(ActiveTab::Services) => self
+                    .ui
+                    .as_ref()
+                    .map_or(0, |u| self.state.visible_services(&u.services).len()),
+                Some(ActiveTab::Startup) => self.ui.as_ref().map_or(0, |u| u.startups.len()),
+                _ => self.state.visible_process_items().len(),
+            };
+            let moved = self.ui.as_mut().is_some_and(|ui| match vk {
+                0x21 => ui.scroll_by_page(-1.0, total),
+                0x22 => ui.scroll_by_page(1.0, total),
+                0x24 => ui.scroll_to_edge(false, total),
+                _ => ui.scroll_to_edge(true, total),
+            });
+            if moved {
+                self.ensure_animating(hwnd);
+                invalidate(hwnd);
+            }
+            return;
+        }
         if matches!(
             active_tab,
             Some(ActiveTab::Processes) | Some(ActiveTab::Details)
@@ -2371,7 +2661,8 @@ impl WindowHandler for PulseApp {
                     * 100.0) as f32
             };
             self.state.apply_snapshot(snap.clone());
-            update_tray_icon_metrics(hwnd, cpu, mem_pct);
+            let tray_style = self.pill_shared.borrow().settings.tray_icon_style;
+            update_tray_icon_metrics(hwnd, cpu, mem_pct, TrayIconStyle::from_u8(tray_style));
             let alerts = if let Some(ui) = &self.ui {
                 self.rule_evaluator.evaluate(&ui.rules, &snap.processes)
             } else {
@@ -2404,25 +2695,30 @@ impl WindowHandler for PulseApp {
                 st.mem_pct = mem_pct;
                 st.rx_bps = snap.summary.net_rx_bytes_per_sec;
                 st.tx_bps = snap.summary.net_tx_bytes_per_sec;
-                st.gpu_pct = if snap.summary.gpu_name.is_empty() {
-                    None
-                } else {
-                    Some(snap.summary.gpu_utilization_percent)
-                };
+                st.gpu_pct =
+                    if !st.settings.floating_pill_show_gpu || snap.summary.gpu_name.is_empty() {
+                        None
+                    } else {
+                        Some(snap.summary.gpu_utilization_percent)
+                    };
                 if let Some(ui) = &self.ui {
                     st.theme = ui.theme;
                 }
             }
-            let (pill_enabled, pill_hwnd) = {
+            let (pill_enabled, pill_auto_hide, pill_hwnd) = {
                 let st = self.pill_shared.borrow();
-                (st.settings.floating_pill_enabled, st.pill_hwnd)
+                (
+                    st.settings.floating_pill_enabled,
+                    st.settings.floating_pill_auto_hide_fullscreen,
+                    st.pill_hwnd,
+                )
             };
             if let Some(ui) = &mut self.ui {
                 ui.floating_pill_enabled = pill_enabled;
             }
             if let Some(ph) = pill_hwnd {
                 if pill_enabled {
-                    let hide_fs = is_foreground_fullscreen(hwnd, ph);
+                    let hide_fs = pill_auto_hide && is_foreground_fullscreen(hwnd, ph);
                     set_pill_visible(ph, !hide_fs);
                     if !hide_fs {
                         invalidate(ph);
@@ -2444,7 +2740,7 @@ impl WindowHandler for PulseApp {
                         + snap.summary.net_tx_bytes_per_sec)
                         / 1024)
                         .min(u32::MAX as u64) as u32,
-                    top_processes: top3_from_processes(&snap.processes),
+                    top_processes: top5_from_processes(&snap.processes),
                 };
                 self.history_store.push(point);
                 self.history_store.save_async();
@@ -2488,7 +2784,9 @@ impl WindowHandler for PulseApp {
         let Some(ui) = &self.ui else {
             return CursorKind::Arrow;
         };
-        if ui.is_text_input_at(x, y) {
+        if ui.is_resize_hover(x, y) {
+            CursorKind::SizeWE
+        } else if ui.is_text_input_at(x, y) {
             CursorKind::IBeam
         } else if ui.hit_test(x, y) != UiAction::None {
             CursorKind::Hand
@@ -2519,13 +2817,59 @@ impl WindowHandler for PulseApp {
         self.ui.as_ref().and_then(|u| u.ime_position())
     }
 
-    fn is_floating_pill_enabled(&self) -> bool {
-        self.pill_shared.borrow().settings.floating_pill_enabled
+    fn tray_menu_state(&self) -> TrayMenuState {
+        let st = self.pill_shared.borrow();
+        TrayMenuState {
+            pill_enabled: st.settings.floating_pill_enabled,
+            always_on_top: st.settings.always_on_top,
+            is_elevated: self.ui.as_ref().is_some_and(|u| u.is_elevated),
+        }
     }
 
-    fn on_tray_toggle_floating_pill(&mut self, _hwnd: HWND) {
-        let next = !self.pill_shared.borrow().settings.floating_pill_enabled;
-        self.set_floating_pill_enabled(next);
+    fn on_tray_menu_cmd(&mut self, hwnd: HWND, cmd: TrayMenuCmd) {
+        match cmd {
+            TrayMenuCmd::ToggleFloatingPill => {
+                let next = !self.pill_shared.borrow().settings.floating_pill_enabled;
+                self.set_floating_pill_enabled(next);
+            }
+            TrayMenuCmd::CleanMemoryGentle => self.run_memory_clean(MemoryCleanMode::Gentle),
+            TrayMenuCmd::CleanMemoryDeep => self.run_memory_clean(MemoryCleanMode::Deep),
+            TrayMenuCmd::FlushDns => self.run_flush_dns(),
+            TrayMenuCmd::ToggleTheme => {
+                let dark = !self.pill_shared.borrow().settings.theme_dark;
+                let theme = if dark { Theme::dark() } else { Theme::light() };
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.theme = theme;
+                    st.settings.theme_dark = dark;
+                    let _ = save_settings(&st.settings);
+                }
+                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                    invalidate(ph);
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.theme = theme;
+                }
+                invalidate(hwnd);
+            }
+            TrayMenuCmd::ToggleAlwaysOnTop => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.always_on_top = !st.settings.always_on_top;
+                    let _ = save_settings(&st.settings);
+                    st.settings.always_on_top
+                };
+                set_window_topmost(hwnd, next);
+                if let Some(ui) = &mut self.ui {
+                    ui.always_on_top = next;
+                }
+                invalidate(hwnd);
+            }
+            TrayMenuCmd::RestartElevated => {
+                let _ = relaunch_elevated();
+            }
+            TrayMenuCmd::ToggleMainWindow | TrayMenuCmd::Exit => {}
+        }
     }
 }
 

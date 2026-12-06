@@ -1,17 +1,89 @@
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use crate::CoreError;
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegDeleteValueW,
+};
+use windows::core::{PCWSTR, w};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+use crate::CoreError;
+use crate::registry::{self, RegistryKey, decode_string, io_error};
+
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PulseSettings {
     pub auto_clean_mem_threshold: Option<u8>,
     pub floating_pill_enabled: bool,
     pub floating_pill_locked: bool,
     pub floating_pill_pos: Option<(i32, i32)>,
+    pub floating_pill_show_gpu: bool,
+    pub floating_pill_auto_hide_fullscreen: bool,
+    pub launch_at_startup: bool,
+    pub minimize_to_tray: bool,
+    pub always_on_top: bool,
+    pub default_tab: u8,
+    pub tray_icon_style: u8,
+    pub theme_dark: bool,
+    pub sample_interval_ms: u64,
+}
+
+impl Default for PulseSettings {
+    fn default() -> Self {
+        Self {
+            auto_clean_mem_threshold: None,
+            floating_pill_enabled: false,
+            floating_pill_locked: false,
+            floating_pill_pos: None,
+            floating_pill_show_gpu: true,
+            floating_pill_auto_hide_fullscreen: true,
+            launch_at_startup: false,
+            minimize_to_tray: true,
+            always_on_top: false,
+            default_tab: 0,
+            tray_icon_style: 1,
+            theme_dark: false,
+            sample_interval_ms: 1000,
+        }
+    }
 }
 
 pub fn settings_file_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Pulse").join("settings.json"))
+}
+
+pub fn is_run_at_startup() -> bool {
+    let Ok(Some(key)) = RegistryKey::open(HKEY_CURRENT_USER, RUN_KEY, KEY_QUERY_VALUE) else {
+        return false;
+    };
+    let Ok(Some((REG_SZ, data))) = key.value("Pulse") else {
+        return false;
+    };
+    decode_string(&data).is_ok_and(|s| !s.trim().is_empty())
+}
+
+pub fn set_run_at_startup(enable: bool) -> Result<(), CoreError> {
+    if enable {
+        let exe = std::env::current_exe().map_err(io_error)?;
+        let data: Vec<u8> = [b'"' as u16]
+            .into_iter()
+            .chain(exe.as_os_str().encode_wide())
+            .chain([b'"' as u16, 0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let key = RegistryKey::create(HKEY_CURRENT_USER, RUN_KEY)?;
+        return key.set_value("Pulse", REG_SZ, &data);
+    }
+    let Some(key) = RegistryKey::open(HKEY_CURRENT_USER, RUN_KEY, KEY_SET_VALUE)? else {
+        return Ok(());
+    };
+    // SAFETY: key has set-value access and value name is static NUL-terminated UTF-16.
+    let status = unsafe { RegDeleteValueW(key.0, w!("Pulse")) };
+    if registry::is_missing(status) {
+        Ok(())
+    } else {
+        status.ok().map_err(|_| registry::error(status))
+    }
 }
 
 pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
@@ -23,8 +95,21 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
         None => ("null".to_owned(), "null".to_owned()),
     };
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {}\n}}\n",
-        thresh, s.floating_pill_enabled, s.floating_pill_locked, px, py
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"launch_at_startup\": {},\n  \"minimize_to_tray\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"sample_interval_ms\": {}\n}}\n",
+        thresh,
+        s.floating_pill_enabled,
+        s.floating_pill_locked,
+        px,
+        py,
+        s.floating_pill_show_gpu,
+        s.floating_pill_auto_hide_fullscreen,
+        s.launch_at_startup,
+        s.minimize_to_tray,
+        s.always_on_top,
+        s.default_tab,
+        s.tray_icon_style,
+        s.theme_dark,
+        s.sample_interval_ms
     )
 }
 
@@ -37,20 +122,55 @@ fn extract_token<'a>(content: &'a str, key: &str) -> Option<&'a str> {
 }
 
 pub(crate) fn parse_settings(content: &str) -> PulseSettings {
+    let def = PulseSettings::default();
     let auto_clean_mem_threshold = extract_token(content, "auto_clean_mem_threshold")
         .and_then(|v| v.parse::<u8>().ok())
         .filter(|&v| matches!(v, 80 | 85 | 90));
-    let floating_pill_enabled =
-        extract_token(content, "floating_pill_enabled").is_some_and(|v| v == "true");
-    let floating_pill_locked =
-        extract_token(content, "floating_pill_locked").is_some_and(|v| v == "true");
+    let floating_pill_enabled = extract_token(content, "floating_pill_enabled")
+        .map_or(def.floating_pill_enabled, |v| v == "true");
+    let floating_pill_locked = extract_token(content, "floating_pill_locked")
+        .map_or(def.floating_pill_locked, |v| v == "true");
     let x = extract_token(content, "floating_pill_x").and_then(|v| v.parse::<i32>().ok());
     let y = extract_token(content, "floating_pill_y").and_then(|v| v.parse::<i32>().ok());
+    let floating_pill_show_gpu = extract_token(content, "floating_pill_show_gpu")
+        .map_or(def.floating_pill_show_gpu, |v| v == "true");
+    let floating_pill_auto_hide_fullscreen =
+        extract_token(content, "floating_pill_auto_hide_fullscreen")
+            .map_or(def.floating_pill_auto_hide_fullscreen, |v| v == "true");
+    let launch_at_startup =
+        extract_token(content, "launch_at_startup").map_or(def.launch_at_startup, |v| v == "true");
+    let minimize_to_tray =
+        extract_token(content, "minimize_to_tray").map_or(def.minimize_to_tray, |v| v == "true");
+    let always_on_top =
+        extract_token(content, "always_on_top").map_or(def.always_on_top, |v| v == "true");
+    let default_tab = extract_token(content, "default_tab")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|&v| v <= 7)
+        .unwrap_or(def.default_tab);
+    let tray_icon_style = extract_token(content, "tray_icon_style")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|&v| v <= 2)
+        .unwrap_or(def.tray_icon_style);
+    let theme_dark = extract_token(content, "theme_dark").map_or(def.theme_dark, |v| v == "true");
+    let sample_interval_ms = extract_token(content, "sample_interval_ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| matches!(v, 500 | 1000 | 2000))
+        .unwrap_or(def.sample_interval_ms);
+
     PulseSettings {
         auto_clean_mem_threshold,
         floating_pill_enabled,
         floating_pill_locked,
         floating_pill_pos: x.zip(y),
+        floating_pill_show_gpu,
+        floating_pill_auto_hide_fullscreen,
+        launch_at_startup,
+        minimize_to_tray,
+        always_on_top,
+        default_tab,
+        tray_icon_style,
+        theme_dark,
+        sample_interval_ms,
     }
 }
 
@@ -86,11 +206,21 @@ mod tests {
             floating_pill_enabled: true,
             floating_pill_locked: true,
             floating_pill_pos: Some((1240, 24)),
+            floating_pill_show_gpu: false,
+            floating_pill_auto_hide_fullscreen: false,
+            launch_at_startup: true,
+            minimize_to_tray: false,
+            always_on_top: true,
+            default_tab: 1,
+            tray_icon_style: 2,
+            theme_dark: true,
+            sample_interval_ms: 500,
         };
         let raw = serialize_settings(&s);
         assert_eq!(parse_settings(&raw), s);
 
         let def = PulseSettings::default();
         assert_eq!(parse_settings(&serialize_settings(&def)), def);
+        assert_eq!(parse_settings("{}"), def);
     }
 }

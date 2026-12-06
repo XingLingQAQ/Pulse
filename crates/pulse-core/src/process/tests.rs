@@ -104,6 +104,7 @@ fn process(pid: u32, ppid: u32) -> ProcessSample {
         integrity: String::new(),
         is_efficiency_mode: false,
         is_hung: false,
+        gpu_percent: 0.0,
     }
 }
 

@@ -51,20 +51,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DispatchMessageW, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect, GetCursorPos,
     GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICONINFO,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON, IsIconic,
-    IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LoadCursorW, LoadIconW,
-    LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SC_CLOSE,
-    SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEWE,
+    IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR,
+    LR_DEFAULTSIZE, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -76,8 +77,51 @@ const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 1;
 const MENU_SHOW: usize = 1001;
-const MENU_TOGGLE_PILL: usize = 1003;
 const MENU_EXIT: usize = 1002;
+const MENU_TOGGLE_PILL: usize = 1003;
+const MENU_CLEAN_GENTLE: usize = 1004;
+const MENU_CLEAN_DEEP: usize = 1005;
+const MENU_FLUSH_DNS: usize = 1006;
+const MENU_TOGGLE_THEME: usize = 1007;
+const MENU_TOGGLE_TOPMOST: usize = 1008;
+const MENU_ELEVATE: usize = 1009;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayIconStyle {
+    AppIcon = 0,
+    MinimalBars = 1,
+    MinimalNumber = 2,
+}
+
+impl TrayIconStyle {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::AppIcon,
+            2 => Self::MinimalNumber,
+            _ => Self::MinimalBars,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayMenuCmd {
+    ToggleMainWindow,
+    ToggleFloatingPill,
+    CleanMemoryGentle,
+    CleanMemoryDeep,
+    FlushDns,
+    ToggleTheme,
+    ToggleAlwaysOnTop,
+    RestartElevated,
+    Exit,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrayMenuState {
+    pub pill_enabled: bool,
+    pub always_on_top: bool,
+    pub is_elevated: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorKind {
@@ -85,6 +129,7 @@ pub enum CursorKind {
     Hand,
     IBeam,
     Cross,
+    SizeWE,
 }
 
 pub struct WindowConfig {
@@ -101,8 +146,8 @@ impl Default for WindowConfig {
             title: "Pulse".to_string(),
             width: 1240,
             height: 780,
-            min_width: 900,
-            min_height: 580,
+            min_width: 720,
+            min_height: 480,
         }
     }
 }
@@ -133,10 +178,10 @@ pub trait WindowHandler: 'static {
         CursorKind::Arrow
     }
     fn ime_position(&self) -> Option<(f32, f32)>;
-    fn is_floating_pill_enabled(&self) -> bool {
-        false
+    fn tray_menu_state(&self) -> TrayMenuState {
+        TrayMenuState::default()
     }
-    fn on_tray_toggle_floating_pill(&mut self, _hwnd: HWND) {}
+    fn on_tray_menu_cmd(&mut self, _hwnd: HWND, _cmd: TrayMenuCmd) {}
 }
 
 static ANIM_PERIOD_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -474,24 +519,137 @@ fn remove_tray_icon(hwnd: HWND) {
     }
 }
 
-pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32) {
+pub fn set_window_topmost(hwnd: HWND, topmost: bool) {
+    unsafe {
+        let insert = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32, style: TrayIconStyle) {
+    let tip_str = format!("Pulse · CPU {cpu_pct:.0}% · 内存 {mem_pct:.0}%");
+    let set_icon_and_tip = |hicon: HICON| unsafe {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_ICON | NIF_TIP,
+            hIcon: hicon,
+            ..Default::default()
+        };
+        let tip: Vec<u16> = tip_str.encode_utf16().collect();
+        let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
+        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        let _ = DestroyIcon(hicon);
+    };
+
+    if style == TrayIconStyle::AppIcon {
+        set_icon_and_tip(load_app_icon(16));
+        return;
+    }
+
     const W: usize = 16;
     const H: usize = 16;
     let mut pixels = [0u32; W * H];
-    let cpu_rows = ((cpu_pct.clamp(0.0, 100.0) / 100.0) * 12.0).round() as usize;
-    let mem_rows = ((mem_pct.clamp(0.0, 100.0) / 100.0) * 12.0).round() as usize;
+
+    let is_corner = |x: usize, y: usize| -> bool { (x == 0 || x == 15) && (y == 0 || y == 15) };
 
     for y in 0..H {
         for x in 0..W {
-            let border = x == 0 || x == W - 1 || y == 0 || y == H - 1;
-            let mut argb: u32 = if border { 0xFF3F3F46 } else { 0xFF18181B };
-            let from_bottom = (H - 2).saturating_sub(y);
-            if (2..=6).contains(&x) && (2..=13).contains(&y) && from_bottom < cpu_rows {
-                argb = 0xFFFAFAFA;
-            } else if (9..=13).contains(&x) && (2..=13).contains(&y) && from_bottom < mem_rows {
-                argb = 0xFFA1A1AA;
+            if is_corner(x, y) {
+                pixels[y * W + x] = 0x0000_0000;
+                continue;
             }
-            pixels[y * W + x] = argb;
+            let rim = x == 0
+                || x == 15
+                || y == 0
+                || y == 15
+                || ((x == 1 || x == 14) && (y == 1 || y == 14));
+            pixels[y * W + x] = if rim {
+                0xFFD4_D8E1
+            } else if y < 10 {
+                0xFFFF_FFFF
+            } else {
+                0xFFF2_F4F8
+            };
+        }
+    }
+
+    match style {
+        TrayIconStyle::AppIcon => unreachable!(),
+        TrayIconStyle::MinimalBars => {
+            let cpu_rows = ((cpu_pct.clamp(0.0, 100.0) / 100.0) * 10.0).round() as usize;
+            let mem_rows = ((mem_pct.clamp(0.0, 100.0) / 100.0) * 10.0).round() as usize;
+            for y in 3..=12 {
+                let from_bottom = 12usize.saturating_sub(y);
+                for x in 3..=6 {
+                    pixels[y * W + x] = if from_bottom < cpu_rows.max(1) {
+                        0xFF25_63EB
+                    } else {
+                        0xFFE5_E7EB
+                    };
+                }
+                for x in 9..=12 {
+                    pixels[y * W + x] = if from_bottom < mem_rows.max(1) {
+                        0xFF18_181B
+                    } else {
+                        0xFFE5_E7EB
+                    };
+                }
+            }
+        }
+        TrayIconStyle::MinimalNumber => {
+            let cpu_val = (cpu_pct.round().clamp(0.0, 99.0)) as u8;
+            let d1 = cpu_val / 10;
+            let d2 = cpu_val % 10;
+            let high_load = cpu_pct >= 85.0;
+            if high_load {
+                for y in 1..15 {
+                    for x in 1..15 {
+                        if !((x == 1 || x == 14) && (y == 1 || y == 14)) {
+                            pixels[y * W + x] = 0xFF25_63EB;
+                        }
+                    }
+                }
+            }
+            let fg = if high_load { 0xFFFF_FFFF } else { 0xFF11_1827 };
+            const DIGITS: [[u8; 5]; 10] = [
+                [0b111, 0b101, 0b101, 0b101, 0b111],
+                [0b010, 0b110, 0b010, 0b010, 0b111],
+                [0b111, 0b001, 0b111, 0b100, 0b111],
+                [0b111, 0b001, 0b111, 0b001, 0b111],
+                [0b101, 0b101, 0b111, 0b001, 0b001],
+                [0b111, 0b100, 0b111, 0b001, 0b111],
+                [0b111, 0b100, 0b111, 0b101, 0b111],
+                [0b111, 0b001, 0b001, 0b010, 0b010],
+                [0b111, 0b101, 0b111, 0b101, 0b111],
+                [0b111, 0b101, 0b111, 0b001, 0b111],
+            ];
+            let mut draw_digit = |digit: u8, ox: usize, oy: usize| {
+                let rows = DIGITS[(digit as usize).min(9)];
+                for (dy, &bits) in rows.iter().enumerate() {
+                    for dx in 0..3 {
+                        if (bits & (1 << (2 - dx))) != 0 {
+                            pixels[(oy + dy) * W + (ox + dx)] = fg;
+                        }
+                    }
+                }
+            };
+            draw_digit(d1, 4, 5);
+            draw_digit(d2, 9, 5);
         }
     }
 
@@ -521,20 +679,7 @@ pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32) {
                 hbmColor: hbm_color,
             };
             if let Ok(hicon) = CreateIconIndirect(&ii) {
-                let mut nid = NOTIFYICONDATAW {
-                    cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-                    hWnd: hwnd,
-                    uID: TRAY_ICON_ID,
-                    uFlags: NIF_ICON | NIF_TIP,
-                    hIcon: hicon,
-                    ..Default::default()
-                };
-                let tip_str = format!("Pulse · CPU {cpu_pct:.0}% · 内存 {mem_pct:.0}%");
-                let tip: Vec<u16> = tip_str.encode_utf16().collect();
-                let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
-                nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-                let _ = DestroyIcon(hicon);
+                set_icon_and_tip(hicon);
             }
         }
         if !hbm_color.is_invalid() {
@@ -546,21 +691,46 @@ pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32) {
     }
 }
 
-fn show_tray_menu(hwnd: HWND, pill_enabled: bool) -> bool {
+fn show_tray_menu(hwnd: HWND, state: TrayMenuState) -> Option<TrayMenuCmd> {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
-            return false;
+            return None;
         };
-        let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("显示 Pulse"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("打开 / 隐藏 Pulse"));
         let pill_flags = MF_STRING
-            | if pill_enabled {
+            | if state.pill_enabled {
                 MF_CHECKED
             } else {
                 MF_UNCHECKED
             };
-        let _ = AppendMenuW(menu, pill_flags, MENU_TOGGLE_PILL, w!("桌面悬浮占用条"));
+        let _ = AppendMenuW(
+            menu,
+            pill_flags,
+            MENU_TOGGLE_PILL,
+            w!("显示 / 隐藏桌面悬浮条"),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("退出"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_CLEAN_GENTLE, w!("温和清理内存"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_CLEAN_DEEP, w!("深度清理内存"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_FLUSH_DNS, w!("刷新 DNS 缓存"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_THEME, w!("切换深/浅色主题"));
+        let top_flags = MF_STRING
+            | if state.always_on_top {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        let _ = AppendMenuW(menu, top_flags, MENU_TOGGLE_TOPMOST, w!("主窗口始终置顶"));
+        let elev_flags = MF_STRING
+            | if state.is_elevated {
+                MF_GRAYED
+            } else {
+                MF_UNCHECKED
+            };
+        let _ = AppendMenuW(menu, elev_flags, MENU_ELEVATE, w!("以管理员身份重启"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("退出 Pulse"));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -578,12 +748,17 @@ fn show_tray_menu(hwnd: HWND, pill_enabled: bool) -> bool {
         let _ = DestroyMenu(menu);
 
         match cmd {
-            MENU_SHOW => restore_from_tray(hwnd),
-            MENU_TOGGLE_PILL => return true,
-            MENU_EXIT => close_window(hwnd),
-            _ => {}
+            MENU_SHOW => Some(TrayMenuCmd::ToggleMainWindow),
+            MENU_TOGGLE_PILL => Some(TrayMenuCmd::ToggleFloatingPill),
+            MENU_CLEAN_GENTLE => Some(TrayMenuCmd::CleanMemoryGentle),
+            MENU_CLEAN_DEEP => Some(TrayMenuCmd::CleanMemoryDeep),
+            MENU_FLUSH_DNS => Some(TrayMenuCmd::FlushDns),
+            MENU_TOGGLE_THEME => Some(TrayMenuCmd::ToggleTheme),
+            MENU_TOGGLE_TOPMOST => Some(TrayMenuCmd::ToggleAlwaysOnTop),
+            MENU_ELEVATE => Some(TrayMenuCmd::RestartElevated),
+            MENU_EXIT => Some(TrayMenuCmd::Exit),
+            _ => None,
         }
-        false
     }
 }
 
@@ -791,9 +966,9 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             let mmi = unsafe {
                 &mut *(lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO)
             };
-            let scale = state.dpi as f32 / 96.0;
-            mmi.ptMinTrackSize.x = (state.min_width as f32 * scale) as i32;
-            mmi.ptMinTrackSize.y = (state.min_height as f32 * scale) as i32;
+            let scale = state.dpi.max(96) as f32 / 96.0;
+            mmi.ptMinTrackSize.x = (state.min_width as f32 * scale).round() as i32;
+            mmi.ptMinTrackSize.y = (state.min_height as f32 * scale).round() as i32;
             LRESULT(0)
         }
         WM_NCHITTEST => {
@@ -855,7 +1030,9 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             if wparam.0 != SIZE_MINIMIZED as usize {
                 let width = (lparam.0 & 0xFFFF) as u32;
                 let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                state.handler.on_resize(hwnd, width, height);
+                if width > 0 && height > 0 {
+                    state.handler.on_resize(hwnd, width, height);
+                }
             }
             LRESULT(0)
         }
@@ -1018,6 +1195,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     CursorKind::Hand => IDC_HAND,
                     CursorKind::IBeam => IDC_IBEAM,
                     CursorKind::Cross => IDC_CROSS,
+                    CursorKind::SizeWE => IDC_SIZEWE,
                 };
                 unsafe {
                     if let Ok(hcursor) = LoadCursorW(None, cursor_id) {
@@ -1044,9 +1222,13 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     invalidate(hwnd);
                 }
                 WM_RBUTTONUP => {
-                    let pill_enabled = state.handler.is_floating_pill_enabled();
-                    if show_tray_menu(hwnd, pill_enabled) {
-                        state.handler.on_tray_toggle_floating_pill(hwnd);
+                    let st = state.handler.tray_menu_state();
+                    if let Some(cmd) = show_tray_menu(hwnd, st) {
+                        match cmd {
+                            TrayMenuCmd::ToggleMainWindow => toggle_main_window_visibility(hwnd),
+                            TrayMenuCmd::Exit => close_window(hwnd),
+                            other => state.handler.on_tray_menu_cmd(hwnd, other),
+                        }
                     }
                 }
                 _ => {}

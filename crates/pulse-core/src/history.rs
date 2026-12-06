@@ -8,8 +8,10 @@ use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use crate::ProcessSample;
 
 const MAGIC: &[u8; 4] = b"PLSH";
-const VERSION: u32 = 1;
-const RECORD_BYTES: usize = 110;
+const VERSION_V1: u32 = 1;
+const VERSION_V2: u32 = 2;
+const RECORD_BYTES_V1: usize = 110;
+const RECORD_BYTES_V2: usize = 170;
 pub const MAX_HISTORY_ENTRIES: usize = 10_080;
 pub const SEVEN_DAYS_SECS: u64 = 7 * 24 * 3600;
 pub const ONE_DAY_SECS: u64 = 24 * 3600;
@@ -28,7 +30,46 @@ pub struct HistoryPoint {
     pub memory_percent: f32,
     pub disk_kbps: u32,
     pub net_kbps: u32,
-    pub top_processes: [TopProcessStat; 3],
+    pub top_processes: [TopProcessStat; 5],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HistorySummary {
+    pub peak_cpu: f32,
+    pub avg_cpu: f32,
+    pub peak_mem: f32,
+    pub avg_mem: f32,
+    pub count: usize,
+    pub span_secs: u64,
+}
+
+pub fn summarize_history(pts: &[&HistoryPoint]) -> HistorySummary {
+    if pts.is_empty() {
+        return HistorySummary::default();
+    }
+    let mut peak_cpu = 0.0_f32;
+    let mut sum_cpu = 0.0_f64;
+    let mut peak_mem = 0.0_f32;
+    let mut sum_mem = 0.0_f64;
+    let mut min_ts = u64::MAX;
+    let mut max_ts = 0_u64;
+    for p in pts {
+        peak_cpu = peak_cpu.max(p.cpu_percent);
+        peak_mem = peak_mem.max(p.memory_percent);
+        sum_cpu += f64::from(p.cpu_percent);
+        sum_mem += f64::from(p.memory_percent);
+        min_ts = min_ts.min(p.timestamp_secs);
+        max_ts = max_ts.max(p.timestamp_secs);
+    }
+    let n = pts.len() as f64;
+    HistorySummary {
+        peak_cpu,
+        avg_cpu: (sum_cpu / n) as f32,
+        peak_mem,
+        avg_mem: (sum_mem / n) as f32,
+        count: pts.len(),
+        span_secs: max_ts.saturating_sub(min_ts),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -47,7 +88,6 @@ pub fn now_unix_secs() -> u64 {
 }
 
 pub fn format_unix_local(unix_secs: u64) -> String {
-    // Convert UNIX epoch (1970-01-01) to Windows FILETIME (1601-01-01, 100ns ticks).
     const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
     let ft_ticks = unix_secs
         .saturating_add(EPOCH_DIFF_SECS)
@@ -69,7 +109,6 @@ pub fn format_unix_local(unix_secs: u64) -> String {
     let rem = local_unix.rem_euclid(86_400);
     let hour = rem / 3600;
     let min = (rem % 3600) / 60;
-    // Howard Hinnant's civil-from-days algorithm
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -81,7 +120,38 @@ pub fn format_unix_local(unix_secs: u64) -> String {
     format!("{month:02}-{day:02} {hour:02}:{min:02}")
 }
 
-pub fn top3_from_processes(processes: &[ProcessSample]) -> [TopProcessStat; 3] {
+pub fn format_filetime_local(filetime_100ns: i64) -> String {
+    if filetime_100ns <= 0 {
+        return "—".to_owned();
+    }
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    let unix = (filetime_100ns as u64 / 10_000_000).saturating_sub(EPOCH_DIFF_SECS);
+    format_unix_local(unix)
+}
+
+pub fn format_process_uptime(filetime_100ns: i64) -> String {
+    if filetime_100ns <= 0 {
+        return "—".to_owned();
+    }
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    let start_unix = (filetime_100ns as u64 / 10_000_000).saturating_sub(EPOCH_DIFF_SECS);
+    let secs = now_unix_secs().saturating_sub(start_unix);
+    let d = secs / 86_400;
+    let h = (secs % 86_400) / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if d > 0 {
+        format!("{d}d {h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else if m > 0 {
+        format!("{m}m {s}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+pub fn top5_from_processes(processes: &[ProcessSample]) -> [TopProcessStat; 5] {
     let mut candidates: Vec<&ProcessSample> = processes.iter().filter(|p| p.pid > 0).collect();
     candidates.sort_unstable_by(|a, b| {
         b.cpu_percent
@@ -93,8 +163,10 @@ pub fn top3_from_processes(processes: &[ProcessSample]) -> [TopProcessStat; 3] {
         TopProcessStat::default(),
         TopProcessStat::default(),
         TopProcessStat::default(),
+        TopProcessStat::default(),
+        TopProcessStat::default(),
     ];
-    for (idx, proc_item) in candidates.into_iter().take(3).enumerate() {
+    for (idx, proc_item) in candidates.into_iter().take(5).enumerate() {
         out[idx] = TopProcessStat {
             name: proc_item.name.clone(),
             cpu_percent: proc_item.cpu_percent.clamp(0.0, 100.0),
@@ -156,9 +228,9 @@ impl HistoryStore {
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + self.entries.len() * RECORD_BYTES);
+        let mut out = Vec::with_capacity(8 + self.entries.len() * RECORD_BYTES_V2);
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&VERSION_V2.to_le_bytes());
         for e in &self.entries {
             out.extend_from_slice(&e.timestamp_secs.to_le_bytes());
             let cpu_x10 = (e.cpu_percent.clamp(0.0, 100.0) * 10.0).round() as u16;
@@ -185,10 +257,12 @@ impl HistoryStore {
             return store;
         }
         let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        if ver != VERSION {
-            return store;
-        }
-        for chunk in bytes[8..].chunks_exact(RECORD_BYTES) {
+        let (record_bytes, top_count) = match ver {
+            VERSION_V1 => (RECORD_BYTES_V1, 3usize),
+            VERSION_V2 => (RECORD_BYTES_V2, 5usize),
+            _ => return store,
+        };
+        for chunk in bytes[8..].chunks_exact(record_bytes) {
             let timestamp_secs = u64::from_le_bytes(chunk[0..8].try_into().unwrap_or([0; 8]));
             let cpu_x10 = u16::from_le_bytes([chunk[8], chunk[9]]);
             let mem_x10 = u16::from_le_bytes([chunk[10], chunk[11]]);
@@ -198,9 +272,11 @@ impl HistoryStore {
                 TopProcessStat::default(),
                 TopProcessStat::default(),
                 TopProcessStat::default(),
+                TopProcessStat::default(),
+                TopProcessStat::default(),
             ];
             let mut off = 20;
-            for tp in &mut top_processes {
+            for tp in top_processes.iter_mut().take(top_count) {
                 let nlen = (chunk[off] as usize).min(23);
                 let name = String::from_utf8_lossy(&chunk[off + 1..off + 1 + nlen]).into_owned();
                 let p_cpu = u16::from_le_bytes([chunk[off + 24], chunk[off + 25]]) as f32 / 10.0;
@@ -283,6 +359,8 @@ mod tests {
                     memory_mb: 210,
                 },
                 TopProcessStat::default(),
+                TopProcessStat::default(),
+                TopProcessStat::default(),
             ],
         }
     }
@@ -294,12 +372,41 @@ mod tests {
         store.push(sample_point(1_700_000_060, 45.0, 62.1));
 
         let encoded = store.encode();
-        assert_eq!(encoded.len(), 8 + 2 * RECORD_BYTES);
+        assert_eq!(encoded.len(), 8 + 2 * RECORD_BYTES_V2);
         let decoded = HistoryStore::decode(&encoded);
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded.entries()[0].timestamp_secs, 1_700_000_000);
         assert!((decoded.entries()[0].cpu_percent - 23.4).abs() < 0.05);
         assert_eq!(decoded.entries()[0].top_processes[1].name, "进程测试.exe");
+    }
+
+    #[test]
+    fn decodes_legacy_v1_history_records() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MAGIC);
+        raw.extend_from_slice(&VERSION_V1.to_le_bytes());
+        raw.extend_from_slice(&1_700_000_000_u64.to_le_bytes());
+        raw.extend_from_slice(&250_u16.to_le_bytes());
+        raw.extend_from_slice(&600_u16.to_le_bytes());
+        raw.extend_from_slice(&50_u32.to_le_bytes());
+        raw.extend_from_slice(&80_u32.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 90]);
+        let decoded = HistoryStore::decode(&raw);
+        assert_eq!(decoded.len(), 1);
+        assert!((decoded.entries()[0].cpu_percent - 25.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn summarize_history_computes_peaks_averages_and_span() {
+        let p1 = sample_point(1000, 10.0, 40.0);
+        let p2 = sample_point(1120, 30.0, 60.0);
+        let s = summarize_history(&[&p1, &p2]);
+        assert_eq!(s.count, 2);
+        assert_eq!(s.span_secs, 120);
+        assert!((s.peak_cpu - 30.0).abs() < 0.01);
+        assert!((s.avg_cpu - 20.0).abs() < 0.01);
+        assert!((s.peak_mem - 60.0).abs() < 0.01);
+        assert!((s.avg_mem - 50.0).abs() < 0.01);
     }
 
     #[test]
