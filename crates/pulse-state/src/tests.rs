@@ -6,6 +6,18 @@ use pulse_core::SystemSummary;
 use super::*;
 
 #[test]
+fn ring_copy_reuses_caller_storage_and_preserves_wrapped_order() {
+    let mut ring = RingBuffer::<3>::new();
+    let mut values = [0.0; 3];
+    assert!(ring.copy_values(&mut values).is_empty());
+    for value in [1.0, 2.0, 3.0, 4.0] {
+        ring.push(value);
+    }
+    assert_eq!(ring.copy_values(&mut values), &[2.0, 3.0, 4.0]);
+    assert!(RingBuffer::<0>::new().copy_values(&mut []).is_empty());
+}
+
+#[test]
 fn taking_publication_transfers_ownership_and_releases_previous_snapshot() {
     let shared = SharedSnapshot::new();
     shared.publish(snapshot(vec![process(1, "first", 1, 1.0)]));
