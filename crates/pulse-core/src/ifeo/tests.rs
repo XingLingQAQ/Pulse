@@ -17,6 +17,22 @@ fn debugger_matching_trims_whitespace_and_outer_quotes() {
 }
 
 #[test]
+fn needs_ifeo_sync_detects_unquoted_or_moved_pulse_paths() {
+    let cur = r"C:\Program Files\Pulse\pulse.exe";
+    assert!(!needs_ifeo_sync(
+        r#""C:\Program Files\Pulse\pulse.exe""#,
+        cur
+    ));
+    assert!(needs_ifeo_sync(r"C:\Program Files\Pulse\pulse.exe", cur));
+    assert!(needs_ifeo_sync(r#""D:\Old\pulse.exe""#, cur));
+    assert!(needs_ifeo_sync(
+        r#""c:\program files\pulse\pulse.exe""#,
+        cur
+    ));
+    assert!(!needs_ifeo_sync(r#""C:\Sysinternals\procexp64.exe""#, cur));
+}
+
+#[test]
 fn elevation_and_ifeo_queries_are_read_only() {
     let _ = is_elevated();
     let _ = is_taskmgr_replaced();

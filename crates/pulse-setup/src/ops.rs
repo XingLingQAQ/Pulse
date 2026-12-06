@@ -443,6 +443,17 @@ fn set_autostart(enable: bool, exe_path: &Path) -> Result<(), String> {
     }
 }
 
+fn should_sync_ifeo_on_install(
+    replace_taskmgr: bool,
+    existing_debugger: Option<&str>,
+    install_dir: &str,
+) -> bool {
+    if replace_taskmgr {
+        return true;
+    }
+    existing_debugger.is_some_and(|dbg| is_pulse_ifeo_debugger(dbg, install_dir))
+}
+
 fn set_ifeo(enable: bool, exe_path: &Path) -> Result<(), String> {
     if enable {
         let key = create_reg_key(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY)?;
@@ -525,7 +536,12 @@ where
 
     on_progress(0.92, "正在应用启动与任务管理器选项...");
     set_autostart(opts.autostart, &pulse_exe)?;
-    if opts.replace_taskmgr {
+    let existing_debugger = query_reg_sz(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger");
+    if should_sync_ifeo_on_install(
+        opts.replace_taskmgr,
+        existing_debugger.as_deref(),
+        &install_dir,
+    ) {
         set_ifeo(true, &pulse_exe)?;
     }
 
@@ -606,5 +622,34 @@ pub fn launch_pulse(install_dir: &str) {
             PCWSTR(wdir.as_ptr()),
             SW_SHOWNORMAL,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_sync_ifeo_on_install;
+
+    #[test]
+    fn overwrite_install_syncs_ifeo_when_pulse_debugger_is_active() {
+        assert!(should_sync_ifeo_on_install(
+            true,
+            None,
+            r"C:\Program Files\Pulse"
+        ));
+        assert!(should_sync_ifeo_on_install(
+            false,
+            Some(r#""D:\Old\Pulse\pulse.exe""#),
+            r"C:\Program Files\Pulse"
+        ));
+        assert!(!should_sync_ifeo_on_install(
+            false,
+            Some(r#""C:\Sysinternals\procexp64.exe""#),
+            r"C:\Program Files\Pulse"
+        ));
+        assert!(!should_sync_ifeo_on_install(
+            false,
+            None,
+            r"C:\Program Files\Pulse"
+        ));
     }
 }
