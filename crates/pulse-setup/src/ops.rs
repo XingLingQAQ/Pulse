@@ -1,0 +1,610 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HWND, LPARAM, MAX_PATH, WPARAM,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize, IPersistFile,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW,
+    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject,
+};
+use windows::Win32::UI::Shell::{
+    FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
+    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellLinkW,
+    KF_FLAG_DEFAULT, SHGetKnownFolderPath, SIGDN_FILESYSPATH, ShellExecuteW, ShellLink,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
+};
+use windows_core::{BOOL, GUID, Interface, PCWSTR, PWSTR, w};
+
+use crate::config::{
+    APP_NAME, DEFAULT_INSTALL_DIR, RUN_REG_SUBKEY, TASKMGR_IFEO_SUBKEY, UNINSTALL_REG_SUBKEY,
+    UninstallEntry, build_uninstall_entry, format_quoted_command, is_pulse_ifeo_debugger,
+    normalize_install_dir,
+};
+use crate::payload;
+
+#[derive(Debug, Clone)]
+pub struct InstallOptions {
+    pub install_dir: String,
+    pub desktop_shortcut: bool,
+    pub start_menu_shortcut: bool,
+    pub autostart: bool,
+    pub replace_taskmgr: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UninstallOptions {
+    pub install_dir: String,
+    pub delete_user_data: bool,
+}
+
+pub fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn reg_sz_bytes(s: &str) -> Vec<u8> {
+    to_wide(s).into_iter().flat_map(u16::to_le_bytes).collect()
+}
+
+fn decode_reg_sz(buf: &[u8]) -> Option<String> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let words: Vec<u16> = buf
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let end = words.iter().position(|&w| w == 0).unwrap_or(words.len());
+    String::from_utf16(&words[..end]).ok()
+}
+
+struct RegHandle(HKEY);
+
+impl Drop for RegHandle {
+    fn drop(&mut self) {
+        // SAFETY: self.0 is an open registry key handle owned by this wrapper.
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+fn open_reg_key(root: HKEY, subkey: &str, access: u32) -> Option<RegHandle> {
+    let wide = to_wide(subkey);
+    let mut hkey = HKEY::default();
+    // SAFETY: wide is NUL-terminated UTF-16; hkey receives the opened handle.
+    let status = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(wide.as_ptr()),
+            Some(0),
+            windows::Win32::System::Registry::REG_SAM_FLAGS(access),
+            &mut hkey,
+        )
+    };
+    if status.is_ok() {
+        Some(RegHandle(hkey))
+    } else {
+        None
+    }
+}
+
+fn create_reg_key(root: HKEY, subkey: &str) -> Result<RegHandle, String> {
+    let wide = to_wide(subkey);
+    let mut hkey = HKEY::default();
+    // SAFETY: wide is NUL-terminated UTF-16; hkey receives the created/opened handle.
+    let status = unsafe {
+        RegCreateKeyExW(
+            root,
+            PCWSTR(wide.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_QUERY_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    status
+        .ok()
+        .map(|_| RegHandle(hkey))
+        .map_err(|e| format!("无法打开注册表项 {subkey}: {e}"))
+}
+
+fn query_reg_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+    let key = open_reg_key(root, subkey, KEY_QUERY_VALUE.0)?;
+    let wname = to_wide(name);
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut size = 0u32;
+    // SAFETY: queries byte length for the named value.
+    let status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            PCWSTR(wname.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            None,
+            Some(&mut size),
+        )
+    };
+    if status.is_err() || reg_type != REG_SZ || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: buf has exact byte capacity reported by RegQueryValueExW.
+    let status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            PCWSTR(wname.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut size),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    decode_reg_sz(&buf[..size as usize])
+}
+
+fn set_reg_sz(key: &RegHandle, name: &str, value: &str) -> Result<(), String> {
+    let wname = to_wide(name);
+    let bytes = reg_sz_bytes(value);
+    // SAFETY: wname is NUL-terminated UTF-16 and bytes is valid REG_SZ payload.
+    let status =
+        unsafe { RegSetValueExW(key.0, PCWSTR(wname.as_ptr()), Some(0), REG_SZ, Some(&bytes)) };
+    status
+        .ok()
+        .map_err(|e| format!("写入注册表值 {name} 失败: {e}"))
+}
+
+fn set_reg_dword(key: &RegHandle, name: &str, value: u32) -> Result<(), String> {
+    let wname = to_wide(name);
+    let bytes = value.to_le_bytes();
+    // SAFETY: wname is NUL-terminated UTF-16 and bytes is a 4-byte REG_DWORD.
+    let status = unsafe {
+        RegSetValueExW(
+            key.0,
+            PCWSTR(wname.as_ptr()),
+            Some(0),
+            REG_DWORD,
+            Some(&bytes),
+        )
+    };
+    status
+        .ok()
+        .map_err(|e| format!("写入注册表值 {name} 失败: {e}"))
+}
+
+fn delete_reg_value(root: HKEY, subkey: &str, name: &str) -> Result<(), String> {
+    let Some(key) = open_reg_key(root, subkey, KEY_SET_VALUE.0) else {
+        return Ok(());
+    };
+    let wname = to_wide(name);
+    // SAFETY: key has KEY_SET_VALUE and wname is NUL-terminated UTF-16.
+    let status = unsafe { RegDeleteValueW(key.0, PCWSTR(wname.as_ptr())) };
+    if status.is_ok() || status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+        Ok(())
+    } else {
+        status
+            .ok()
+            .map_err(|e| format!("删除注册表值 {name} 失败: {e}"))
+    }
+}
+
+fn delete_reg_key(root: HKEY, subkey: &str) -> Result<(), String> {
+    let wsub = to_wide(subkey);
+    // SAFETY: wsub is NUL-terminated UTF-16.
+    let status = unsafe { RegDeleteKeyW(root, PCWSTR(wsub.as_ptr())) };
+    if status.is_ok() || status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+        Ok(())
+    } else {
+        status
+            .ok()
+            .map_err(|e| format!("删除注册表项 {subkey} 失败: {e}"))
+    }
+}
+
+pub fn detect_installed_dir() -> Option<String> {
+    if let Some(loc) = query_reg_sz(HKEY_LOCAL_MACHINE, UNINSTALL_REG_SUBKEY, "InstallLocation") {
+        let norm = normalize_install_dir(&loc);
+        if Path::new(&norm).join("pulse.exe").is_file() {
+            return Some(norm);
+        }
+    }
+    let default_exe = Path::new(DEFAULT_INSTALL_DIR).join("pulse.exe");
+    if default_exe.is_file() {
+        return Some(DEFAULT_INSTALL_DIR.to_string());
+    }
+    None
+}
+
+pub fn is_installed_at(install_dir: &str) -> bool {
+    let dir = normalize_install_dir(install_dir);
+    Path::new(&dir).join("pulse.exe").is_file()
+}
+
+pub fn pick_folder_dialog(hwnd: HWND) -> Option<String> {
+    // SAFETY: Standard STA COM FileOpenDialog with FOS_PICKFOLDERS; paired CoUninitialize on exit.
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr.is_ok();
+        let result = (|| -> Option<String> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)
+                .ok()?;
+            dialog.SetTitle(w!("选择 Pulse 安装目录")).ok()?;
+            if dialog.Show(Some(hwnd)).is_err() {
+                return None;
+            }
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            path
+        })();
+        if need_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
+    // SAFETY: SHGetKnownFolderPath allocates a PWSTR freed via CoTaskMemFree.
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let path = pwstr.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        path
+    }
+}
+
+fn create_shortcut(lnk_path: &Path, target_exe: &Path, description: &str) -> Result<(), String> {
+    if let Some(parent) = lnk_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建快捷方式目录失败: {e}"))?;
+    }
+    // SAFETY: STA COM IShellLinkW + IPersistFile usage on valid NUL-terminated UTF-16 strings.
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr.is_ok();
+        let res = (|| -> Result<(), String> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("创建 ShellLink COM 对象失败: {e}"))?;
+            let wtarget = to_wide(&target_exe.to_string_lossy());
+            let wdir = to_wide(
+                &target_exe
+                    .parent()
+                    .unwrap_or_else(|| Path::new(""))
+                    .to_string_lossy(),
+            );
+            let wdesc = to_wide(description);
+            link.SetPath(PCWSTR(wtarget.as_ptr()))
+                .map_err(|e| format!("设置快捷方式路径失败: {e}"))?;
+            link.SetWorkingDirectory(PCWSTR(wdir.as_ptr()))
+                .map_err(|e| format!("设置快捷方式工作目录失败: {e}"))?;
+            link.SetDescription(PCWSTR(wdesc.as_ptr()))
+                .map_err(|e| format!("设置快捷方式描述失败: {e}"))?;
+            link.SetIconLocation(PCWSTR(wtarget.as_ptr()), 0)
+                .map_err(|e| format!("设置快捷方式图标失败: {e}"))?;
+            let persist: IPersistFile = link
+                .cast()
+                .map_err(|e| format!("获取 IPersistFile 接口失败: {e}"))?;
+            let wlnk = to_wide(&lnk_path.to_string_lossy());
+            persist
+                .Save(PCWSTR(wlnk.as_ptr()), true)
+                .map_err(|e| format!("保存快捷方式 {} 失败: {e}", lnk_path.display()))?;
+            Ok(())
+        })();
+        if need_uninit {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+unsafe extern "system" fn enum_close_pid_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let target_pid = lparam.0 as u32;
+    let mut pid = 0u32;
+    // SAFETY: hwnd is enumerated by EnumWindows; pid receives the owner PID.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == target_pid {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    BOOL(1)
+}
+
+fn find_pulse_pids_in_dir(install_dir: &str) -> Vec<u32> {
+    let target_exe = PathBuf::from(normalize_install_dir(install_dir)).join("pulse.exe");
+    let target_lower = target_exe.to_string_lossy().to_lowercase();
+    let current_pid = std::process::id();
+    let mut pids = Vec::new();
+
+    // SAFETY: Toolhelp process snapshot enumerated cleanly and closed before return.
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return pids;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID != 0 && entry.th32ProcessID != current_pid {
+                    if let Ok(proc_handle) = OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION,
+                        false,
+                        entry.th32ProcessID,
+                    ) {
+                        let mut buf = [0u16; MAX_PATH as usize * 2];
+                        let mut len = buf.len() as u32;
+                        if QueryFullProcessImageNameW(
+                            proc_handle,
+                            PROCESS_NAME_FORMAT(0),
+                            PWSTR(buf.as_mut_ptr()),
+                            &mut len,
+                        )
+                        .is_ok()
+                        {
+                            let path = String::from_utf16_lossy(&buf[..len as usize]);
+                            if path.to_lowercase() == target_lower {
+                                pids.push(entry.th32ProcessID);
+                            }
+                        }
+                        let _ = CloseHandle(proc_handle);
+                    }
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    pids
+}
+
+pub fn terminate_pulse_in_dir(install_dir: &str) {
+    let pids = find_pulse_pids_in_dir(install_dir);
+    if pids.is_empty() {
+        return;
+    }
+    for &pid in &pids {
+        // SAFETY: Sends WM_CLOSE to windows owned by the target PID.
+        unsafe {
+            let _ = EnumWindows(Some(enum_close_pid_windows), LPARAM(pid as isize));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    for pid in pids {
+        // SAFETY: Attempts graceful wait then TerminateProcess if still alive.
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
+                let wait = WaitForSingleObject(handle, 400);
+                if wait.0 != 0 {
+                    let _ = TerminateProcess(handle, 0);
+                    let _ = WaitForSingleObject(handle, 1000);
+                }
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+fn write_uninstall_registry(entry: &UninstallEntry) -> Result<(), String> {
+    let key = create_reg_key(HKEY_LOCAL_MACHINE, UNINSTALL_REG_SUBKEY)?;
+    set_reg_sz(&key, "DisplayName", &entry.display_name)?;
+    set_reg_sz(&key, "DisplayVersion", &entry.display_version)?;
+    set_reg_sz(&key, "Publisher", &entry.publisher)?;
+    set_reg_sz(&key, "DisplayIcon", &entry.display_icon)?;
+    set_reg_sz(&key, "InstallLocation", &entry.install_location)?;
+    set_reg_sz(&key, "UninstallString", &entry.uninstall_string)?;
+    set_reg_dword(&key, "EstimatedSize", entry.estimated_size_kb)?;
+    set_reg_dword(&key, "NoModify", 1)?;
+    set_reg_dword(&key, "NoRepair", 1)?;
+    Ok(())
+}
+
+fn set_autostart(enable: bool, exe_path: &Path) -> Result<(), String> {
+    if enable {
+        let key = create_reg_key(HKEY_CURRENT_USER, RUN_REG_SUBKEY)?;
+        let cmd = format!("{} --minimized", format_quoted_command(exe_path));
+        set_reg_sz(&key, APP_NAME, &cmd)
+    } else {
+        delete_reg_value(HKEY_CURRENT_USER, RUN_REG_SUBKEY, APP_NAME)
+    }
+}
+
+fn set_ifeo(enable: bool, exe_path: &Path) -> Result<(), String> {
+    if enable {
+        let key = create_reg_key(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY)?;
+        set_reg_sz(&key, "Debugger", &format_quoted_command(exe_path))
+    } else {
+        delete_reg_value(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger")
+    }
+}
+
+fn remove_shortcuts() {
+    let candidates = [
+        known_folder_path(&FOLDERID_Desktop),
+        known_folder_path(&FOLDERID_PublicDesktop),
+        known_folder_path(&FOLDERID_Programs),
+        known_folder_path(&FOLDERID_CommonPrograms),
+    ];
+    for dir in candidates.into_iter().flatten() {
+        let lnk = dir.join("Pulse.lnk");
+        if lnk.is_file() {
+            let _ = fs::remove_file(lnk);
+        }
+    }
+}
+
+pub fn run_install<F>(opts: &InstallOptions, mut on_progress: F) -> Result<(), String>
+where
+    F: FnMut(f32, &str),
+{
+    if !payload::HAS_EMBEDDED_PULSE || payload::PULSE_EXE_BYTES.is_empty() {
+        return Err("安装包未内嵌 pulse.exe，请先构建 Release 版主程序".to_string());
+    }
+
+    let install_dir = normalize_install_dir(&opts.install_dir);
+    let dir_path = Path::new(&install_dir);
+    let pulse_exe = dir_path.join("pulse.exe");
+    let uninstall_exe = dir_path.join("uninstall.exe");
+
+    on_progress(0.15, "正在结束运行中的 Pulse 进程...");
+    terminate_pulse_in_dir(&install_dir);
+
+    on_progress(0.35, "正在创建安装目录并写入程序文件...");
+    fs::create_dir_all(dir_path).map_err(|e| format!("创建安装目录失败: {e}"))?;
+    fs::write(&pulse_exe, payload::PULSE_EXE_BYTES)
+        .map_err(|e| format!("写入 pulse.exe 失败: {e}"))?;
+
+    let current_exe = std::env::current_exe().map_err(|e| format!("获取安装程序路径失败: {e}"))?;
+    if !current_exe
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&uninstall_exe.to_string_lossy())
+    {
+        fs::copy(&current_exe, &uninstall_exe)
+            .map_err(|e| format!("写入 uninstall.exe 失败: {e}"))?;
+    }
+
+    on_progress(0.60, "正在创建快捷方式...");
+    if opts.desktop_shortcut {
+        if let Some(desktop) = known_folder_path(&FOLDERID_Desktop) {
+            create_shortcut(
+                &desktop.join("Pulse.lnk"),
+                &pulse_exe,
+                "Pulse — 极简高性能任务管理器",
+            )?;
+        }
+    }
+    if opts.start_menu_shortcut {
+        if let Some(programs) = known_folder_path(&FOLDERID_Programs) {
+            create_shortcut(
+                &programs.join("Pulse.lnk"),
+                &pulse_exe,
+                "Pulse — 极简高性能任务管理器",
+            )?;
+        }
+    }
+
+    on_progress(0.80, "正在注册 Windows 应用与卸载信息...");
+    let uninstaller_size = fs::metadata(&uninstall_exe).map(|m| m.len()).unwrap_or(0);
+    let total_bytes = payload::PULSE_EXE_BYTES.len() as u64 + uninstaller_size;
+    let entry = build_uninstall_entry(&install_dir, total_bytes);
+    write_uninstall_registry(&entry)?;
+
+    on_progress(0.92, "正在应用启动与任务管理器选项...");
+    set_autostart(opts.autostart, &pulse_exe)?;
+    if opts.replace_taskmgr {
+        set_ifeo(true, &pulse_exe)?;
+    }
+
+    on_progress(1.0, "安装完成");
+    Ok(())
+}
+
+pub fn run_uninstall<F>(opts: &UninstallOptions, mut on_progress: F) -> Result<(), String>
+where
+    F: FnMut(f32, &str),
+{
+    let install_dir = normalize_install_dir(&opts.install_dir);
+    let dir_path = Path::new(&install_dir);
+    let pulse_exe = dir_path.join("pulse.exe");
+
+    on_progress(0.15, "正在恢复默认任务管理器与启动项...");
+    if let Some(debugger) = query_reg_sz(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger") {
+        if is_pulse_ifeo_debugger(&debugger, &install_dir) {
+            delete_reg_value(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger")?;
+        }
+    }
+    delete_reg_value(HKEY_CURRENT_USER, RUN_REG_SUBKEY, APP_NAME)?;
+
+    on_progress(0.35, "正在清理快捷方式与卸载注册表...");
+    remove_shortcuts();
+    delete_reg_key(HKEY_LOCAL_MACHINE, UNINSTALL_REG_SUBKEY)?;
+
+    on_progress(0.55, "正在结束运行中的 Pulse 进程...");
+    terminate_pulse_in_dir(&install_dir);
+
+    on_progress(0.78, "正在移除程序文件...");
+    if pulse_exe.is_file() {
+        fs::remove_file(&pulse_exe).map_err(|e| format!("删除 pulse.exe 失败: {e}"))?;
+    }
+
+    if opts.delete_user_data {
+        on_progress(0.90, "正在清理用户配置与历史记录...");
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let user_dir = PathBuf::from(appdata).join("Pulse");
+            if user_dir.is_dir() {
+                let _ = fs::remove_dir_all(user_dir);
+            }
+        }
+    }
+
+    on_progress(1.0, "卸载完成");
+    Ok(())
+}
+
+pub fn schedule_self_delete(install_dir: &str) {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return;
+    };
+    let dir = normalize_install_dir(install_dir);
+    let current_str = current_exe.to_string_lossy().to_string();
+    let script =
+        format!("ping 127.0.0.1 -n 2 > nul & del /f /q \"{current_str}\" & rmdir \"{dir}\"");
+    let _ = Command::new("cmd.exe")
+        .args(["/C", &script])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn();
+}
+
+pub fn launch_pulse(install_dir: &str) {
+    let exe = PathBuf::from(normalize_install_dir(install_dir)).join("pulse.exe");
+    if !exe.is_file() {
+        return;
+    }
+    let wexe = to_wide(&exe.to_string_lossy());
+    let wdir = to_wide(&normalize_install_dir(install_dir));
+    // SAFETY: Launches installed pulse.exe via ShellExecuteW.
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wexe.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR(wdir.as_ptr()),
+            SW_SHOWNORMAL,
+        );
+    }
+}
