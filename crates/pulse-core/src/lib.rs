@@ -4,16 +4,20 @@ mod ifeo;
 mod lock;
 mod net;
 mod nt;
+mod peb;
 mod ports;
 mod process;
 mod registry;
 mod service;
 mod session;
 mod startup;
+mod trust;
+mod wait_chain;
 
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{is_elevated, is_taskmgr_replaced, set_taskmgr_replacement};
 pub use lock::{FileLockerInfo, find_file_lockers};
+pub use peb::{ProcessEnvInfo, inspect_process_env};
 pub use ports::{ListeningPort, PortProtocol};
 pub use process::{
     ModuleInfo, PriorityClass, ProcessDetail, ProcessHandleItem, ThreadInfo, ThreadState,
@@ -30,6 +34,8 @@ pub use session::{
     SessionState, UserSession, disconnect_session, list_user_sessions, logoff_session,
 };
 pub use startup::{StartupItem, StartupSource, list_startup_items, set_startup_enabled};
+pub use trust::{SignatureStatus, TrustReport, verify_process_trust};
+pub use wait_chain::{WaitChainNode, WaitChainReport, analyze_process_wait_chain};
 
 use std::collections::HashMap;
 use std::fmt;

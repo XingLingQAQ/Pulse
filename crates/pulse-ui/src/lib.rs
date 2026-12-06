@@ -4,8 +4,9 @@ pub mod theme;
 use painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
 use pulse_core::{
     IconCache, ListeningPort, ModuleInfo, PortProtocol, PriorityClass, ProcessDetail,
-    ProcessHandleItem, ServiceInfo, ServiceStartType, ServiceStatus, SessionState, StartupItem,
-    StartupSource, ThreadInfo, ThreadState, UserSession,
+    ProcessEnvInfo, ProcessHandleItem, ServiceInfo, ServiceStartType, ServiceStatus, SessionState,
+    SignatureStatus, StartupItem, StartupSource, ThreadInfo, ThreadState, TrustReport, UserSession,
+    WaitChainReport,
 };
 use pulse_state::{
     AppState, DrawerTab, ProcessFilter, ProcessListItem, ProcessRow, SortColumn, ViewMode,
@@ -103,6 +104,8 @@ pub enum UiAction {
     SetEfficiencyModePid(u32, bool),
     EmptyWorkingSetPid(u32),
     WriteMinidumpPid(u32),
+    AnalyzeWaitChainPid(u32),
+    CloseWaitChainModal,
     ToggleStartup(usize),
     OpenStartupLocation(usize),
     CopyStartupCommand(usize),
@@ -214,6 +217,9 @@ pub struct PulseUi {
     pub height: f32,
     pub status_toast: Option<String>,
     pub selected_detail: Option<ProcessDetail>,
+    pub selected_env: Option<ProcessEnvInfo>,
+    pub selected_trust: Option<(u32, TrustReport)>,
+    pub wait_chain_modal: Option<WaitChainReport>,
     pub selected_threads: Vec<ThreadInfo>,
     pub selected_handles: Vec<ProcessHandleItem>,
     pub selected_modules: Vec<ModuleInfo>,
@@ -275,6 +281,9 @@ impl PulseUi {
             height: 780.0,
             status_toast: None,
             selected_detail: None,
+            selected_env: None,
+            selected_trust: None,
+            wait_chain_modal: None,
             selected_threads: Vec::new(),
             selected_handles: Vec::new(),
             selected_modules: Vec::new(),
@@ -439,9 +448,10 @@ impl PulseUi {
 
         let dtab_target = match state.drawer_tab {
             DrawerTab::Overview => 0.0,
-            DrawerTab::Threads => 1.0,
-            DrawerTab::Handles => 2.0,
-            DrawerTab::Modules => 3.0,
+            DrawerTab::Environment => 1.0,
+            DrawerTab::Threads => 2.0,
+            DrawerTab::Handles => 3.0,
+            DrawerTab::Modules => 4.0,
         };
         active |= step_toward(&mut self.dtab_indicator_x, dtab_target, 0.32);
 
@@ -605,6 +615,14 @@ impl PulseUi {
                     danger: false,
                     separator_before: false,
                     action: UiAction::WriteMinidumpPid(pid),
+                });
+                list.push(ContextMenuItem {
+                    label: "分析等待链",
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::AnalyzeWaitChainPid(pid),
                 });
                 list.push(ContextMenuItem {
                     label: "打开文件所在位置",
@@ -924,6 +942,10 @@ impl PulseUi {
 
         if self.modal_progress > 0.01 {
             self.draw_run_modal();
+        }
+
+        if self.wait_chain_modal.is_some() {
+            self.draw_wait_chain_modal();
         }
 
         if self.menu_progress > 0.01 && self.context_menu.open {
@@ -1761,15 +1783,34 @@ impl PulseUi {
             t.text_1,
         );
 
+        let trust_badge = self
+            .selected_trust
+            .as_ref()
+            .filter(|(pid, _)| *pid == row.pid)
+            .map(|(_, tr)| match &tr.status {
+                SignatureStatus::Verified => {
+                    if tr.path_anomaly.is_some() {
+                        "路径异常"
+                    } else {
+                        "已签名"
+                    }
+                }
+                SignatureStatus::Unsigned => "未签名",
+                SignatureStatus::Invalid(_) => "签名无效",
+                SignatureStatus::Unknown => "未知",
+            })
+            .unwrap_or("校验中");
+
         let sub_text = format!(
-            "PID {} · PPID {} · {}",
+            "PID {} · PPID {} · {} · {}",
             row.pid,
             row.ppid,
             if row.is_suspended {
                 "已挂起"
             } else {
                 "运行中"
-            }
+            },
+            trust_badge
         );
         self.painter.draw_text(
             &sub_text,
@@ -1800,11 +1841,12 @@ impl PulseUi {
         let tabs_h = 34.0;
         let tabs = [
             (DrawerTab::Overview, "概览"),
+            (DrawerTab::Environment, "环境"),
             (DrawerTab::Threads, "线程"),
             (DrawerTab::Handles, "句柄/端口"),
             (DrawerTab::Modules, "模块"),
         ];
-        let tab_w = (r.w - 24.0) / 4.0;
+        let tab_w = (r.w - 24.0) / 5.0;
         for (i, (dt, lbl)) in tabs.into_iter().enumerate() {
             let tr = Rect::new(r.x + 12.0 + i as f32 * tab_w, tabs_y, tab_w, tabs_h);
             let active = state.drawer_tab == dt;
@@ -1821,10 +1863,10 @@ impl PulseUi {
             });
         }
         // Sliding drawer tab indicator
-        let ind_x = r.x + 12.0 + self.dtab_indicator_x * tab_w + 8.0;
+        let ind_x = r.x + 12.0 + self.dtab_indicator_x * tab_w + 6.0;
         let ind_y = (tabs_y + tabs_h - 1.5).round();
         self.painter
-            .draw_line(ind_x, ind_y, ind_x + tab_w - 16.0, ind_y, 2.0, t.ink);
+            .draw_line(ind_x, ind_y, ind_x + tab_w - 12.0, ind_y, 2.0, t.ink);
 
         let body_y = (tabs_y + tabs_h).round() + 0.5;
         self.painter
@@ -1833,9 +1875,91 @@ impl PulseUi {
         let body_r = Rect::new(px, body_y + 12.0, pw, (r.y + r.h - body_y - 16.0).max(1.0));
         match state.drawer_tab {
             DrawerTab::Overview => self.draw_drawer_overview(body_r, row),
+            DrawerTab::Environment => self.draw_drawer_environment(body_r),
             DrawerTab::Threads => self.draw_drawer_threads(body_r, row),
             DrawerTab::Handles => self.draw_drawer_handles(body_r, row),
             DrawerTab::Modules => self.draw_drawer_modules(body_r),
+        }
+    }
+
+    fn draw_drawer_environment(&self, r: Rect) {
+        let t = self.theme;
+        let Some(env) = &self.selected_env else {
+            self.painter.draw_text(
+                "无权限读取进程 PEB 环境块或进程已退出",
+                Rect::new(r.x, r.y + 16.0, r.w, 24.0),
+                FontStyle::Small,
+                TextAlign::Center,
+                t.text_3,
+            );
+            return;
+        };
+
+        let mut y = r.y;
+        self.painter.draw_text(
+            "当前工作目录 (CWD)",
+            Rect::new(r.x, y, r.w, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        y += 20.0;
+        let cwd_r = Rect::new(r.x, y, r.w, 34.0);
+        self.painter.fill_rounded_rect(cwd_r, 7.0, t.subtle);
+        self.painter.draw_text(
+            if env.current_directory.is_empty() {
+                "—"
+            } else {
+                &env.current_directory
+            },
+            Rect::new(cwd_r.x + 8.0, cwd_r.y, cwd_r.w - 16.0, cwd_r.h),
+            FontStyle::SmallMono,
+            TextAlign::Left,
+            t.text_1,
+        );
+        y += 44.0;
+
+        if !env.status_note.is_empty() {
+            self.painter.draw_text(
+                &env.status_note,
+                Rect::new(r.x, y, r.w, 18.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.danger,
+            );
+            y += 24.0;
+        }
+
+        self.painter.draw_text(
+            &format!("环境变量 ({})", env.env_vars.len()),
+            Rect::new(r.x, y, r.w, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        y += 22.0;
+
+        for (k, v) in &env.env_vars {
+            if y + 32.0 > r.y + r.h {
+                break;
+            }
+            let mr = Rect::new(r.x, y, r.w, 30.0);
+            self.painter.fill_rounded_rect(mr, 6.0, t.subtle);
+            self.painter.draw_text(
+                k,
+                Rect::new(mr.x + 8.0, mr.y, 110.0, mr.h),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.painter.draw_text(
+                v,
+                Rect::new(mr.x + 122.0, mr.y, mr.w - 130.0, mr.h),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                t.text_3,
+            );
+            y += 33.0;
         }
     }
 
@@ -3801,6 +3925,97 @@ impl PulseUi {
             rect: ok_r,
             action: UiAction::SubmitRunModal,
         });
+    }
+
+    fn draw_wait_chain_modal(&mut self) {
+        let Some(report) = self.wait_chain_modal.clone() else {
+            return;
+        };
+        let t = self.theme;
+        let overlay = D2D1_COLOR_F {
+            r: 0.06,
+            g: 0.09,
+            b: 0.16,
+            a: 0.28,
+        };
+        self.painter
+            .fill_rect(Rect::new(0.0, 0.0, self.width, self.height), overlay);
+
+        let mw = 460.0;
+        let mh = 340.0;
+        let card = Rect::new((self.width - mw) * 0.5, (self.height - mh) * 0.5, mw, mh);
+        self.painter.draw_shadow_rounded_rect(card, 12.0, 1.0);
+        self.painter.fill_rounded_rect(card, 12.0, t.surface);
+        self.painter
+            .stroke_rounded_rect(card, 12.0, 1.0, t.border_strong);
+
+        let px = card.x + 18.0;
+        let pw = card.w - 36.0;
+        self.painter.draw_text(
+            &format!("线程等待链分析 · PID {}", report.pid),
+            Rect::new(px, card.y + 16.0, pw, 22.0),
+            FontStyle::Brand,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            &report.summary,
+            Rect::new(px, card.y + 42.0, pw, 18.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            if report.is_deadlock {
+                t.danger
+            } else {
+                t.text_2
+            },
+        );
+
+        let mut ny = card.y + 72.0;
+        let max_y = card.y + card.h - 54.0;
+        if report.nodes.is_empty() {
+            self.painter.draw_text(
+                "所有被检线程均运行正常，未发现阻塞锁链。",
+                Rect::new(px, ny + 40.0, pw, 24.0),
+                FontStyle::Small,
+                TextAlign::Center,
+                t.text_3,
+            );
+        } else {
+            for node in &report.nodes {
+                if ny + 28.0 > max_y {
+                    break;
+                }
+                let nr = Rect::new(px, ny, pw, 26.0);
+                self.painter.fill_rounded_rect(nr, 6.0, t.subtle);
+                self.painter.draw_text(
+                    &format!("TID {} · {}", node.tid, node.object_type),
+                    Rect::new(nr.x + 10.0, nr.y, pw * 0.55, nr.h),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    if node.is_deadlock {
+                        "死锁环"
+                    } else {
+                        node.object_status
+                    },
+                    Rect::new(nr.x + pw * 0.55, nr.y, pw * 0.45 - 10.0, nr.h),
+                    FontStyle::SmallMono,
+                    TextAlign::Right,
+                    if node.is_deadlock { t.danger } else { t.text_3 },
+                );
+                ny += 30.0;
+            }
+        }
+
+        let close_r = Rect::new(
+            card.x + card.w - 18.0 - 72.0,
+            card.y + card.h - 44.0,
+            72.0,
+            28.0,
+        );
+        self.draw_outline_btn(close_r, "关闭", false, false, UiAction::CloseWaitChainModal);
     }
 
     fn draw_context_menu(&mut self) {
