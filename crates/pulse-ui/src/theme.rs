@@ -14,6 +14,18 @@ pub enum AccentColor {
     Cobalt = 1,
     Emerald = 2,
     Orange = 3,
+    Multi = 4,
+    Violet = 5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricKind {
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+    Gpu,
+    History,
 }
 
 impl AccentColor {
@@ -22,16 +34,20 @@ impl AccentColor {
             1 => Self::Cobalt,
             2 => Self::Emerald,
             3 => Self::Orange,
+            4 => Self::Multi,
+            5 => Self::Violet,
             _ => Self::Mono,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Mono => "纯黑白极简",
+            Self::Mono => "纯黑白",
             Self::Cobalt => "电光蓝",
             Self::Emerald => "翡翠绿",
             Self::Orange => "博朗朱橙",
+            Self::Multi => "多色",
+            Self::Violet => "极光紫",
         }
     }
 }
@@ -109,6 +125,18 @@ const fn accent_palette(
         (ThemeMode::Dark, AccentColor::Orange) => {
             (rgb(0xf97316), rgb(0xffffff), rgba(0xf97316, 0.18))
         }
+        (ThemeMode::Light, AccentColor::Multi) => {
+            (rgb(0x3a6898), rgb(0xffffff), rgba(0x3a6898, 0.10))
+        }
+        (ThemeMode::Dark, AccentColor::Multi) => {
+            (rgb(0x6897c8), rgb(0x111113), rgba(0x6897c8, 0.16))
+        }
+        (ThemeMode::Light, AccentColor::Violet) => {
+            (rgb(0x7c3aed), rgb(0xffffff), rgba(0x7c3aed, 0.12))
+        }
+        (ThemeMode::Dark, AccentColor::Violet) => {
+            (rgb(0x8b5cf6), rgb(0xffffff), rgba(0x8b5cf6, 0.18))
+        }
     }
 }
 
@@ -139,7 +167,7 @@ impl Theme {
                 border_strong: rgba(0x0f172a, 0.12),
                 text_1: rgb(0x111113),
                 text_2: rgb(0x52525b),
-                text_3: rgb(0x9ca3af),
+                text_3: rgb(0x6b7280),
                 ink: rgb(0x18181b),
                 ink_inv: rgb(0xffffff),
                 accent,
@@ -163,7 +191,7 @@ impl Theme {
                 border_strong: rgba(0xffffff, 0.13),
                 text_1: rgb(0xf4f4f5),
                 text_2: rgb(0xa1a1aa),
-                text_3: rgb(0x63636e),
+                text_3: rgb(0x8c8c99),
                 ink: rgb(0xf4f4f5),
                 ink_inv: rgb(0x111113),
                 accent,
@@ -177,6 +205,40 @@ impl Theme {
 
     pub fn set_accent(&mut self, accent: AccentColor) {
         *self = Self::with_accent(self.mode, accent);
+    }
+
+    pub const fn metric_color(&self, kind: MetricKind) -> D2D1_COLOR_F {
+        if !matches!(self.accent_color, AccentColor::Multi) {
+            return self.accent;
+        }
+        match (self.mode, kind) {
+            (ThemeMode::Light, MetricKind::Cpu) => rgb(0x3a6898),
+            (ThemeMode::Dark, MetricKind::Cpu) => rgb(0x6897c8),
+            (ThemeMode::Light, MetricKind::Memory) => rgb(0x6b5c94),
+            (ThemeMode::Dark, MetricKind::Memory) => rgb(0x9b8cc4),
+            (ThemeMode::Light, MetricKind::Disk) => rgb(0x2f7a68),
+            (ThemeMode::Dark, MetricKind::Disk) => rgb(0x54a38f),
+            (ThemeMode::Light, MetricKind::Network) => rgb(0xb36b38),
+            (ThemeMode::Dark, MetricKind::Network) => rgb(0xd4905d),
+            (ThemeMode::Light, MetricKind::Gpu) => rgb(0x9e4c5d),
+            (ThemeMode::Dark, MetricKind::Gpu) => rgb(0xc97686),
+            (ThemeMode::Light, MetricKind::History) => rgb(0x4a748a),
+            (ThemeMode::Dark, MetricKind::History) => rgb(0x7aa2b8),
+        }
+    }
+
+    pub const fn metric_soft(&self, kind: MetricKind) -> D2D1_COLOR_F {
+        let c = self.metric_color(kind);
+        let a = match self.mode {
+            ThemeMode::Light => 0.08,
+            ThemeMode::Dark => 0.14,
+        };
+        D2D1_COLOR_F {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+            a,
+        }
     }
 
     pub fn toggle(&mut self) {
@@ -210,6 +272,8 @@ mod tests {
         assert_eq!(AccentColor::from_u8(1), AccentColor::Cobalt);
         assert_eq!(AccentColor::from_u8(2), AccentColor::Emerald);
         assert_eq!(AccentColor::from_u8(3), AccentColor::Orange);
+        assert_eq!(AccentColor::from_u8(4), AccentColor::Multi);
+        assert_eq!(AccentColor::from_u8(5), AccentColor::Violet);
         assert_eq!(AccentColor::from_u8(99), AccentColor::Mono);
     }
 }

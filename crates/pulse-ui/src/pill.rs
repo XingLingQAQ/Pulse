@@ -4,11 +4,11 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
-use crate::theme::Theme;
+use crate::theme::{MetricKind, Theme};
 
-pub const PILL_COMPACT_H: f32 = 34.0;
-pub const PILL_CARD_H: f32 = 56.0;
-pub const PILL_MICRO_H: f32 = 24.0;
+pub const PILL_COMPACT_H: f32 = 38.0;
+pub const PILL_CARD_H: f32 = 104.0;
+pub const PILL_MICRO_H: f32 = 26.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillStyle {
@@ -95,22 +95,8 @@ pub fn pill_dimensions(cfg: &PillDisplayConfig, has_gpu_sample: bool) -> (f32, f
             (w.max(120.0), PILL_COMPACT_H)
         }
         PillStyle::Card => {
-            let mut top_w: f32 = 24.0;
-            if cfg.show_cpu {
-                top_w += 84.0;
-            }
-            if cfg.show_mem {
-                top_w += 84.0;
-            }
-            let mut bot_w: f32 = 24.0;
-            if cfg.show_net {
-                bot_w += 112.0;
-            }
-            if show_gpu {
-                bot_w += 64.0;
-            }
-            bot_w += 54.0; // hover clean micro-button space
-            (top_w.max(bot_w).max(216.0), PILL_CARD_H)
+            let w: f32 = 276.0;
+            (w, PILL_CARD_H)
         }
         PillStyle::Micro => {
             let mut w = 22.0;
@@ -225,8 +211,8 @@ impl FloatingPillView {
             cfg.style
         };
         let radius = match effective_style {
-            PillStyle::Compact => 10.0,
-            PillStyle::Card => 10.0,
+            PillStyle::Compact => h * 0.5,
+            PillStyle::Card => 13.0,
             PillStyle::Micro => 7.0,
         };
         let r = Rect::new(0.5, 0.5, w - 1.0, h - 1.0);
@@ -235,23 +221,33 @@ impl FloatingPillView {
             .stroke_rounded_rect(r, radius, 1.0, t.border_strong);
 
         let dot_color = status_dot_color(&t, cpu_pct, mem_pct);
+        let dot_halo = D2D1_COLOR_F {
+            r: dot_color.r,
+            g: dot_color.g,
+            b: dot_color.b,
+            a: 0.22,
+        };
+        let cpu_col = t.metric_color(MetricKind::Cpu);
+        let mem_col = t.metric_color(MetricKind::Memory);
+        let gpu_col = t.metric_color(MetricKind::Gpu);
         let cpu = cpu_pct.round().clamp(0.0, 100.0) as u8;
         let mem = mem_pct.round().clamp(0.0, 100.0) as u8;
 
         match effective_style {
             PillStyle::Compact => {
-                self.painter.fill_circle(12.0, h * 0.5, 3.0, dot_color);
-                let mut x = 21.0;
+                self.painter.fill_circle(14.0, h * 0.5, 5.5, dot_halo);
+                self.painter.fill_circle(14.0, h * 0.5, 3.0, dot_color);
+                let mut x = 24.0;
                 let mut first = true;
                 let draw_sep = |p: &mut Painter, sx: f32| {
-                    p.draw_line(sx + 5.5, 9.0, sx + 5.5, h - 9.0, 1.0, t.border_strong);
+                    p.draw_line(sx + 5.5, 10.0, sx + 5.5, h - 10.0, 1.0, t.border_strong);
                 };
 
                 if cfg.show_cpu {
                     let lbl = format!("CPU {cpu:>2}%");
                     let bw = 64.0;
-                    let text_y = if cfg.show_bars { 4.0 } else { 0.0 };
-                    let text_h = if cfg.show_bars { h - 9.0 } else { h };
+                    let text_y = if cfg.show_bars { 5.0 } else { 0.0 };
+                    let text_h = if cfg.show_bars { h - 11.0 } else { h };
                     self.painter.draw_text(
                         &lbl,
                         Rect::new(x, text_y, bw, text_h),
@@ -260,7 +256,7 @@ impl FloatingPillView {
                         t.text_1,
                     );
                     if cfg.show_bars {
-                        self.draw_mini_bar(x, h - 6.0, bw - 4.0, 2.0, cpu_pct, t.accent);
+                        self.draw_mini_bar(x, h - 7.5, bw - 4.0, 2.5, cpu_pct, cpu_col);
                     }
                     x += bw;
                     first = false;
@@ -272,8 +268,8 @@ impl FloatingPillView {
                     }
                     let lbl = format!("MEM {mem:>2}%");
                     let bw = 64.0;
-                    let text_y = if cfg.show_bars { 4.0 } else { 0.0 };
-                    let text_h = if cfg.show_bars { h - 9.0 } else { h };
+                    let text_y = if cfg.show_bars { 5.0 } else { 0.0 };
+                    let text_h = if cfg.show_bars { h - 11.0 } else { h };
                     self.painter.draw_text(
                         &lbl,
                         Rect::new(x, text_y, bw, text_h),
@@ -282,7 +278,7 @@ impl FloatingPillView {
                         t.text_1,
                     );
                     if cfg.show_bars {
-                        self.draw_mini_bar(x, h - 6.0, bw - 4.0, 2.0, mem_pct, t.accent);
+                        self.draw_mini_bar(x, h - 7.5, bw - 4.0, 2.5, mem_pct, mem_col);
                     }
                     x += bw;
                     first = false;
@@ -315,10 +311,11 @@ impl FloatingPillView {
                         x += 12.0;
                     }
                     let gpu = g.round().clamp(0.0, 100.0) as u8;
+                    self.painter.fill_circle(x + 3.0, h * 0.5, 2.5, gpu_col);
                     let lbl = format!("GPU {gpu:>2}%");
                     self.painter.draw_text(
                         &lbl,
-                        Rect::new(x, 0.0, 62.0, h),
+                        Rect::new(x + 9.0, 0.0, 56.0, h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
                         t.text_2,
@@ -326,90 +323,160 @@ impl FloatingPillView {
                 }
             }
             PillStyle::Card => {
-                self.painter.fill_circle(13.0, 16.0, 3.0, dot_color);
-                let mut tx = 22.0;
-                if cfg.show_cpu {
-                    let lbl = format!("CPU {cpu:>2}%");
-                    self.painter.draw_text(
-                        &lbl,
-                        Rect::new(tx, 5.0, 76.0, 18.0),
-                        FontStyle::Mono,
-                        TextAlign::Left,
-                        t.text_1,
-                    );
-                    if cfg.show_bars {
-                        self.draw_mini_bar(tx, 25.0, 72.0, 2.5, cpu_pct, t.accent);
+                // Header: 6-dot drag grip + status beacon + Pulse label + clean micro-button
+                for row_i in 0..3 {
+                    for col_i in 0..2 {
+                        self.painter.fill_circle(
+                            12.0 + col_i as f32 * 3.8,
+                            11.5 + row_i as f32 * 3.8,
+                            1.1,
+                            t.text_3,
+                        );
                     }
-                    tx += 84.0;
                 }
-                if cfg.show_mem {
-                    if cfg.show_cpu {
-                        self.painter
-                            .draw_line(tx - 5.0, 8.0, tx - 5.0, 26.0, 1.0, t.border_strong);
-                    }
-                    let lbl = format!("MEM {mem:>2}%");
-                    self.painter.draw_text(
-                        &lbl,
-                        Rect::new(tx, 5.0, 76.0, 18.0),
-                        FontStyle::Mono,
-                        TextAlign::Left,
-                        t.text_1,
+                self.painter.fill_circle(25.0, 15.5, 5.0, dot_halo);
+                self.painter.fill_circle(25.0, 15.5, 2.8, dot_color);
+                self.painter.draw_text(
+                    "Pulse",
+                    Rect::new(34.0, 6.0, 56.0, 19.0),
+                    FontStyle::BodyMedium,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    "LIVE",
+                    Rect::new(76.0, 7.0, 38.0, 17.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+
+                let btn_r = Rect::new(w - 58.0, 6.5, 48.0, 19.0);
+                self.clean_btn_rect = Some(btn_r);
+                let btn_hover = self.hover.is_some_and(|(hx, hy)| btn_r.contains(hx, hy));
+                self.painter.fill_rounded_rect(
+                    btn_r,
+                    5.5,
+                    if btn_hover { t.accent } else { t.surface },
+                );
+                if !btn_hover {
+                    self.painter
+                        .stroke_rounded_rect(btn_r, 5.5, 1.0, t.border_strong);
+                }
+                self.painter.draw_text(
+                    "✦ 清理",
+                    btn_r,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    if btn_hover { t.accent_inv } else { t.text_2 },
+                );
+
+                // Middle dual precision gauge pods: CPU (left) & MEM (right)
+                let pod_y = 31.0;
+                let pod_h = 46.0;
+                let pod_w = (w - 20.0 - 8.0) * 0.5;
+                let cpu_pod = Rect::new(10.0, pod_y, pod_w, pod_h);
+                let mem_pod = Rect::new(10.0 + pod_w + 8.0, pod_y, pod_w, pod_h);
+
+                for pod in [cpu_pod, mem_pod] {
+                    self.painter.fill_rounded_rect(pod, 8.0, t.subtle);
+                    self.painter.stroke_rounded_rect(pod, 8.0, 1.0, t.border);
+                }
+
+                // CPU pod
+                self.painter.draw_text(
+                    "CPU",
+                    Rect::new(cpu_pod.x + 9.0, cpu_pod.y + 4.0, 44.0, 14.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                self.painter.draw_text(
+                    &format!("{cpu}%"),
+                    Rect::new(cpu_pod.x + 9.0, cpu_pod.y + 16.0, cpu_pod.w - 18.0, 20.0),
+                    FontStyle::Mono,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                if cfg.show_bars {
+                    self.draw_mini_bar(
+                        cpu_pod.x + 9.0,
+                        cpu_pod.y + pod_h - 8.0,
+                        cpu_pod.w - 18.0,
+                        3.0,
+                        cpu_pct,
+                        cpu_col,
                     );
-                    if cfg.show_bars {
-                        self.draw_mini_bar(tx, 25.0, 72.0, 2.5, mem_pct, t.accent);
+                }
+
+                // MEM pod with 10-segment precision bar
+                self.painter.draw_text(
+                    "MEMORY",
+                    Rect::new(mem_pod.x + 9.0, mem_pod.y + 4.0, 64.0, 14.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                self.painter.draw_text(
+                    &format!("{mem}%"),
+                    Rect::new(mem_pod.x + 9.0, mem_pod.y + 16.0, mem_pod.w - 18.0, 20.0),
+                    FontStyle::Mono,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                if cfg.show_bars {
+                    let filled = ((mem as f32 / 10.0).round() as usize).clamp(0, 10);
+                    let seg_area_w = mem_pod.w - 18.0;
+                    let seg_gap = 2.0;
+                    let seg_w = (seg_area_w - 9.0 * seg_gap) / 10.0;
+                    let seg_y = mem_pod.y + pod_h - 9.0;
+                    for i in 0..10 {
+                        let sr = Rect::new(
+                            mem_pod.x + 9.0 + i as f32 * (seg_w + seg_gap),
+                            seg_y,
+                            seg_w,
+                            4.0,
+                        );
+                        self.painter.fill_rounded_rect(
+                            sr,
+                            1.5,
+                            if i < filled { mem_col } else { t.track },
+                        );
                     }
                 }
 
-                // Bottom row: Net + GPU + hover quick clean micro-button
-                let mut bx = 12.0;
+                // Footer strip: Net + restrained GPU chip with 5px dot
+                let foot_y = pod_y + pod_h + 6.0;
+                self.painter
+                    .draw_line(10.0, foot_y, w - 10.0, foot_y, 1.0, t.border);
                 if cfg.show_net {
                     let net = format!(
-                        "↓{} ↑{}",
+                        "↓{}  ↑{}",
                         format_pill_rate(rx_bps),
                         format_pill_rate(tx_bps)
                     );
                     self.painter.draw_text(
                         &net,
-                        Rect::new(bx, 33.0, 112.0, 16.0),
+                        Rect::new(10.0, foot_y + 3.0, 150.0, 16.0),
                         FontStyle::SmallMono,
                         TextAlign::Left,
                         t.text_2,
                     );
-                    bx += 114.0;
                 }
                 if cfg.show_gpu
                     && let Some(g) = gpu_pct
                 {
                     let gpu = g.round().clamp(0.0, 100.0) as u8;
-                    let lbl = format!("GPU {gpu:>2}%");
+                    let chip_r = Rect::new(w - 72.0, foot_y + 3.0, 62.0, 16.0);
+                    self.painter.fill_rounded_rect(chip_r, 4.5, t.subtle);
+                    self.painter
+                        .fill_circle(chip_r.x + 7.5, chip_r.y + 8.0, 2.3, gpu_col);
                     self.painter.draw_text(
-                        &lbl,
-                        Rect::new(bx, 33.0, 56.0, 16.0),
+                        &format!("GPU {gpu:>2}%"),
+                        Rect::new(chip_r.x + 13.0, chip_r.y, chip_r.w - 15.0, chip_r.h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
-                        t.text_3,
-                    );
-                }
-
-                let btn_r = Rect::new(w - 48.0, 31.0, 40.0, 19.0);
-                self.clean_btn_rect = Some(btn_r);
-                if let Some((hx, hy)) = self.hover {
-                    let btn_hover = btn_r.contains(hx, hy);
-                    self.painter.fill_rounded_rect(
-                        btn_r,
-                        5.0,
-                        if btn_hover { t.accent } else { t.subtle },
-                    );
-                    if !btn_hover {
-                        self.painter
-                            .stroke_rounded_rect(btn_r, 5.0, 1.0, t.border_strong);
-                    }
-                    self.painter.draw_text(
-                        "清理",
-                        btn_r,
-                        FontStyle::Small,
-                        TextAlign::Center,
-                        if btn_hover { t.accent_inv } else { t.text_2 },
+                        t.text_2,
                     );
                 }
             }
@@ -483,6 +550,14 @@ impl FloatingPillView {
                         FontStyle::SmallMono,
                         TextAlign::Left,
                         t.text_3,
+                    );
+                }
+                if cfg.show_bars {
+                    let fill_w = ((w - 8.0) * (cpu_pct.clamp(0.0, 100.0) / 100.0)).max(2.0);
+                    self.painter.fill_rounded_rect(
+                        Rect::new(4.0, h - 2.5, fill_w, 2.0),
+                        1.0,
+                        cpu_col,
                     );
                 }
             }
