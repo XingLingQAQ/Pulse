@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, HANDLE, HMODULE};
+use windows::Win32::Foundation::{
+    ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, FreeLibrary, HANDLE, HMODULE,
+};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LookupAccountSidW,
     SID_NAME_USE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
@@ -10,9 +13,10 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{
-    EnumProcessModulesEx, GetModuleBaseNameW, GetModuleFileNameExW, GetModuleInformation,
-    LIST_MODULES_ALL, MODULEINFO,
+    EmptyWorkingSet, EnumProcessModulesEx, GetModuleBaseNameW, GetModuleFileNameExW,
+    GetModuleInformation, LIST_MODULES_ALL, MODULEINFO,
 };
 use windows::Win32::System::SystemInformation::{
     IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
@@ -22,14 +26,16 @@ use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass,
     GetProcessAffinityMask, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IsWow64Process2,
     NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS,
-    PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME,
-    PROCESS_VM_READ, QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
-    SetProcessAffinityMask,
+    PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    PROCESS_SET_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_VM_READ,
+    ProcessPowerThrottling, QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
+    SetProcessAffinityMask, SetProcessInformation,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{BOOL, PCWSTR, PWSTR, s, w};
 
 use crate::{
     CoreError, ListeningPort, ProcessSample, decode_utf16_nul, nt, terminate_process, win32_error,
@@ -169,6 +175,117 @@ pub fn set_process_affinity(pid: u32, mask: usize) -> Result<(), CoreError> {
     let process = open_process(pid, PROCESS_SET_INFORMATION)?;
     // SAFETY: process has set-information rights; Windows validates the affinity mask.
     unsafe { SetProcessAffinityMask(HANDLE(process.as_raw_handle()), mask) }.map_err(setting_error)
+}
+
+pub fn set_efficiency_mode(pid: u32, enabled: bool) -> Result<(), CoreError> {
+    check_control_pid(pid)?;
+    let process = open_process(pid, PROCESS_SET_LIMITED_INFORMATION)?;
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if enabled {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    // SAFETY: process is open with PROCESS_SET_LIMITED_INFORMATION and state matches the Windows ABI.
+    unsafe {
+        SetProcessInformation(
+            HANDLE(process.as_raw_handle()),
+            ProcessPowerThrottling,
+            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    }
+    .map_err(setting_error)
+}
+
+pub fn empty_working_set(pid: u32) -> Result<(), CoreError> {
+    if pid == 0 || pid == 4 {
+        return Err(CoreError::AccessDenied);
+    }
+    let process = open_process(pid, PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION)?;
+    // SAFETY: process is open with PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION.
+    unsafe { EmptyWorkingSet(HANDLE(process.as_raw_handle())) }.map_err(win32_error)
+}
+
+struct OwnedLibrary(HMODULE);
+impl Drop for OwnedLibrary {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: self.0 was loaded via LoadLibraryW and is freed once.
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+}
+
+pub fn default_minidump_path(name: &str, pid: u32) -> PathBuf {
+    let dir = std::env::temp_dir().join("PulseDumps");
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    dir.join(format!("{clean}_{pid}_{ts}.dmp"))
+}
+
+pub fn write_minidump(pid: u32, output_path: &Path) -> Result<(), CoreError> {
+    if pid == 0 || pid == 4 {
+        return Err(CoreError::AccessDenied);
+    }
+    if let Some(parent) = output_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let process = open_process(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+    let file = std::fs::File::create(output_path)
+        .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(5) as u32))?;
+
+    // SAFETY: LoadLibraryW loads standard Windows dbghelp.dll dynamically.
+    let lib = OwnedLibrary(unsafe { LoadLibraryW(w!("dbghelp.dll")) }.map_err(win32_error)?);
+    // SAFETY: resolving MiniDumpWriteDump from loaded dbghelp.dll.
+    let proc =
+        unsafe { GetProcAddress(lib.0, s!("MiniDumpWriteDump")) }.ok_or(CoreError::NotFound)?;
+
+    type MiniDumpWriteDumpFn = unsafe extern "system" fn(
+        hprocess: HANDLE,
+        process_id: u32,
+        hfile: HANDLE,
+        dump_type: u32,
+        exception_param: *const c_void,
+        user_stream_param: *const c_void,
+        callback_param: *const c_void,
+    ) -> BOOL;
+
+    // SAFETY: proc is the exact MiniDumpWriteDump symbol signature from dbghelp.dll.
+    let dump_fn: MiniDumpWriteDumpFn = unsafe { std::mem::transmute(proc) };
+    // SAFETY: process and file are live handles; MiniDumpNormal (0) writes a compact dump.
+    let ok = unsafe {
+        dump_fn(
+            HANDLE(process.as_raw_handle()),
+            pid,
+            HANDLE(file.as_raw_handle()),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if ok.as_bool() {
+        Ok(())
+    } else {
+        Err(win32_error(windows::core::Error::from_thread()))
+    }
 }
 
 fn termination_order(pid: u32, processes: &[ProcessSample]) -> Result<Vec<u32>, CoreError> {

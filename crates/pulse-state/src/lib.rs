@@ -361,7 +361,8 @@ impl AppState {
                 })
                 .collect(),
         };
-        let query = self.search_query.to_lowercase();
+        let query = self.search_query.trim().to_lowercase();
+        let port_query = query.strip_prefix(':');
         rows.retain(|row| {
             let matches_filter = match self.filter {
                 ProcessFilter::All => true,
@@ -371,10 +372,20 @@ impl AppState {
                     row.cpu_percent >= 3.0 || row.memory_bytes >= 512 * 1024 * 1024
                 }
             };
-            matches_filter
-                && (query.is_empty()
+            let matches_query = if let Some(pq) = port_query {
+                !pq.is_empty()
+                    && row
+                        .primary_port
+                        .is_some_and(|p| p.to_string().starts_with(pq))
+            } else {
+                query.is_empty()
                     || row.name.to_lowercase().contains(&query)
-                    || row.pid.to_string().contains(&query))
+                    || row.pid.to_string().contains(&query)
+                    || row
+                        .primary_port
+                        .is_some_and(|p| p.to_string().contains(&query))
+            };
+            matches_filter && matches_query
         });
         match self.sort {
             SortColumn::Memory => rows.sort_unstable_by(|a, b| {
@@ -494,16 +505,24 @@ impl AppState {
                 .and_modify(|current| *current = (*current).min(port.local_port))
                 .or_insert(port.local_port);
         }
-        let query = self.search_query.to_lowercase();
+        let query = self.search_query.trim().to_lowercase();
+        let port_query = query.strip_prefix(':');
         let mut rows: Vec<ProcessRow> = snapshot
             .processes
             .iter()
             .filter(|p| {
-                query.is_empty()
-                    || p.name.to_lowercase().contains(&query)
-                    || p.file_description.to_lowercase().contains(&query)
-                    || p.user.to_lowercase().contains(&query)
-                    || p.pid.to_string().contains(&query)
+                if let Some(pq) = port_query {
+                    !pq.is_empty()
+                        && primary_ports
+                            .get(&p.pid)
+                            .is_some_and(|port| port.to_string().starts_with(pq))
+                } else {
+                    query.is_empty()
+                        || p.name.to_lowercase().contains(&query)
+                        || p.file_description.to_lowercase().contains(&query)
+                        || p.user.to_lowercase().contains(&query)
+                        || p.pid.to_string().contains(&query)
+                }
             })
             .map(|p| {
                 let mut row = ProcessRow::from(p);

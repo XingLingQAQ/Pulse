@@ -1,12 +1,13 @@
 #![windows_subsystem = "windows"]
 
 use pulse_core::{
-    CoreError, disconnect_session, inspect_process, inspect_process_handles,
-    inspect_process_modules, inspect_process_threads, is_elevated, is_taskmgr_replaced,
-    list_services, list_startup_items, list_user_sessions, logoff_session, restart_service,
-    resume_process, run_new_task, set_process_affinity, set_process_priority, set_startup_enabled,
-    set_taskmgr_replacement, start_service, stop_service, suspend_process, terminate_process,
-    terminate_process_tree,
+    CoreError, default_minidump_path, disconnect_session, empty_working_set, find_file_lockers,
+    inspect_process, inspect_process_handles, inspect_process_modules, inspect_process_threads,
+    is_elevated, is_taskmgr_replaced, list_services, list_startup_items, list_user_sessions,
+    logoff_session, restart_service, resume_process, run_new_task, set_efficiency_mode,
+    set_process_affinity, set_process_priority, set_startup_enabled, set_taskmgr_replacement,
+    start_service, stop_service, suspend_process, terminate_process, terminate_process_tree,
+    write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::theme::Theme;
@@ -157,6 +158,43 @@ impl PulseApp {
         };
         if let Some(ui) = &mut self.ui {
             ui.show_toast(msg);
+        }
+    }
+
+    fn inspect_file_locks(&mut self, path: &str) {
+        let trimmed = path.trim().trim_matches('"');
+        let file_name = std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(trimmed);
+        match find_file_lockers(trimmed) {
+            Ok(lockers) if lockers.is_empty() => {
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(format!("{file_name} 当前未被任何进程锁定"));
+                }
+            }
+            Ok(lockers) => {
+                let first = &lockers[0];
+                self.state.selected_pid = Some(first.pid);
+                self.state.mode = ViewMode::Pro;
+                if let Some(ui) = &mut self.ui {
+                    ui.active_tab = ActiveTab::Processes;
+                    ui.search_focused = false;
+                    self.state.search_query.clear();
+                    ui.show_toast(format!(
+                        "{file_name} 被 {} (PID {}) 等 {} 个进程占用",
+                        first.process_name,
+                        first.pid,
+                        lockers.len()
+                    ));
+                }
+                self.refresh_selected_detail();
+            }
+            Err(e) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(format!("查占用失败: {e}"));
+                }
+            }
         }
     }
 }
@@ -378,6 +416,56 @@ impl WindowHandler for PulseApp {
                     } else {
                         "复制失败".to_owned()
                     });
+                }
+            }
+            UiAction::SetEfficiencyModePid(pid, enabled) => {
+                let msg = match set_efficiency_mode(pid, enabled) {
+                    Ok(()) => format!(
+                        "PID {pid} {}",
+                        if enabled {
+                            "已开启效率模式 (EcoQoS)"
+                        } else {
+                            "已关闭效率模式"
+                        }
+                    ),
+                    Err(e) => format!("设置效率模式失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(msg);
+                }
+            }
+            UiAction::EmptyWorkingSetPid(pid) => {
+                let msg = match empty_working_set(pid) {
+                    Ok(()) => format!("已清理 PID {pid} 闲置工作集"),
+                    Err(e) => format!("内存瘦身失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(msg);
+                }
+            }
+            UiAction::WriteMinidumpPid(pid) => {
+                let name = self
+                    .state
+                    .latest
+                    .as_ref()
+                    .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("process");
+                let path = default_minidump_path(name, pid);
+                let msg = match write_minidump(pid, &path) {
+                    Ok(()) => {
+                        let _ = open_file_location(&path.to_string_lossy());
+                        format!(
+                            "已生成转储: {}",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("dump.dmp")
+                        )
+                    }
+                    Err(e) => format!("创建转储失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(msg);
                 }
             }
             UiAction::EndSelected => {
@@ -965,6 +1053,26 @@ impl WindowHandler for PulseApp {
 
         let search_focused = self.ui.as_ref().is_some_and(|u| u.search_focused);
         if search_focused {
+            if vk == 0x0D {
+                let query = self.state.search_query.trim().to_owned();
+                if query.starts_with(':') {
+                    if let Some(first_pid) = self.state.visible_rows().first().map(|r| r.pid) {
+                        self.state.selected_pid = Some(first_pid);
+                        self.state.mode = ViewMode::Pro;
+                        if let Some(ui) = &mut self.ui {
+                            ui.active_tab = ActiveTab::Processes;
+                            ui.search_focused = false;
+                        }
+                        self.refresh_selected_detail();
+                    }
+                } else if (query.contains('\\') || query.contains('/'))
+                    && std::path::Path::new(query.trim_matches('"')).exists()
+                {
+                    self.inspect_file_locks(&query);
+                }
+                self.ensure_animating(hwnd);
+                invalidate(hwnd);
+            }
             return;
         }
 
@@ -1087,6 +1195,14 @@ impl WindowHandler for PulseApp {
             set_animation_timer(hwnd, false);
         }
         invalidate(hwnd);
+    }
+
+    fn on_files_dropped(&mut self, hwnd: HWND, paths: Vec<String>) {
+        if let Some(first) = paths.first() {
+            self.inspect_file_locks(first);
+            self.ensure_animating(hwnd);
+            invalidate(hwnd);
+        }
     }
 
     fn on_snapshot_ready(&mut self, hwnd: HWND) {

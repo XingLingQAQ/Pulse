@@ -100,6 +100,9 @@ pub enum UiAction {
     OpenProcessLocationPid(u32),
     CopyProcessPathPid(u32),
     CopyProcessPid(u32),
+    SetEfficiencyModePid(u32, bool),
+    EmptyWorkingSetPid(u32),
+    WriteMinidumpPid(u32),
     ToggleStartup(usize),
     OpenStartupLocation(usize),
     CopyStartupCommand(usize),
@@ -578,6 +581,30 @@ impl PulseUi {
                     danger: false,
                     separator_before: false,
                     action: UiAction::SetProcessPriorityPid(pid, PriorityClass::Idle),
+                });
+                list.push(ContextMenuItem {
+                    label: "效率模式 (EcoQoS)",
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::SetEfficiencyModePid(pid, true),
+                });
+                list.push(ContextMenuItem {
+                    label: "内存瘦身 (清理工作集)",
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::EmptyWorkingSetPid(pid),
+                });
+                list.push(ContextMenuItem {
+                    label: "创建转储 (.dmp)",
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::WriteMinidumpPid(pid),
                 });
                 list.push(ContextMenuItem {
                     label: "打开文件所在位置",
@@ -1198,7 +1225,7 @@ impl PulseUi {
             if self.search_focused {
                 "|".to_owned()
             } else {
-                "搜索进程、服务、PID 或端口".to_owned()
+                "搜索进程、服务、:端口 或拖入文件查占用".to_owned()
             }
         } else if self.search_focused {
             format!("{}|", state.search_query)

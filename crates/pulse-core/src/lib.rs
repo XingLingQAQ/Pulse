@@ -1,6 +1,7 @@
 mod cpu;
 mod icon;
 mod ifeo;
+mod lock;
 mod net;
 mod nt;
 mod ports;
@@ -12,12 +13,14 @@ mod startup;
 
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{is_elevated, is_taskmgr_replaced, set_taskmgr_replacement};
+pub use lock::{FileLockerInfo, find_file_lockers};
 pub use ports::{ListeningPort, PortProtocol};
 pub use process::{
     ModuleInfo, PriorityClass, ProcessDetail, ProcessHandleItem, ThreadInfo, ThreadState,
-    inspect_process, inspect_process_handles, inspect_process_modules, inspect_process_threads,
-    resume_process, run_new_task, set_process_affinity, set_process_priority, suspend_process,
-    terminate_process_tree,
+    default_minidump_path, empty_working_set, inspect_process, inspect_process_handles,
+    inspect_process_modules, inspect_process_threads, resume_process, run_new_task,
+    set_efficiency_mode, set_process_affinity, set_process_priority, suspend_process,
+    terminate_process_tree, write_minidump,
 };
 pub use service::{
     ServiceInfo, ServiceStartType, ServiceStatus, list_services, restart_service, start_service,
