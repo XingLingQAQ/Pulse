@@ -63,6 +63,7 @@ pub struct PulseSettings {
     pub tray_icon_style: u8,
     pub theme_dark: bool,
     pub accent_color: u8,
+    pub custom_accent_hex: Option<u32>,
     pub row_density: u8,
     pub font_scale_pct: u8,
     pub sample_interval_ms: u64,
@@ -97,6 +98,7 @@ impl Default for PulseSettings {
             tray_icon_style: 1,
             theme_dark: false,
             accent_color: 0,
+            custom_accent_hex: None,
             row_density: 1,
             font_scale_pct: 100,
             sample_interval_ms: 1000,
@@ -159,9 +161,12 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
     let net_luid = s
         .selected_net_adapter_luid
         .map_or_else(|| "null".to_owned(), |v| v.to_string());
+    let custom_hex = s
+        .custom_accent_hex
+        .map_or_else(|| "null".to_owned(), |v| v.to_string());
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -191,6 +196,7 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
         s.tray_icon_style,
         s.theme_dark,
         s.accent_color,
+        custom_hex,
         s.row_density,
         s.font_scale_pct,
         s.sample_interval_ms,
@@ -279,8 +285,11 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
     let theme_dark = extract_token(content, "theme_dark").map_or(def.theme_dark, |v| v == "true");
     let accent_color = extract_token(content, "accent_color")
         .and_then(|v| v.parse::<u8>().ok())
-        .filter(|&v| v <= 3)
+        .filter(|&v| v <= 6)
         .unwrap_or(def.accent_color);
+    let custom_accent_hex = extract_token(content, "custom_accent_hex")
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|v| v & 0x00FF_FFFF);
     let row_density = extract_token(content, "row_density")
         .and_then(|v| v.parse::<u8>().ok())
         .filter(|&v| v <= 2)
@@ -324,6 +333,7 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
         tray_icon_style,
         theme_dark,
         accent_color,
+        custom_accent_hex,
         row_density,
         font_scale_pct,
         sample_interval_ms,
@@ -394,7 +404,8 @@ mod tests {
             default_tab: 8,
             tray_icon_style: 2,
             theme_dark: true,
-            accent_color: 3,
+            accent_color: 6,
+            custom_accent_hex: Some(0x3B82F6),
             row_density: 0,
             font_scale_pct: 110,
             sample_interval_ms: 500,
@@ -447,6 +458,7 @@ mod tests {
             tray_icon_style: 0,
             theme_dark: true,
             accent_color: 2,
+            custom_accent_hex: None,
             row_density: 2,
             font_scale_pct: 95,
             sample_interval_ms: 2000,

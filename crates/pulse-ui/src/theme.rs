@@ -16,6 +16,7 @@ pub enum AccentColor {
     Orange = 3,
     Multi = 4,
     Violet = 5,
+    Custom = 6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,7 @@ impl AccentColor {
             3 => Self::Orange,
             4 => Self::Multi,
             5 => Self::Violet,
+            6 => Self::Custom,
             _ => Self::Mono,
         }
     }
@@ -48,6 +50,7 @@ impl AccentColor {
             Self::Orange => "博朗朱橙",
             Self::Multi => "多色",
             Self::Violet => "极光紫",
+            Self::Custom => "自定义",
         }
     }
 }
@@ -137,6 +140,12 @@ const fn accent_palette(
         (ThemeMode::Dark, AccentColor::Violet) => {
             (rgb(0x8b5cf6), rgb(0xffffff), rgba(0x8b5cf6, 0.18))
         }
+        (ThemeMode::Light, AccentColor::Custom) => {
+            (rgb(0x2563eb), rgb(0xffffff), rgba(0x2563eb, 0.12))
+        }
+        (ThemeMode::Dark, AccentColor::Custom) => {
+            (rgb(0x3b82f6), rgb(0xffffff), rgba(0x3b82f6, 0.18))
+        }
     }
 }
 
@@ -150,7 +159,31 @@ impl Theme {
     }
 
     pub const fn with_accent(mode: ThemeMode, accent_color: AccentColor) -> Self {
-        let (accent, accent_inv, accent_soft) = accent_palette(mode, accent_color);
+        Self::with_custom_accent(mode, accent_color, None)
+    }
+
+    pub const fn with_custom_accent(
+        mode: ThemeMode,
+        accent_color: AccentColor,
+        custom_hex: Option<u32>,
+    ) -> Self {
+        let (accent, accent_inv, accent_soft) = match (accent_color, custom_hex) {
+            (AccentColor::Custom, Some(hex)) => {
+                let c = rgb(hex & 0x00FF_FFFF);
+                let lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+                let inv = if lum > 0.62 {
+                    rgb(0x111113)
+                } else {
+                    rgb(0xffffff)
+                };
+                let soft_a = match mode {
+                    ThemeMode::Light => 0.12,
+                    ThemeMode::Dark => 0.18,
+                };
+                (c, inv, rgba(hex & 0x00FF_FFFF, soft_a))
+            }
+            _ => accent_palette(mode, accent_color),
+        };
         match mode {
             ThemeMode::Light => Self {
                 mode,
