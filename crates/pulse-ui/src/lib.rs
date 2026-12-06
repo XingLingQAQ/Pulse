@@ -10198,4 +10198,105 @@ mod tests {
         assert!(!ui.close_modal_remember);
         assert!(!ui.any_overlay_open());
     }
+
+    #[test]
+    fn memory_cleaner_scroll_matches_rendered_bounds_without_bounce()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        // SAFETY: STATIC is built in; the test owns this hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Pulse memory cleaner scroll test"),
+                WS_POPUP,
+                0,
+                0,
+                1100,
+                620,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let state = AppState::new();
+            let mut ui = PulseUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.set_active_tab(ActiveTab::MemoryCleaner);
+            ui.resize(1100, 620, 96);
+
+            // 1. Initial render with 0 logs: content exceeds 620px window body, scroll starts at 0.
+            ui.paint(hwnd, &state);
+            let body = ui.list_viewport;
+            assert!(body.h > 0.0);
+            let max_scroll_0 = (ui.list_content_h - body.h).max(0.0);
+            assert!(max_scroll_0 > 0.0);
+            assert_eq!(ui.scroll_offset, 0.0);
+            assert_eq!(ui.scroll_target, 0.0);
+
+            // 2. Scroll to bottom via wheel (total_rows = 0) and verify zero bounce across re-renders.
+            let cx = body.x + body.w * 0.5;
+            let cy = body.y + body.h * 0.5;
+            for _ in 0..20 {
+                ui.scroll_at(cx, cy, -1.0, 0);
+            }
+            assert!((ui.scroll_offset - max_scroll_0).abs() < 0.01);
+            assert_eq!(ui.scroll_offset, ui.scroll_target);
+            assert!(!ui.scroll_at(cx, cy, -1.0, 0));
+            ui.paint(hwnd, &state);
+            assert!((ui.scroll_offset - max_scroll_0).abs() < 0.01);
+            assert_eq!(ui.scroll_offset, ui.scroll_target);
+            let _ = ui.tick_animations(&state);
+            assert!((ui.scroll_offset - max_scroll_0).abs() < 0.01);
+            assert_eq!(ui.scroll_offset, ui.scroll_target);
+
+            // 3. Scroll back to top and verify zero bounce.
+            for _ in 0..20 {
+                ui.scroll_at(cx, cy, 1.0, 0);
+            }
+            assert_eq!(ui.scroll_offset, 0.0);
+            assert_eq!(ui.scroll_target, 0.0);
+            assert!(!ui.scroll_at(cx, cy, 1.0, 0));
+            ui.paint(hwnd, &state);
+            assert_eq!(ui.scroll_offset, 0.0);
+            assert_eq!(ui.scroll_target, 0.0);
+
+            // 4. Add log entries -> scroll to new bottom -> reduce logs -> verify clean clamp & zero bounce.
+            ui.mem_clean_logs = (0..8)
+                .map(|i| MemoryCleanLogEntry {
+                    timestamp_unix: 1_700_000_000 + i * 60,
+                    trigger: "手动",
+                    before_pct: 70,
+                    after_pct: 52,
+                    freed_bytes: 512 * 1024 * 1024,
+                })
+                .collect();
+            ui.paint(hwnd, &state);
+            let max_scroll_8 = (ui.list_content_h - ui.list_viewport.h).max(0.0);
+            assert!(max_scroll_8 > max_scroll_0);
+            assert!(ui.scroll_to_edge(true, 0));
+            assert!((ui.scroll_offset - max_scroll_8).abs() < 0.01);
+            ui.paint(hwnd, &state);
+            assert!((ui.scroll_offset - max_scroll_8).abs() < 0.01);
+            assert_eq!(ui.scroll_offset, ui.scroll_target);
+
+            ui.mem_clean_logs.truncate(1);
+            ui.paint(hwnd, &state);
+            assert!((ui.scroll_offset - max_scroll_0).abs() < 0.01);
+            assert_eq!(ui.scroll_offset, ui.scroll_target);
+            ui.paint(hwnd, &state);
+            assert!((ui.scroll_offset - max_scroll_0).abs() < 0.01);
+            let _ = ui.tick_animations(&state);
+            assert_eq!(ui.scroll_offset, ui.scroll_target);
+
+            Ok(())
+        })();
+        // SAFETY: `hwnd` was created in this test and is destroyed before returning.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
 }
