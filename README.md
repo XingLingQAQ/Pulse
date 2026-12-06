@@ -17,7 +17,12 @@
   - **一体化「占用与端口」页面**：顶部平滑分段滑块切换 `文件占用` 与 `端口与网络`；支持 `选择文件` / `选择文件夹` 原生对话框、多文件与文件夹全量拖放、多路径/引号解析、目录内文件 + 进程映像 + PEB 工作目录（`cwd`）联合检测及权限不足中文提示；端口视图支持 `:80`/`:443`/`:3000`/`:5173`/`:8080`/`:5432`/`:6379` 常用端口一键过滤与释放，并与 `Ctrl+K` 的 `lock <path>`、`kill :port` 联动。
   - **进程深度取证与治理**：5 标签专业检查器新增 `环境`（PEB 实时读取 CWD 与环境变量）、`WinVerifyTrust` 数字签名与非常规系统目录异常校验、`Wait Chain` 线程等待链/死锁分析、EcoQoS 效率模式、工作集瘦身与 `dbghelp.dll` 内存转储（`.dmp`）。
   - **性能进阶与动态托盘**：CPU 卡片头部内置 `总览 | 逻辑核心 (N)` 原生分段胶囊控件与自适应多列核心网格（支持滚轮平滑滚动）、DXGI/PDH GPU 与显存监控、进程启动/退出 2 秒生命周期短闪、16×16 实时双柱动态托盘图标。
-  - **`Ctrl+K` 命令面板与自动规则 (Watchdog)**：支持 `kill :port`、`lock <path>`、`svc start|stop|restart`、`eco`、`trim`、`theme`、`elevate` 与模糊跳转；支持本地持久化自动优先级/EcoQoS/内存告警规则。
+  - **`Ctrl+K` 命令面板与自动规则 (Watchdog)**：支持 `kill :port`、`lock <path>`、`svc start|stop|restart`、`eco`、`trim`、`clean mem`、`clean mem deep`、`flush dns`、`theme`、`elevate` 与模糊跳转；支持本地持久化自动优先级/EcoQoS/内存告警规则。
+- **v5 系统治理、悬浮监控与历史回溯**：
+  - **Mem Reduct 级原生内存清理**：动态申请 `SeProfileSingleProcessPrivilege` / `SeIncreaseQuotaPrivilege`，支持「温和」（工作集 + 低优先级备用列表 + 物理页合并去重）与「深度」（含全量备用列表 + 系统文件缓存 + 已修改页落盘）两级清理、Toast 战果播报，以及 Watchdog 物理内存自动温和清理阈值（关闭 / 80% / 85% / 90%，5 分钟冷却）。
+  - **极简桌面悬浮占用条 (Floating Monitor Pill)**：独立无边框置顶 Direct2D 圆角小窗（`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`），单行等宽防抖显示 `CPU · MEM · 网速 (· GPU)`，支持拖拽贴边吸附、双击呼出/隐藏主窗口、右键快捷菜单、前台全屏自动隐藏与设置/托盘一键开关。
+  - **十字准星查窗口、窗口控制与网络治理**：顶部标题栏十字准星按住拖拽到桌面任意窗口松手即锁定对应进程并打开专业检查器；带顶层窗口进程支持右键「置顶 / 取消置顶窗口」与「拉回屏幕居中」；端口列表支持右键「断开此 TCP 连接」（`SetTcpEntry` 不杀进程）与一键 `DnsFlushResolverCache` 刷新 DNS 缓存。
+  - **轻量历史回溯与 TaskMgr 安全恢复**：零重依赖二进制环形记录器（`%APPDATA%\Pulse\history.bin`，最多 7 天 / 10,080 条），性能页提供 `24 小时 | 7 天` 双曲线回溯与悬停/点击查看当时 Top 3 繁忙进程；支持 `pulse.exe --recover-taskmgr` 一键安全恢复原生任务管理器，并在 IFEO 接管初始化异常时自动回退拉起 `taskmgr.exe`。
 
 ## Workspace 结构
 

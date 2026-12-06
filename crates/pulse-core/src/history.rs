@@ -1,0 +1,335 @@
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+
+use crate::ProcessSample;
+
+const MAGIC: &[u8; 4] = b"PLSH";
+const VERSION: u32 = 1;
+const RECORD_BYTES: usize = 110;
+pub const MAX_HISTORY_ENTRIES: usize = 10_080;
+pub const SEVEN_DAYS_SECS: u64 = 7 * 24 * 3600;
+pub const ONE_DAY_SECS: u64 = 24 * 3600;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TopProcessStat {
+    pub name: String,
+    pub cpu_percent: f32,
+    pub memory_mb: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryPoint {
+    pub timestamp_secs: u64,
+    pub cpu_percent: f32,
+    pub memory_percent: f32,
+    pub disk_kbps: u32,
+    pub net_kbps: u32,
+    pub top_processes: [TopProcessStat; 3],
+}
+
+#[derive(Debug, Default)]
+pub struct HistoryStore {
+    entries: VecDeque<HistoryPoint>,
+}
+
+pub fn history_file_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Pulse").join("history.bin"))
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn format_unix_local(unix_secs: u64) -> String {
+    // Convert UNIX epoch (1970-01-01) to Windows FILETIME (1601-01-01, 100ns ticks).
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    let ft_ticks = unix_secs
+        .saturating_add(EPOCH_DIFF_SECS)
+        .saturating_mul(10_000_000);
+    let utc_ft = FILETIME {
+        dwLowDateTime: ft_ticks as u32,
+        dwHighDateTime: (ft_ticks >> 32) as u32,
+    };
+    let mut local_ft = FILETIME::default();
+    let local_ticks = unsafe {
+        if FileTimeToLocalFileTime(&utc_ft, &mut local_ft).is_ok() {
+            ((local_ft.dwHighDateTime as u64) << 32) | (local_ft.dwLowDateTime as u64)
+        } else {
+            ft_ticks
+        }
+    };
+    let local_unix = (local_ticks / 10_000_000).saturating_sub(EPOCH_DIFF_SECS) as i64;
+    let days = local_unix.div_euclid(86_400);
+    let rem = local_unix.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{month:02}-{day:02} {hour:02}:{min:02}")
+}
+
+pub fn top3_from_processes(processes: &[ProcessSample]) -> [TopProcessStat; 3] {
+    let mut candidates: Vec<&ProcessSample> = processes.iter().filter(|p| p.pid > 0).collect();
+    candidates.sort_unstable_by(|a, b| {
+        b.cpu_percent
+            .partial_cmp(&a.cpu_percent)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.private_working_set.cmp(&a.private_working_set))
+    });
+    let mut out = [
+        TopProcessStat::default(),
+        TopProcessStat::default(),
+        TopProcessStat::default(),
+    ];
+    for (idx, proc_item) in candidates.into_iter().take(3).enumerate() {
+        out[idx] = TopProcessStat {
+            name: proc_item.name.clone(),
+            cpu_percent: proc_item.cpu_percent.clamp(0.0, 100.0),
+            memory_mb: (proc_item.private_working_set / (1024 * 1024)).min(u32::MAX as u64) as u32,
+        };
+    }
+    out
+}
+
+fn truncate_utf8_23(s: &str) -> (u8, [u8; 23]) {
+    let mut buf = [0u8; 23];
+    let mut len = 0usize;
+    for ch in s.chars() {
+        let ch_len = ch.len_utf8();
+        if len + ch_len > 23 {
+            break;
+        }
+        ch.encode_utf8(&mut buf[len..]);
+        len += ch_len;
+    }
+    (len as u8, buf)
+}
+
+impl HistoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &VecDeque<HistoryPoint> {
+        &self.entries
+    }
+
+    pub fn push(&mut self, point: HistoryPoint) {
+        let cutoff = point.timestamp_secs.saturating_sub(SEVEN_DAYS_SECS);
+        while let Some(front) = self.entries.front() {
+            if front.timestamp_secs < cutoff || self.entries.len() >= MAX_HISTORY_ENTRIES {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.entries.push_back(point);
+    }
+
+    pub fn query_window(&self, now_secs: u64, window_secs: u64) -> Vec<&HistoryPoint> {
+        let cutoff = now_secs.saturating_sub(window_secs);
+        self.entries
+            .iter()
+            .filter(|e| e.timestamp_secs >= cutoff)
+            .collect()
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.entries.len() * RECORD_BYTES);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        for e in &self.entries {
+            out.extend_from_slice(&e.timestamp_secs.to_le_bytes());
+            let cpu_x10 = (e.cpu_percent.clamp(0.0, 100.0) * 10.0).round() as u16;
+            let mem_x10 = (e.memory_percent.clamp(0.0, 100.0) * 10.0).round() as u16;
+            out.extend_from_slice(&cpu_x10.to_le_bytes());
+            out.extend_from_slice(&mem_x10.to_le_bytes());
+            out.extend_from_slice(&e.disk_kbps.to_le_bytes());
+            out.extend_from_slice(&e.net_kbps.to_le_bytes());
+            for tp in &e.top_processes {
+                let (nlen, nbuf) = truncate_utf8_23(&tp.name);
+                out.push(nlen);
+                out.extend_from_slice(&nbuf);
+                let p_cpu = (tp.cpu_percent.clamp(0.0, 100.0) * 10.0).round() as u16;
+                out.extend_from_slice(&p_cpu.to_le_bytes());
+                out.extend_from_slice(&tp.memory_mb.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Self {
+        let mut store = Self::new();
+        if bytes.len() < 8 || &bytes[0..4] != MAGIC {
+            return store;
+        }
+        let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if ver != VERSION {
+            return store;
+        }
+        for chunk in bytes[8..].chunks_exact(RECORD_BYTES) {
+            let timestamp_secs = u64::from_le_bytes(chunk[0..8].try_into().unwrap_or([0; 8]));
+            let cpu_x10 = u16::from_le_bytes([chunk[8], chunk[9]]);
+            let mem_x10 = u16::from_le_bytes([chunk[10], chunk[11]]);
+            let disk_kbps = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+            let net_kbps = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+            let mut top_processes = [
+                TopProcessStat::default(),
+                TopProcessStat::default(),
+                TopProcessStat::default(),
+            ];
+            let mut off = 20;
+            for tp in &mut top_processes {
+                let nlen = (chunk[off] as usize).min(23);
+                let name = String::from_utf8_lossy(&chunk[off + 1..off + 1 + nlen]).into_owned();
+                let p_cpu = u16::from_le_bytes([chunk[off + 24], chunk[off + 25]]) as f32 / 10.0;
+                let mem_mb = u32::from_le_bytes([
+                    chunk[off + 26],
+                    chunk[off + 27],
+                    chunk[off + 28],
+                    chunk[off + 29],
+                ]);
+                *tp = TopProcessStat {
+                    name,
+                    cpu_percent: p_cpu,
+                    memory_mb: mem_mb,
+                };
+                off += 30;
+            }
+            store.push(HistoryPoint {
+                timestamp_secs,
+                cpu_percent: cpu_x10 as f32 / 10.0,
+                memory_percent: mem_x10 as f32 / 10.0,
+                disk_kbps,
+                net_kbps,
+                top_processes,
+            });
+        }
+        store
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = history_file_path() else {
+            return Self::new();
+        };
+        Self::load_from_path(&path)
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Self::new();
+        };
+        Self::decode(&bytes)
+    }
+
+    pub fn save_async(&self) {
+        let Some(path) = history_file_path() else {
+            return;
+        };
+        let bytes = self.encode();
+        std::thread::spawn(move || {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension("bin.tmp");
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_point(ts: u64, cpu: f32, mem: f32) -> HistoryPoint {
+        HistoryPoint {
+            timestamp_secs: ts,
+            cpu_percent: cpu,
+            memory_percent: mem,
+            disk_kbps: 1024,
+            net_kbps: 512,
+            top_processes: [
+                TopProcessStat {
+                    name: "chrome.exe".to_owned(),
+                    cpu_percent: 12.3,
+                    memory_mb: 840,
+                },
+                TopProcessStat {
+                    name: "进程测试.exe".to_owned(),
+                    cpu_percent: 4.5,
+                    memory_mb: 210,
+                },
+                TopProcessStat::default(),
+            ],
+        }
+    }
+
+    #[test]
+    fn binary_history_round_trips_accurately() {
+        let mut store = HistoryStore::new();
+        store.push(sample_point(1_700_000_000, 23.4, 61.8));
+        store.push(sample_point(1_700_000_060, 45.0, 62.1));
+
+        let encoded = store.encode();
+        assert_eq!(encoded.len(), 8 + 2 * RECORD_BYTES);
+        let decoded = HistoryStore::decode(&encoded);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded.entries()[0].timestamp_secs, 1_700_000_000);
+        assert!((decoded.entries()[0].cpu_percent - 23.4).abs() < 0.05);
+        assert_eq!(decoded.entries()[0].top_processes[1].name, "进程测试.exe");
+    }
+
+    #[test]
+    fn ring_caps_entries_and_prunes_older_than_seven_days() {
+        let mut store = HistoryStore::new();
+        store.push(sample_point(100, 10.0, 20.0));
+        store.push(sample_point(100 + SEVEN_DAYS_SECS + 10, 30.0, 40.0));
+        assert_eq!(store.len(), 1);
+        assert_eq!(
+            store.entries()[0].timestamp_secs,
+            100 + SEVEN_DAYS_SECS + 10
+        );
+
+        let base = 2_000_000_000_u64;
+        let mut big = HistoryStore::new();
+        for i in 0..(MAX_HISTORY_ENTRIES as u64 + 25) {
+            big.push(sample_point(base + i * 10, 15.0, 50.0));
+        }
+        assert_eq!(big.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(big.entries()[0].timestamp_secs, base + 25 * 10);
+    }
+
+    #[test]
+    fn query_window_filters_24h_and_7d() {
+        let now = 1_700_000_000;
+        let mut store = HistoryStore::new();
+        store.push(sample_point(now - 3 * ONE_DAY_SECS, 10.0, 40.0));
+        store.push(sample_point(now - 3600, 20.0, 50.0));
+        store.push(sample_point(now, 30.0, 60.0));
+        assert_eq!(store.query_window(now, ONE_DAY_SECS).len(), 2);
+        assert_eq!(store.query_window(now, SEVEN_DAYS_SECS).len(), 3);
+    }
+}

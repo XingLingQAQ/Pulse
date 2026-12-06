@@ -6,18 +6,19 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
 use pulse_core::{
-    CoreError, IconPixels, MemoryCleanMode, PaletteCommand, PulseSettings, RuleEvaluator,
-    ServiceOp, TrustReport, WaitChainReport, WatchdogRule, analyze_process_wait_chain,
-    center_process_window, clean_system_memory, default_minidump_path, disconnect_session,
+    CoreError, HistoryPoint, HistoryStore, IconPixels, MemoryCleanMode, ONE_DAY_SECS,
+    PaletteCommand, PulseSettings, RuleEvaluator, SEVEN_DAYS_SECS, ServiceOp, TrustReport,
+    WaitChainReport, WatchdogRule, analyze_process_wait_chain, center_process_window,
+    clean_system_memory, default_minidump_path, disconnect_session,
     disconnect_tcp_port_connections, empty_working_set, extract_exe_icon, find_lockers_for_paths,
     flush_dns_cache, inspect_process, inspect_process_env, inspect_process_handles,
     inspect_process_modules, inspect_process_threads, is_elevated, is_taskmgr_replaced,
     list_services, list_startup_items, list_user_sessions, load_rules, load_settings,
-    logoff_session, normalize_lock_path, parse_lock_paths, parse_palette_command, restart_service,
-    resume_process, run_new_task, save_rules, save_settings, set_efficiency_mode,
+    logoff_session, normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
+    restart_service, resume_process, run_new_task, save_rules, save_settings, set_efficiency_mode,
     set_process_affinity, set_process_priority, set_startup_enabled, set_taskmgr_replacement,
     start_service, stop_service, suspend_process, terminate_process, terminate_process_tree,
-    toggle_window_topmost, verify_process_trust, write_minidump,
+    toggle_window_topmost, top3_from_processes, verify_process_trust, write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::pill::{FloatingPillView, PILL_LOGICAL_H, PILL_LOGICAL_W, PILL_LOGICAL_W_GPU};
@@ -29,11 +30,11 @@ use pulse_ui::{
 use pulse_win32::{
     CursorKind, PillHandler, PillMenuCmd, WindowConfig, WindowHandler, begin_window_spy,
     close_window, copy_to_clipboard, create_pill_window, end_window_spy_at_cursor, hide_to_tray,
-    invalidate, is_foreground_fullscreen, open_file_location, pick_files_dialog,
-    pick_folder_dialog, post_icon_ready, post_snapshot_ready, read_from_clipboard,
-    relaunch_elevated, resize_pill_window, run_window, set_animation_timer, set_caret_timer,
-    set_pill_visible, toggle_main_window_visibility, toggle_maximize_window,
-    update_tray_icon_metrics,
+    invalidate, is_foreground_fullscreen, launch_native_taskmgr, open_file_location,
+    pick_files_dialog, pick_folder_dialog, post_icon_ready, post_snapshot_ready,
+    read_from_clipboard, relaunch_elevated, resize_pill_window, run_window, set_animation_timer,
+    set_caret_timer, set_pill_visible, show_message_box, toggle_main_window_visibility,
+    toggle_maximize_window, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -142,6 +143,8 @@ struct PulseApp {
     icon_queued: HashSet<String>,
     rule_evaluator: RuleEvaluator,
     pill_shared: Rc<RefCell<PillShared>>,
+    history_store: HistoryStore,
+    last_history_ts: u64,
     last_auto_clean: Option<std::time::Instant>,
     collector: Option<CollectorLoop>,
     ui: Option<PulseUi>,
@@ -175,6 +178,8 @@ impl PulseApp {
                 main_hwnd: None,
             })),
             last_auto_clean: None,
+            history_store: HistoryStore::load(),
+            last_history_ts: 0,
             collector: None,
             ui: None,
             hwnd: None,
@@ -734,15 +739,31 @@ impl WindowHandler for PulseApp {
                 st.settings.floating_pill_enabled,
             )
         };
-        if let Ok(mut ui) = PulseUi::new(dpi) {
-            ui.ifeo_enabled = is_taskmgr_replaced();
-            ui.is_elevated = is_elevated();
-            ui.sessions = list_user_sessions().unwrap_or_default();
-            ui.services = list_services().unwrap_or_default();
-            ui.rules = load_rules();
-            ui.auto_clean_mem_threshold = auto_thresh;
-            ui.floating_pill_enabled = pill_enabled;
-            self.ui = Some(ui);
+        match PulseUi::new(dpi) {
+            Ok(mut ui) => {
+                ui.ifeo_enabled = is_taskmgr_replaced();
+                ui.is_elevated = is_elevated();
+                ui.sessions = list_user_sessions().unwrap_or_default();
+                ui.services = list_services().unwrap_or_default();
+                ui.rules = load_rules();
+                ui.auto_clean_mem_threshold = auto_thresh;
+                ui.floating_pill_enabled = pill_enabled;
+                ui.history_points = self.history_store.entries().iter().cloned().collect();
+                self.last_history_ts = self
+                    .history_store
+                    .entries()
+                    .back()
+                    .map_or(0, |p| p.timestamp_secs);
+                self.ui = Some(ui);
+            }
+            Err(_) => {
+                if is_taskmgr_replaced() {
+                    let _ = set_taskmgr_replacement(false);
+                    let _ = launch_native_taskmgr();
+                }
+                close_window(hwnd);
+                return;
+            }
         }
         if pill_enabled {
             if let Some(ph) = self.ensure_pill_created() {
@@ -1614,6 +1635,35 @@ impl WindowHandler for PulseApp {
             UiAction::FlushDnsCache => {
                 self.run_flush_dns();
             }
+            UiAction::SetHistoryWindow7d(is_7d) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.history_window_7d = is_7d;
+                    ui.history_pinned_idx = None;
+                }
+                self.ensure_animating(hwnd);
+            }
+            UiAction::TogglePinHistoryPoint => {
+                if let Some(ui) = &mut self.ui {
+                    let now = now_unix_secs();
+                    let cutoff = now.saturating_sub(if ui.history_window_7d {
+                        SEVEN_DAYS_SECS
+                    } else {
+                        ONE_DAY_SECS
+                    });
+                    let cnt = ui
+                        .history_points
+                        .iter()
+                        .filter(|p| p.timestamp_secs >= cutoff)
+                        .count();
+                    if cnt > 0 {
+                        if ui.history_pinned_idx.is_some() {
+                            ui.history_pinned_idx = None;
+                        } else {
+                            ui.history_pinned_idx = Some(cnt - 1);
+                        }
+                    }
+                }
+            }
             UiAction::ToggleIfeo => {
                 let target = self.ui.as_ref().is_some_and(|u| !u.ifeo_enabled);
                 let msg = match set_taskmgr_replacement(target) {
@@ -2371,6 +2421,27 @@ impl WindowHandler for PulseApp {
                     set_pill_visible(ph, false);
                 }
             }
+            let now = now_unix_secs();
+            if now >= self.last_history_ts.saturating_add(60) {
+                self.last_history_ts = now;
+                let point = HistoryPoint {
+                    timestamp_secs: now,
+                    cpu_percent: cpu,
+                    memory_percent: mem_pct,
+                    disk_kbps: (snap.summary.disk_total_bytes_per_sec / 1024).min(u32::MAX as u64)
+                        as u32,
+                    net_kbps: ((snap.summary.net_rx_bytes_per_sec
+                        + snap.summary.net_tx_bytes_per_sec)
+                        / 1024)
+                        .min(u32::MAX as u64) as u32,
+                    top_processes: top3_from_processes(&snap.processes),
+                };
+                self.history_store.push(point);
+                self.history_store.save_async();
+                if let Some(ui) = &mut self.ui {
+                    ui.history_points = self.history_store.entries().iter().cloned().collect();
+                }
+            }
             if self.state.mode == ViewMode::Pro
                 && self
                     .ui
@@ -2447,5 +2518,30 @@ impl WindowHandler for PulseApp {
 }
 
 fn main() {
-    let _ = run_window(WindowConfig::default(), PulseApp::new());
+    if std::env::args().any(|a| a.eq_ignore_ascii_case("--recover-taskmgr")) {
+        match set_taskmgr_replacement(false) {
+            Ok(()) => {
+                show_message_box(
+                    "Pulse 安全恢复",
+                    "已清理 TaskMgr IFEO 接管项，Windows 原生任务管理器已恢复。",
+                    false,
+                );
+            }
+            Err(e) => {
+                show_message_box(
+                    "Pulse 安全恢复失败",
+                    &format!(
+                        "清理 IFEO 接管项失败（请以管理员身份运行 pulse.exe --recover-taskmgr）：{e}"
+                    ),
+                    true,
+                );
+            }
+        }
+        return;
+    }
+
+    if run_window(WindowConfig::default(), PulseApp::new()).is_err() && is_taskmgr_replaced() {
+        let _ = set_taskmgr_replacement(false);
+        let _ = launch_native_taskmgr();
+    }
 }

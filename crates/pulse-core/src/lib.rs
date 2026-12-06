@@ -1,5 +1,6 @@
 mod cpu;
 mod gpu;
+mod history;
 mod icon;
 mod ifeo;
 mod lock;
@@ -19,6 +20,10 @@ mod trust;
 mod wait_chain;
 mod window_ops;
 
+pub use history::{
+    HistoryPoint, HistoryStore, ONE_DAY_SECS, SEVEN_DAYS_SECS, TopProcessStat, format_unix_local,
+    now_unix_secs, top3_from_processes,
+};
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{is_elevated, is_taskmgr_replaced, set_taskmgr_replacement};
 pub use lock::{
