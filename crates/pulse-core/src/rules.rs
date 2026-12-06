@@ -1,0 +1,423 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use crate::{CoreError, PriorityClass, ProcessSample, set_efficiency_mode, set_process_priority};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleAction {
+    Priority(PriorityClass),
+    EcoQoS(bool),
+    MemoryAlertMb(u64),
+}
+
+impl RuleAction {
+    pub fn label(self) -> String {
+        match self {
+            Self::Priority(PriorityClass::Idle) => "优先级: 低".to_owned(),
+            Self::Priority(PriorityClass::BelowNormal) => "优先级: 低于正常".to_owned(),
+            Self::Priority(PriorityClass::Normal) => "优先级: 正常".to_owned(),
+            Self::Priority(PriorityClass::AboveNormal) => "优先级: 高于正常".to_owned(),
+            Self::Priority(PriorityClass::High) => "优先级: 高".to_owned(),
+            Self::Priority(PriorityClass::Realtime) => "优先级: 实时".to_owned(),
+            Self::EcoQoS(true) => "开启 EcoQoS".to_owned(),
+            Self::EcoQoS(false) => "关闭 EcoQoS".to_owned(),
+            Self::MemoryAlertMb(mb) => format!("内存告警 ≥ {mb} MB"),
+        }
+    }
+
+    fn serialize(self) -> String {
+        match self {
+            Self::Priority(PriorityClass::Idle) => "prio:idle".to_owned(),
+            Self::Priority(PriorityClass::BelowNormal) => "prio:below".to_owned(),
+            Self::Priority(PriorityClass::Normal) => "prio:normal".to_owned(),
+            Self::Priority(PriorityClass::AboveNormal) => "prio:above".to_owned(),
+            Self::Priority(PriorityClass::High) => "prio:high".to_owned(),
+            Self::Priority(PriorityClass::Realtime) => "prio:realtime".to_owned(),
+            Self::EcoQoS(v) => format!("eco:{v}"),
+            Self::MemoryAlertMb(mb) => format!("mem_mb:{mb}"),
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "prio:idle" => Some(Self::Priority(PriorityClass::Idle)),
+            "prio:below" => Some(Self::Priority(PriorityClass::BelowNormal)),
+            "prio:normal" => Some(Self::Priority(PriorityClass::Normal)),
+            "prio:above" => Some(Self::Priority(PriorityClass::AboveNormal)),
+            "prio:high" => Some(Self::Priority(PriorityClass::High)),
+            "prio:realtime" => Some(Self::Priority(PriorityClass::Realtime)),
+            "eco:true" => Some(Self::EcoQoS(true)),
+            "eco:false" => Some(Self::EcoQoS(false)),
+            other => other
+                .strip_prefix("mem_mb:")
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Self::MemoryAlertMb),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchdogRule {
+    pub id: u64,
+    pub process_pattern: String,
+    pub action: RuleAction,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleAlert {
+    pub pid: u32,
+    pub process_name: String,
+    pub message: String,
+}
+
+pub fn rules_file_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Pulse").join("rules.json"))
+}
+
+pub(crate) fn serialize_rules(rules: &[WatchdogRule]) -> String {
+    let mut out = String::from("[\n");
+    for (idx, r) in rules.iter().enumerate() {
+        let pat = r.process_pattern.replace('\\', "\\\\").replace('"', "\\\"");
+        let act = r.action.serialize();
+        let comma = if idx + 1 < rules.len() { "," } else { "" };
+        out.push_str(&format!(
+            "  {{\"id\":{},\"pattern\":\"{}\",\"action\":\"{}\",\"enabled\":{}}}{}\n",
+            r.id, pat, act, r.enabled, comma
+        ));
+    }
+    out.push(']');
+    out
+}
+
+fn extract_json_str(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let mut out = String::new();
+    let mut escape = false;
+    for ch in rest.chars() {
+        if escape {
+            out.push(ch);
+            escape = false;
+        } else if ch == '\\' {
+            escape = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn extract_json_token<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":");
+    let start = line.find(&needle)? + needle.len();
+    let rest = line[start..].trim_start();
+    let end = rest.find([',', '}']).unwrap_or(rest.len());
+    Some(rest[..end].trim())
+}
+
+pub(crate) fn parse_rules(content: &str) -> Vec<WatchdogRule> {
+    let mut rules = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Some(id) = extract_json_token(trimmed, "id").and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(pattern) = extract_json_str(trimmed, "pattern") else {
+            continue;
+        };
+        let Some(action) = extract_json_str(trimmed, "action").and_then(|a| RuleAction::parse(&a))
+        else {
+            continue;
+        };
+        let enabled = extract_json_token(trimmed, "enabled").is_none_or(|s| s == "true");
+        rules.push(WatchdogRule {
+            id,
+            process_pattern: pattern,
+            action,
+            enabled,
+        });
+    }
+    rules
+}
+
+pub fn load_rules() -> Vec<WatchdogRule> {
+    let Some(path) = rules_file_path() else {
+        return Vec::new();
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_rules(&content)
+}
+
+pub fn save_rules(rules: &[WatchdogRule]) -> Result<(), CoreError> {
+    let Some(path) = rules_file_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, serialize_rules(rules))
+        .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(5) as u32))
+}
+
+#[derive(Default)]
+pub struct RuleEvaluator {
+    applied: HashSet<(u32, i64, u64)>,
+}
+
+impl RuleEvaluator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn evaluate(
+        &mut self,
+        rules: &[WatchdogRule],
+        processes: &[ProcessSample],
+    ) -> Vec<RuleAlert> {
+        let mut alerts = Vec::new();
+        if rules.is_empty() {
+            return alerts;
+        }
+        let live: HashSet<(u32, i64)> = processes.iter().map(|p| (p.pid, p.create_time)).collect();
+        self.applied
+            .retain(|(pid, ct, _)| live.contains(&(*pid, *ct)));
+
+        for p in processes {
+            if p.pid <= 4 {
+                continue;
+            }
+            let pname = p.name.to_lowercase();
+            for rule in rules {
+                if !rule.enabled || rule.process_pattern.trim().is_empty() {
+                    continue;
+                }
+                let pat = rule.process_pattern.trim().to_lowercase();
+                if pname != pat && !pname.contains(&pat) {
+                    continue;
+                }
+                let key = (p.pid, p.create_time, rule.id);
+                if self.applied.contains(&key) {
+                    continue;
+                }
+                match rule.action {
+                    RuleAction::Priority(class) => {
+                        if set_process_priority(p.pid, class).is_ok() {
+                            self.applied.insert(key);
+                        }
+                    }
+                    RuleAction::EcoQoS(enabled) => {
+                        if set_efficiency_mode(p.pid, enabled).is_ok() {
+                            self.applied.insert(key);
+                        }
+                    }
+                    RuleAction::MemoryAlertMb(mb) => {
+                        if p.private_working_set >= mb.saturating_mul(1024 * 1024) {
+                            self.applied.insert(key);
+                            alerts.push(RuleAlert {
+                                pid: p.pid,
+                                process_name: p.name.clone(),
+                                message: format!(
+                                    "规则告警: {} (PID {}) 内存超过 {mb} MB",
+                                    p.name, p.pid
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        alerts
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceOp {
+    Start,
+    Stop,
+    Restart,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteCommand {
+    Empty,
+    KillPort(u16),
+    FindLock(String),
+    ServiceControl { op: ServiceOp, name: String },
+    EcoMode(String),
+    TrimMemory(String),
+    SetThemeDark(bool),
+    Elevate,
+    FuzzyJump(String),
+}
+
+pub fn parse_palette_command(input: &str) -> PaletteCommand {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return PaletteCommand::Empty;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let head = parts.next().unwrap_or("").to_lowercase();
+    let rest = parts.next().unwrap_or("").trim();
+
+    match head.as_str() {
+        "kill" => {
+            if let Some(port) = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()) {
+                return PaletteCommand::KillPort(port);
+            }
+            PaletteCommand::FuzzyJump(trimmed.to_owned())
+        }
+        "lock" if !rest.is_empty() => PaletteCommand::FindLock(rest.trim_matches('"').to_owned()),
+        "svc" => {
+            let mut sub = rest.splitn(2, char::is_whitespace);
+            let op_str = sub.next().unwrap_or("").to_lowercase();
+            let name = sub.next().unwrap_or("").trim();
+            if !name.is_empty() {
+                match op_str.as_str() {
+                    "start" => {
+                        return PaletteCommand::ServiceControl {
+                            op: ServiceOp::Start,
+                            name: name.to_owned(),
+                        };
+                    }
+                    "stop" => {
+                        return PaletteCommand::ServiceControl {
+                            op: ServiceOp::Stop,
+                            name: name.to_owned(),
+                        };
+                    }
+                    "restart" => {
+                        return PaletteCommand::ServiceControl {
+                            op: ServiceOp::Restart,
+                            name: name.to_owned(),
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            PaletteCommand::FuzzyJump(trimmed.to_owned())
+        }
+        "eco" if !rest.is_empty() => PaletteCommand::EcoMode(rest.to_owned()),
+        "trim" if !rest.is_empty() => PaletteCommand::TrimMemory(rest.to_owned()),
+        "theme" => match rest.to_lowercase().as_str() {
+            "dark" => PaletteCommand::SetThemeDark(true),
+            "light" => PaletteCommand::SetThemeDark(false),
+            _ => PaletteCommand::FuzzyJump(trimmed.to_owned()),
+        },
+        "elevate" => PaletteCommand::Elevate,
+        _ => PaletteCommand::FuzzyJump(trimmed.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ProcessGroup;
+
+    #[test]
+    fn rules_round_trip_serialization_and_parsing() {
+        let rules = vec![
+            WatchdogRule {
+                id: 1,
+                process_pattern: "chrome.exe".to_owned(),
+                action: RuleAction::EcoQoS(true),
+                enabled: true,
+            },
+            WatchdogRule {
+                id: 2,
+                process_pattern: "node.exe".to_owned(),
+                action: RuleAction::MemoryAlertMb(1024),
+                enabled: false,
+            },
+            WatchdogRule {
+                id: 3,
+                process_pattern: "rust-analyzer.exe".to_owned(),
+                action: RuleAction::Priority(PriorityClass::BelowNormal),
+                enabled: true,
+            },
+        ];
+        let json = serialize_rules(&rules);
+        let parsed = parse_rules(&json);
+        assert_eq!(parsed, rules);
+    }
+
+    #[test]
+    fn rule_evaluator_fires_memory_alert_once_per_process_instance() {
+        let mut eval = RuleEvaluator::new();
+        let rules = vec![WatchdogRule {
+            id: 7,
+            process_pattern: "heavy.exe".to_owned(),
+            action: RuleAction::MemoryAlertMb(500),
+            enabled: true,
+        }];
+        let sample = ProcessSample {
+            pid: 9999,
+            ppid: 4,
+            name: "heavy.exe".to_owned(),
+            group: ProcessGroup::App,
+            cpu_percent: 1.0,
+            private_working_set: 600 * 1024 * 1024,
+            disk_bytes_per_sec: 0,
+            threads: 1,
+            handles: 1,
+            priority_base: 8,
+            is_suspended: false,
+            session_id: 1,
+            commit_bytes: 0,
+            kernel_percent: 0.0,
+            user_percent: 0.0,
+            read_total_bytes: 0,
+            write_total_bytes: 0,
+            create_time: 12345,
+            exe_path: String::new(),
+            file_description: String::new(),
+            user: String::new(),
+            arch: String::new(),
+            integrity: String::new(),
+        };
+        let first = eval.evaluate(&rules, &[sample.clone()]);
+        assert_eq!(first.len(), 1);
+        let second = eval.evaluate(&rules, &[sample]);
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn palette_command_parser_recognizes_all_verbs() {
+        assert_eq!(
+            parse_palette_command("kill :8080"),
+            PaletteCommand::KillPort(8080)
+        );
+        assert_eq!(
+            parse_palette_command("lock \"C:\\Temp\\a.log\""),
+            PaletteCommand::FindLock("C:\\Temp\\a.log".to_owned())
+        );
+        assert_eq!(
+            parse_palette_command("svc restart Spooler"),
+            PaletteCommand::ServiceControl {
+                op: ServiceOp::Restart,
+                name: "Spooler".to_owned()
+            }
+        );
+        assert_eq!(
+            parse_palette_command("eco chrome.exe"),
+            PaletteCommand::EcoMode("chrome.exe".to_owned())
+        );
+        assert_eq!(
+            parse_palette_command("trim 1234"),
+            PaletteCommand::TrimMemory("1234".to_owned())
+        );
+        assert_eq!(
+            parse_palette_command("theme dark"),
+            PaletteCommand::SetThemeDark(true)
+        );
+        assert_eq!(parse_palette_command("elevate"), PaletteCommand::Elevate);
+    }
+}

@@ -3,14 +3,15 @@
 use std::sync::{Arc, Mutex};
 
 use pulse_core::{
-    CoreError, TrustReport, analyze_process_wait_chain, default_minidump_path, disconnect_session,
-    empty_working_set, find_file_lockers, inspect_process, inspect_process_env,
-    inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
-    is_taskmgr_replaced, list_services, list_startup_items, list_user_sessions, logoff_session,
-    restart_service, resume_process, run_new_task, set_efficiency_mode, set_process_affinity,
-    set_process_priority, set_startup_enabled, set_taskmgr_replacement, start_service,
-    stop_service, suspend_process, terminate_process, terminate_process_tree, verify_process_trust,
-    write_minidump,
+    CoreError, PaletteCommand, RuleEvaluator, ServiceOp, TrustReport, WatchdogRule,
+    analyze_process_wait_chain, default_minidump_path, disconnect_session, empty_working_set,
+    find_file_lockers, inspect_process, inspect_process_env, inspect_process_handles,
+    inspect_process_modules, inspect_process_threads, is_elevated, is_taskmgr_replaced,
+    list_services, list_startup_items, list_user_sessions, load_rules, logoff_session,
+    parse_palette_command, restart_service, resume_process, run_new_task, save_rules,
+    set_efficiency_mode, set_process_affinity, set_process_priority, set_startup_enabled,
+    set_taskmgr_replacement, start_service, stop_service, suspend_process, terminate_process,
+    terminate_process_tree, verify_process_trust, write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::theme::Theme;
@@ -28,6 +29,7 @@ struct PulseApp {
     state: AppState,
     shared: SharedSnapshot,
     pending_trust: Arc<Mutex<Option<(u32, TrustReport)>>>,
+    rule_evaluator: RuleEvaluator,
     collector: Option<CollectorLoop>,
     ui: Option<PulseUi>,
     hwnd: Option<HWND>,
@@ -41,6 +43,7 @@ impl PulseApp {
             state: AppState::new(),
             shared: SharedSnapshot::new(),
             pending_trust: Arc::new(Mutex::new(None)),
+            rule_evaluator: RuleEvaluator::new(),
             collector: None,
             ui: None,
             hwnd: None,
@@ -239,6 +242,141 @@ impl PulseApp {
             }
         }
     }
+
+    fn resolve_target_pids(&self, target: &str) -> Vec<u32> {
+        if let Ok(pid) = target.trim().parse::<u32>() {
+            return vec![pid];
+        }
+        let q = target.trim().to_lowercase();
+        self.state
+            .latest
+            .as_ref()
+            .map(|s| {
+                s.processes
+                    .iter()
+                    .filter(|p| p.pid > 4 && p.name.to_lowercase().contains(&q))
+                    .map(|p| p.pid)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn execute_palette_command(&mut self, raw: &str) {
+        let cmd = parse_palette_command(raw);
+        match cmd {
+            PaletteCommand::Empty => {}
+            PaletteCommand::KillPort(port) => {
+                let pid = self
+                    .state
+                    .latest
+                    .as_ref()
+                    .and_then(|s| s.ports.iter().find(|p| p.local_port == port))
+                    .map(|p| p.pid);
+                if let Some(pid) = pid {
+                    self.terminate_pid_with_toast(pid);
+                } else if let Some(ui) = &mut self.ui {
+                    ui.show_toast(format!("未找到监听 :{port} 的进程"));
+                }
+            }
+            PaletteCommand::FindLock(path) => self.inspect_file_locks(&path),
+            PaletteCommand::ServiceControl { op, name } => {
+                let res = match op {
+                    ServiceOp::Start => start_service(&name),
+                    ServiceOp::Stop => stop_service(&name),
+                    ServiceOp::Restart => restart_service(&name),
+                };
+                let msg = match res {
+                    Ok(()) => format!("已执行服务 {name}"),
+                    Err(e) => format!("服务操作失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.services = list_services().unwrap_or_default();
+                    ui.show_toast(msg);
+                }
+            }
+            PaletteCommand::EcoMode(target) => {
+                let pids = self.resolve_target_pids(&target);
+                let mut ok_cnt = 0usize;
+                for pid in &pids {
+                    if set_efficiency_mode(*pid, true).is_ok() {
+                        ok_cnt += 1;
+                    }
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(format!("已为 {ok_cnt} 个进程开启 EcoQoS"));
+                }
+            }
+            PaletteCommand::TrimMemory(target) => {
+                let pids = self.resolve_target_pids(&target);
+                let mut ok_cnt = 0usize;
+                for pid in &pids {
+                    if empty_working_set(*pid).is_ok() {
+                        ok_cnt += 1;
+                    }
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(format!("已清理 {ok_cnt} 个进程工作集"));
+                }
+            }
+            PaletteCommand::SetThemeDark(dark) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.theme = if dark { Theme::dark() } else { Theme::light() };
+                    ui.show_toast(if dark {
+                        "已切换深色主题"
+                    } else {
+                        "已切换浅色主题"
+                    });
+                }
+            }
+            PaletteCommand::Elevate => {
+                let ok = relaunch_elevated();
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(if ok {
+                        "正在请求 UAC 提权..."
+                    } else {
+                        "未能发起 UAC 提权"
+                    });
+                }
+            }
+            PaletteCommand::FuzzyJump(q) => {
+                let lower = q.trim().to_lowercase();
+                if let Some(rest) = lower.strip_prefix("tab ") {
+                    let target = match rest.trim() {
+                        "processes" | "进程" => Some(ActiveTab::Processes),
+                        "performance" | "perf" | "性能" => Some(ActiveTab::Performance),
+                        "startup" | "启动" => Some(ActiveTab::Startup),
+                        "users" | "用户" => Some(ActiveTab::Users),
+                        "details" | "详细" => Some(ActiveTab::Details),
+                        "services" | "服务" => Some(ActiveTab::Services),
+                        "network" | "网络" => Some(ActiveTab::Network),
+                        "settings" | "设置" => Some(ActiveTab::Settings),
+                        _ => None,
+                    };
+                    if let (Some(tab), Some(ui)) = (target, &mut self.ui) {
+                        ui.active_tab = tab;
+                        ui.reset_scroll();
+                        return;
+                    }
+                }
+                if let Some(pid_str) = lower.strip_prefix("pid ") {
+                    if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                        self.state.selected_pid = Some(pid);
+                        self.state.mode = ViewMode::Pro;
+                        if let Some(ui) = &mut self.ui {
+                            ui.active_tab = ActiveTab::Processes;
+                        }
+                        self.refresh_selected_detail();
+                        return;
+                    }
+                }
+                self.state.search_query = q;
+                if let Some(ui) = &mut self.ui {
+                    ui.active_tab = ActiveTab::Processes;
+                    ui.reset_scroll();
+                }
+            }
+        }
+    }
 }
 
 impl WindowHandler for PulseApp {
@@ -250,6 +388,7 @@ impl WindowHandler for PulseApp {
             ui.is_elevated = is_elevated();
             ui.sessions = list_user_sessions().unwrap_or_default();
             ui.services = list_services().unwrap_or_default();
+            ui.rules = load_rules();
             self.ui = Some(ui);
         }
         self.restart_collector(1000);
@@ -319,6 +458,7 @@ impl WindowHandler for PulseApp {
                 ui.close_context_menu();
             }
             ui.search_focused = action == UiAction::FocusSearch;
+            ui.rule_input_focused = action == UiAction::FocusRuleInput;
             if ui.run_modal_open {
                 ui.run_input_focused = action == UiAction::FocusRunInput;
             }
@@ -959,7 +1099,78 @@ impl WindowHandler for PulseApp {
                     }
                 }
             }
-            UiAction::FocusSearch | UiAction::FocusRunInput => {}
+            UiAction::FocusSearch | UiAction::FocusRunInput | UiAction::FocusRuleInput => {}
+            UiAction::OpenPalette => {
+                if let Some(ui) = &mut self.ui {
+                    ui.palette_open = true;
+                    ui.palette_input.clear();
+                    ui.palette_selected = 0;
+                }
+            }
+            UiAction::ClosePalette => {
+                if let Some(ui) = &mut self.ui {
+                    ui.palette_open = false;
+                }
+            }
+            UiAction::ExecutePaletteIdx(idx) => {
+                let cmd_text = self
+                    .ui
+                    .as_ref()
+                    .and_then(|ui| {
+                        ui.palette_suggestions(&self.state)
+                            .get(idx)
+                            .map(|s| s.2.clone())
+                    })
+                    .unwrap_or_default();
+                if let Some(ui) = &mut self.ui {
+                    ui.palette_open = false;
+                }
+                if !cmd_text.is_empty() {
+                    self.execute_palette_command(&cmd_text);
+                }
+            }
+            UiAction::CycleRuleAction => {
+                if let Some(ui) = &mut self.ui {
+                    ui.rule_action_idx = (ui.rule_action_idx + 1) % 3;
+                }
+            }
+            UiAction::AddRule => {
+                if let Some(ui) = &mut self.ui {
+                    let pat = ui.rule_input.trim().to_owned();
+                    if pat.is_empty() {
+                        ui.show_toast("请输入进程名 (如 chrome.exe)");
+                    } else {
+                        let next_id = ui.rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+                        let action = ui.current_rule_action();
+                        ui.rules.push(WatchdogRule {
+                            id: next_id,
+                            process_pattern: pat.clone(),
+                            action,
+                            enabled: true,
+                        });
+                        ui.rule_input.clear();
+                        let _ = save_rules(&ui.rules);
+                        ui.show_toast(format!("已添加规则: {pat}"));
+                    }
+                }
+            }
+            UiAction::ToggleRule(idx) => {
+                if let Some(ui) = &mut self.ui {
+                    if let Some(rule) = ui.rules.get_mut(idx) {
+                        rule.enabled = !rule.enabled;
+                        let _ = save_rules(&ui.rules);
+                    }
+                }
+            }
+            UiAction::DeleteRule(idx) => {
+                if let Some(ui) = &mut self.ui {
+                    if idx < ui.rules.len() {
+                        let removed = ui.rules.remove(idx);
+                        let _ = save_rules(&ui.rules);
+                        ui.show_toast(format!("已删除规则: {}", removed.process_pattern));
+                    }
+                }
+            }
             UiAction::WinMinimize => {
                 let to_tray = self.ui.as_ref().is_some_and(|u| u.minimize_to_tray);
                 if to_tray {
@@ -1016,6 +1227,7 @@ impl WindowHandler for PulseApp {
                 .ui
                 .as_ref()
                 .map_or(0, |u| self.state.visible_services(&u.services).len()),
+            Some(ActiveTab::Settings) => 24,
             _ => self.state.visible_process_items().len(),
         };
         if let Some(ui) = &mut self.ui {
@@ -1058,6 +1270,63 @@ impl WindowHandler for PulseApp {
                 self.ensure_animating(hwnd);
                 invalidate(hwnd);
             }
+            return;
+        }
+
+        if ctrl && (vk == b'K' as u16) {
+            if let Some(ui) = &mut self.ui {
+                ui.close_context_menu();
+                ui.palette_open = !ui.palette_open;
+                if ui.palette_open {
+                    ui.palette_input.clear();
+                    ui.palette_selected = 0;
+                    ui.search_focused = false;
+                }
+            }
+            self.ensure_animating(hwnd);
+            invalidate(hwnd);
+            return;
+        }
+
+        if self.ui.as_ref().is_some_and(|u| u.palette_open) {
+            match vk {
+                0x1B => {
+                    if let Some(ui) = &mut self.ui {
+                        ui.palette_open = false;
+                    }
+                }
+                0x26 => {
+                    if let Some(ui) = &mut self.ui {
+                        ui.palette_selected = ui.palette_selected.saturating_sub(1);
+                    }
+                }
+                0x28 => {
+                    if let Some(ui) = &mut self.ui {
+                        let max_idx = ui.palette_suggestions(&self.state).len().saturating_sub(1);
+                        ui.palette_selected = (ui.palette_selected + 1).min(max_idx);
+                    }
+                }
+                0x0D => {
+                    let raw = self.ui.as_ref().map_or_else(String::new, |ui| {
+                        let input = ui.palette_input.trim();
+                        if input.contains(' ') || input.starts_with(':') {
+                            input.to_owned()
+                        } else {
+                            ui.palette_suggestions(&self.state)
+                                .get(ui.palette_selected)
+                                .map(|s| s.2.clone())
+                                .unwrap_or_else(|| input.to_owned())
+                        }
+                    });
+                    if let Some(ui) = &mut self.ui {
+                        ui.palette_open = false;
+                    }
+                    self.execute_palette_command(&raw);
+                }
+                _ => {}
+            }
+            self.ensure_animating(hwnd);
+            invalidate(hwnd);
             return;
         }
 
@@ -1226,6 +1495,26 @@ impl WindowHandler for PulseApp {
 
     fn on_char(&mut self, hwnd: HWND, ch: char) {
         if let Some(ui) = &mut self.ui {
+            if ui.palette_open {
+                if ch == '\u{8}' {
+                    ui.palette_input.pop();
+                    ui.palette_selected = 0;
+                } else if !ch.is_control() {
+                    ui.palette_input.push(ch);
+                    ui.palette_selected = 0;
+                }
+                invalidate(hwnd);
+                return;
+            }
+            if ui.rule_input_focused {
+                if ch == '\u{8}' {
+                    ui.rule_input.pop();
+                } else if !ch.is_control() {
+                    ui.rule_input.push(ch);
+                }
+                invalidate(hwnd);
+                return;
+            }
             if ui.run_modal_open && ui.run_input_focused {
                 if ch == '\u{8}' {
                     ui.run_input.pop();
@@ -1288,8 +1577,17 @@ impl WindowHandler for PulseApp {
                 (snap.summary.memory_used_bytes as f64 / snap.summary.memory_total_bytes as f64
                     * 100.0) as f32
             };
-            self.state.apply_snapshot(snap);
+            self.state.apply_snapshot(snap.clone());
             update_tray_icon_metrics(hwnd, cpu, mem_pct);
+            let alerts = if let Some(ui) = &self.ui {
+                self.rule_evaluator.evaluate(&ui.rules, &snap.processes)
+            } else {
+                Vec::new()
+            };
+            if let (Some(first_alert), Some(ui)) = (alerts.first(), &mut self.ui) {
+                ui.show_toast(first_alert.message.clone());
+                self.ensure_animating(hwnd);
+            }
             if self.state.mode == ViewMode::Pro
                 && self
                     .ui
