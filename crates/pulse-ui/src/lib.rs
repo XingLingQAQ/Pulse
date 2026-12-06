@@ -483,6 +483,8 @@ pub struct PulseUi {
     selected_row_index: Option<usize>,
     header_rect: Rect,
     search_rect: Rect,
+    #[cfg(test)]
+    header_control_rects: Vec<Rect>,
     list_viewport: Rect,
     list_content_h: f32,
     col_widths: [[Option<f32>; 8]; 5],
@@ -765,6 +767,8 @@ impl PulseUi {
             selected_row_index: None,
             header_rect: Rect::default(),
             search_rect: Rect::default(),
+            #[cfg(test)]
+            header_control_rects: Vec::new(),
             list_viewport: Rect::default(),
             list_content_h: 0.0,
             col_widths: [[None; 8]; 5],
@@ -2529,51 +2533,65 @@ impl PulseUi {
 
     fn draw_header(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
+        #[cfg(test)]
+        self.header_control_rects.clear();
         let line_y = (r.y + r.h).round() - 0.5;
         self.painter
             .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, t.border);
-
-        let crumb = self.active_tab.title();
-        let crumb_w = 80.0;
-        self.painter.draw_text(
-            crumb,
-            Rect::new(r.x + 20.0, r.y, crumb_w, r.h),
-            FontStyle::BodyMedium,
-            TextAlign::Left,
-            t.text_1,
-        );
-
-        let pill_text = if let Some(snap) = &state.latest {
-            let s = &snap.summary;
-            format_text(
-                &mut self.fmt_buf,
-                format_args!(
-                    "CPU {:>2.0}% · {:>4.1} GB",
-                    s.total_cpu_percent,
-                    s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                ),
-            )
-        } else {
-            "CPU  —% ·  —.- GB"
-        };
-        let pill_x = r.x + 20.0 + crumb_w + 6.0;
-        let pill_r = Rect::new(pill_x, r.y + 11.0, 148.0, 22.0);
-        self.painter.fill_rounded_rect(pill_r, 11.0, t.subtle);
-        self.painter
-            .stroke_rounded_rect(pill_r, 11.0, 1.0, t.border);
-        self.painter.draw_text(
-            &pill_text,
-            pill_r,
-            FontStyle::SmallMono,
-            TextAlign::Center,
-            t.text_2,
-        );
 
         let cap_w = 44.0 * 3.0;
         let run_w = 98.0;
         let sep_x = (r.x + r.w - cap_w - 8.0).round() + 0.5;
         let run_r = Rect::new(sep_x - 8.0 - run_w, r.y + 9.0, run_w, 26.0);
         let spy_r = Rect::new(run_r.x - 8.0 - 28.0, r.y + 9.0, 28.0, 26.0);
+        let right_edge = spy_r.x - 12.0;
+
+        let crumb = self.active_tab.title();
+        let crumb_w = 80.0;
+        let crumb_r = Rect::new(r.x + 20.0, r.y, crumb_w, r.h);
+        self.painter.draw_text(
+            crumb,
+            crumb_r,
+            FontStyle::BodyMedium,
+            TextAlign::Left,
+            t.text_1,
+        );
+        #[cfg(test)]
+        self.header_control_rects.push(crumb_r);
+
+        let mut left_content_end = crumb_r.x + crumb_r.w;
+
+        let pill_w = 148.0;
+        let pill_x = left_content_end + 6.0;
+        if pill_x + pill_w <= right_edge {
+            let pill_text = if let Some(snap) = &state.latest {
+                let s = &snap.summary;
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!(
+                        "CPU {:>2.0}% · {:>4.1} GB",
+                        s.total_cpu_percent,
+                        s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    ),
+                )
+            } else {
+                "CPU  —% ·  —.- GB"
+            };
+            let pill_r = Rect::new(pill_x, r.y + 11.0, pill_w, 22.0);
+            self.painter.fill_rounded_rect(pill_r, 11.0, t.subtle);
+            self.painter
+                .stroke_rounded_rect(pill_r, 11.0, 1.0, t.border);
+            self.painter.draw_text(
+                &pill_text,
+                pill_r,
+                FontStyle::SmallMono,
+                TextAlign::Center,
+                t.text_2,
+            );
+            left_content_end = pill_r.x + pill_r.w;
+            #[cfg(test)]
+            self.header_control_rects.push(pill_r);
+        }
 
         self.draw_outline_btn_inner(
             spy_r,
@@ -2585,6 +2603,8 @@ impl PulseUi {
             1.0,
             FontStyle::Small,
         );
+        #[cfg(test)]
+        self.header_control_rects.push(spy_r);
         let cx = (spy_r.x + spy_r.w * 0.5).round();
         let cy = (spy_r.y + spy_r.h * 0.5).round();
         self.painter.stroke_rounded_rect(
@@ -2603,6 +2623,8 @@ impl PulseUi {
             .draw_line(cx, cy + 3.0, cx, cy + 7.5, 1.1, t.text_2);
 
         self.draw_outline_btn(run_r, "+ 运行新任务", false, false, UiAction::OpenRunModal);
+        #[cfg(test)]
+        self.header_control_rects.push(run_r);
         self.painter
             .draw_line(sep_x, r.y + 15.0, sep_x, r.y + 29.0, 1.0, t.border_strong);
 
@@ -2632,54 +2654,69 @@ impl PulseUi {
                 },
             );
             self.hit_regions.push(HitRegion { rect: cr, action });
+            #[cfg(test)]
+            self.header_control_rects.push(cr);
         }
 
-        let min_left = pill_x + pill_r.w + 14.0;
-        let max_right = spy_r.x - 12.0;
-        let avail = (max_right - min_left).max(0.0);
-        let search_w = avail.min(380.0);
-        let search_x =
-            safe_clamp(r.x + (r.w - search_w) * 0.5, min_left, max_right - search_w).round();
-        let search_r = Rect::new(search_x, r.y + 8.0, search_w, 28.0);
-        self.search_rect = search_r;
-        self.text_input_rects.push(search_r);
+        let show_search = !matches!(
+            self.active_tab,
+            ActiveTab::Settings | ActiveTab::MemoryCleaner | ActiveTab::Performance
+        );
+        let left_edge = left_content_end + 12.0;
+        let avail = (right_edge - left_edge).max(0.0);
+        if show_search && avail >= 120.0 {
+            let search_w = avail.min(380.0);
+            let search_x = safe_clamp(
+                r.x + (r.w - search_w) * 0.5,
+                left_edge,
+                right_edge - search_w,
+            )
+            .round();
+            let search_r = Rect::new(search_x, r.y + 8.0, search_w, 28.0);
+            self.search_rect = search_r;
+            self.text_input_rects.push(search_r);
 
-        self.painter.fill_rounded_rect(search_r, 8.0, t.subtle);
-        self.painter.stroke_rounded_rect(
-            search_r,
-            8.0,
-            1.0,
-            if self.search_focused {
-                t.border_strong
-            } else {
-                t.border
-            },
-        );
+            self.painter.fill_rounded_rect(search_r, 8.0, t.subtle);
+            self.painter.stroke_rounded_rect(
+                search_r,
+                8.0,
+                1.0,
+                if self.search_focused {
+                    t.border_strong
+                } else {
+                    t.border
+                },
+            );
 
-        self.draw_text_with_caret(
-            &state.search_query,
-            "搜索进程、服务、:端口 或拖入文件查占用",
-            Rect::new(
-                search_r.x + 12.0,
-                search_r.y,
-                (search_r.w - 62.0).max(0.0),
-                search_r.h,
-            ),
-            FontStyle::Small,
-            self.search_focused,
-            1.0,
-        );
-        self.painter.draw_text(
-            "Ctrl+F",
-            Rect::new(search_r.x + search_r.w - 50.0, search_r.y, 40.0, search_r.h),
-            FontStyle::SmallMono,
-            TextAlign::Right,
-            t.text_3,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: search_r,
-            action: UiAction::FocusSearch,
-        });
+            self.draw_text_with_caret(
+                &state.search_query,
+                "搜索进程、服务、:端口 或拖入文件查占用",
+                Rect::new(
+                    search_r.x + 12.0,
+                    search_r.y,
+                    (search_r.w - 62.0).max(0.0),
+                    search_r.h,
+                ),
+                FontStyle::Small,
+                self.search_focused,
+                1.0,
+            );
+            self.painter.draw_text(
+                "Ctrl+F",
+                Rect::new(search_r.x + search_r.w - 50.0, search_r.y, 40.0, search_r.h),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                t.text_3,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: search_r,
+                action: UiAction::FocusSearch,
+            });
+            #[cfg(test)]
+            self.header_control_rects.push(search_r);
+        } else {
+            self.search_rect = Rect::default();
+        }
     }
 
     fn draw_processes_tab(&mut self, r: Rect, state: &AppState, items: &[ProcessListItem]) {
@@ -7731,10 +7768,7 @@ impl PulseUi {
         let body = self.draw_page_header(r, "设置", "外观、系统接管、自动规则与渲染配置", "");
 
         self.list_viewport = body;
-        let pw = (body.w - 64.0)
-            .clamp(520.0, 760.0)
-            .min(body.w - 32.0)
-            .max(260.0);
+        let pw = (body.w - 48.0).min(820.0).max(260.0);
         let px = (body.x + (body.w - pw) * 0.5).floor();
         let mut y = body.y + 20.0 - self.scroll_offset;
 
@@ -7751,13 +7785,25 @@ impl PulseUi {
             t.text_3,
         );
         y += 22.0;
-        let card1_h = 522.0;
+
+        let c1_r0_h = Self::setting_seg_row_h(pw, 152.0, 240.0);
+        let c1_r1_h = Self::setting_seg_row_h(pw, 272.0, 280.0);
+        let c1_r2_h = Self::setting_seg_row_h(pw, 234.0, 240.0);
+        let c1_r3_h = Self::setting_seg_row_h(pw, 168.0, 240.0);
+        let c1_r4_h = Self::setting_seg_row_h(pw, 162.0, 200.0);
+        let c1_r5_h = Self::setting_seg_row_h(pw, 226.0, 220.0);
+        let c1_r6_h = Self::setting_seg_row_h(pw, 100.0, 220.0);
+        let c1_r7_h = Self::setting_seg_row_h(pw, 258.0, 340.0);
+        let c1_r8_h = 58.0;
+        let card1_h =
+            c1_r0_h + c1_r1_h + c1_r2_h + c1_r3_h + c1_r4_h + c1_r5_h + c1_r6_h + c1_r7_h + c1_r8_h;
         let card1 = Rect::new(px, y, pw, card1_h);
         self.painter.fill_rounded_rect(card1, 10.0, t.panel);
         self.painter.stroke_rounded_rect(card1, 10.0, 1.0, t.border);
 
+        let mut cy = y;
         self.draw_setting_row_seg(
-            Rect::new(px, y, pw, 58.0),
+            Rect::new(px, cy, pw, c1_r0_h),
             "主题模式",
             "极简纯白 (Light) 或曜石深黑 (Dark) 主题",
             &[
@@ -7774,11 +7820,12 @@ impl PulseUi {
             ],
             152.0,
         );
+        cy += c1_r0_h;
         self.painter
-            .draw_line(px, y + 58.5, px + pw, y + 58.5, 1.0, t.border);
+            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
 
         self.draw_setting_row_seg(
-            Rect::new(px, y + 58.0, pw, 58.0),
+            Rect::new(px, cy, pw, c1_r1_h),
             "强调色 (Accent Color)",
             "全局应用于指示条、开关、进度条、图表曲线与浮窗点缀",
             &[
@@ -7805,11 +7852,12 @@ impl PulseUi {
             ],
             272.0,
         );
+        cy += c1_r1_h;
         self.painter
-            .draw_line(px, y + 116.5, px + pw, y + 116.5, 1.0, t.border);
+            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
 
         self.draw_setting_row_seg(
-            Rect::new(px, y + 116.0, pw, 58.0),
+            Rect::new(px, cy, pw, c1_r2_h),
             "列表行密度",
             "调整进程、服务、启动项等列表的行高间距",
             &[
@@ -7831,11 +7879,12 @@ impl PulseUi {
             ],
             234.0,
         );
+        cy += c1_r2_h;
         self.painter
-            .draw_line(px, y + 174.5, px + pw, y + 174.5, 1.0, t.border);
+            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
 
         self.draw_setting_row_seg(
-            Rect::new(px, y + 174.0, pw, 58.0),
+            Rect::new(px, cy, pw, c1_r3_h),
             "界面字号缩放",
             "即时重建 DirectWrite 文本格式，清晰无模糊",
             &[
@@ -7857,11 +7906,12 @@ impl PulseUi {
             ],
             168.0,
         );
+        cy += c1_r3_h;
         self.painter
-            .draw_line(px, y + 232.5, px + pw, y + 232.5, 1.0, t.border);
+            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
 
         self.draw_setting_row_seg(
-            Rect::new(px, y + 232.0, pw, 58.0),
+            Rect::new(px, cy, pw, c1_r4_h),
             "刷新频率",
             "系统快照采样间隔",
             &[
@@ -7883,11 +7933,12 @@ impl PulseUi {
             ],
             162.0,
         );
+        cy += c1_r4_h;
         self.painter
-            .draw_line(px, y + 290.5, px + pw, y + 290.5, 1.0, t.border);
+            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
 
         self.draw_setting_row_seg(
-            Rect::new(px, y + 290.0, pw, 58.0),
+            Rect::new(px, cy, pw, c1_r5_h),
             "托盘图标样式",
             "纯白瑞士极简托盘图标风格",
             &[
@@ -7909,8 +7960,9 @@ impl PulseUi {
             ],
             226.0,
         );
+        cy += c1_r5_h;
         self.painter
-            .draw_line(px, y + 348.5, px + pw, y + 348.5, 1.0, t.border);
+            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
 
         let def_tab_name = match self.default_tab {
             1 => "性能",
@@ -7923,33 +7975,45 @@ impl PulseUi {
             8 => "个性化设置",
             _ => "进程",
         };
-        let dt_row = Rect::new(px, y + 348.0, pw, 58.0);
+        let dt_row = Rect::new(px, cy, pw, c1_r6_h);
+        let dt_stacked = c1_r6_h > 60.0;
+        let dt_text_w = if dt_stacked {
+            dt_row.w - 32.0
+        } else {
+            dt_row.w - 148.0
+        };
         self.painter.draw_text(
             "默认启动页面",
-            Rect::new(dt_row.x + 16.0, dt_row.y + 10.0, dt_row.w - 140.0, 18.0),
+            Rect::new(dt_row.x + 16.0, dt_row.y + 10.0, dt_text_w, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
             t.text_1,
         );
         self.painter.draw_text(
             "打开 Pulse 时默认进入的标签页",
-            Rect::new(dt_row.x + 16.0, dt_row.y + 30.0, dt_row.w - 140.0, 16.0),
+            Rect::new(dt_row.x + 16.0, dt_row.y + 30.0, dt_text_w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
         );
+        let dt_btn_r = if dt_stacked {
+            Rect::new(dt_row.x + 16.0, dt_row.y + 50.0, 100.0, 28.0)
+        } else {
+            Rect::new(dt_row.x + dt_row.w - 116.0, dt_row.y + 14.0, 100.0, 30.0)
+        };
         self.draw_outline_btn(
-            Rect::new(dt_row.x + dt_row.w - 116.0, dt_row.y + 14.0, 100.0, 30.0),
+            dt_btn_r,
             def_tab_name,
             false,
             false,
             UiAction::CycleDefaultTab,
         );
+        cy += c1_r6_h;
         self.painter
-            .draw_line(px, y + 406.5, px + pw, y + 406.5, 1.0, t.border);
+            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
 
         self.draw_setting_row_seg(
-            Rect::new(px, y + 406.0, pw, 58.0),
+            Rect::new(px, cy, pw, c1_r7_h),
             "关闭主窗口时",
             "每次询问，或直接最小化到系统托盘（释放画布省内存）/ 直接退出",
             &[
@@ -7971,17 +8035,18 @@ impl PulseUi {
             ],
             258.0,
         );
+        cy += c1_r7_h;
         self.painter
-            .draw_line(px, y + 464.5, px + pw, y + 464.5, 1.0, t.border);
+            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
 
         self.draw_setting_row_switch(
-            Rect::new(px, y + 464.0, pw, 58.0),
+            Rect::new(px, cy, pw, c1_r8_h),
             "主窗口始终置顶",
             "保持 Pulse 主窗口位于其他普通窗口之上",
             self.always_on_top,
             UiAction::ToggleAlwaysOnTop,
         );
-        y += card1_h + 22.0;
+        y += card1_h + 18.0;
 
         self.painter.draw_text(
             "桌面浮窗",
@@ -7991,94 +8056,6 @@ impl PulseUi {
             t.text_3,
         );
         y += 22.0;
-        let pill_card_h = 464.0;
-        let pill_card = Rect::new(px, y, pw, pill_card_h);
-        self.painter.fill_rounded_rect(pill_card, 10.0, t.panel);
-        self.painter
-            .stroke_rounded_rect(pill_card, 10.0, 1.0, t.border);
-        self.draw_setting_row_switch(
-            Rect::new(px, y, pw, 58.0),
-            "开启桌面浮窗",
-            "独立置顶监控浮窗，支持双击呼出主窗口与右键自定义菜单",
-            self.floating_pill_enabled,
-            UiAction::ToggleFloatingPill,
-        );
-        self.painter
-            .draw_line(px, y + 58.5, px + pw, y + 58.5, 1.0, t.border);
-
-        self.draw_setting_row_seg(
-            Rect::new(px, y + 58.0, pw, 58.0),
-            "浮窗样式",
-            "极简胶囊 / 双行卡片（含快捷清理）/ 24px 微标条",
-            &[
-                (
-                    "极简胶囊",
-                    self.floating_pill_style == 0,
-                    UiAction::SetFloatingPillStyle(0),
-                ),
-                (
-                    "双行卡片",
-                    self.floating_pill_style == 1,
-                    UiAction::SetFloatingPillStyle(1),
-                ),
-                (
-                    "微标条",
-                    self.floating_pill_style == 2,
-                    UiAction::SetFloatingPillStyle(2),
-                ),
-            ],
-            222.0,
-        );
-        self.painter
-            .draw_line(px, y + 116.5, px + pw, y + 116.5, 1.0, t.border);
-
-        self.draw_setting_row_seg(
-            Rect::new(px, y + 116.0, pw, 58.0),
-            "浮窗透明度",
-            "通过 WS_EX_LAYERED 调节浮窗整体不透明度",
-            &[
-                (
-                    "100%",
-                    self.floating_pill_opacity == 100,
-                    UiAction::SetFloatingPillOpacity(100),
-                ),
-                (
-                    "92%",
-                    self.floating_pill_opacity == 92,
-                    UiAction::SetFloatingPillOpacity(92),
-                ),
-                (
-                    "82%",
-                    self.floating_pill_opacity == 82,
-                    UiAction::SetFloatingPillOpacity(82),
-                ),
-                (
-                    "72%",
-                    self.floating_pill_opacity == 72,
-                    UiAction::SetFloatingPillOpacity(72),
-                ),
-            ],
-            212.0,
-        );
-        self.painter
-            .draw_line(px, y + 174.5, px + pw, y + 174.5, 1.0, t.border);
-
-        // Display items row (CPU / MEM / NET / GPU / BARS)
-        let items_row = Rect::new(px, y + 174.0, pw, 58.0);
-        self.painter.draw_text(
-            "显示指标项",
-            Rect::new(items_row.x + 16.0, items_row.y + 10.0, 160.0, 18.0),
-            FontStyle::BodyMedium,
-            TextAlign::Left,
-            t.text_1,
-        );
-        self.painter.draw_text(
-            "自由开关浮窗内显示的指标与迷你进度条",
-            Rect::new(items_row.x + 16.0, items_row.y + 30.0, pw - 330.0, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
         let item_pills = [
             (
                 "CPU",
@@ -8112,58 +8089,170 @@ impl PulseUi {
             ),
         ];
         let total_pills_w: f32 = item_pills.iter().map(|p| p.3).sum::<f32>() + 4.0 * 6.0;
-        let mut ipx = items_row.x + items_row.w - 16.0 - total_pills_w;
+        let p_r0_h = 58.0;
+        let p_r1_h = Self::setting_seg_row_h(pw, 222.0, 260.0);
+        let p_r2_h = Self::setting_seg_row_h(pw, 212.0, 250.0);
+        let p_r3_h = Self::setting_seg_row_h(pw, total_pills_w, 250.0);
+        let p_r4_h = 58.0;
+        let p_r5_h = 58.0;
+        let p_r6_h = 58.0;
+        let p_r7_h = 58.0;
+        let pill_card_h = p_r0_h + p_r1_h + p_r2_h + p_r3_h + p_r4_h + p_r5_h + p_r6_h + p_r7_h;
+        let pill_card = Rect::new(px, y, pw, pill_card_h);
+        self.painter.fill_rounded_rect(pill_card, 10.0, t.panel);
+        self.painter
+            .stroke_rounded_rect(pill_card, 10.0, 1.0, t.border);
+
+        let mut py = y;
+        self.draw_setting_row_switch(
+            Rect::new(px, py, pw, p_r0_h),
+            "开启桌面浮窗",
+            "独立置顶监控浮窗，支持双击呼出主窗口与右键自定义菜单",
+            self.floating_pill_enabled,
+            UiAction::ToggleFloatingPill,
+        );
+        py += p_r0_h;
+        self.painter
+            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
+
+        self.draw_setting_row_seg(
+            Rect::new(px, py, pw, p_r1_h),
+            "浮窗样式",
+            "极简胶囊 / 双行卡片（含快捷清理）/ 24px 微标条",
+            &[
+                (
+                    "极简胶囊",
+                    self.floating_pill_style == 0,
+                    UiAction::SetFloatingPillStyle(0),
+                ),
+                (
+                    "双行卡片",
+                    self.floating_pill_style == 1,
+                    UiAction::SetFloatingPillStyle(1),
+                ),
+                (
+                    "微标条",
+                    self.floating_pill_style == 2,
+                    UiAction::SetFloatingPillStyle(2),
+                ),
+            ],
+            222.0,
+        );
+        py += p_r1_h;
+        self.painter
+            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
+
+        self.draw_setting_row_seg(
+            Rect::new(px, py, pw, p_r2_h),
+            "浮窗透明度",
+            "通过 WS_EX_LAYERED 调节浮窗整体不透明度",
+            &[
+                (
+                    "100%",
+                    self.floating_pill_opacity == 100,
+                    UiAction::SetFloatingPillOpacity(100),
+                ),
+                (
+                    "92%",
+                    self.floating_pill_opacity == 92,
+                    UiAction::SetFloatingPillOpacity(92),
+                ),
+                (
+                    "82%",
+                    self.floating_pill_opacity == 82,
+                    UiAction::SetFloatingPillOpacity(82),
+                ),
+                (
+                    "72%",
+                    self.floating_pill_opacity == 72,
+                    UiAction::SetFloatingPillOpacity(72),
+                ),
+            ],
+            212.0,
+        );
+        py += p_r2_h;
+        self.painter
+            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
+
+        // Display items row (CPU / MEM / NET / GPU / BARS)
+        let items_row = Rect::new(px, py, pw, p_r3_h);
+        let items_stacked = p_r3_h > 60.0;
+        let items_text_w = if items_stacked {
+            items_row.w - 32.0
+        } else {
+            items_row.w - total_pills_w - 48.0
+        };
+        self.painter.draw_text(
+            "显示指标项",
+            Rect::new(items_row.x + 16.0, items_row.y + 10.0, items_text_w, 18.0),
+            FontStyle::BodyMedium,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            "自由开关浮窗内显示的指标与迷你进度条",
+            Rect::new(items_row.x + 16.0, items_row.y + 30.0, items_text_w, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        let (mut ipx, ipy) = if items_stacked {
+            (items_row.x + 16.0, items_row.y + 50.0)
+        } else {
+            (
+                items_row.x + items_row.w - 16.0 - total_pills_w,
+                items_row.y + 15.0,
+            )
+        };
         for (lbl, on, act, bw) in item_pills {
-            self.draw_outline_btn(
-                Rect::new(ipx, items_row.y + 15.0, bw, 28.0),
-                lbl,
-                on,
-                false,
-                act,
-            );
+            self.draw_outline_btn(Rect::new(ipx, ipy, bw, 28.0), lbl, on, false, act);
             ipx += bw + 6.0;
         }
+        py += p_r3_h;
         self.painter
-            .draw_line(px, y + 232.5, px + pw, y + 232.5, 1.0, t.border);
+            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
 
         self.draw_setting_row_switch(
-            Rect::new(px, y + 232.0, pw, 58.0),
+            Rect::new(px, py, pw, p_r4_h),
             "锁定浮窗位置",
             "开启后禁止左键拖拽移动浮窗，防止误触",
             self.floating_pill_locked,
             UiAction::ToggleFloatingPillLocked,
         );
+        py += p_r4_h;
         self.painter
-            .draw_line(px, y + 290.5, px + pw, y + 290.5, 1.0, t.border);
+            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
 
         self.draw_setting_row_switch(
-            Rect::new(px, y + 290.0, pw, 58.0),
+            Rect::new(px, py, pw, p_r5_h),
             "拖拽贴边吸附",
             "拖动浮窗靠近屏幕边缘时自动对齐吸附",
             self.floating_pill_snap_edge,
             UiAction::ToggleFloatingPillSnapEdge,
         );
+        py += p_r5_h;
         self.painter
-            .draw_line(px, y + 348.5, px + pw, y + 348.5, 1.0, t.border);
+            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
 
         self.draw_setting_row_switch(
-            Rect::new(px, y + 348.0, pw, 58.0),
+            Rect::new(px, py, pw, p_r6_h),
             "前台全屏应用时自动隐藏",
             "检测到全屏游戏或视频时自动隐藏浮窗，退出全屏后恢复",
             self.floating_pill_auto_hide_fullscreen,
             UiAction::ToggleFloatingPillAutoHide,
         );
+        py += p_r6_h;
         self.painter
-            .draw_line(px, y + 406.5, px + pw, y + 406.5, 1.0, t.border);
+            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
 
         self.draw_setting_row_switch(
-            Rect::new(px, y + 406.0, pw, 58.0),
+            Rect::new(px, py, pw, p_r7_h),
             "固定到任务栏显示",
             "停靠在系统托盘区左侧的任务栏内部，关闭后恢复自由悬浮坐标",
             self.dock_to_taskbar,
             UiAction::ToggleDockToTaskbar,
         );
-        y += pill_card_h + 22.0;
+        y += pill_card_h + 18.0;
 
         self.painter.draw_text(
             "系统集成",
@@ -8173,47 +8262,63 @@ impl PulseUi {
             t.text_3,
         );
         y += 22.0;
-        let card2 = Rect::new(px, y, pw, 174.0);
+        let uac_ctrl_w = if self.is_elevated { 174.0 } else { 118.0 };
+        let uac_h = Self::setting_seg_row_h(pw, uac_ctrl_w, 280.0);
+        let card2_h = 58.0 + 58.0 + uac_h;
+        let card2 = Rect::new(px, y, pw, card2_h);
         self.painter.fill_rounded_rect(card2, 10.0, t.panel);
         self.painter.stroke_rounded_rect(card2, 10.0, 1.0, t.border);
 
+        let mut c2y = y;
         self.draw_setting_row_switch(
-            Rect::new(px, y, pw, 58.0),
+            Rect::new(px, c2y, pw, 58.0),
             "开机自启动",
             "通过 HKCU\\...\\Run 注册表项随当前用户登录自动启动",
             self.launch_at_startup,
             UiAction::ToggleLaunchAtStartup,
         );
+        c2y += 58.0;
         self.painter
-            .draw_line(px, y + 58.5, px + pw, y + 58.5, 1.0, t.border);
+            .draw_line(px, c2y + 0.5, px + pw, c2y + 0.5, 1.0, t.border);
 
         self.draw_setting_row_switch(
-            Rect::new(px, y + 58.0, pw, 58.0),
+            Rect::new(px, c2y, pw, 58.0),
             "接管 Windows 任务管理器 (IFEO)",
             "按 Ctrl+Shift+Esc 时启动 Pulse；支持命令行 pulse.exe --recover-taskmgr 安全恢复",
             self.ifeo_enabled,
             UiAction::ToggleIfeo,
         );
+        c2y += 58.0;
         self.painter
-            .draw_line(px, y + 116.5, px + pw, y + 116.5, 1.0, t.border);
+            .draw_line(px, c2y + 0.5, px + pw, c2y + 0.5, 1.0, t.border);
 
-        let uac_row = Rect::new(px, y + 116.0, pw, 58.0);
+        let uac_row = Rect::new(px, c2y, pw, uac_h);
+        let uac_stacked = uac_h > 60.0;
+        let uac_text_w = if uac_stacked {
+            uac_row.w - 32.0
+        } else {
+            uac_row.w - uac_ctrl_w - 48.0
+        };
         self.painter.draw_text(
             "管理员权限",
-            Rect::new(uac_row.x + 16.0, uac_row.y + 10.0, uac_row.w - 220.0, 18.0),
+            Rect::new(uac_row.x + 16.0, uac_row.y + 10.0, uac_text_w, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
             t.text_1,
         );
         self.painter.draw_text(
             "读取完整系统进程命令行、内核句柄与修改服务/启动项需要提权",
-            Rect::new(uac_row.x + 16.0, uac_row.y + 30.0, uac_row.w - 220.0, 16.0),
+            Rect::new(uac_row.x + 16.0, uac_row.y + 30.0, uac_text_w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
         );
         if self.is_elevated {
-            let badge_r = Rect::new(uac_row.x + uac_row.w - 190.0, uac_row.y + 17.0, 174.0, 24.0);
+            let badge_r = if uac_stacked {
+                Rect::new(uac_row.x + 16.0, uac_row.y + 52.0, 174.0, 24.0)
+            } else {
+                Rect::new(uac_row.x + uac_row.w - 190.0, uac_row.y + 17.0, 174.0, 24.0)
+            };
             self.painter.fill_rounded_rect(badge_r, 6.0, t.accent_soft);
             self.painter.draw_text(
                 "当前权限：管理员（已提权）",
@@ -8223,15 +8328,20 @@ impl PulseUi {
                 t.text_1,
             );
         } else {
+            let uac_btn_r = if uac_stacked {
+                Rect::new(uac_row.x + 16.0, uac_row.y + 50.0, 118.0, 28.0)
+            } else {
+                Rect::new(uac_row.x + uac_row.w - 134.0, uac_row.y + 14.0, 118.0, 30.0)
+            };
             self.draw_outline_btn(
-                Rect::new(uac_row.x + uac_row.w - 134.0, uac_row.y + 14.0, 118.0, 30.0),
+                uac_btn_r,
                 "以管理员身份重启",
                 false,
                 false,
                 UiAction::RequestElevation,
             );
         }
-        y += 196.0;
+        y += card2_h + 18.0;
 
         self.painter.draw_text(
             "渲染与诊断",
@@ -8241,13 +8351,16 @@ impl PulseUi {
             t.text_3,
         );
         y += 22.0;
-        let card3 = Rect::new(px, y, pw, 116.0);
+        let c3_r0_h = Self::setting_seg_row_h(pw, 204.0, 260.0);
+        let c3_r1_h = 58.0;
+        let card3_h = c3_r0_h + c3_r1_h;
+        let card3 = Rect::new(px, y, pw, card3_h);
         self.painter.fill_rounded_rect(card3, 10.0, t.panel);
         self.painter.stroke_rounded_rect(card3, 10.0, 1.0, t.border);
 
         let pref = self.painter.render_preference();
         self.draw_setting_row_seg(
-            Rect::new(px, y, pw, 58.0),
+            Rect::new(px, y, pw, c3_r0_h),
             "渲染引擎",
             format_text(
                 &mut label_buf,
@@ -8275,10 +8388,16 @@ impl PulseUi {
             ],
             204.0,
         );
-        self.painter
-            .draw_line(px, y + 58.5, px + pw, y + 58.5, 1.0, t.border);
+        self.painter.draw_line(
+            px,
+            y + c3_r0_h + 0.5,
+            px + pw,
+            y + c3_r0_h + 0.5,
+            1.0,
+            t.border,
+        );
 
-        let about_row = Rect::new(px, y + 58.0, pw, 58.0);
+        let about_row = Rect::new(px, y + c3_r0_h, pw, c3_r1_h);
         let self_mem = state
             .latest
             .as_ref()
@@ -8289,7 +8408,7 @@ impl PulseUi {
             Rect::new(
                 about_row.x + 16.0,
                 about_row.y + 10.0,
-                about_row.w - 80.0,
+                about_row.w - 88.0,
                 18.0,
             ),
             FontStyle::BodyMedium,
@@ -8304,26 +8423,31 @@ impl PulseUi {
             Rect::new(
                 about_row.x + 16.0,
                 about_row.y + 30.0,
-                about_row.w - 80.0,
+                about_row.w - 88.0,
                 16.0,
             ),
             FontStyle::SmallMono,
             TextAlign::Left,
             t.text_3,
         );
+        let arch_label = if cfg!(target_arch = "aarch64") {
+            "ARM64"
+        } else {
+            "x64"
+        };
         self.painter.draw_text(
-            "x64",
+            arch_label,
             Rect::new(
-                about_row.x + about_row.w - 50.0,
+                about_row.x + about_row.w - 64.0,
                 about_row.y + 18.0,
-                34.0,
+                48.0,
                 22.0,
             ),
             FontStyle::SmallMono,
             TextAlign::Right,
             t.text_3,
         );
-        y += 138.0;
+        y += card3_h + 18.0;
 
         // Group 4: 自动规则 (Watchdog)
         self.painter.draw_text(
@@ -8335,21 +8459,30 @@ impl PulseUi {
         );
         y += 22.0;
 
-        let mem_card_h = 56.0;
+        let btn_w = 46.0;
+        let gap = 6.0;
+        let total_btns_w = 5.0 * btn_w + 4.0 * gap;
+        let mem_card_h = Self::setting_seg_row_h(pw, total_btns_w, 250.0);
+        let mem_stacked = mem_card_h > 60.0;
         let mem_card = Rect::new(px, y, pw, mem_card_h);
         self.painter.fill_rounded_rect(mem_card, 10.0, t.panel);
         self.painter
             .stroke_rounded_rect(mem_card, 10.0, 1.0, t.border);
+        let mem_text_w = if mem_stacked {
+            pw - 32.0
+        } else {
+            pw - total_btns_w - 48.0
+        };
         self.painter.draw_text(
             "物理内存自动温和清理阈值",
-            Rect::new(px + 16.0, y + 10.0, pw - 250.0, 20.0),
+            Rect::new(px + 16.0, y + 10.0, mem_text_w, 20.0),
             FontStyle::Body,
             TextAlign::Left,
             t.text_1,
         );
         self.painter.draw_text(
             "达到阈值时自动执行温和清理（5 分钟冷却）",
-            Rect::new(px + 16.0, y + 30.0, pw - 250.0, 16.0),
+            Rect::new(px + 16.0, y + 30.0, mem_text_w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
@@ -8361,11 +8494,13 @@ impl PulseUi {
             (Some(85), "85%"),
             (Some(90), "90%"),
         ];
-        let btn_w = 46.0;
-        let gap = 6.0;
-        let mut bx = px + pw - 16.0 - (5.0 * btn_w + 4.0 * gap);
+        let (mut bx, by) = if mem_stacked {
+            (px + 16.0, y + 50.0)
+        } else {
+            (px + pw - 16.0 - total_btns_w, y + 15.0)
+        };
         for (val, lbl) in opts {
-            let br = Rect::new(bx, y + 14.0, btn_w, 28.0);
+            let br = Rect::new(bx, by, btn_w, 28.0);
             self.draw_outline_btn(
                 br,
                 lbl,
@@ -8375,17 +8510,23 @@ impl PulseUi {
             );
             bx += btn_w + gap;
         }
-        y += mem_card_h + 10.0;
+        y += mem_card_h + 16.0;
 
         let rule_rows_h = (self.rules.len() as f32 * 46.0).max(46.0);
-        let card4_h = 56.0 + rule_rows_h;
+        let add_bar_stacked = pw < 460.0;
+        let add_bar_h = if add_bar_stacked { 92.0 } else { 56.0 };
+        let card4_h = add_bar_h + rule_rows_h;
         let card4 = Rect::new(px, y, pw, card4_h);
         self.painter.fill_rounded_rect(card4, 10.0, t.panel);
         self.painter.stroke_rounded_rect(card4, 10.0, 1.0, t.border);
 
         // Add rule bar
-        let add_bar = Rect::new(px, y, pw, 56.0);
-        let inp_r = Rect::new(add_bar.x + 14.0, add_bar.y + 13.0, pw - 270.0, 30.0);
+        let add_bar = Rect::new(px, y, pw, add_bar_h);
+        let inp_r = if add_bar_stacked {
+            Rect::new(add_bar.x + 14.0, add_bar.y + 12.0, pw - 28.0, 30.0)
+        } else {
+            Rect::new(add_bar.x + 14.0, add_bar.y + 13.0, pw - 270.0, 30.0)
+        };
         self.painter.fill_rounded_rect(inp_r, 7.0, t.subtle);
         self.painter.stroke_rounded_rect(
             inp_r,
@@ -8416,16 +8557,28 @@ impl PulseUi {
             1 => "优先级: 低于正常",
             _ => "内存 ≥ 1024 MB",
         };
-        let act_btn = Rect::new(inp_r.x + inp_r.w + 8.0, add_bar.y + 13.0, 152.0, 30.0);
+        let (act_btn, add_btn) = if add_bar_stacked {
+            let ab = Rect::new(add_bar.x + 14.0, add_bar.y + 50.0, 152.0, 30.0);
+            let db = Rect::new(ab.x + ab.w + 8.0, add_bar.y + 50.0, 74.0, 30.0);
+            (ab, db)
+        } else {
+            let ab = Rect::new(inp_r.x + inp_r.w + 8.0, add_bar.y + 13.0, 152.0, 30.0);
+            let db = Rect::new(ab.x + ab.w + 8.0, add_bar.y + 13.0, 74.0, 30.0);
+            (ab, db)
+        };
         self.draw_outline_btn(act_btn, act_label, false, false, UiAction::CycleRuleAction);
-
-        let add_btn = Rect::new(act_btn.x + act_btn.w + 8.0, add_bar.y + 13.0, 74.0, 30.0);
         self.draw_outline_btn(add_btn, "+ 添加", false, false, UiAction::AddRule);
 
-        self.painter
-            .draw_line(px, y + 56.5, px + pw, y + 56.5, 1.0, t.border);
+        self.painter.draw_line(
+            px,
+            y + add_bar_h + 0.5,
+            px + pw,
+            y + add_bar_h + 0.5,
+            1.0,
+            t.border,
+        );
 
-        let mut ry = y + 56.0;
+        let mut ry = y + add_bar_h;
         if self.rules.is_empty() {
             self.painter.draw_text(
                 "暂无自动规则 · 添加后将在每次采样时轻量评估",
@@ -9320,6 +9473,18 @@ impl PulseUi {
         self.clip_regions_since(hit_start, dbl_len, rc_len, items_clip);
     }
 
+    fn setting_seg_is_stacked(row_w: f32, seg_w: f32, min_text_w: f32) -> bool {
+        row_w - 32.0 - seg_w - 16.0 < min_text_w
+    }
+
+    fn setting_seg_row_h(row_w: f32, seg_w: f32, min_text_w: f32) -> f32 {
+        if Self::setting_seg_is_stacked(row_w, seg_w, min_text_w) {
+            88.0
+        } else {
+            58.0
+        }
+    }
+
     fn draw_setting_row_seg(
         &mut self,
         row: Rect,
@@ -9329,24 +9494,34 @@ impl PulseUi {
         seg_w: f32,
     ) {
         let t = self.theme;
+        let stacked = row.h > 60.0;
+        let text_w = if stacked {
+            row.w - 32.0
+        } else {
+            row.w - seg_w - 48.0
+        };
         self.painter.draw_text(
             title,
-            Rect::new(row.x + 16.0, row.y + 10.0, row.w - seg_w - 40.0, 18.0),
+            Rect::new(row.x + 16.0, row.y + 10.0, text_w, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
             t.text_1,
         );
         self.painter.draw_text(
             desc,
-            Rect::new(row.x + 16.0, row.y + 30.0, row.w - seg_w - 40.0, 16.0),
+            Rect::new(row.x + 16.0, row.y + 30.0, text_w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
         );
 
-        let seg_r = Rect::new(row.x + row.w - 16.0 - seg_w, row.y + 16.0, seg_w, 26.0);
+        let seg_r = if stacked {
+            Rect::new(row.x + 16.0, row.y + 52.0, seg_w.min(row.w - 32.0), 26.0)
+        } else {
+            Rect::new(row.x + row.w - 16.0 - seg_w, row.y + 16.0, seg_w, 26.0)
+        };
         self.painter.fill_rounded_rect(seg_r, 7.0, t.track);
-        let btn_w = (seg_w - 4.0) / options.len().max(1) as f32;
+        let btn_w = (seg_r.w - 4.0) / options.len().max(1) as f32;
         for (i, (lbl, active, action)) in options.iter().enumerate() {
             let br = Rect::new(seg_r.x + 2.0 + i as f32 * btn_w, seg_r.y + 2.0, btn_w, 22.0);
             if *active {
@@ -10294,6 +10469,149 @@ mod tests {
             Ok(())
         })();
         // SAFETY: `hwnd` was created in this test and is destroyed before returning.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    fn rects_overlap(a: Rect, b: Rect) -> bool {
+        let eps = 0.01;
+        a.x < b.x + b.w - eps
+            && a.x + a.w > b.x + eps
+            && a.y < b.y + b.h - eps
+            && a.y + a.h > b.y + eps
+    }
+
+    #[test]
+    fn header_controls_never_overlap_across_window_sizes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WS_POPUP,
+        };
+        // SAFETY: STATIC is built in; the test owns this hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Pulse header overlap test"),
+                WS_POPUP,
+                0,
+                0,
+                1240,
+                780,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let state = AppState::new();
+            let mut ui = PulseUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+
+            for (w, h) in [(720, 480), (826, 520), (1240, 780)] {
+                // SAFETY: hwnd is valid and owned by this test.
+                unsafe {
+                    SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER)?;
+                }
+                ui.resize(w as u32, h as u32, 96);
+                for tab in [ActiveTab::Settings, ActiveTab::Processes] {
+                    ui.set_active_tab(tab);
+                    ui.paint(hwnd, &state);
+                    if tab == ActiveTab::Settings {
+                        assert_eq!(ui.search_rect.w, 0.0);
+                    }
+                    for i in 0..ui.header_control_rects.len() {
+                        for j in (i + 1)..ui.header_control_rects.len() {
+                            let a = ui.header_control_rects[i];
+                            let b = ui.header_control_rects[j];
+                            assert!(
+                                !rects_overlap(a, b),
+                                "Header overlap at {w}x{h} on {tab:?}: {a:?} vs {b:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn settings_hit_regions_never_overlap_across_window_sizes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WS_POPUP,
+        };
+        // SAFETY: STATIC is built in; the test owns this hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Pulse settings overlap test"),
+                WS_POPUP,
+                0,
+                0,
+                1240,
+                780,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let state = AppState::new();
+            let mut ui = PulseUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.set_active_tab(ActiveTab::Settings);
+
+            for (w, h) in [(720, 480), (826, 520), (992, 624), (1240, 780)] {
+                // SAFETY: hwnd is valid and owned by this test.
+                unsafe {
+                    SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER)?;
+                }
+                ui.resize(w as u32, h as u32, 96);
+                ui.scroll_offset = 0.0;
+                ui.scroll_target = 0.0;
+                ui.paint(hwnd, &state);
+                for i in 0..ui.hit_regions.len() {
+                    for j in (i + 1)..ui.hit_regions.len() {
+                        let a = ui.hit_regions[i].rect;
+                        let b = ui.hit_regions[j].rect;
+                        assert!(
+                            !rects_overlap(a, b),
+                            "Settings HitRegion overlap at {w}x{h} (top): {:?} ({a:?}) vs {:?} ({b:?})",
+                            ui.hit_regions[i].action,
+                            ui.hit_regions[j].action
+                        );
+                    }
+                }
+                ui.scroll_to_edge(true, 0);
+                ui.paint(hwnd, &state);
+                for i in 0..ui.hit_regions.len() {
+                    for j in (i + 1)..ui.hit_regions.len() {
+                        let a = ui.hit_regions[i].rect;
+                        let b = ui.hit_regions[j].rect;
+                        assert!(
+                            !rects_overlap(a, b),
+                            "Settings HitRegion overlap at {w}x{h} (bottom): {:?} ({a:?}) vs {:?} ({b:?})",
+                            ui.hit_regions[i].action,
+                            ui.hit_regions[j].action
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
