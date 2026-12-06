@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -24,13 +24,14 @@ pub struct IconPixels {
 #[derive(Default)]
 pub struct IconCache {
     entries: HashMap<String, Option<Arc<IconPixels>>>,
+    order: VecDeque<String>,
 }
+
+const ICON_CACHE_LIMIT: usize = 256;
 
 impl IconCache {
     pub fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-        }
+        Self::default()
     }
 
     pub fn get_or_extract(&mut self, exe_path: &str) -> Option<Arc<IconPixels>> {
@@ -42,7 +43,7 @@ impl IconCache {
             return cached.clone();
         }
         let extracted = extract_exe_icon(exe_path).map(Arc::new);
-        self.entries.insert(key, extracted.clone());
+        self.insert_entry(key, extracted.clone());
         extracted
     }
 
@@ -57,8 +58,19 @@ impl IconCache {
         if exe_path.is_empty() {
             return;
         }
-        self.entries
-            .insert(exe_path.to_lowercase(), pixels.map(Arc::new));
+        self.insert_entry(exe_path.to_lowercase(), pixels.map(Arc::new));
+    }
+
+    fn insert_entry(&mut self, key: String, pixels: Option<Arc<IconPixels>>) {
+        if !self.entries.contains_key(&key) {
+            if self.entries.len() == ICON_CACHE_LIMIT {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, pixels);
     }
 }
 
@@ -227,6 +239,30 @@ pub(crate) fn convert_bgra_to_rgba(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_cache_evicts_oldest_and_allows_reloading() {
+        let mut cache = IconCache::new();
+        for idx in 0..ICON_CACHE_LIMIT {
+            cache.insert(&format!("C:\\App\\{idx}.exe"), None);
+        }
+        cache.insert(
+            "C:\\APP\\1.EXE",
+            Some(IconPixels {
+                width: 1,
+                height: 1,
+                rgba: vec![1, 2, 3, 255],
+            }),
+        );
+        cache.insert("C:\\App\\new.exe", None);
+        assert_eq!(cache.entries.len(), ICON_CACHE_LIMIT);
+        assert_eq!(cache.order.len(), ICON_CACHE_LIMIT);
+        assert!(cache.get_cached("C:\\App\\0.exe").is_none());
+        assert!(cache.get_cached("C:\\App\\1.exe").flatten().is_some());
+        cache.insert("C:\\App\\0.exe", None);
+        assert_eq!(cache.get_cached("C:\\App\\0.exe"), Some(None));
+        assert!(cache.get_cached("C:\\App\\1.exe").is_none());
+    }
 
     #[test]
     fn bgra_to_rgba_swaps_red_and_blue_and_fixes_opaque_alpha() {

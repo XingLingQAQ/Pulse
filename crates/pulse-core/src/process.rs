@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use windows::Win32::Foundation::{
     ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM, RECT,
@@ -23,7 +24,7 @@ use windows::Win32::System::SystemInformation::{
     IMAGE_FILE_MACHINE_UNKNOWN,
 };
 use windows::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass,
     GetProcessAffinityMask, GetProcessInformation, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
     IsWow64Process2, NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS,
     PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -212,6 +213,11 @@ pub fn empty_working_set(pid: u32) -> Result<(), CoreError> {
     let process = open_process(pid, PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION)?;
     // SAFETY: process is open with PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION.
     unsafe { EmptyWorkingSet(HANDLE(process.as_raw_handle())) }.map_err(win32_error)
+}
+
+pub fn trim_current_working_set() -> Result<(), CoreError> {
+    // SAFETY: the pseudo-handle always identifies this process and must not be closed.
+    unsafe { EmptyWorkingSet(GetCurrentProcess()) }.map_err(win32_error)
 }
 
 struct OwnedLibrary(HMODULE);
@@ -506,9 +512,9 @@ pub fn run_new_task(command: &str, as_admin: bool) -> Result<(), CoreError> {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProcessMeta {
-    pub exe_path: String,
-    pub file_description: String,
-    pub user: String,
+    pub exe_path: Arc<str>,
+    pub file_description: Arc<str>,
+    pub user: Arc<str>,
     pub arch: String,
     pub integrity: String,
     pub subprocess_role: String,
@@ -547,7 +553,8 @@ pub fn classify_subprocess_role(cmd_line: &str) -> Option<&'static str> {
 
 pub(crate) fn query_process_meta(
     pid: u32,
-    desc_cache: &mut HashMap<String, String>,
+    desc_cache: &mut HashMap<Arc<str>, Arc<str>>,
+    user_cache: &mut HashSet<Arc<str>>,
 ) -> ProcessMeta {
     let Ok(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
         return ProcessMeta::default();
@@ -556,6 +563,7 @@ pub(crate) fn query_process_meta(
 
     let mut path_buf = vec![0u16; 1024];
     let mut path_len = path_buf.len() as u32;
+    // SAFETY: handle has query rights; path_buf and path_len are writable.
     let exe_path = if unsafe {
         QueryFullProcessImageNameW(
             handle,
@@ -571,17 +579,25 @@ pub(crate) fn query_process_meta(
         String::new()
     };
 
-    let file_description = if exe_path.is_empty() {
-        String::new()
-    } else if let Some(cached) = desc_cache.get(&exe_path) {
-        cached.clone()
+    let (exe_path, file_description) = if exe_path.is_empty() {
+        (Arc::default(), Arc::default())
+    } else if let Some((path, desc)) = desc_cache.get_key_value(exe_path.as_str()) {
+        (path.clone(), desc.clone())
     } else {
-        let desc = query_file_description(&exe_path);
+        let desc: Arc<str> = query_file_description(&exe_path).into();
+        let exe_path: Arc<str> = exe_path.into();
         desc_cache.insert(exe_path.clone(), desc.clone());
-        desc
+        (exe_path, desc)
     };
 
     let (user, integrity) = query_token_info(handle);
+    let user = if let Some(cached) = user_cache.get(user.as_str()) {
+        cached.clone()
+    } else {
+        let user: Arc<str> = user.into();
+        user_cache.insert(user.clone());
+        user
+    };
     let arch = query_process_arch(handle);
     let subprocess_role = nt::command_line(handle)
         .ok()
