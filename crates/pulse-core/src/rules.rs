@@ -254,6 +254,7 @@ pub enum PaletteCommand {
     ServiceControl { op: ServiceOp, name: String },
     EcoMode(String),
     TrimMemory(String),
+    CleanMemory { deep: bool },
     SetThemeDark(bool),
     Elevate,
     FuzzyJump(String),
@@ -307,6 +308,11 @@ pub fn parse_palette_command(input: &str) -> PaletteCommand {
         }
         "eco" if !rest.is_empty() => PaletteCommand::EcoMode(rest.to_owned()),
         "trim" if !rest.is_empty() => PaletteCommand::TrimMemory(rest.to_owned()),
+        "clean" => match rest.to_lowercase().as_str() {
+            "mem" => PaletteCommand::CleanMemory { deep: false },
+            "mem deep" => PaletteCommand::CleanMemory { deep: true },
+            _ => PaletteCommand::FuzzyJump(trimmed.to_owned()),
+        },
         "theme" => match rest.to_lowercase().as_str() {
             "dark" => PaletteCommand::SetThemeDark(true),
             "light" => PaletteCommand::SetThemeDark(false),
@@ -423,5 +429,13 @@ mod tests {
             PaletteCommand::SetThemeDark(true)
         );
         assert_eq!(parse_palette_command("elevate"), PaletteCommand::Elevate);
+        assert_eq!(
+            parse_palette_command("clean mem"),
+            PaletteCommand::CleanMemory { deep: false }
+        );
+        assert_eq!(
+            parse_palette_command("clean mem deep"),
+            PaletteCommand::CleanMemory { deep: true }
+        );
     }
 }

@@ -156,6 +156,9 @@ pub enum UiAction {
     ToggleIfeo,
     RequestElevation,
     SetRenderPref(RenderPreference),
+    SetMemoryCleanMode(bool),
+    CleanSystemMemory,
+    SetAutoCleanThreshold(Option<u8>),
     OpenRunModal,
     CloseRunModal,
     SubmitRunModal,
@@ -286,6 +289,8 @@ pub struct PulseUi {
     pub is_elevated: bool,
     pub minimize_to_tray: bool,
     pub sample_interval_ms: u64,
+    pub mem_clean_deep: bool,
+    pub auto_clean_mem_threshold: Option<u8>,
     pub run_modal_open: bool,
     pub run_input: String,
     pub run_as_admin: bool,
@@ -349,6 +354,7 @@ pub struct PulseUi {
     dtab_indicator_x: f32,
     hunter_seg_x: f32,
     cpu_seg_x: f32,
+    mem_seg_x: f32,
     tab_fade: f32,
     last_tick: Option<Instant>,
 }
@@ -393,6 +399,8 @@ impl PulseUi {
             is_elevated: false,
             minimize_to_tray: true,
             sample_interval_ms: 1000,
+            mem_clean_deep: false,
+            auto_clean_mem_threshold: None,
             run_modal_open: false,
             run_input: String::new(),
             run_as_admin: false,
@@ -456,6 +464,7 @@ impl PulseUi {
             dtab_indicator_x: 0.0,
             hunter_seg_x: 0.0,
             cpu_seg_x: 0.0,
+            mem_seg_x: 0.0,
             tab_fade: 1.0,
             last_tick: None,
             caret_visible: true,
@@ -781,6 +790,9 @@ impl PulseUi {
 
         let cpu_seg_target = if self.cpu_grid_mode { 1.0 } else { 0.0 };
         active |= step_toward(&mut self.cpu_seg_x, cpu_seg_target, fast_decay);
+
+        let mem_seg_target = if self.mem_clean_deep { 1.0 } else { 0.0 };
+        active |= step_toward(&mut self.mem_seg_x, mem_seg_target, fast_decay);
 
         active |= step_toward(&mut self.tab_fade, 1.0, fast_decay);
 
@@ -3376,6 +3388,63 @@ impl PulseUi {
                 UiAction::SetCpuGrid(false),
                 UiAction::SetCpuGrid(true),
             );
+        } else if self.active_metric == PerfMetric::Memory {
+            let btn_w = 84.0;
+            let track_w = 96.0;
+            let controls_w = track_w + 8.0 + btn_w;
+            let ctrl_y = (right_r.y + 20.0 + (44.0 - 28.0) * 0.5).round();
+            let track_r = Rect::new((px + pw - controls_w).round(), ctrl_y, track_w, 28.0);
+            let clean_r = Rect::new(track_r.x + track_w + 8.0, ctrl_y, btn_w, 28.0);
+
+            self.painter.draw_text(
+                &title,
+                Rect::new(px, right_r.y + 20.0, 140.0, 24.0),
+                FontStyle::Brand,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.painter.draw_text(
+                &big_val,
+                Rect::new(
+                    px + 144.0,
+                    right_r.y + 18.0,
+                    (pw - controls_w - 156.0).max(80.0),
+                    28.0,
+                ),
+                FontStyle::KpiValue,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.painter.draw_text(
+                "60 秒定长环形缓冲 · 温和模式仅释放工作集与低优先级备用页",
+                Rect::new(
+                    px,
+                    right_r.y + 48.0,
+                    (pw - controls_w - 16.0).max(120.0),
+                    16.0,
+                ),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+
+            self.draw_segmented_two(
+                track_r,
+                44.0,
+                "温和",
+                "深度",
+                !self.mem_clean_deep,
+                self.mem_seg_x,
+                UiAction::SetMemoryCleanMode(false),
+                UiAction::SetMemoryCleanMode(true),
+            );
+            self.draw_outline_btn(
+                clean_r,
+                "清理内存",
+                false,
+                false,
+                UiAction::CleanSystemMemory,
+            );
         } else {
             self.painter.draw_text(
                 &title,
@@ -5246,6 +5315,47 @@ impl PulseUi {
         );
         y += 22.0;
 
+        let mem_card_h = 56.0;
+        let mem_card = Rect::new(px, y, pw, mem_card_h);
+        self.painter.fill_rounded_rect(mem_card, 10.0, t.panel);
+        self.painter
+            .stroke_rounded_rect(mem_card, 10.0, 1.0, t.border);
+        self.painter.draw_text(
+            "物理内存自动温和清理阈值",
+            Rect::new(px + 16.0, y + 10.0, pw - 250.0, 20.0),
+            FontStyle::Body,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            "达到阈值时自动执行温和清理（5 分钟冷却）",
+            Rect::new(px + 16.0, y + 30.0, pw - 250.0, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        let opts: [(Option<u8>, &str); 4] = [
+            (None, "关闭"),
+            (Some(80), "80%"),
+            (Some(85), "85%"),
+            (Some(90), "90%"),
+        ];
+        let btn_w = 50.0;
+        let gap = 6.0;
+        let mut bx = px + pw - 16.0 - (4.0 * btn_w + 3.0 * gap);
+        for (val, lbl) in opts {
+            let br = Rect::new(bx, y + 14.0, btn_w, 28.0);
+            self.draw_outline_btn(
+                br,
+                lbl,
+                self.auto_clean_mem_threshold == val,
+                false,
+                UiAction::SetAutoCleanThreshold(val),
+            );
+            bx += btn_w + gap;
+        }
+        y += mem_card_h + 10.0;
+
         let rule_rows_h = (self.rules.len() as f32 * 46.0).max(46.0);
         let card4_h = 56.0 + rule_rows_h;
         let card4 = Rect::new(px, y, pw, card4_h);
@@ -5386,6 +5496,16 @@ impl PulseUi {
                 "trim <pid|name>".to_owned(),
                 "清理进程闲置工作集内存".to_owned(),
                 "trim ".to_owned(),
+            ),
+            (
+                "clean mem".to_owned(),
+                "温和清理系统内存（工作集 + 低优先级备用列表）".to_owned(),
+                "clean mem".to_owned(),
+            ),
+            (
+                "clean mem deep".to_owned(),
+                "深度清理系统内存（全量备用列表 + 系统缓存 + 落盘）".to_owned(),
+                "clean mem deep".to_owned(),
             ),
             (
                 "theme dark".to_owned(),

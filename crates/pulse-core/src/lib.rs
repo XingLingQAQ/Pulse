@@ -3,6 +3,7 @@ mod gpu;
 mod icon;
 mod ifeo;
 mod lock;
+mod memory;
 mod net;
 mod nt;
 mod peb;
@@ -12,6 +13,7 @@ mod registry;
 mod rules;
 mod service;
 mod session;
+mod settings;
 mod startup;
 mod trust;
 mod wait_chain;
@@ -22,6 +24,7 @@ pub use lock::{
     FileLockerInfo, find_file_lockers, find_file_lockers_with_processes, find_lockers_for_paths,
     format_lock_error, normalize_lock_path, parse_lock_paths,
 };
+pub use memory::{MemoryCleanMode, MemoryCleanReport, clean_system_memory};
 pub use peb::{ProcessEnvInfo, inspect_process_env};
 pub use ports::{ListeningPort, PortProtocol};
 pub use process::{
@@ -42,6 +45,7 @@ pub use service::{
 pub use session::{
     SessionState, UserSession, disconnect_session, list_user_sessions, logoff_session,
 };
+pub use settings::{PulseSettings, load_settings, save_settings};
 pub use startup::{StartupItem, StartupSource, list_startup_items, set_startup_enabled};
 pub use trust::{SignatureStatus, TrustReport, verify_process_trust};
 pub use wait_chain::{
