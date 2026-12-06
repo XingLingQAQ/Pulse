@@ -6,6 +6,7 @@ pub use pill::{
 };
 pub use popup_menu::{PopupMenuHandler, show_popup_menu};
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,6 +89,7 @@ const WM_APP_VISIBILITY: u32 = WM_APP + 4;
 pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP + 5;
 const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
+const ICON_TIMER_ID: usize = 3;
 const TRAY_ICON_ID: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +334,8 @@ struct WindowState<H: WindowHandler> {
     resources_released: bool,
     pending_surrogate: Option<u16>,
     adopted: Arc<AtomicBool>,
+    icon_pending: bool,
+    size: (u32, u32, u32),
 }
 
 pub fn post_snapshot_ready(raw_hwnd: isize) {
@@ -701,22 +705,63 @@ pub fn set_window_topmost(hwnd: HWND, topmost: bool) {
 }
 
 pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32, style: TrayIconStyle) {
+    thread_local! {
+        static LAST: Cell<Option<(isize, TrayIconStyle, u32, u32, u32, u32, bool)>> = const { Cell::new(None) };
+    }
+    let key = (
+        hwnd.0 as isize,
+        style,
+        cpu_pct.round() as u32,
+        mem_pct.round() as u32,
+        (cpu_pct.clamp(0.0, 100.0) / 10.0).round() as u32,
+        (mem_pct.clamp(0.0, 100.0) / 10.0).round() as u32,
+        cpu_pct >= 85.0,
+    );
+    let previous = LAST.with(Cell::get);
+    if previous == Some(key) {
+        return;
+    }
+    let icon_changed = previous.is_none_or(|old| {
+        old.0 != key.0
+            || old.1 != key.1
+            || match style {
+                TrayIconStyle::AppIcon => false,
+                TrayIconStyle::MinimalBars => {
+                    (old.4.max(1), old.5.max(1)) != (key.4.max(1), key.5.max(1))
+                }
+                TrayIconStyle::MinimalNumber => (old.2.min(99), old.6) != (key.2.min(99), key.6),
+            }
+    });
     let tip_str = format!("Pulse · CPU {cpu_pct:.0}% · 内存 {mem_pct:.0}%");
+    // SAFETY: Shell copies the icon; only dynamically created icons are owned here.
     let set_icon_and_tip = |hicon: HICON| unsafe {
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: TRAY_ICON_ID,
-            uFlags: NIF_ICON | NIF_TIP,
+            uFlags: if icon_changed {
+                NIF_ICON | NIF_TIP
+            } else {
+                NIF_TIP
+            },
             hIcon: hicon,
             ..Default::default()
         };
-        let tip: Vec<u16> = tip_str.encode_utf16().collect();
-        let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
-        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-        let _ = DestroyIcon(hicon);
+        for (out, unit) in nid.szTip.iter_mut().take(127).zip(tip_str.encode_utf16()) {
+            *out = unit;
+        }
+        if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+            LAST.with(|last| last.set(Some(key)));
+        }
+        if icon_changed && style != TrayIconStyle::AppIcon {
+            let _ = DestroyIcon(hicon);
+        }
     };
+
+    if !icon_changed {
+        set_icon_and_tip(HICON::default());
+        return;
+    }
 
     if style == TrayIconStyle::AppIcon {
         set_icon_and_tip(load_app_icon(16));
@@ -973,6 +1018,8 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             resources_released: true,
             pending_surrogate: None,
             adopted: Arc::clone(&adopted),
+            icon_pending: false,
+            size: (0, 0, 0),
         });
         let state_ptr = Box::into_raw(state);
 
@@ -1148,7 +1195,8 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             if wparam.0 != SIZE_MINIMIZED as usize {
                 let width = (lparam.0 & 0xFFFF) as u32;
                 let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                if width > 0 && height > 0 {
+                if width > 0 && height > 0 && state.size != (width, height, state.dpi) {
+                    state.size = (width, height, state.dpi);
                     state.handler.on_resize(hwnd, width, height);
                 }
             }
@@ -1195,7 +1243,8 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 if GetClientRect(hwnd, &mut rc).is_ok() {
                     let cw = (rc.right - rc.left).max(0) as u32;
                     let ch = (rc.bottom - rc.top).max(0) as u32;
-                    if cw > 0 && ch > 0 {
+                    if cw > 0 && ch > 0 && state.size != (cw, ch, state.dpi) {
+                        state.size = (cw, ch, state.dpi);
                         state.handler.on_resize(hwnd, cw, ch);
                     }
                 }
@@ -1263,6 +1312,13 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 state.handler.on_timer(hwnd);
             } else if wparam.0 == CARET_TIMER_ID {
                 state.handler.on_caret_timer(hwnd);
+            } else if wparam.0 == ICON_TIMER_ID {
+                // SAFETY: this window owns the one-shot icon timer.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), ICON_TIMER_ID);
+                }
+                state.icon_pending = false;
+                state.handler.on_icon_ready(hwnd);
             }
             LRESULT(0)
         }
@@ -1374,7 +1430,13 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_APP_ICON_READY => {
-            state.handler.on_icon_ready(hwnd);
+            if !state.icon_pending {
+                state.icon_pending = true;
+                // SAFETY: coalesces queued icon completions on this window's UI thread.
+                unsafe {
+                    SetTimer(Some(hwnd), ICON_TIMER_ID, 32, None);
+                }
+            }
             LRESULT(0)
         }
         WM_APP_ACTIVATE_INSTANCE => {

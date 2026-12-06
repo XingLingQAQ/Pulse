@@ -3,10 +3,14 @@ pub mod painter;
 pub mod pill;
 pub mod theme;
 
-use std::cell::Cell;
-use std::collections::HashSet;
+#[cfg(test)]
+mod allocation_tests;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write};
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
 use painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
@@ -239,7 +243,7 @@ pub enum UiAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoubleClickAction {
-    ToggleExpandGroup(String),
+    ToggleExpandGroup(u32),
     ToggleTreeNode(u32),
     OpenProInspector(u32),
 }
@@ -321,9 +325,22 @@ struct RClickRegion {
     target: ContextTarget,
 }
 
+type MetricCards = [(PerfMetric, &'static str, String, String); 6];
+type MetricText = (String, String, f32, [(&'static str, String); 4]);
+
 pub struct PulseUi {
+    perf_text_key: Option<(u64, PerfMetric, bool, usize, u64)>,
+    perf_cards: Option<MetricCards>,
+    cpu_labels: (String, String),
+    process_time_key: Option<(i64, u64)>,
+    process_time_text: String,
+    palette_cache: RefCell<(u64, String, Arc<[(String, String, String)]>)>,
+    perf_text: Option<MetricText>,
+    kpi_key: Option<u64>,
+    kpi_text: [(String, String); 4],
     pub theme: Theme,
     pub active_tab: ActiveTab,
+    pub page_generation: u64,
     pub active_metric: PerfMetric,
     pub cpu_grid_mode: bool,
     pub search_focused: bool,
@@ -336,6 +353,7 @@ pub struct PulseUi {
     pub height: f32,
     pub status_toast: Option<String>,
     pub selected_detail: Option<ProcessDetail>,
+    pub detail_loading: bool,
     pub selected_env: Option<ProcessEnvInfo>,
     pub selected_trust: Option<(u32, TrustReport)>,
     pub wait_chain_modal: Option<WaitChainReport>,
@@ -376,7 +394,19 @@ pub struct PulseUi {
     pub last_mem_clean_summary: Option<String>,
     pub auto_clean_mem_threshold: Option<u8>,
     pub auto_clean_interval_mins: Option<u16>,
-    pub history_points: Vec<HistoryPoint>,
+    pub history_points: Arc<[HistoryPoint]>,
+    history_cache_key: Option<(usize, u64, bool, bool)>,
+    history_revision: u64,
+    history_start: usize,
+    history_summary: pulse_core::HistorySummary,
+    history_cpu: Vec<f32>,
+    history_mem: Vec<f32>,
+    history_max: f32,
+    history_summary_text: [String; 5],
+    history_point_key: Option<(u64, usize)>,
+    history_point_text: [String; 4],
+    history_top_text: [(String, String); 5],
+    history_plot: Rect,
     pub history_window_7d: bool,
     pub history_chart_io: bool,
     pub history_pinned_idx: Option<usize>,
@@ -411,6 +441,7 @@ pub struct PulseUi {
     pub icon_cache: IconCache,
     painter: Painter,
     fmt_buf: String,
+    label_buf: String,
     context_titles: String,
     hit_regions: Vec<HitRegion>,
     dbl_regions: Vec<DoubleClickRegion>,
@@ -418,6 +449,7 @@ pub struct PulseUi {
     text_input_rects: Vec<Rect>,
     pending_icons: Vec<String>,
     pending_icon_set: HashSet<String>,
+    icon_key: String,
     proc_cache_key: Option<(u64, ViewMode, ProcessFilter, SortColumn, bool, String)>,
     cached_proc_items: Vec<ProcessListItem>,
     port_cache_key: Option<(u64, String)>,
@@ -426,12 +458,21 @@ pub struct PulseUi {
     cached_details: Vec<usize>,
     svc_cache_key: Option<(usize, String)>,
     cached_svc_indices: Vec<usize>,
+    cached_svc_running: usize,
+    startup_exes: Vec<String>,
+    startup_enabled: usize,
+    process_indices: HashMap<u32, usize>,
+    process_index_rev: u64,
     user_cache_key: Option<(u64, usize, String)>,
     cached_users: Vec<UserSessionRow>,
     layout_cache_key: Option<(u32, u32)>,
+    shell_tree: TaffyTree<()>,
+    shell_nodes: [NodeId; 5],
     cached_shell_layout: (Rect, Rect, Rect),
     last_hover_action: UiAction,
     last_hover_row: Option<isize>,
+    selected_row_key: Option<(u64, Option<u32>)>,
+    selected_row_index: Option<usize>,
     header_rect: Rect,
     search_rect: Rect,
     list_viewport: Rect,
@@ -515,9 +556,73 @@ const MENU_ITEM_H: f32 = 30.0;
 
 impl PulseUi {
     pub fn new(dpi: u32) -> windows_core::Result<Self> {
+        let mut shell_tree = TaffyTree::new();
+        let shell_nodes = (|| -> Result<_, taffy::TaffyError> {
+            let sidebar = shell_tree.new_leaf(Style {
+                size: Size {
+                    width: length(SIDEBAR_W),
+                    height: percent(1.0_f32),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            })?;
+            let header = shell_tree.new_leaf(Style {
+                size: Size {
+                    width: percent(1.0_f32),
+                    height: length(HEADER_H),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            })?;
+            let body = shell_tree.new_leaf(Style {
+                flex_grow: 1.0,
+                size: Size {
+                    width: percent(1.0_f32),
+                    height: auto(),
+                },
+                ..Default::default()
+            })?;
+            let main = shell_tree.new_with_children(
+                Style {
+                    flex_direction: FlexDirection::Column,
+                    flex_grow: 1.0,
+                    size: Size {
+                        width: auto(),
+                        height: percent(1.0_f32),
+                    },
+                    ..Default::default()
+                },
+                &[header, body],
+            )?;
+            let root = shell_tree.new_with_children(
+                Style {
+                    flex_direction: FlexDirection::Row,
+                    size: Size {
+                        width: percent(1.0_f32),
+                        height: percent(1.0_f32),
+                    },
+                    ..Default::default()
+                },
+                &[sidebar, main],
+            )?;
+            Ok([root, sidebar, main, header, body])
+        })()
+        .map_err(|_| windows_core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
         Ok(Self {
+            shell_tree,
+            shell_nodes,
+            perf_text_key: None,
+            perf_cards: None,
+            perf_text: None,
+            cpu_labels: (String::new(), String::new()),
+            process_time_key: None,
+            process_time_text: String::new(),
+            palette_cache: RefCell::new((u64::MAX, String::new(), Arc::from([]))),
+            kpi_key: None,
+            kpi_text: std::array::from_fn(|_| (String::new(), String::new())),
             theme: Theme::light(),
             active_tab: ActiveTab::Processes,
+            page_generation: 0,
             active_metric: PerfMetric::Cpu,
             cpu_grid_mode: false,
             search_focused: false,
@@ -529,6 +634,7 @@ impl PulseUi {
             height: 780.0,
             status_toast: None,
             selected_detail: None,
+            detail_loading: false,
             selected_env: None,
             selected_trust: None,
             wait_chain_modal: None,
@@ -569,7 +675,19 @@ impl PulseUi {
             last_mem_clean_summary: None,
             auto_clean_mem_threshold: None,
             auto_clean_interval_mins: None,
-            history_points: Vec::new(),
+            history_points: Arc::from([]),
+            history_cache_key: None,
+            history_revision: 0,
+            history_start: 0,
+            history_summary: Default::default(),
+            history_cpu: Vec::new(),
+            history_mem: Vec::new(),
+            history_max: 100.0,
+            history_summary_text: std::array::from_fn(|_| String::new()),
+            history_point_key: None,
+            history_point_text: std::array::from_fn(|_| String::new()),
+            history_top_text: std::array::from_fn(|_| (String::new(), String::new())),
+            history_plot: Rect::default(),
             history_window_7d: false,
             history_chart_io: false,
             history_pinned_idx: None,
@@ -604,6 +722,7 @@ impl PulseUi {
             icon_cache: IconCache::new(),
             painter: Painter::new(dpi)?,
             fmt_buf: String::with_capacity(256),
+            label_buf: String::with_capacity(256),
             context_titles: String::with_capacity(2048),
             hit_regions: Vec::with_capacity(180),
             dbl_regions: Vec::with_capacity(64),
@@ -611,6 +730,7 @@ impl PulseUi {
             text_input_rects: Vec::with_capacity(8),
             pending_icons: Vec::new(),
             pending_icon_set: HashSet::new(),
+            icon_key: String::with_capacity(260),
             proc_cache_key: None,
             cached_proc_items: Vec::new(),
             port_cache_key: None,
@@ -619,12 +739,19 @@ impl PulseUi {
             cached_details: Vec::new(),
             svc_cache_key: None,
             cached_svc_indices: Vec::new(),
+            cached_svc_running: 0,
+            startup_exes: Vec::new(),
+            startup_enabled: 0,
+            process_indices: HashMap::new(),
+            process_index_rev: u64::MAX,
             user_cache_key: None,
             cached_users: Vec::new(),
             layout_cache_key: None,
             cached_shell_layout: (Rect::default(), Rect::default(), Rect::default()),
             last_hover_action: UiAction::None,
             last_hover_row: None,
+            selected_row_key: None,
+            selected_row_index: None,
             header_rect: Rect::default(),
             search_rect: Rect::default(),
             list_viewport: Rect::default(),
@@ -672,6 +799,7 @@ impl PulseUi {
             return;
         }
         self.active_tab = tab;
+        self.page_generation = self.page_generation.wrapping_add(1);
         self.clear_text_focus();
         self.col_menu_open = false;
         self.release_inactive_tab_data();
@@ -716,6 +844,7 @@ impl PulseUi {
         }
         if self.active_tab != ActiveTab::Startup {
             self.startups = Vec::new();
+            self.startup_exes = Vec::new();
         }
         if self.active_tab != ActiveTab::Hunter {
             self.hunter_lockers = Vec::new();
@@ -728,9 +857,87 @@ impl PulseUi {
             self.port_cache_key = None;
         }
         if self.active_tab != ActiveTab::Performance {
-            self.history_points = Vec::new();
+            if !self.history_points.is_empty() {
+                self.history_points = Arc::from([]);
+                self.history_cache_key = None;
+                self.history_cpu = Vec::new();
+                self.history_mem = Vec::new();
+            }
             self.history_pinned_idx = None;
         }
+    }
+
+    pub fn set_history(&mut self, points: Arc<[HistoryPoint]>) {
+        self.history_points = points;
+        self.history_cache_key = None;
+    }
+
+    pub fn set_startups(&mut self, items: Vec<StartupItem>) {
+        self.startup_exes = items
+            .iter()
+            .map(|item| extract_exe_from_cmd(&item.command))
+            .collect();
+        self.startup_enabled = items.iter().filter(|item| item.enabled).count();
+        self.startups = items;
+    }
+
+    pub fn adjacent_process(&mut self, state: &AppState, previous: bool) -> Option<(usize, u32)> {
+        if self.active_tab == ActiveTab::Details {
+            if !self.detail_cache_key.as_ref().is_some_and(|k| {
+                (k.0, k.1, k.2.as_str())
+                    == (state.view_rev, state.sort, state.search_query.as_str())
+            }) {
+                self.cached_details = state.visible_detail_indices();
+                self.detail_cache_key =
+                    Some((state.view_rev, state.sort, state.search_query.clone()));
+            }
+            let snapshot = state.latest.as_ref()?;
+            let position = self
+                .cached_details
+                .iter()
+                .position(|&i| {
+                    snapshot
+                        .processes
+                        .get(i)
+                        .is_some_and(|p| Some(p.pid) == state.selected_pid)
+                })
+                .unwrap_or(0);
+            let next = if previous {
+                position.saturating_sub(1)
+            } else {
+                (position + 1).min(self.cached_details.len().saturating_sub(1))
+            };
+            Some((
+                next,
+                snapshot.processes.get(*self.cached_details.get(next)?)?.pid,
+            ))
+        } else {
+            self.prepare_process_items(state);
+            let position = self
+                .cached_proc_items
+                .iter()
+                .position(|item| Some(item.row.pid) == state.selected_pid)
+                .unwrap_or(0);
+            let next = if previous {
+                position.saturating_sub(1)
+            } else {
+                (position + 1).min(self.cached_proc_items.len().saturating_sub(1))
+            };
+            Some((next, self.cached_proc_items.get(next)?.row.pid))
+        }
+    }
+
+    pub fn first_process_pid(&mut self, state: &AppState) -> Option<u32> {
+        self.cached_proc_items
+            .first()
+            .map(|item| item.row.pid)
+            .or_else(|| {
+                state
+                    .latest
+                    .as_ref()
+                    .and_then(|s| s.processes.first())
+                    .map(|p| p.pid)
+            })
     }
 
     pub fn set_services(&mut self, services: Vec<ServiceInfo>) {
@@ -758,16 +965,27 @@ impl PulseUi {
         if self.active_tab != ActiveTab::Processes {
             return;
         }
-        let key = (
-            state.view_rev,
-            state.mode,
-            state.filter,
-            state.sort,
-            state.tree_view,
-            state.search_query.clone(),
-        );
-        if self.proc_cache_key.as_ref() != Some(&key) {
+        if !self.proc_cache_key.as_ref().is_some_and(|k| {
+            (k.0, k.1, k.2, k.3, k.4, k.5.as_str())
+                == (
+                    state.view_rev,
+                    state.mode,
+                    state.filter,
+                    state.sort,
+                    state.tree_view,
+                    state.search_query.as_str(),
+                )
+        }) {
+            let key = (
+                state.view_rev,
+                state.mode,
+                state.filter,
+                state.sort,
+                state.tree_view,
+                state.search_query.clone(),
+            );
             self.cached_proc_items = state.visible_process_items();
+            self.selected_row_key = None;
             self.proc_cache_key = Some(key);
         }
     }
@@ -1053,6 +1271,14 @@ impl PulseUi {
         std::mem::take(&mut self.pending_icons)
     }
 
+    pub fn accept_icon(&mut self, path: &str, pixels: Option<pulse_core::IconPixels>) {
+        self.icon_key.clear();
+        self.icon_key
+            .extend(path.chars().flat_map(char::to_lowercase));
+        self.pending_icon_set.remove(&self.icon_key);
+        self.icon_cache.insert(path, pixels);
+    }
+
     pub fn ime_position(&self) -> Option<(f32, f32)> {
         if let Some(pos) = self.active_ime_pos.get() {
             return Some(pos);
@@ -1068,22 +1294,40 @@ impl PulseUi {
     }
 
     pub fn update_hover(&mut self, x: f32, y: f32) -> bool {
+        let old_pos = self.hover_pos;
         self.hover_pos = (x, y);
         if self.drag_scrollbar(y) {
             return true;
         }
         let action = self.hit_test(x, y);
-        let row_idx = if self.list_viewport.contains(x, y) {
-            let stride = self.row_height() + 1.0;
-            Some(((y - self.list_viewport.y + self.scroll_offset) / stride).floor() as isize)
+        let row_idx = if self.any_overlay_open() {
+            None
+        } else {
+            self.rclick_regions
+                .iter()
+                .rposition(|region| region.rect.contains(x, y))
+                .map(|i| i as isize)
+        };
+        let history_idx = if self.active_tab == ActiveTab::Performance
+            && self.active_metric == PerfMetric::History
+            && !self.any_overlay_open()
+            && self.history_plot.contains(x, y)
+        {
+            let count = self.history_points.len().saturating_sub(self.history_start);
+            (count > 0).then(|| {
+                (((x - self.history_plot.x) / self.history_plot.w.max(1.0)).clamp(0.0, 1.0)
+                    * count.saturating_sub(1) as f32)
+                    .round() as usize
+            })
         } else {
             None
         };
         let changed = action != self.last_hover_action
             || row_idx != self.last_hover_row
-            || (self.active_tab == ActiveTab::Performance
-                && self.active_metric == PerfMetric::History
-                && self.list_viewport.contains(x, y));
+            || history_idx != self.history_hover_idx
+            || self.scrollbar_thumb.contains(x, y)
+                != self.scrollbar_thumb.contains(old_pos.0, old_pos.1);
+        self.history_hover_idx = history_idx;
         self.last_hover_action = action;
         self.last_hover_row = row_idx;
         changed
@@ -1365,16 +1609,32 @@ impl PulseUi {
         let track_h = (self.list_viewport.h - self.scrollbar_thumb.h).max(1.0);
         let rel = ((y - self.scrollbar_drag_offset) - self.list_viewport.y).clamp(0.0, track_h);
         let ratio = rel / track_h;
+        let changed = self.scroll_offset != ratio * max_scroll;
         self.scroll_target = ratio * max_scroll;
         self.scroll_offset = self.scroll_target;
-        true
+        changed
     }
 
     pub fn stop_scrollbar_drag(&mut self) {
         self.scrollbar_dragging = false;
     }
 
-    pub fn tick_animations(&mut self, state: &AppState) -> bool {
+    pub fn tick_animations(&mut self, state: &AppState) -> (bool, bool) {
+        let before = (
+            self.drawer_progress,
+            self.modal_progress,
+            self.menu_progress,
+            self.nav_indicator_y,
+            self.dtab_indicator_x,
+            self.hunter_seg_x,
+            self.cpu_seg_x,
+            self.mem_seg_x,
+            self.history_seg_x,
+            self.tab_fade,
+            self.scroll_offset,
+            self.drawer_scroll_offset,
+        );
+        let toast_before = (self.toast_alpha, self.status_toast.is_some());
         let now = Instant::now();
         let dt = self
             .last_tick
@@ -1464,7 +1724,24 @@ impl PulseUi {
             self.last_tick = None;
         }
 
-        active
+        let after = (
+            self.drawer_progress,
+            self.modal_progress,
+            self.menu_progress,
+            self.nav_indicator_y,
+            self.dtab_indicator_x,
+            self.hunter_seg_x,
+            self.cpu_seg_x,
+            self.mem_seg_x,
+            self.history_seg_x,
+            self.tab_fade,
+            self.scroll_offset,
+            self.drawer_scroll_offset,
+        );
+        (
+            active,
+            before != after || toast_before != (self.toast_alpha, self.status_toast.is_some()),
+        )
     }
 
     fn target_nav_indicator_y(&self) -> f32 {
@@ -1861,116 +2138,43 @@ impl PulseUi {
         if self.layout_cache_key == Some(key) {
             return self.cached_shell_layout;
         }
-        let mut taffy: TaffyTree<()> = TaffyTree::new();
-        let sidebar = taffy
-            .new_leaf(Style {
-                size: Size {
-                    width: length(SIDEBAR_W),
-                    height: percent(1.0_f32),
+        let [root, sidebar, main, header, body] = self.shell_nodes;
+        if self
+            .shell_tree
+            .compute_layout(
+                root,
+                Size {
+                    width: AvailableSpace::Definite(self.width),
+                    height: AvailableSpace::Definite(self.height),
                 },
-                flex_shrink: 0.0,
-                ..Default::default()
-            })
-            .ok();
-        let header = taffy
-            .new_leaf(Style {
-                size: Size {
-                    width: percent(1.0_f32),
-                    height: length(HEADER_H),
-                },
-                flex_shrink: 0.0,
-                ..Default::default()
-            })
-            .ok();
-        let body = taffy
-            .new_leaf(Style {
-                flex_grow: 1.0,
-                size: Size {
-                    width: percent(1.0_f32),
-                    height: auto(),
-                },
-                ..Default::default()
-            })
-            .ok();
-
-        if let (Some(sb), Some(hd), Some(bd)) = (sidebar, header, body) {
-            if let Ok(main_col) = taffy.new_with_children(
-                Style {
-                    flex_direction: FlexDirection::Column,
-                    flex_grow: 1.0,
-                    size: Size {
-                        width: auto(),
-                        height: percent(1.0_f32),
-                    },
-                    ..Default::default()
-                },
-                &[hd, bd],
+            )
+            .is_ok()
+        {
+            if let (Ok(sb), Ok(mc), Ok(hd), Ok(bd)) = (
+                self.shell_tree.layout(sidebar),
+                self.shell_tree.layout(main),
+                self.shell_tree.layout(header),
+                self.shell_tree.layout(body),
             ) {
-                if let Ok(root) = taffy.new_with_children(
-                    Style {
-                        flex_direction: FlexDirection::Row,
-                        size: Size {
-                            width: length(self.width),
-                            height: length(self.height),
-                        },
-                        ..Default::default()
-                    },
-                    &[sb, main_col],
-                ) {
-                    let _ = taffy.compute_layout(
-                        root,
-                        Size {
-                            width: AvailableSpace::Definite(self.width),
-                            height: AvailableSpace::Definite(self.height),
-                        },
-                    );
-                    if let (Ok(sb_l), Ok(mc_l), Ok(hd_l), Ok(bd_l)) = (
-                        taffy.layout(sb),
-                        taffy.layout(main_col),
-                        taffy.layout(hd),
-                        taffy.layout(bd),
-                    ) {
-                        let res = (
-                            Rect::new(
-                                sb_l.location.x,
-                                sb_l.location.y,
-                                sb_l.size.width,
-                                sb_l.size.height,
-                            ),
-                            Rect::new(
-                                mc_l.location.x + hd_l.location.x,
-                                mc_l.location.y + hd_l.location.y,
-                                hd_l.size.width,
-                                hd_l.size.height,
-                            ),
-                            Rect::new(
-                                mc_l.location.x + bd_l.location.x,
-                                mc_l.location.y + bd_l.location.y,
-                                bd_l.size.width,
-                                bd_l.size.height,
-                            ),
-                        );
-                        self.layout_cache_key = Some(key);
-                        self.cached_shell_layout = res;
-                        return res;
-                    }
-                }
+                self.cached_shell_layout = (
+                    Rect::new(sb.location.x, sb.location.y, sb.size.width, sb.size.height),
+                    Rect::new(
+                        mc.location.x + hd.location.x,
+                        mc.location.y + hd.location.y,
+                        hd.size.width,
+                        hd.size.height,
+                    ),
+                    Rect::new(
+                        mc.location.x + bd.location.x,
+                        mc.location.y + bd.location.y,
+                        bd.size.width,
+                        bd.size.height,
+                    ),
+                );
+                self.layout_cache_key = Some(key);
             }
         }
-
-        let fallback = (
-            Rect::new(0.0, 0.0, SIDEBAR_W, self.height),
-            Rect::new(SIDEBAR_W, 0.0, (self.width - SIDEBAR_W).max(1.0), HEADER_H),
-            Rect::new(
-                SIDEBAR_W,
-                HEADER_H,
-                (self.width - SIDEBAR_W).max(1.0),
-                (self.height - HEADER_H).max(1.0),
-            ),
-        );
-        self.layout_cache_key = Some(key);
-        self.cached_shell_layout = fallback;
-        fallback
+        self.cached_shell_layout
     }
 
     pub fn paint(&mut self, hwnd: HWND, state: &AppState) {
@@ -1992,7 +2196,6 @@ impl PulseUi {
         self.history_hover_idx = None;
         self.text_input_rects.clear();
         self.pending_icons.clear();
-        self.pending_icon_set.clear();
         self.scrollbar_thumb = Rect::default();
         self.list_content_h = 0.0;
         self.drawer_viewport = Rect::default();
@@ -2001,6 +2204,14 @@ impl PulseUi {
         let (sidebar_r, header_r, body_r) = self.compute_shell_layout();
         self.header_rect = header_r;
 
+        if self.process_index_rev != state.view_rev {
+            self.process_indices.clear();
+            if let Some(snap) = &state.latest {
+                self.process_indices
+                    .extend(snap.processes.iter().enumerate().map(|(i, p)| (p.pid, i)));
+            }
+            self.process_index_rev = state.view_rev;
+        }
         self.prepare_process_items(state);
         let proc_items = std::mem::take(&mut self.cached_proc_items);
         let proc_badge = if self.active_tab == ActiveTab::Processes {
@@ -2093,15 +2304,18 @@ impl PulseUi {
 
     fn draw_process_icon(&mut self, exe_path: &str, rect: Rect) {
         let t = self.theme;
+        self.icon_key.clear();
+        self.icon_key
+            .extend(exe_path.chars().flat_map(char::to_lowercase));
         let pixels = if exe_path.is_empty() {
             Some(None)
         } else {
-            self.icon_cache.get_cached(exe_path)
+            self.icon_cache.get_cached_key(&self.icon_key)
         };
         match pixels {
             Some(Some(px)) => {
                 self.painter.draw_icon(
-                    &exe_path.to_lowercase(),
+                    &self.icon_key,
                     Some(px.as_ref()),
                     rect,
                     t.subtle,
@@ -2114,8 +2328,8 @@ impl PulseUi {
                     .draw_icon("", None, rect, t.subtle, t.border, t.text_2);
             }
             None => {
-                let key = exe_path.to_lowercase();
-                if self.pending_icon_set.insert(key) {
+                if !self.pending_icon_set.contains(&self.icon_key) {
+                    self.pending_icon_set.insert(self.icon_key.clone());
                     self.pending_icons.push(exe_path.to_owned());
                 }
                 self.painter
@@ -2260,7 +2474,7 @@ impl PulseUi {
 
         if let Some(cnt) = badge {
             self.painter.draw_text(
-                &cnt.to_string(),
+                format_text(&mut self.fmt_buf, format_args!("{cnt}")),
                 Rect::new(btn.x + btn.w - 42.0, btn.y, 32.0, btn.h),
                 FontStyle::SmallMono,
                 TextAlign::Right,
@@ -2292,13 +2506,16 @@ impl PulseUi {
 
         let pill_text = if let Some(snap) = &state.latest {
             let s = &snap.summary;
-            format!(
-                "CPU {:>2.0}% · {:>4.1} GB",
-                s.total_cpu_percent,
-                s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            format_text(
+                &mut self.fmt_buf,
+                format_args!(
+                    "CPU {:>2.0}% · {:>4.1} GB",
+                    s.total_cpu_percent,
+                    s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                ),
             )
         } else {
-            "CPU  —% ·  —.- GB".to_owned()
+            "CPU  —% ·  —.- GB"
         };
         let pill_x = r.x + 20.0 + crumb_w + 6.0;
         let pill_r = Rect::new(pill_x, r.y + 11.0, 148.0, 22.0);
@@ -2450,47 +2667,60 @@ impl PulseUi {
         }
     }
 
-    fn draw_kpi_strip(&self, r: Rect, state: &AppState) {
+    fn draw_kpi_strip(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
         let line_y = (r.y + r.h).round() - 0.5;
         self.painter
             .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, t.border);
 
-        let (cpu_v, cpu_s, mem_v, mem_s, dsk_v, net_v) = if let Some(snap) = &state.latest {
-            let s = &snap.summary;
-            let mem_used_gb = s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            let mem_tot_gb = s.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            let dsk_mb = s.disk_total_bytes_per_sec as f64 / (1024.0 * 1024.0);
-            let net_mb =
-                (s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f64 / (1024.0 * 1024.0);
-            (
-                format!("{:.1}%", s.total_cpu_percent),
-                format!("{:.2} GHz", s.cpu_mhz as f64 / 1000.0),
-                format!("{mem_used_gb:.1} GB"),
-                format!("/ {mem_tot_gb:.1} GB"),
-                format!("{dsk_mb:.1} MB/s"),
-                format!("{net_mb:.1} MB/s"),
-            )
-        } else {
-            (
-                "—".to_owned(),
-                "—".to_owned(),
-                "—".to_owned(),
-                "—".to_owned(),
-                "—".to_owned(),
-                "—".to_owned(),
-            )
-        };
+        if self.kpi_key != Some(state.view_rev) {
+            let (cpu_v, cpu_s, mem_v, mem_s, dsk_v, net_v) = if let Some(snap) = &state.latest {
+                let s = &snap.summary;
+                let mem_used_gb = s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let mem_tot_gb = s.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let dsk_mb = s.disk_total_bytes_per_sec as f64 / (1024.0 * 1024.0);
+                let net_mb =
+                    (s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f64 / (1024.0 * 1024.0);
+                (
+                    format!("{:.1}%", s.total_cpu_percent),
+                    format!("{:.2} GHz", s.cpu_mhz as f64 / 1000.0),
+                    format!("{mem_used_gb:.1} GB"),
+                    format!("/ {mem_tot_gb:.1} GB"),
+                    format!("{dsk_mb:.1} MB/s"),
+                    format!("{net_mb:.1} MB/s"),
+                )
+            } else {
+                (
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                )
+            };
 
-        let cols = [
-            ("CPU", cpu_v, cpu_s),
-            ("内存", mem_v, mem_s),
-            ("磁盘", dsk_v, "总吞吐".to_owned()),
-            ("网络", net_v, "实时".to_owned()),
-        ];
+            self.kpi_text = [
+                (cpu_v, cpu_s),
+                (mem_v, mem_s),
+                (dsk_v, "总吞吐".to_owned()),
+                (net_v, "实时".to_owned()),
+            ];
 
+            self.kpi_key = Some(state.view_rev);
+        }
         let col_w = (r.w - 40.0) / 4.0;
-        for (i, (lbl, val, sub)) in cols.into_iter().enumerate() {
+        for (i, ((val, sub), lbl)) in self
+            .kpi_text
+            .iter()
+            .zip([
+                "CPU",
+                "\u{5185}\u{5b58}",
+                "\u{78c1}\u{76d8}",
+                "\u{7f51}\u{7edc}",
+            ])
+            .enumerate()
+        {
             let cx = (r.x + 20.0 + i as f32 * col_w).round();
             self.painter.draw_text(
                 lbl,
@@ -3109,7 +3339,7 @@ impl PulseUi {
                 if state.tree_view {
                     DoubleClickAction::ToggleTreeNode(row.pid)
                 } else {
-                    DoubleClickAction::ToggleExpandGroup(row.name.clone())
+                    DoubleClickAction::ToggleExpandGroup(row.pid)
                 }
             } else {
                 DoubleClickAction::OpenProInspector(row.pid)
@@ -3202,9 +3432,16 @@ impl PulseUi {
         self.painter
             .draw_line(div_x, r.y, div_x, r.y + r.h, 1.0, t.border);
 
-        let selected_row = state
-            .selected_pid
-            .and_then(|pid| items.iter().find(|i| i.row.pid == pid))
+        let key = (state.view_rev, state.selected_pid);
+        if self.selected_row_key != Some(key) {
+            self.selected_row_index = state
+                .selected_pid
+                .and_then(|pid| items.iter().position(|i| i.row.pid == pid));
+            self.selected_row_key = Some(key);
+        }
+        let selected_row = self
+            .selected_row_index
+            .and_then(|i| items.get(i))
             .map(|i| &i.row);
 
         let Some(row) = selected_row else {
@@ -3272,16 +3509,19 @@ impl PulseUi {
             })
             .unwrap_or("校验中");
 
-        let sub_text = format!(
-            "PID {} · PPID {} · {} · {}",
-            row.pid,
-            row.ppid,
-            if row.is_suspended {
-                "已挂起"
-            } else {
-                "运行中"
-            },
-            trust_badge
+        let sub_text = format_text(
+            &mut self.fmt_buf,
+            format_args!(
+                "PID {} · PPID {} · {} · {}",
+                row.pid,
+                row.ppid,
+                if row.is_suspended {
+                    "已挂起"
+                } else {
+                    "运行中"
+                },
+                trust_badge
+            ),
         );
         self.painter.draw_text(
             &sub_text,
@@ -3344,6 +3584,16 @@ impl PulseUi {
             .draw_line(r.x, body_y, r.x + r.w, body_y, 1.0, t.border);
 
         let body_r = Rect::new(px, body_y + 12.0, pw, (r.y + r.h - body_y - 16.0).max(1.0));
+        if self.detail_loading {
+            self.painter.draw_text(
+                "正在读取进程信息…",
+                body_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                t.text_3,
+            );
+            return;
+        }
         match state.drawer_tab {
             DrawerTab::Overview => self.draw_drawer_overview(body_r, row),
             DrawerTab::Environment => self.draw_drawer_environment(body_r),
@@ -3419,7 +3669,10 @@ impl PulseUi {
         }
 
         self.painter.draw_text(
-            &format!("环境变量 ({})", env.env_vars.len()),
+            format_text(
+                &mut self.fmt_buf,
+                format_args!("环境变量 ({})", env.env_vars.len()),
+            ),
             Rect::new(r.x, y, r.w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -3475,7 +3728,17 @@ impl PulseUi {
     }
 
     fn draw_drawer_overview(&mut self, r: Rect, row: &ProcessRow) {
+        let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
+        let time_key = (row.create_time, now_unix_secs());
+        if self.process_time_key != Some(time_key) {
+            self.process_time_text = format!(
+                "{} · {}",
+                format_filetime_local(row.create_time),
+                format_process_uptime(row.create_time)
+            );
+            self.process_time_key = Some(time_key);
+        }
         let cores = self
             .selected_detail
             .as_ref()
@@ -3532,14 +3795,14 @@ impl PulseUi {
         y += 10.0;
 
         let c2_w = r.w * 0.5;
+        label_buf.clear();
+        write_mem(&mut label_buf, row.memory_bytes);
+        label_buf.push_str(" / ");
+        write_mem(&mut label_buf, row.commit_bytes);
         self.draw_kv(
             Rect::new(r.x, y, c2_w, 34.0),
             "私有工作集 / 提交",
-            &format!(
-                "{} / {}",
-                format_mem(row.memory_bytes),
-                format_mem(row.commit_bytes)
-            ),
+            &label_buf,
             true,
         );
         self.draw_kv(
@@ -3586,11 +3849,7 @@ impl PulseUi {
         self.draw_kv(
             Rect::new(r.x, y, c2_w, 34.0),
             "启动时间 / 已运行",
-            &format!(
-                "{} · {}",
-                format_filetime_local(row.create_time),
-                format_process_uptime(row.create_time)
-            ),
+            &self.process_time_text,
             true,
         );
         self.draw_kv(
@@ -3790,7 +4049,7 @@ impl PulseUi {
             self.painter
                 .fill_rounded_rect(cr, 5.0, if on { t.ink } else { t.subtle });
             self.painter.draw_text(
-                &format!("C{c}"),
+                format_text(&mut label_buf, format_args!("C{c}")),
                 cr,
                 FontStyle::SmallMono,
                 TextAlign::Center,
@@ -3804,6 +4063,7 @@ impl PulseUi {
         self.painter.pop_clip();
         self.clip_regions_since(hit_start, dbl_start, rclick_start, r);
         self.draw_drawer_scrollbar(r, content_h);
+        self.label_buf = label_buf;
     }
 
     fn draw_drawer_threads(&mut self, r: Rect, row: &ProcessRow) {
@@ -3902,7 +4162,10 @@ impl PulseUi {
     fn draw_drawer_handles(&mut self, r: Rect, row: &ProcessRow) {
         let t = self.theme;
         self.painter.draw_text(
-            &format!("监听端口与内核句柄 ({})", row.handles),
+            format_text(
+                &mut self.fmt_buf,
+                format_args!("监听端口与内核句柄 ({})", row.handles),
+            ),
             Rect::new(r.x, r.y, r.w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -3962,7 +4225,10 @@ impl PulseUi {
     fn draw_drawer_modules(&mut self, r: Rect) {
         let t = self.theme;
         self.painter.draw_text(
-            &format!("已加载模块 ({})", self.selected_modules.len()),
+            format_text(
+                &mut self.fmt_buf,
+                format_args!("已加载模块 ({})", self.selected_modules.len()),
+            ),
             Rect::new(r.x, r.y, 160.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -4045,95 +4311,107 @@ impl PulseUi {
         self.painter
             .draw_line(div_x, left_r.y, div_x, left_r.y + left_r.h, 1.0, t.border);
 
-        let (cpu_v, cpu_sub, mem_v, mem_sub, dsk_v, net_v, net_sub, gpu_v, gpu_sub) =
-            if let Some(snap) = &state.latest {
-                let s = &snap.summary;
-                let mem_pct = if s.memory_total_bytes == 0 {
-                    0.0
-                } else {
-                    s.memory_used_bytes as f64 / s.memory_total_bytes as f64 * 100.0
-                };
-                let gpu_v = if s.gpu_name.is_empty() {
-                    "—".to_owned()
-                } else {
-                    format!("{:.0}%", s.gpu_utilization_percent)
-                };
-                let gpu_sub = if s.gpu_name.is_empty() {
-                    "无独立 GPU".to_owned()
-                } else {
-                    s.gpu_name.clone()
-                };
-                (
-                    format!("{:.0}%", s.total_cpu_percent),
-                    format!(
-                        "{:.2} GHz · {} 核",
-                        s.cpu_mhz as f64 / 1000.0,
-                        s.logical_cpus
-                    ),
-                    format!("{mem_pct:.0}%"),
-                    format!(
-                        "{:.1} / {:.1} GB",
-                        s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                        s.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                    ),
-                    format!(
-                        "{:.1} MB/s",
-                        s.disk_total_bytes_per_sec as f64 / (1024.0 * 1024.0)
-                    ),
-                    format!(
-                        "{:.1} MB/s",
-                        (s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f64
-                            / (1024.0 * 1024.0)
-                    ),
-                    if s.net_adapter_name.is_empty() {
-                        "IP Helper".to_owned()
+        let text_key = (
+            state.view_rev,
+            self.active_metric,
+            self.history_window_7d,
+            self.history_points.len(),
+            self.sample_interval_ms,
+        );
+        let text_changed = self.perf_text_key != Some(text_key);
+        if text_changed {
+            let (cpu_v, cpu_sub, mem_v, mem_sub, dsk_v, net_v, net_sub, gpu_v, gpu_sub) =
+                if let Some(snap) = &state.latest {
+                    let s = &snap.summary;
+                    let mem_pct = if s.memory_total_bytes == 0 {
+                        0.0
                     } else {
-                        s.net_adapter_name.clone()
-                    },
-                    gpu_v,
-                    gpu_sub,
-                )
-            } else {
-                (
-                    "—".to_owned(),
-                    "—".to_owned(),
-                    "—".to_owned(),
-                    "—".to_owned(),
-                    "—".to_owned(),
-                    "—".to_owned(),
-                    "—".to_owned(),
-                    "—".to_owned(),
-                    "—".to_owned(),
-                )
-            };
-
-        let hist_sub = if self.history_points.is_empty() {
-            "每 60s 记录".to_owned()
-        } else {
-            format!("{} 条记录", self.history_points.len())
-        };
-        let cards = [
-            (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
-            (PerfMetric::Memory, "内存", mem_v, mem_sub),
-            (PerfMetric::Disk, "磁盘", dsk_v, "进程总 I/O".to_owned()),
-            (PerfMetric::Network, "网络", net_v, net_sub),
-            (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
-            (
-                PerfMetric::History,
-                "历史回溯",
-                if self.history_window_7d {
-                    "7 天".to_owned()
+                        s.memory_used_bytes as f64 / s.memory_total_bytes as f64 * 100.0
+                    };
+                    let gpu_v = if s.gpu_name.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        format!("{:.0}%", s.gpu_utilization_percent)
+                    };
+                    let gpu_sub = if s.gpu_name.is_empty() {
+                        "无独立 GPU".to_owned()
+                    } else {
+                        s.gpu_name.clone()
+                    };
+                    (
+                        format!("{:.0}%", s.total_cpu_percent),
+                        format!(
+                            "{:.2} GHz · {} 核",
+                            s.cpu_mhz as f64 / 1000.0,
+                            s.logical_cpus
+                        ),
+                        format!("{mem_pct:.0}%"),
+                        format!(
+                            "{:.1} / {:.1} GB",
+                            s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            s.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                        ),
+                        format!(
+                            "{:.1} MB/s",
+                            s.disk_total_bytes_per_sec as f64 / (1024.0 * 1024.0)
+                        ),
+                        format!(
+                            "{:.1} MB/s",
+                            (s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f64
+                                / (1024.0 * 1024.0)
+                        ),
+                        if s.net_adapter_name.is_empty() {
+                            "IP Helper".to_owned()
+                        } else {
+                            s.net_adapter_name.clone()
+                        },
+                        gpu_v,
+                        gpu_sub,
+                    )
                 } else {
-                    "24 小时".to_owned()
-                },
-                hist_sub,
-            ),
-        ];
+                    (
+                        "—".to_owned(),
+                        "—".to_owned(),
+                        "—".to_owned(),
+                        "—".to_owned(),
+                        "—".to_owned(),
+                        "—".to_owned(),
+                        "—".to_owned(),
+                        "—".to_owned(),
+                        "—".to_owned(),
+                    )
+                };
 
+            let hist_sub = if self.history_points.is_empty() {
+                "每 60s 记录".to_owned()
+            } else {
+                format!("{} 条记录", self.history_points.len())
+            };
+            self.perf_cards = Some([
+                (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
+                (PerfMetric::Memory, "内存", mem_v, mem_sub),
+                (PerfMetric::Disk, "磁盘", dsk_v, "进程总 I/O".to_owned()),
+                (PerfMetric::Network, "网络", net_v, net_sub),
+                (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
+                (
+                    PerfMetric::History,
+                    "历史回溯",
+                    if self.history_window_7d {
+                        "7 天".to_owned()
+                    } else {
+                        "24 小时".to_owned()
+                    },
+                    hist_sub,
+                ),
+            ]);
+        }
+        let Some(cards) = self.perf_cards.take() else {
+            return;
+        };
         let mut cy = left_r.y + 14.0;
-        for (metric, title, val, sub) in cards {
+        for (metric, title, val, sub) in &cards {
             let cr = Rect::new(left_r.x + 12.0, cy, left_w - 24.0, 52.0);
-            let active = self.active_metric == metric;
+            let active = self.active_metric == *metric;
             let hovered = !self.run_modal_open
                 && !self.context_menu.open
                 && cr.contains(self.hover_pos.0, self.hover_pos.1);
@@ -4169,209 +4447,232 @@ impl PulseUi {
             );
             self.hit_regions.push(HitRegion {
                 rect: cr,
-                action: UiAction::SelectMetric(metric),
+                action: UiAction::SelectMetric(*metric),
             });
             cy += 58.0;
         }
 
+        self.perf_cards = Some(cards);
         let px = right_r.x + 26.0;
         let pw = (right_r.w - 52.0).max(120.0);
         if self.active_metric == PerfMetric::History {
+            self.perf_text_key = Some(text_key);
             self.draw_history_panel(right_r, px, pw);
             return;
         }
-        let (title, big_val, series, max_val, stats) = match self.active_metric {
-            PerfMetric::Cpu => {
-                let vals = state.cpu_history.to_vec();
-                let s = state.latest.as_ref().map(|x| &x.summary);
-                let title = s
-                    .map(|x| format!("CPU · {}", x.cpu_name))
-                    .unwrap_or_else(|| "CPU".to_owned());
-                let big = s
-                    .map(|x| format!("{:.1}%", x.total_cpu_percent))
-                    .unwrap_or_else(|| "—".to_owned());
-                let stats = if let Some(x) = s {
-                    [
-                        ("基准频率", format!("{:.2} GHz", x.cpu_mhz as f64 / 1000.0)),
-                        (
-                            "进程 / 线程",
-                            format!("{} / {}", x.process_count, x.thread_count),
-                        ),
-                        ("句柄总数", format!("{}", x.handle_count)),
-                        ("运行时间", format_uptime(x.uptime_secs)),
-                    ]
-                } else {
-                    [
-                        ("基准频率", "—".into()),
-                        ("进程 / 线程", "—".into()),
-                        ("句柄总数", "—".into()),
-                        ("运行时间", "—".into()),
-                    ]
-                };
-                (title, big, vals, 100.0, stats)
-            }
-            PerfMetric::Memory => {
-                let vals = state.mem_history.to_vec();
-                let s = state.latest.as_ref().map(|x| &x.summary);
-                let title = s
-                    .map(|x| {
-                        format!(
-                            "内存 · {:.1} GB",
-                            x.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                        )
-                    })
-                    .unwrap_or_else(|| "内存".to_owned());
-                let big = format!("{:.1}%", state.mem_history.latest());
-                let stats = if let Some(x) = s {
-                    [
-                        ("使用中", format_mem(x.memory_used_bytes)),
-                        (
-                            "可用内存",
-                            format_mem(x.memory_total_bytes.saturating_sub(x.memory_used_bytes)),
-                        ),
-                        (
-                            "已提交",
-                            format!(
-                                "{} / {}",
-                                format_mem(x.memory_committed_bytes),
-                                format_mem(x.memory_commit_limit_bytes)
+        if text_changed {
+            let mut series_buf = [0.0; 60];
+            let (title, big_val, _, max_val, stats) = match self.active_metric {
+                PerfMetric::Cpu => {
+                    let vals = state.cpu_history.copy_values(&mut series_buf);
+                    let s = state.latest.as_ref().map(|x| &x.summary);
+                    let title = s
+                        .map(|x| format!("CPU · {}", x.cpu_name))
+                        .unwrap_or_else(|| "CPU".to_owned());
+                    let big = s
+                        .map(|x| format!("{:.1}%", x.total_cpu_percent))
+                        .unwrap_or_else(|| "—".to_owned());
+                    let stats = if let Some(x) = s {
+                        [
+                            ("基准频率", format!("{:.2} GHz", x.cpu_mhz as f64 / 1000.0)),
+                            (
+                                "进程 / 线程",
+                                format!("{} / {}", x.process_count, x.thread_count),
                             ),
-                        ),
-                        ("占用率", format!("{:.1}%", state.mem_history.latest())),
-                    ]
-                } else {
-                    [
-                        ("使用中", "—".into()),
-                        ("可用内存", "—".into()),
-                        ("已提交", "—".into()),
-                        ("占用率", "—".into()),
-                    ]
-                };
-                (title, big, vals, 100.0, stats)
-            }
-            PerfMetric::Disk => {
-                let vals = state.disk_history.to_vec();
-                let peak = vals.iter().copied().fold(1.0_f32, f32::max);
-                let s = state.latest.as_ref().map(|x| &x.summary);
-                let big = format!("{:.1} MB/s", state.disk_history.latest());
-                let stats = if let Some(x) = s {
-                    [
-                        ("当前速率", big.clone()),
-                        ("60s 峰值", format!("{peak:.1} MB/s")),
-                        ("活跃进程", format!("{}", x.process_count)),
-                        ("运行时间", format_uptime(x.uptime_secs)),
-                    ]
-                } else {
-                    [
-                        ("当前速率", "—".into()),
-                        ("60s 峰值", "—".into()),
-                        ("活跃进程", "—".into()),
-                        ("运行时间", "—".into()),
-                    ]
-                };
-                (
-                    "磁盘 · 系统总吞吐".to_owned(),
-                    big,
-                    vals,
-                    (peak * 1.2).max(4.0),
-                    stats,
-                )
-            }
-            PerfMetric::Network => {
-                let vals = state.net_history.to_vec();
-                let peak = vals.iter().copied().fold(1.0_f32, f32::max);
-                let s = state.latest.as_ref().map(|x| &x.summary);
-                let title = s
-                    .map(|x| {
-                        if x.net_adapter_name.is_empty() {
-                            "网络".to_owned()
-                        } else {
-                            format!("网络 · {}", x.net_adapter_name)
-                        }
-                    })
-                    .unwrap_or_else(|| "网络".to_owned());
-                let big = format!("{:.1} MB/s", state.net_history.latest());
-                let stats = if let Some(x) = s {
-                    [
-                        (
-                            "接收",
+                            ("句柄总数", format!("{}", x.handle_count)),
+                            ("运行时间", format_uptime(x.uptime_secs)),
+                        ]
+                    } else {
+                        [
+                            ("基准频率", "—".into()),
+                            ("进程 / 线程", "—".into()),
+                            ("句柄总数", "—".into()),
+                            ("运行时间", "—".into()),
+                        ]
+                    };
+                    (title, big, vals, 100.0, stats)
+                }
+                PerfMetric::Memory => {
+                    let vals = state.mem_history.copy_values(&mut series_buf);
+                    let s = state.latest.as_ref().map(|x| &x.summary);
+                    let title = s
+                        .map(|x| {
                             format!(
-                                "{:.2} MB/s",
-                                x.net_rx_bytes_per_sec as f64 / (1024.0 * 1024.0)
+                                "内存 · {:.1} GB",
+                                x.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                            )
+                        })
+                        .unwrap_or_else(|| "内存".to_owned());
+                    let big = format!("{:.1}%", state.mem_history.latest());
+                    let stats = if let Some(x) = s {
+                        [
+                            ("使用中", format_mem(x.memory_used_bytes)),
+                            (
+                                "可用内存",
+                                format_mem(
+                                    x.memory_total_bytes.saturating_sub(x.memory_used_bytes),
+                                ),
                             ),
-                        ),
-                        (
-                            "发送",
-                            format!(
-                                "{:.2} MB/s",
-                                x.net_tx_bytes_per_sec as f64 / (1024.0 * 1024.0)
+                            (
+                                "已提交",
+                                format!(
+                                    "{} / {}",
+                                    format_mem(x.memory_committed_bytes),
+                                    format_mem(x.memory_commit_limit_bytes)
+                                ),
                             ),
-                        ),
-                        ("60s 峰值", format!("{peak:.2} MB/s")),
-                        ("采集方式", "IP Helper".to_owned()),
-                    ]
-                } else {
-                    [
-                        ("接收", "—".into()),
-                        ("发送", "—".into()),
-                        ("60s 峰值", "—".into()),
-                        ("采集方式", "—".into()),
-                    ]
-                };
-                (title, big, vals, (peak * 1.2).max(2.0), stats)
-            }
-            PerfMetric::Gpu => {
-                let vals = state.gpu_history.to_vec();
-                let s = state.latest.as_ref().map(|x| &x.summary);
-                let title = s
-                    .map(|x| {
-                        if x.gpu_name.is_empty() {
-                            "GPU · 未检测到独立适配器".to_owned()
-                        } else {
-                            format!("GPU · {}", x.gpu_name)
-                        }
-                    })
-                    .unwrap_or_else(|| "GPU".to_owned());
-                let big = s
-                    .map(|x| {
-                        if x.gpu_name.is_empty() {
-                            "—".to_owned()
-                        } else {
-                            format!("{:.1}%", x.gpu_utilization_percent)
-                        }
-                    })
-                    .unwrap_or_else(|| "—".to_owned());
-                let stats = if let Some(x) = s {
-                    [
-                        ("专用显存", format_mem(x.gpu_vram_total_bytes)),
-                        ("当前占用", big.clone()),
-                        ("枚举方式", "DXGI 1.1".to_owned()),
-                        ("采样间隔", format!("{} ms", self.sample_interval_ms)),
-                    ]
-                } else {
-                    [
-                        ("专用显存", "—".into()),
-                        ("当前占用", "—".into()),
-                        ("枚举方式", "—".into()),
-                        ("采样间隔", "—".into()),
-                    ]
-                };
-                (title, big, vals, 100.0, stats)
-            }
-            PerfMetric::History => unreachable!(),
-        };
+                            ("占用率", format!("{:.1}%", state.mem_history.latest())),
+                        ]
+                    } else {
+                        [
+                            ("使用中", "—".into()),
+                            ("可用内存", "—".into()),
+                            ("已提交", "—".into()),
+                            ("占用率", "—".into()),
+                        ]
+                    };
+                    (title, big, vals, 100.0, stats)
+                }
+                PerfMetric::Disk => {
+                    let vals = state.disk_history.copy_values(&mut series_buf);
+                    let peak = vals.iter().copied().fold(1.0_f32, f32::max);
+                    let s = state.latest.as_ref().map(|x| &x.summary);
+                    let big = format!("{:.1} MB/s", state.disk_history.latest());
+                    let stats = if let Some(x) = s {
+                        [
+                            ("当前速率", big.clone()),
+                            ("60s 峰值", format!("{peak:.1} MB/s")),
+                            ("活跃进程", format!("{}", x.process_count)),
+                            ("运行时间", format_uptime(x.uptime_secs)),
+                        ]
+                    } else {
+                        [
+                            ("当前速率", "—".into()),
+                            ("60s 峰值", "—".into()),
+                            ("活跃进程", "—".into()),
+                            ("运行时间", "—".into()),
+                        ]
+                    };
+                    (
+                        "磁盘 · 系统总吞吐".to_owned(),
+                        big,
+                        vals,
+                        (peak * 1.2).max(4.0),
+                        stats,
+                    )
+                }
+                PerfMetric::Network => {
+                    let vals = state.net_history.copy_values(&mut series_buf);
+                    let peak = vals.iter().copied().fold(1.0_f32, f32::max);
+                    let s = state.latest.as_ref().map(|x| &x.summary);
+                    let title = s
+                        .map(|x| {
+                            if x.net_adapter_name.is_empty() {
+                                "网络".to_owned()
+                            } else {
+                                format!("网络 · {}", x.net_adapter_name)
+                            }
+                        })
+                        .unwrap_or_else(|| "网络".to_owned());
+                    let big = format!("{:.1} MB/s", state.net_history.latest());
+                    let stats = if let Some(x) = s {
+                        [
+                            (
+                                "接收",
+                                format!(
+                                    "{:.2} MB/s",
+                                    x.net_rx_bytes_per_sec as f64 / (1024.0 * 1024.0)
+                                ),
+                            ),
+                            (
+                                "发送",
+                                format!(
+                                    "{:.2} MB/s",
+                                    x.net_tx_bytes_per_sec as f64 / (1024.0 * 1024.0)
+                                ),
+                            ),
+                            ("60s 峰值", format!("{peak:.2} MB/s")),
+                            ("采集方式", "IP Helper".to_owned()),
+                        ]
+                    } else {
+                        [
+                            ("接收", "—".into()),
+                            ("发送", "—".into()),
+                            ("60s 峰值", "—".into()),
+                            ("采集方式", "—".into()),
+                        ]
+                    };
+                    (title, big, vals, (peak * 1.2).max(2.0), stats)
+                }
+                PerfMetric::Gpu => {
+                    let vals = state.gpu_history.copy_values(&mut series_buf);
+                    let s = state.latest.as_ref().map(|x| &x.summary);
+                    let title = s
+                        .map(|x| {
+                            if x.gpu_name.is_empty() {
+                                "GPU · 未检测到独立适配器".to_owned()
+                            } else {
+                                format!("GPU · {}", x.gpu_name)
+                            }
+                        })
+                        .unwrap_or_else(|| "GPU".to_owned());
+                    let big = s
+                        .map(|x| {
+                            if x.gpu_name.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                format!("{:.1}%", x.gpu_utilization_percent)
+                            }
+                        })
+                        .unwrap_or_else(|| "—".to_owned());
+                    let stats = if let Some(x) = s {
+                        [
+                            ("专用显存", format_mem(x.gpu_vram_total_bytes)),
+                            ("当前占用", big.clone()),
+                            ("枚举方式", "DXGI 1.1".to_owned()),
+                            ("采样间隔", format!("{} ms", self.sample_interval_ms)),
+                        ]
+                    } else {
+                        [
+                            ("专用显存", "—".into()),
+                            ("当前占用", "—".into()),
+                            ("枚举方式", "—".into()),
+                            ("采样间隔", "—".into()),
+                        ]
+                    };
+                    (title, big, vals, 100.0, stats)
+                }
+                PerfMetric::History => unreachable!(),
+            };
 
+            self.perf_text = Some((title, big_val, max_val, stats));
+            self.perf_text_key = Some(text_key);
+        }
+        let Some((title, big_val, max_val, stats)) = self.perf_text.take() else {
+            return;
+        };
+        let mut series_buf = [0.0; 60];
+        let series = match self.active_metric {
+            PerfMetric::Cpu => &state.cpu_history,
+            PerfMetric::Memory => &state.mem_history,
+            PerfMetric::Disk => &state.disk_history,
+            PerfMetric::Network => &state.net_history,
+            _ => &state.gpu_history,
+        }
+        .copy_values(&mut series_buf);
         if self.active_metric == PerfMetric::Cpu {
             let s = state.latest.as_ref().map(|x| &x.summary);
             let logical_cpus = s
                 .map(|x| x.logical_cpus as usize)
                 .filter(|&n| n > 0)
                 .unwrap_or_else(|| s.map_or(0, |x| x.per_core_cpu.len()));
-            let seg2_label = if logical_cpus > 0 {
-                format!("逻辑核心 ({logical_cpus})")
-            } else {
-                "逻辑核心".to_owned()
-            };
+            if text_changed {
+                self.cpu_labels.0 = if logical_cpus > 0 {
+                    format!("逻辑核心 ({logical_cpus})")
+                } else {
+                    "逻辑核心".to_owned()
+                };
+            }
             let seg1_w = 58.0;
             let seg2_w = if logical_cpus >= 100 {
                 114.0
@@ -4403,33 +4704,37 @@ impl PulseUi {
                 TextAlign::Left,
                 t.text_1,
             );
-            let sub = s
-                .map(|x| {
-                    if logical_cpus > 0 {
-                        format!("{} · {} 逻辑核心", x.cpu_name, logical_cpus)
-                    } else {
-                        x.cpu_name.clone()
-                    }
-                })
-                .unwrap_or_else(|| "正在采集处理器信息...".to_owned());
+            if text_changed {
+                self.cpu_labels.1 = s
+                    .map(|x| {
+                        if logical_cpus > 0 {
+                            format!("{} · {} 逻辑核心", x.cpu_name, logical_cpus)
+                        } else {
+                            x.cpu_name.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| "正在采集处理器信息...".to_owned());
+            }
             self.painter.draw_text(
-                &sub,
+                &self.cpu_labels.1,
                 Rect::new(px, right_r.y + 48.0, (pw - track_w - 16.0).max(120.0), 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 t.text_3,
             );
 
+            let cpu_labels = std::mem::take(&mut self.cpu_labels);
             self.draw_segmented_two(
                 track_r,
                 seg1_w,
                 "总览",
-                &seg2_label,
+                &cpu_labels.0,
                 !self.cpu_grid_mode,
                 self.cpu_seg_x,
                 UiAction::SetCpuGrid(false),
                 UiAction::SetCpuGrid(true),
             );
+            self.cpu_labels = cpu_labels;
         } else if self.active_metric == PerfMetric::Memory {
             let btn_w = 84.0;
             let track_w = 96.0;
@@ -4584,7 +4889,9 @@ impl PulseUi {
                 self.clamp_list_scroll(chart_r.h, grid_h);
 
                 self.painter.push_clip(chart_r);
-                for (idx, &pct) in cores.iter().enumerate() {
+                let first = (self.scroll_offset / (cell_h + gap)).floor().max(0.0) as usize * cols;
+                let count = ((chart_r.h / (cell_h + gap)).ceil() as usize + 2) * cols;
+                for (idx, &pct) in cores.iter().enumerate().skip(first).take(count) {
                     let c = idx % cols;
                     let rr = idx / cols;
                     let cr = Rect::new(
@@ -4647,6 +4954,11 @@ impl PulseUi {
                 0.08
             };
             self.painter.draw_area_chart(
+                0,
+                state
+                    .view_rev
+                    .wrapping_mul(8)
+                    .wrapping_add(self.active_metric as u64),
                 Rect::new(
                     chart_r.x + 12.0,
                     chart_r.y + 10.0,
@@ -4663,7 +4975,7 @@ impl PulseUi {
 
         let stats_y = chart_r.y + chart_r.h + 18.0;
         let sw = ((pw - 48.0) / 4.0).max(40.0);
-        for (i, (k, v)) in stats.into_iter().enumerate() {
+        for (i, (k, v)) in stats.iter().enumerate() {
             let sx = px + i as f32 * (sw + 16.0);
             self.painter.draw_line(
                 sx,
@@ -4777,6 +5089,7 @@ impl PulseUi {
                 });
             }
         }
+        self.perf_text = Some((title, big_val, max_val, stats));
     }
 
     fn draw_history_panel(&mut self, right_r: Rect, px: f32, pw: f32) {
@@ -4845,32 +5158,75 @@ impl PulseUi {
             ONE_DAY_SECS
         };
         let cutoff = now.saturating_sub(window_secs);
-        let pts: Vec<&HistoryPoint> = self
-            .history_points
-            .iter()
-            .filter(|p| p.timestamp_secs >= cutoff)
-            .collect();
-
-        let sum = summarize_history(&pts);
-        let span_label = if sum.span_secs >= 3600 {
-            format!("{:.1}h", sum.span_secs as f64 / 3600.0)
-        } else {
-            format!("{}m", sum.span_secs / 60)
-        };
+        let key = (
+            self.history_points.len(),
+            now / 60,
+            self.history_window_7d,
+            self.history_chart_io,
+        );
+        let history_changed = self.history_cache_key != Some(key);
+        if history_changed {
+            self.history_start = self
+                .history_points
+                .partition_point(|p| p.timestamp_secs < cutoff);
+            let points = &self.history_points[self.history_start..];
+            self.history_summary = summarize_history(&points.iter().collect::<Vec<_>>());
+            self.history_cpu.clear();
+            self.history_mem.clear();
+            for point in points {
+                self.history_cpu.push(if self.history_chart_io {
+                    point.disk_kbps as f32 / 1024.0
+                } else {
+                    point.cpu_percent
+                });
+                self.history_mem.push(if self.history_chart_io {
+                    point.net_kbps as f32 / 1024.0
+                } else {
+                    point.memory_percent
+                });
+            }
+            self.history_max = if self.history_chart_io {
+                (self
+                    .history_cpu
+                    .iter()
+                    .chain(&self.history_mem)
+                    .copied()
+                    .fold(1.0_f32, f32::max)
+                    * 1.15)
+                    .max(2.0)
+            } else {
+                100.0
+            };
+            self.history_revision = self.history_revision.wrapping_add(1);
+            self.history_cache_key = Some(key);
+        }
+        let points = self.history_points.clone();
+        let pts = &points[self.history_start..];
+        let sum = self.history_summary;
+        if history_changed {
+            let span_label = if sum.span_secs >= 3600 {
+                format!("{:.1}h", sum.span_secs as f64 / 3600.0)
+            } else {
+                format!("{}m", sum.span_secs / 60)
+            };
+            let sum_items = [
+                ("峰值 CPU", format!("{:.1}%", sum.peak_cpu)),
+                ("平均 CPU", format!("{:.1}%", sum.avg_cpu)),
+                ("峰值内存", format!("{:.1}%", sum.peak_mem)),
+                ("平均内存", format!("{:.1}%", sum.avg_mem)),
+                ("样本 / 覆盖", format!("{} · {}", sum.count, span_label)),
+            ];
+            for (out, (label, value)) in self.history_summary_text.iter_mut().zip(sum_items) {
+                format_text(out, format_args!("{label}  {value}"));
+            }
+        }
         let summary_r = Rect::new(px, right_r.y + 74.0, pw, 32.0);
         self.painter.fill_rounded_rect(summary_r, 8.0, t.subtle);
-        let sum_items = [
-            ("峰值 CPU", format!("{:.1}%", sum.peak_cpu)),
-            ("平均 CPU", format!("{:.1}%", sum.avg_cpu)),
-            ("峰值内存", format!("{:.1}%", sum.peak_mem)),
-            ("平均内存", format!("{:.1}%", sum.avg_mem)),
-            ("样本 / 覆盖", format!("{} · {}", sum.count, span_label)),
-        ];
         let sum_w = (pw - 24.0) / 5.0;
-        for (i, (lbl, val)) in sum_items.into_iter().enumerate() {
+        for (i, text) in self.history_summary_text.iter().enumerate() {
             let sx = summary_r.x + 12.0 + i as f32 * sum_w;
             self.painter.draw_text(
-                &format!("{lbl}  {val}"),
+                text,
                 Rect::new(sx, summary_r.y, (sum_w - 6.0).max(30.0), summary_r.h),
                 FontStyle::SmallMono,
                 TextAlign::Left,
@@ -4902,21 +5258,20 @@ impl PulseUi {
             (chart_r.w - 24.0).max(20.0),
             (chart_r.h - 20.0).max(20.0),
         );
-        let (cpu_vals, mem_vals, chart_max) = if self.history_chart_io {
-            let d: Vec<f32> = pts.iter().map(|p| p.disk_kbps as f32 / 1024.0).collect();
-            let n: Vec<f32> = pts.iter().map(|p| p.net_kbps as f32 / 1024.0).collect();
-            let peak = d.iter().chain(n.iter()).copied().fold(1.0_f32, f32::max);
-            (d, n, (peak * 1.15).max(2.0))
-        } else {
-            let c: Vec<f32> = pts.iter().map(|p| p.cpu_percent).collect();
-            let m: Vec<f32> = pts.iter().map(|p| p.memory_percent).collect();
-            (c, m, 100.0)
-        };
-
+        self.history_plot = plot_r;
+        let chart_max = self.history_max;
         let mut mem_fill = t.text_3;
         mem_fill.a = 0.0;
-        self.painter
-            .draw_area_chart(plot_r, &mem_vals, chart_max, t.text_3, mem_fill, t.border);
+        self.painter.draw_area_chart(
+            1,
+            self.history_revision,
+            plot_r,
+            &self.history_mem,
+            chart_max,
+            t.text_3,
+            mem_fill,
+            t.border,
+        );
 
         let mut cpu_fill = t.accent;
         cpu_fill.a = if t.mode == ThemeMode::Dark {
@@ -4924,8 +5279,16 @@ impl PulseUi {
         } else {
             0.07
         };
-        self.painter
-            .draw_area_chart(plot_r, &cpu_vals, chart_max, t.accent, cpu_fill, t.border);
+        self.painter.draw_area_chart(
+            2,
+            self.history_revision,
+            plot_r,
+            &self.history_cpu,
+            chart_max,
+            t.accent,
+            cpu_fill,
+            t.border,
+        );
 
         self.hit_regions.push(HitRegion {
             rect: chart_r,
@@ -4947,7 +5310,7 @@ impl PulseUi {
         let active_idx = hover_idx
             .or(self.history_pinned_idx.filter(|&i| i < pts.len()))
             .unwrap_or(pts.len() - 1);
-        let active_pt = pts[active_idx];
+        let active_pt = &pts[active_idx];
 
         if pts.len() >= 2 {
             let step_x = plot_r.w / (pts.len() - 1).max(1) as f32;
@@ -4958,26 +5321,61 @@ impl PulseUi {
             let usable_h = (plot_r.h - pad_y * 2.0).max(1.0);
             let cpu_y = plot_r.y + plot_r.h
                 - pad_y
-                - (active_pt.cpu_percent / 100.0).clamp(0.0, 1.0) * usable_h;
+                - (self.history_cpu[active_idx] / chart_max).clamp(0.0, 1.0) * usable_h;
             let mem_y = plot_r.y + plot_r.h
                 - pad_y
-                - (active_pt.memory_percent / 100.0).clamp(0.0, 1.0) * usable_h;
+                - (self.history_mem[active_idx] / chart_max).clamp(0.0, 1.0) * usable_h;
             self.painter.fill_circle(cx, mem_y, 3.5, t.text_3);
             self.painter.fill_circle(cx, cpu_y, 4.0, t.ink);
         }
 
         let stats_y = chart_r.y + chart_r.h + 18.0;
-        let stats = [
-            ("记录时刻", format_unix_local(active_pt.timestamp_secs)),
-            ("CPU 占用", format!("{:.1}%", active_pt.cpu_percent)),
-            ("内存占用", format!("{:.1}%", active_pt.memory_percent)),
-            (
-                "磁盘 / 网络",
-                format!("{} / {} KB/s", active_pt.disk_kbps, active_pt.net_kbps),
-            ),
-        ];
+        if self.history_point_key != Some((self.history_revision, active_idx)) {
+            let stats = [
+                ("记录时刻", format_unix_local(active_pt.timestamp_secs)),
+                ("CPU 占用", format!("{:.1}%", active_pt.cpu_percent)),
+                ("内存占用", format!("{:.1}%", active_pt.memory_percent)),
+                (
+                    "磁盘 / 网络",
+                    format!("{} / {} KB/s", active_pt.disk_kbps, active_pt.net_kbps),
+                ),
+            ];
+            for (out, (_, value)) in self.history_point_text.iter_mut().zip(stats) {
+                *out = value;
+            }
+            for (i, (out, tp)) in self
+                .history_top_text
+                .iter_mut()
+                .zip(&active_pt.top_processes)
+                .enumerate()
+            {
+                format_text(
+                    &mut out.0,
+                    format_args!(
+                        "{}. {}",
+                        i + 1,
+                        if tp.name.is_empty() { "—" } else { &tp.name }
+                    ),
+                );
+                if tp.name.is_empty() {
+                    out.1.clear();
+                    out.1.push_str("无记录");
+                } else {
+                    format_text(
+                        &mut out.1,
+                        format_args!("{:.1}% · {}M", tp.cpu_percent, tp.memory_mb),
+                    );
+                }
+            }
+            self.history_point_key = Some((self.history_revision, active_idx));
+        }
         let sw = (pw - 48.0) / 4.0;
-        for (i, (k, v)) in stats.into_iter().enumerate() {
+        for (i, (v, k)) in self
+            .history_point_text
+            .iter()
+            .zip(["记录时刻", "CPU 占用", "内存占用", "磁盘 / 网络"])
+            .enumerate()
+        {
             let sx = px + i as f32 * (sw + 16.0);
             self.painter.draw_line(
                 sx,
@@ -5013,20 +5411,10 @@ impl PulseUi {
         );
         let pill_y = top_y + 20.0;
         let card_w = ((pw - 32.0) / 5.0).max(70.0);
-        for (i, tp) in active_pt.top_processes.iter().enumerate() {
+        for (i, (title, sub)) in self.history_top_text.iter().enumerate() {
             let tr = Rect::new(px + i as f32 * (card_w + 8.0), pill_y, card_w, 42.0);
             self.painter.fill_rounded_rect(tr, 8.0, t.panel);
             self.painter.stroke_rounded_rect(tr, 8.0, 1.0, t.border);
-            let title = if tp.name.is_empty() {
-                format!("{}. —", i + 1)
-            } else {
-                format!("{}. {}", i + 1, tp.name)
-            };
-            let sub = if tp.name.is_empty() {
-                "无记录".to_owned()
-            } else {
-                format!("{:.1}% · {}M", tp.cpu_percent, tp.memory_mb)
-            };
             self.painter.draw_text(
                 &title,
                 Rect::new(tr.x + 8.0, tr.y + 4.0, (tr.w - 16.0).max(16.0), 18.0),
@@ -5080,13 +5468,19 @@ impl PulseUi {
     }
 
     fn draw_startup_tab(&mut self, r: Rect) {
+        let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
-        let enabled_cnt = self.startups.iter().filter(|s| s.enabled).count();
+        let enabled_cnt = self.startup_enabled;
+        let startups = std::mem::take(&mut self.startups);
+        let exes = std::mem::take(&mut self.startup_exes);
         let body = self.draw_page_header(
             r,
             "启动应用",
             "统一管理注册表 Run 与启动目录（非破坏性开关）",
-            &format!("{enabled_cnt} / {} 已启用", self.startups.len()),
+            format_text(
+                &mut label_buf,
+                format_args!("{enabled_cnt} / {} 已启用", startups.len()),
+            ),
         );
 
         let hdr = Rect::new(
@@ -5143,7 +5537,6 @@ impl PulseUi {
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
         self.painter.push_clip(self.list_viewport);
-        let startups = std::mem::take(&mut self.startups);
 
         for idx in first_idx..(first_idx + visible_cnt).min(startups.len()) {
             let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
@@ -5162,7 +5555,7 @@ impl PulseUi {
                 self.painter.fill_rounded_rect(rr, 8.0, t.hover);
             }
             let item = &startups[idx];
-            let exe = extract_exe_from_cmd(&item.command);
+            let exe = exes.get(idx).map_or("", String::as_str);
             self.draw_process_icon(&exe, Rect::new(rr.x + 10.0, rr.y + 9.0, 18.0, 18.0));
             self.painter.draw_text(
                 &item.name,
@@ -5205,18 +5598,27 @@ impl PulseUi {
             });
         }
         self.startups = startups;
+        self.startup_exes = exes;
+        self.label_buf = label_buf;
         self.painter.pop_clip();
         self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
     }
 
     fn draw_users_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
-        let ukey = (
-            state.view_rev,
-            self.sessions.len(),
-            state.search_query.clone(),
-        );
-        if self.user_cache_key.as_ref() != Some(&ukey) {
+        if !self.user_cache_key.as_ref().is_some_and(|k| {
+            (k.0, k.1, k.2.as_str())
+                == (
+                    state.view_rev,
+                    self.sessions.len(),
+                    state.search_query.as_str(),
+                )
+        }) {
+            let ukey = (
+                state.view_rev,
+                self.sessions.len(),
+                state.search_query.clone(),
+            );
             self.cached_users = state.aggregate_user_sessions(&self.sessions);
             self.user_cache_key = Some(ukey);
         }
@@ -5408,9 +5810,12 @@ impl PulseUi {
     }
 
     fn draw_details_tab(&mut self, r: Rect, state: &AppState) {
+        let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
-        let dkey = (state.view_rev, state.sort, state.search_query.clone());
-        if self.detail_cache_key.as_ref() != Some(&dkey) {
+        if !self.detail_cache_key.as_ref().is_some_and(|k| {
+            (k.0, k.1, k.2.as_str()) == (state.view_rev, state.sort, state.search_query.as_str())
+        }) {
+            let dkey = (state.view_rev, state.sort, state.search_query.clone());
             self.cached_details = state.visible_detail_indices();
             self.detail_cache_key = Some(dkey);
         }
@@ -5419,7 +5824,7 @@ impl PulseUi {
             r,
             "详细信息",
             "高密度平铺视图 · 双击或右键任意行进入专业详情",
-            &format!("{} 个进程", rows.len()),
+            format_text(&mut label_buf, format_args!("{} 个进程", rows.len())),
         );
 
         let hdr = Rect::new(
@@ -5556,7 +5961,7 @@ impl PulseUi {
 
             let mut vx = rr.x + 10.0 + name_w;
             self.painter.draw_text(
-                format_text(&mut self.fmt_buf, format_args!("{}", row.pid)),
+                format_text(&mut label_buf, format_args!("{}", row.pid)),
                 Rect::new(vx, rr.y, pid_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Right,
@@ -5588,7 +5993,7 @@ impl PulseUi {
             );
             vx += user_w;
             self.painter.draw_text(
-                format_text(&mut self.fmt_buf, format_args!("{:.1}%", row.cpu_percent)),
+                format_text(&mut label_buf, format_args!("{:.1}%", row.cpu_percent)),
                 Rect::new(vx, rr.y, cpu_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Right,
@@ -5649,20 +6054,48 @@ impl PulseUi {
         self.painter.pop_clip();
         self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
         self.cached_details = rows;
+        self.label_buf = label_buf;
     }
 
     fn draw_services_tab(&mut self, r: Rect, state: &AppState) {
+        let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
-        let filtered = state.visible_services(&self.services);
-        let running = filtered
-            .iter()
-            .filter(|s| s.status == ServiceStatus::Running)
-            .count();
+        if !self.svc_cache_key.as_ref().is_some_and(|k| {
+            (k.0, k.1.as_str()) == (self.services.len(), state.search_query.as_str())
+        }) {
+            let skey = (self.services.len(), state.search_query.clone());
+            let q = state.search_query.to_lowercase();
+            self.cached_svc_indices = self
+                .services
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    q.is_empty()
+                        || s.name.to_lowercase().contains(&q)
+                        || s.display_name.to_lowercase().contains(&q)
+                        || s.description.to_lowercase().contains(&q)
+                        || s.pid.is_some_and(|p| p.to_string().contains(&q))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            self.cached_svc_running = self
+                .cached_svc_indices
+                .iter()
+                .filter(|&&i| self.services[i].status == ServiceStatus::Running)
+                .count();
+            self.svc_cache_key = Some(skey);
+        }
+        let matching_indices = std::mem::take(&mut self.cached_svc_indices);
+
+        let running = self.cached_svc_running;
         let body = self.draw_page_header(
             r,
             "Windows 服务",
             "查看与控制本机系统服务（SCM）",
-            &format!("{running} / {} 运行中", filtered.len()),
+            format_text(
+                &mut label_buf,
+                format_args!("{running} / {} 运行中", matching_indices.len()),
+            ),
         );
 
         let hdr = Rect::new(
@@ -5729,26 +6162,6 @@ impl PulseUi {
             t.text_3,
         );
 
-        let skey = (self.services.len(), state.search_query.clone());
-        if self.svc_cache_key.as_ref() != Some(&skey) {
-            let q = state.search_query.to_lowercase();
-            self.cached_svc_indices = self
-                .services
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| {
-                    q.is_empty()
-                        || s.name.to_lowercase().contains(&q)
-                        || s.display_name.to_lowercase().contains(&q)
-                        || s.description.to_lowercase().contains(&q)
-                        || s.pid.is_some_and(|p| p.to_string().contains(&q))
-                })
-                .map(|(i, _)| i)
-                .collect();
-            self.svc_cache_key = Some(skey);
-        }
-        let matching_indices = std::mem::take(&mut self.cached_svc_indices);
-
         let list_y = body.y + COLHDR_H;
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
         let stride = self.row_height() + 1.0;
@@ -5794,7 +6207,7 @@ impl PulseUi {
             );
             vx += name_w;
             let pid_str = if let Some(pid) = s.pid {
-                format_text(&mut self.fmt_buf, format_args!("{pid}"))
+                format_text(&mut label_buf, format_args!("{pid}"))
             } else {
                 "—"
             };
@@ -5888,6 +6301,7 @@ impl PulseUi {
         self.painter.pop_clip();
         self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
         self.cached_svc_indices = matching_indices;
+        self.label_buf = label_buf;
     }
 
     pub fn hunter_filtered_ports<'a>(&self, state: &'a AppState) -> Vec<&'a ListeningPort> {
@@ -5934,10 +6348,13 @@ impl PulseUi {
     }
 
     fn draw_hunter_tab(&mut self, r: Rect, state: &AppState) {
+        let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
         let filtered_ports = if self.hunter_mode == HunterMode::Port {
-            let pkey = (state.view_rev, self.hunter_port_input.clone());
-            if self.port_cache_key.as_ref() != Some(&pkey) {
+            if !self.port_cache_key.as_ref().is_some_and(|k| {
+                (k.0, k.1.as_str()) == (state.view_rev, self.hunter_port_input.as_str())
+            }) {
+                let pkey = (state.view_rev, self.hunter_port_input.clone());
                 self.cached_ports = self.hunter_filtered_port_indices(state);
                 self.port_cache_key = Some(pkey);
             }
@@ -5948,12 +6365,18 @@ impl PulseUi {
         let summary = match self.hunter_mode {
             HunterMode::File => {
                 if self.hunter_queried_path.is_some() {
-                    format!("{} 个占用进程", self.hunter_lockers.len())
+                    format_text(
+                        &mut label_buf,
+                        format_args!("{} 个占用进程", self.hunter_lockers.len()),
+                    )
                 } else {
-                    "Restart Manager API".to_owned()
+                    "Restart Manager API"
                 }
             }
-            HunterMode::Port => format!("{} 个监听端点", filtered_ports.len()),
+            HunterMode::Port => format_text(
+                &mut label_buf,
+                format_args!("{} 个监听端点", filtered_ports.len()),
+            ),
         };
         let body = self.draw_page_header(
             r,
@@ -6166,7 +6589,7 @@ impl PulseUi {
                         self.painter.stroke_rounded_rect(pr, 12.0, 1.0, t.border);
                     }
                     self.painter.draw_text(
-                        &format!(":{port}"),
+                        format_text(&mut label_buf, format_args!(":{port}")),
                         pr,
                         FontStyle::SmallMono,
                         TextAlign::Center,
@@ -6241,12 +6664,13 @@ impl PulseUi {
 
                 if let Some(err) = &self.hunter_error {
                     self.painter.draw_text(
-                        &format!("查询失败: {err}"),
+                        format_text(&mut label_buf, format_args!("查询失败: {err}")),
                         self.list_viewport,
                         FontStyle::Body,
                         TextAlign::Center,
                         t.danger,
                     );
+                    self.label_buf = label_buf;
                     return;
                 }
                 if self.hunter_queried_path.is_none() {
@@ -6257,6 +6681,7 @@ impl PulseUi {
                         TextAlign::Center,
                         t.text_3,
                     );
+                    self.label_buf = label_buf;
                     return;
                 }
                 if self.hunter_lockers.is_empty() {
@@ -6282,6 +6707,7 @@ impl PulseUi {
                             t.text_3,
                         );
                     }
+                    self.label_buf = label_buf;
                     return;
                 }
 
@@ -6328,7 +6754,7 @@ impl PulseUi {
 
                     let mut rx = vx + proc_w;
                     self.painter.draw_text(
-                        format_text(&mut self.fmt_buf, format_args!("{}", row.pid)),
+                        format_text(&mut label_buf, format_args!("{}", row.pid)),
                         Rect::new(rx, rr.y, pid_w, rr.h),
                         FontStyle::Mono,
                         TextAlign::Right,
@@ -6419,7 +6845,11 @@ impl PulseUi {
                             has_window: state
                                 .latest
                                 .as_ref()
-                                .and_then(|s| s.processes.iter().find(|p| p.pid == row.pid))
+                                .and_then(|s| {
+                                    self.process_indices
+                                        .get(&row.pid)
+                                        .and_then(|&i| s.processes.get(i))
+                                })
                                 .is_some_and(|p| !p.window_title.is_empty()),
                         },
                     });
@@ -6501,6 +6931,7 @@ impl PulseUi {
                         TextAlign::Center,
                         t.text_3,
                     );
+                    self.label_buf = label_buf;
                     return;
                 }
 
@@ -6572,7 +7003,11 @@ impl PulseUi {
                     let exe_path = state
                         .latest
                         .as_ref()
-                        .and_then(|s| s.processes.iter().find(|proc| proc.pid == p.pid))
+                        .and_then(|s| {
+                            self.process_indices
+                                .get(&p.pid)
+                                .and_then(|&i| s.processes.get(i))
+                        })
                         .map(|proc| proc.exe_path.as_ref())
                         .unwrap_or("");
                     self.draw_process_icon(
@@ -6589,7 +7024,7 @@ impl PulseUi {
                     vx += proc_w;
 
                     self.painter.draw_text(
-                        format_text(&mut self.fmt_buf, format_args!("{}", p.pid)),
+                        format_text(&mut label_buf, format_args!("{}", p.pid)),
                         Rect::new(vx, rr.y, pid_w, rr.h),
                         FontStyle::Mono,
                         TextAlign::Right,
@@ -6648,6 +7083,7 @@ impl PulseUi {
                 self.cached_ports = filtered_ports;
             }
         }
+        self.label_buf = label_buf;
     }
 
     fn draw_memory_cleaner_tab(&mut self, r: Rect, _state: &AppState) {
@@ -7181,6 +7617,7 @@ impl PulseUi {
     }
 
     fn draw_settings_tab(&mut self, r: Rect, state: &AppState) {
+        let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
         let body = self.draw_page_header(r, "设置", "外观、系统接管、自动规则与渲染配置", "");
 
@@ -7676,9 +8113,12 @@ impl PulseUi {
         self.draw_setting_row_seg(
             Rect::new(px, y, pw, 58.0),
             "渲染引擎",
-            &format!(
-                "当前: {} · 无独显 Server/RDP 自动回退软件光栅",
-                self.painter.backend().label()
+            format_text(
+                &mut label_buf,
+                format_args!(
+                    "当前: {} · 无独显 Server/RDP 自动回退软件光栅",
+                    self.painter.backend().label()
+                ),
             ),
             &[
                 (
@@ -7706,8 +8146,8 @@ impl PulseUi {
         let self_mem = state
             .latest
             .as_ref()
-            .map(|s| format_mem(s.summary.self_private_bytes))
-            .unwrap_or_else(|| "—".to_owned());
+            .map(|s| format_mem_into(&mut self.fmt_buf, s.summary.self_private_bytes))
+            .unwrap_or("—");
         self.painter.draw_text(
             "关于 Pulse",
             Rect::new(
@@ -7721,7 +8161,10 @@ impl PulseUi {
             t.text_1,
         );
         self.painter.draw_text(
-            &format!("v0.1.0 · 自身专用工作集 {self_mem} · 原生 Direct2D / DirectWrite"),
+            format_text(
+                &mut label_buf,
+                format_args!("v0.1.0 · 自身专用工作集 {self_mem} · 原生 Direct2D / DirectWrite"),
+            ),
             Rect::new(
                 about_row.x + 16.0,
                 about_row.y + 30.0,
@@ -7858,7 +8301,11 @@ impl PulseUi {
             ry += 46.0;
         } else {
             let rules = std::mem::take(&mut self.rules);
-            for (idx, rule) in rules.iter().enumerate() {
+            let rows_y = ry;
+            let first = ((body.y - rows_y) / 46.0).floor().max(0.0) as usize;
+            let count = (body.h / 46.0).ceil().max(0.0) as usize + 2;
+            for (idx, rule) in rules.iter().enumerate().skip(first).take(count) {
+                ry = rows_y + idx as f32 * 46.0;
                 if ry + 46.0 >= body.y && ry <= body.y + body.h {
                     if idx > 0 {
                         self.painter
@@ -7871,8 +8318,9 @@ impl PulseUi {
                         TextAlign::Left,
                         t.text_1,
                     );
+                    rule.action.write_label(&mut label_buf);
                     self.painter.draw_text(
-                        &rule.action.label(),
+                        &label_buf,
                         Rect::new(px + 200.0, ry, pw - 310.0, 46.0),
                         FontStyle::Small,
                         TextAlign::Left,
@@ -7896,14 +8344,15 @@ impl PulseUi {
                         action: UiAction::DeleteRule(idx),
                     });
                 }
-                ry += 46.0;
             }
+            ry = rows_y + rules.len() as f32 * 46.0;
             self.rules = rules;
         }
         self.list_content_h = (ry + 24.0) - (body.y - self.scroll_offset);
         self.clamp_list_scroll(body.h, self.list_content_h);
         self.painter.pop_clip();
         self.clip_regions_since(hit_start, dbl_start, rclick_start, body);
+        self.label_buf = label_buf;
     }
 
     pub fn current_rule_action(&self) -> RuleAction {
@@ -7914,7 +8363,11 @@ impl PulseUi {
         }
     }
 
-    pub fn palette_suggestions(&self, state: &AppState) -> Vec<(String, String, String)> {
+    pub fn palette_suggestions(&self, state: &AppState) -> Arc<[(String, String, String)]> {
+        let mut cache = self.palette_cache.borrow_mut();
+        if cache.0 == state.view_rev && cache.1 == self.palette_input {
+            return cache.2.clone();
+        }
         let q = self.palette_input.trim().to_lowercase();
         let mut items = vec![
             (
@@ -8009,7 +8462,7 @@ impl PulseUi {
                 }
             }
         }
-        items
+        let suggestions = items
             .into_iter()
             .filter(|(lbl, desc, cmd)| {
                 q.is_empty()
@@ -8018,7 +8471,11 @@ impl PulseUi {
                     || cmd.to_lowercase().contains(&q)
             })
             .take(8)
-            .collect()
+            .collect::<Vec<_>>();
+        cache.0 = state.view_rev;
+        cache.1.clone_from(&self.palette_input);
+        cache.2 = suggestions.into();
+        cache.2.clone()
     }
 
     fn draw_command_palette(&mut self, state: &AppState) {
@@ -8316,7 +8773,7 @@ impl PulseUi {
     }
 
     fn draw_wait_chain_modal(&mut self) {
-        let Some(report) = self.wait_chain_modal.clone() else {
+        let Some(report) = self.wait_chain_modal.as_ref() else {
             return;
         };
         let t = self.theme;
@@ -8348,7 +8805,10 @@ impl PulseUi {
         let px = card.x + 18.0;
         let pw = card.w - 36.0;
         self.painter.draw_text(
-            &format!("线程等待链分析 · PID {}", report.pid),
+            format_text(
+                &mut self.fmt_buf,
+                format_args!("线程等待链分析 · PID {}", report.pid),
+            ),
             Rect::new(px, card.y + 16.0, pw, 22.0),
             FontStyle::Brand,
             TextAlign::Left,
@@ -8384,7 +8844,10 @@ impl PulseUi {
                 let nr = Rect::new(px, ny, pw, 26.0);
                 self.painter.fill_rounded_rect(nr, 6.0, t.subtle);
                 self.painter.draw_text(
-                    &format!("TID {} · {}", node.tid, node.object_type),
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!("TID {} · {}", node.tid, node.object_type),
+                    ),
                     Rect::new(nr.x + 10.0, nr.y, pw * 0.55, nr.h),
                     FontStyle::SmallMono,
                     TextAlign::Left,
@@ -8960,6 +9423,70 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn history_hover_and_toast_hold_only_repaint_changed_pixels() -> windows_core::Result<()> {
+        let mut ui = PulseUi::new(96)?;
+        let state = AppState::new();
+        ui.set_active_tab(ActiveTab::Performance);
+        ui.active_metric = PerfMetric::History;
+        ui.history_plot = Rect::new(400.0, 100.0, 600.0, 200.0);
+        ui.history_points = (0..10)
+            .map(|i| HistoryPoint {
+                timestamp_secs: i,
+                cpu_percent: 0.0,
+                memory_percent: 0.0,
+                disk_kbps: 0,
+                net_kbps: 0,
+                top_processes: Default::default(),
+            })
+            .collect::<Vec<_>>()
+            .into();
+        assert!(ui.update_hover(410.0, 110.0));
+        assert!(!ui.update_hover(411.0, 111.0));
+        assert!(ui.update_hover(480.0, 111.0));
+        assert!(ui.update_hover(100.0, 111.0));
+        assert!(!ui.update_hover(101.0, 111.0));
+        ui.nav_indicator_y = Some(ui.target_nav_indicator_y());
+        ui.show_toast("保持显示");
+        assert_eq!(ui.tick_animations(&state), (true, false));
+        ui.toast_hold_ticks = 0;
+        assert_eq!(ui.tick_animations(&state), (true, true));
+        Ok(())
+    }
+
+    #[test]
+    fn history_series_are_reused_and_replaced_when_same_length_data_changes()
+    -> windows_core::Result<()> {
+        let mut ui = PulseUi::new(96)?;
+        ui.set_active_tab(ActiveTab::Performance);
+        ui.active_metric = PerfMetric::History;
+        let point = |cpu| HistoryPoint {
+            timestamp_secs: now_unix_secs(),
+            cpu_percent: cpu,
+            memory_percent: 42.0,
+            disk_kbps: 2048,
+            net_kbps: 1024,
+            top_processes: Default::default(),
+        };
+        ui.set_history(vec![point(10.0), point(20.0)].into());
+        let rect = Rect::new(400.0, 44.0, 800.0, 700.0);
+        ui.draw_history_panel(rect, 426.0, 748.0);
+        let revision = ui.history_revision;
+        let storage = ui.history_cpu.as_ptr();
+        ui.draw_history_panel(rect, 426.0, 748.0);
+        assert_eq!(ui.history_revision, revision);
+        assert_eq!(ui.history_cpu.as_ptr(), storage);
+        ui.set_history(vec![point(30.0), point(40.0)].into());
+        ui.draw_history_panel(rect, 426.0, 748.0);
+        assert_ne!(ui.history_revision, revision);
+        assert_eq!(ui.history_cpu, [30.0, 40.0]);
+        ui.history_chart_io = true;
+        ui.draw_history_panel(rect, 426.0, 748.0);
+        assert_eq!(ui.history_cpu, [2.0, 2.0]);
+        assert_eq!(ui.history_mem, [1.0, 1.0]);
+        Ok(())
+    }
+
+    #[test]
     fn switching_tabs_releases_inactive_lists_and_cache_keys() -> windows_core::Result<()> {
         let mut ui = PulseUi::new(96)?;
         for tab in [
@@ -8993,7 +9520,7 @@ mod tests {
             ui.cached_ports = vec![0; 256];
             ui.port_cache_key = Some((1, String::new()));
             ui.hunter_lockers = Vec::with_capacity(256);
-            ui.history_points = Vec::with_capacity(256);
+            ui.history_points = Arc::from([]);
             ui.selected_threads = Vec::with_capacity(256);
             ui.selected_handles = Vec::with_capacity(256);
             ui.selected_modules = Vec::with_capacity(256);
@@ -9007,7 +9534,7 @@ mod tests {
             assert_eq!(ui.startups.capacity(), 0);
             assert_eq!(ui.cached_ports.capacity(), 0);
             assert_eq!(ui.hunter_lockers.capacity(), 0);
-            assert_eq!(ui.history_points.capacity(), 0);
+            assert!(ui.history_points.is_empty());
             assert_eq!(ui.selected_threads.capacity(), 0);
             assert_eq!(ui.selected_handles.capacity(), 0);
             assert_eq!(ui.selected_modules.capacity(), 0);
@@ -9270,7 +9797,7 @@ mod tests {
             let mut ui = PulseUi::new(96)?;
             ui.set_render_preference(RenderPreference::Software);
             assert!(ui.nav_indicator_y.is_none());
-            assert!(!ui.tick_animations(&state));
+            assert_eq!(ui.tick_animations(&state), (false, false));
             assert!(ui.nav_indicator_y.is_none());
 
             ui.paint(hwnd, &state);
@@ -9298,7 +9825,7 @@ mod tests {
             // Subsequent tab switch animates from the snapped position
             ui.set_active_tab(ActiveTab::Services);
             let before_y = ui.nav_indicator_y.expect("initialized indicator");
-            assert!(ui.tick_animations(&state));
+            assert!(ui.tick_animations(&state).0);
             let after_y = ui.nav_indicator_y.expect("animating indicator");
             assert!(after_y > before_y);
 

@@ -334,6 +334,19 @@ impl HistoryStore {
             }
         });
     }
+
+    pub fn save(&self) {
+        let Some(path) = history_file_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("bin.tmp");
+        if std::fs::write(&tmp, self.encode()).is_ok() {
+            let _ = std::fs::rename(tmp, path);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -212,6 +212,14 @@ impl<const N: usize> RingBuffer<N> {
         }
     }
 
+    pub fn copy_values<'a>(&self, output: &'a mut [f32; N]) -> &'a [f32] {
+        let start = if self.len == N { self.next } else { 0 };
+        for (index, value) in output.iter_mut().take(self.len).enumerate() {
+            *value = self.values[(start + index) % N];
+        }
+        &output[..self.len]
+    }
+
     pub fn to_vec(&self) -> Vec<f32> {
         if self.len < N {
             self.values[..self.len].to_vec()
@@ -287,12 +295,14 @@ impl CollectorLoop {
         mut collect_ports: bool,
         on_update: Box<dyn Fn() + Send + 'static>,
     ) -> Result<Self, CoreError> {
-        let mut collector = SystemCollector::new()?;
         let (command_sender, command_receiver) = mpsc::channel();
         let mut interval = Duration::from_millis(interval_ms.max(100));
         let thread = thread::Builder::new()
             .name("pulse-collector".to_owned())
             .spawn(move || {
+                let Ok(mut collector) = SystemCollector::new() else {
+                    return;
+                };
                 loop {
                     loop {
                         match command_receiver.try_recv() {
@@ -539,7 +549,6 @@ impl AppState {
             };
             matches_filter && matches_query
         });
-        rows.shrink_to_fit();
         match self.sort {
             SortColumn::Memory => rows.sort_unstable_by(|a, b| {
                 b.memory_bytes.cmp(&a.memory_bytes).then(a.pid.cmp(&b.pid))
@@ -591,7 +600,6 @@ impl AppState {
                     is_expanded: has_children && !is_collapsed,
                 });
             }
-            items.shrink_to_fit();
             return items;
         }
 
@@ -624,7 +632,6 @@ impl AppState {
                     lifecycle: LifecycleState::Exited,
                 });
             }
-            items.shrink_to_fit();
             return items;
         }
 
@@ -636,6 +643,13 @@ impl AppState {
                 .or_insert(port.local_port);
         }
         let mut items = Vec::with_capacity(rows.len());
+        let mut expanded_children: HashMap<String, Vec<&ProcessSample>> = HashMap::new();
+        for process in &snapshot.processes {
+            let key = process.name.to_lowercase();
+            if self.expanded_groups.contains(&key) {
+                expanded_children.entry(key).or_default().push(process);
+            }
+        }
         for row in rows {
             let has_children = row.child_count > 1;
             let key = row.name.to_lowercase();
@@ -653,10 +667,10 @@ impl AppState {
                 lifecycle,
             });
             if is_expanded {
-                let mut children: Vec<ProcessRow> = snapshot
-                    .processes
-                    .iter()
-                    .filter(|p| p.name.to_lowercase() == key)
+                let mut children: Vec<ProcessRow> = expanded_children
+                    .remove(&key)
+                    .into_iter()
+                    .flatten()
                     .map(|p| {
                         let mut child = ProcessRow::from(p);
                         child.primary_port = primary_ports.get(&p.pid).copied();
@@ -689,7 +703,6 @@ impl AppState {
                 lifecycle: LifecycleState::Exited,
             });
         }
-        items.shrink_to_fit();
         items
     }
 
@@ -770,7 +783,6 @@ impl AppState {
                 )
             }),
         }
-        indices.shrink_to_fit();
         indices
     }
 
