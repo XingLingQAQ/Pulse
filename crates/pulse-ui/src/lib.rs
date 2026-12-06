@@ -7,10 +7,11 @@ use std::time::Instant;
 
 use painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
 use pulse_core::{
-    IconCache, ListeningPort, ModuleInfo, PortProtocol, PriorityClass, ProcessDetail,
-    ProcessEnvInfo, ProcessHandleItem, RuleAction, ServiceInfo, ServiceStartType, ServiceStatus,
-    SessionState, SignatureStatus, StartupItem, StartupSource, ThreadInfo, ThreadState,
-    TrustReport, UserSession, WaitChainReport, WatchdogRule,
+    HistoryPoint, IconCache, ListeningPort, ModuleInfo, ONE_DAY_SECS, PortProtocol, PriorityClass,
+    ProcessDetail, ProcessEnvInfo, ProcessHandleItem, RuleAction, SEVEN_DAYS_SECS, ServiceInfo,
+    ServiceStartType, ServiceStatus, SessionState, SignatureStatus, StartupItem, StartupSource,
+    ThreadInfo, ThreadState, TrustReport, UserSession, WaitChainReport, WatchdogRule,
+    format_unix_local, now_unix_secs,
 };
 use pulse_state::{
     AppState, DrawerTab, LifecycleState, ProcessFilter, ProcessListItem, ProcessRow, SortColumn,
@@ -85,6 +86,7 @@ pub enum PerfMetric {
     Disk,
     Network,
     Gpu,
+    History,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +163,8 @@ pub enum UiAction {
     CenterWindowPid(u32),
     DisconnectHunterTcp(usize),
     FlushDnsCache,
+    SetHistoryWindow7d(bool),
+    TogglePinHistoryPoint,
     RequestElevation,
     SetRenderPref(RenderPreference),
     SetMemoryCleanMode(bool),
@@ -301,6 +305,9 @@ pub struct PulseUi {
     pub sample_interval_ms: u64,
     pub mem_clean_deep: bool,
     pub auto_clean_mem_threshold: Option<u8>,
+    pub history_points: Vec<HistoryPoint>,
+    pub history_window_7d: bool,
+    pub history_pinned_idx: Option<usize>,
     pub run_modal_open: bool,
     pub run_input: String,
     pub run_as_admin: bool,
@@ -365,6 +372,7 @@ pub struct PulseUi {
     hunter_seg_x: f32,
     cpu_seg_x: f32,
     mem_seg_x: f32,
+    history_seg_x: f32,
     tab_fade: f32,
     last_tick: Option<Instant>,
 }
@@ -412,6 +420,9 @@ impl PulseUi {
             sample_interval_ms: 1000,
             mem_clean_deep: false,
             auto_clean_mem_threshold: None,
+            history_points: Vec::new(),
+            history_window_7d: false,
+            history_pinned_idx: None,
             run_modal_open: false,
             run_input: String::new(),
             run_as_admin: false,
@@ -476,6 +487,7 @@ impl PulseUi {
             hunter_seg_x: 0.0,
             cpu_seg_x: 0.0,
             mem_seg_x: 0.0,
+            history_seg_x: 0.0,
             tab_fade: 1.0,
             last_tick: None,
             caret_visible: true,
@@ -700,7 +712,11 @@ impl PulseUi {
         } else {
             None
         };
-        let changed = action != self.last_hover_action || row_idx != self.last_hover_row;
+        let changed = action != self.last_hover_action
+            || row_idx != self.last_hover_row
+            || (self.active_tab == ActiveTab::Performance
+                && self.active_metric == PerfMetric::History
+                && self.list_viewport.contains(x, y));
         self.last_hover_action = action;
         self.last_hover_row = row_idx;
         changed
@@ -815,6 +831,9 @@ impl PulseUi {
 
         let mem_seg_target = if self.mem_clean_deep { 1.0 } else { 0.0 };
         active |= step_toward(&mut self.mem_seg_x, mem_seg_target, fast_decay);
+
+        let hist_seg_target = if self.history_window_7d { 1.0 } else { 0.0 };
+        active |= step_toward(&mut self.history_seg_x, hist_seg_target, fast_decay);
 
         active |= step_toward(&mut self.tab_fade, 1.0, fast_decay);
 
@@ -3173,12 +3192,27 @@ impl PulseUi {
                 )
             };
 
+        let hist_sub = if self.history_points.is_empty() {
+            "每 60s 记录".to_owned()
+        } else {
+            format!("{} 条记录", self.history_points.len())
+        };
         let cards = [
             (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
             (PerfMetric::Memory, "内存", mem_v, mem_sub),
             (PerfMetric::Disk, "磁盘", dsk_v, "进程总 I/O".to_owned()),
             (PerfMetric::Network, "网络", net_v, net_sub),
             (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
+            (
+                PerfMetric::History,
+                "历史回溯",
+                if self.history_window_7d {
+                    "7 天".to_owned()
+                } else {
+                    "24 小时".to_owned()
+                },
+                hist_sub,
+            ),
         ];
 
         let mut cy = left_r.y + 14.0;
@@ -3227,6 +3261,10 @@ impl PulseUi {
 
         let px = right_r.x + 26.0;
         let pw = (right_r.w - 52.0).max(120.0);
+        if self.active_metric == PerfMetric::History {
+            self.draw_history_panel(right_r, px, pw);
+            return;
+        }
         let (title, big_val, series, max_val, stats) = match self.active_metric {
             PerfMetric::Cpu => {
                 let vals = state.cpu_history.to_vec();
@@ -3405,6 +3443,7 @@ impl PulseUi {
                 };
                 (title, big, vals, 100.0, stats)
             }
+            PerfMetric::History => unreachable!(),
         };
 
         if self.active_metric == PerfMetric::Cpu {
@@ -3732,6 +3771,209 @@ impl PulseUi {
                 FontStyle::Mono,
                 TextAlign::Left,
                 t.text_1,
+            );
+        }
+    }
+
+    fn draw_history_panel(&mut self, right_r: Rect, px: f32, pw: f32) {
+        let t = self.theme;
+        let seg1_w = 64.0;
+        let seg2_w = 56.0;
+        let track_w = seg1_w + seg2_w + 8.0;
+        let seg_y = (right_r.y + 20.0 + (44.0 - 28.0) * 0.5).round();
+        let track_r = Rect::new((px + pw - track_w).round(), seg_y, track_w, 28.0);
+
+        self.painter.draw_text(
+            "历史回溯",
+            Rect::new(px, right_r.y + 20.0, (pw - track_w - 16.0).max(120.0), 26.0),
+            FontStyle::Brand,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            "实线 CPU% · 虚灰 内存% · 悬停或点击曲线查看当时 Top 3 繁忙进程",
+            Rect::new(px, right_r.y + 48.0, (pw - track_w - 16.0).max(120.0), 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        self.draw_segmented_two(
+            track_r,
+            seg1_w,
+            "24 小时",
+            "7 天",
+            !self.history_window_7d,
+            self.history_seg_x,
+            UiAction::SetHistoryWindow7d(false),
+            UiAction::SetHistoryWindow7d(true),
+        );
+
+        let now = now_unix_secs();
+        let window_secs = if self.history_window_7d {
+            SEVEN_DAYS_SECS
+        } else {
+            ONE_DAY_SECS
+        };
+        let cutoff = now.saturating_sub(window_secs);
+        let pts: Vec<&HistoryPoint> = self
+            .history_points
+            .iter()
+            .filter(|p| p.timestamp_secs >= cutoff)
+            .collect();
+
+        let chart_h = (right_r.h - 78.0 - 154.0).clamp(180.0, 290.0);
+        let chart_r = Rect::new(px, right_r.y + 78.0, pw, chart_h);
+        self.list_viewport = chart_r;
+        self.painter.fill_rounded_rect(chart_r, 12.0, t.panel);
+        self.painter
+            .stroke_rounded_rect(chart_r, 12.0, 1.0, t.border);
+
+        if pts.is_empty() {
+            self.painter.draw_text(
+                "每 60 秒自动记录一条资源快照（持久化至 %APPDATA%\\Pulse\\history.bin）",
+                chart_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                t.text_3,
+            );
+            return;
+        }
+
+        let plot_r = Rect::new(
+            chart_r.x + 12.0,
+            chart_r.y + 10.0,
+            (chart_r.w - 24.0).max(20.0),
+            (chart_r.h - 20.0).max(20.0),
+        );
+        let cpu_vals: Vec<f32> = pts.iter().map(|p| p.cpu_percent).collect();
+        let mem_vals: Vec<f32> = pts.iter().map(|p| p.memory_percent).collect();
+
+        let mut mem_fill = t.text_3;
+        mem_fill.a = 0.0;
+        self.painter
+            .draw_area_chart(plot_r, &mem_vals, 100.0, t.text_3, mem_fill, t.border);
+
+        let mut cpu_fill = t.ink;
+        cpu_fill.a = if t.mode == ThemeMode::Dark {
+            0.14
+        } else {
+            0.07
+        };
+        self.painter
+            .draw_area_chart(plot_r, &cpu_vals, 100.0, t.ink, cpu_fill, t.border);
+
+        self.hit_regions.push(HitRegion {
+            rect: chart_r,
+            action: UiAction::TogglePinHistoryPoint,
+        });
+
+        let hover_idx =
+            if !self.any_overlay_open() && plot_r.contains(self.hover_pos.0, self.hover_pos.1) {
+                if pts.len() <= 1 {
+                    Some(0)
+                } else {
+                    let norm = ((self.hover_pos.0 - plot_r.x) / plot_r.w.max(1.0)).clamp(0.0, 1.0);
+                    Some((norm * (pts.len() - 1) as f32).round() as usize)
+                }
+            } else {
+                None
+            };
+        let active_idx = hover_idx
+            .or(self.history_pinned_idx.filter(|&i| i < pts.len()))
+            .unwrap_or(pts.len() - 1);
+        let active_pt = pts[active_idx];
+
+        if pts.len() >= 2 {
+            let step_x = plot_r.w / (pts.len() - 1).max(1) as f32;
+            let cx = (plot_r.x + active_idx as f32 * step_x).round() + 0.5;
+            self.painter
+                .draw_line(cx, plot_r.y, cx, plot_r.y + plot_r.h, 1.0, t.border_strong);
+            let pad_y = 10.0;
+            let usable_h = (plot_r.h - pad_y * 2.0).max(1.0);
+            let cpu_y = plot_r.y + plot_r.h
+                - pad_y
+                - (active_pt.cpu_percent / 100.0).clamp(0.0, 1.0) * usable_h;
+            let mem_y = plot_r.y + plot_r.h
+                - pad_y
+                - (active_pt.memory_percent / 100.0).clamp(0.0, 1.0) * usable_h;
+            self.painter.fill_circle(cx, mem_y, 3.5, t.text_3);
+            self.painter.fill_circle(cx, cpu_y, 4.0, t.ink);
+        }
+
+        let stats_y = chart_r.y + chart_r.h + 18.0;
+        let stats = [
+            ("记录时刻", format_unix_local(active_pt.timestamp_secs)),
+            ("CPU 占用", format!("{:.1}%", active_pt.cpu_percent)),
+            ("内存占用", format!("{:.1}%", active_pt.memory_percent)),
+            (
+                "磁盘 / 网络",
+                format!("{} / {} KB/s", active_pt.disk_kbps, active_pt.net_kbps),
+            ),
+        ];
+        let sw = (pw - 48.0) / 4.0;
+        for (i, (k, v)) in stats.into_iter().enumerate() {
+            let sx = px + i as f32 * (sw + 16.0);
+            self.painter.draw_line(
+                sx,
+                stats_y.round() + 0.5,
+                sx + sw,
+                stats_y.round() + 0.5,
+                1.0,
+                t.border,
+            );
+            self.painter.draw_text(
+                k,
+                Rect::new(sx, stats_y + 8.0, sw, 14.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+            self.painter.draw_text(
+                &v,
+                Rect::new(sx, stats_y + 24.0, sw, 20.0),
+                FontStyle::Mono,
+                TextAlign::Left,
+                t.text_1,
+            );
+        }
+
+        let top_y = stats_y + 56.0;
+        self.painter.draw_text(
+            "当时 Top 3 繁忙进程",
+            Rect::new(px, top_y, pw, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        let pill_y = top_y + 22.0;
+        let card_w = ((pw - 24.0) / 3.0).max(80.0);
+        for (i, tp) in active_pt.top_processes.iter().enumerate() {
+            let tr = Rect::new(px + i as f32 * (card_w + 12.0), pill_y, card_w, 42.0);
+            self.painter.fill_rounded_rect(tr, 8.0, t.panel);
+            self.painter.stroke_rounded_rect(tr, 8.0, 1.0, t.border);
+            let title = if tp.name.is_empty() {
+                format!("{}. —", i + 1)
+            } else {
+                format!("{}. {}", i + 1, tp.name)
+            };
+            let sub = if tp.name.is_empty() {
+                "无记录".to_owned()
+            } else {
+                format!("CPU {:.1}% · {} MB", tp.cpu_percent, tp.memory_mb)
+            };
+            self.painter.draw_text(
+                &title,
+                Rect::new(tr.x + 10.0, tr.y + 4.0, tr.w - 20.0, 18.0),
+                FontStyle::BodyMedium,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.painter.draw_text(
+                &sub,
+                Rect::new(tr.x + 10.0, tr.y + 22.0, tr.w - 20.0, 16.0),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                t.text_3,
             );
         }
     }
@@ -5314,7 +5556,7 @@ impl PulseUi {
         self.draw_setting_row_switch(
             Rect::new(px, y, pw, 58.0),
             "接管 Windows 任务管理器 (IFEO)",
-            "按 Ctrl+Shift+Esc 或右键任务栏时直接启动 Pulse，可随时一键还原",
+            "按 Ctrl+Shift+Esc 时启动 Pulse；支持命令行 pulse.exe --recover-taskmgr 安全恢复",
             self.ifeo_enabled,
             UiAction::ToggleIfeo,
         );
