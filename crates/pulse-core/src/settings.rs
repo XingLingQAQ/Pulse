@@ -253,17 +253,6 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
         extract_token(content, "launch_at_startup").map_or(def.launch_at_startup, |v| v == "true");
     let close_behavior = extract_token(content, "close_behavior")
         .and_then(CloseBehavior::from_token)
-        .or_else(|| {
-            extract_token(content, "close_to_tray")
-                .or_else(|| extract_token(content, "minimize_to_tray"))
-                .map(|v| {
-                    if v == "true" {
-                        CloseBehavior::MinimizeToTray
-                    } else {
-                        CloseBehavior::Exit
-                    }
-                })
-        })
         .unwrap_or(def.close_behavior);
     let always_on_top =
         extract_token(content, "always_on_top").map_or(def.always_on_top, |v| v == "true");
@@ -462,23 +451,23 @@ mod tests {
 
         assert_eq!(
             parse_settings(r#"{"close_to_tray": true}"#).close_behavior,
-            CloseBehavior::MinimizeToTray
+            CloseBehavior::Ask
         );
         assert_eq!(
             parse_settings(r#"{"close_to_tray": false}"#).close_behavior,
-            CloseBehavior::Exit
+            CloseBehavior::Ask
         );
         assert_eq!(
             parse_settings(r#"{"minimize_to_tray": true}"#).close_behavior,
-            CloseBehavior::MinimizeToTray
+            CloseBehavior::Ask
         );
         assert_eq!(
             parse_settings(r#"{"minimize_to_tray": false}"#).close_behavior,
-            CloseBehavior::Exit
+            CloseBehavior::Ask
         );
         assert_eq!(
-            parse_settings(r#"{"close_to_tray": true, "close_behavior": "ask"}"#).close_behavior,
-            CloseBehavior::Ask
+            parse_settings(r#"{"close_to_tray": true, "close_behavior": "exit"}"#).close_behavior,
+            CloseBehavior::Exit
         );
         assert_eq!(PulseSettings::default().close_behavior, CloseBehavior::Ask);
     }

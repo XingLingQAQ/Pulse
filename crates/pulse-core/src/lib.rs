@@ -32,9 +32,9 @@ pub use lock::{
     format_lock_error, normalize_lock_path, parse_lock_paths,
 };
 pub use memory::{
-    MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets, MemoryOverview,
-    clean_system_memory, clean_system_memory_with_targets, format_freed_bytes,
-    query_memory_overview,
+    MAX_CLEAN_LOG_ENTRIES, MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport,
+    MemoryCleanTargets, MemoryOverview, clean_system_memory, clean_system_memory_with_targets,
+    format_freed_bytes, load_clean_history, query_memory_overview, save_clean_history,
 };
 pub use net::flush_dns_cache;
 pub use peb::{ProcessEnvInfo, inspect_process_env};

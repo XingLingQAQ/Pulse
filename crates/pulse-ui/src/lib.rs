@@ -1368,7 +1368,8 @@ impl PulseUi {
             .max((total_rows as f32) * (self.row_height() + 1.0));
         let max_scroll = (content_h - self.list_viewport.h).max(0.0);
         let prev = self.scroll_offset;
-        self.scroll_offset = (self.scroll_offset - wheel_steps * 84.0).clamp(0.0, max_scroll);
+        let next = (self.scroll_offset - wheel_steps * 84.0).clamp(0.0, max_scroll);
+        self.scroll_offset = if next <= 0.01 { 0.0 } else { next };
         self.scroll_target = self.scroll_offset;
         (self.scroll_offset - prev).abs() > 0.01
     }
@@ -7187,12 +7188,29 @@ impl PulseUi {
             "",
         );
         self.list_viewport = body;
+        let log_rows = self.mem_clean_logs.len().max(1);
+        let log_card_h = (log_rows as f32 * 40.0 + 8.0).max(56.0);
+        let total_content_h = 18.0
+            + 166.0
+            + 20.0
+            + 22.0
+            + 3.0 * (66.0 + 10.0)
+            + 12.0
+            + 22.0
+            + 116.0
+            + 22.0
+            + 22.0
+            + log_card_h
+            + 24.0;
+        self.list_content_h = total_content_h.max(body.h);
+        self.clamp_list_scroll(body.h, self.list_content_h);
+
         let pw = (body.w - 64.0)
             .clamp(540.0, 820.0)
             .min(body.w - 32.0)
             .max(280.0);
         let px = (body.x + (body.w - pw) * 0.5).floor();
-        let mut y = body.y + 18.0 - self.scroll_offset;
+        let mut y = (body.y + 18.0 - self.scroll_offset).round();
 
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
@@ -7683,11 +7701,10 @@ impl PulseUi {
                 );
             }
         }
-        y += log_card_h + 24.0;
+        let _ = log_card_h;
 
         self.painter.pop_clip();
         self.clip_regions_since(hit_start, dbl_start, rclick_start, body);
-        self.list_content_h = (y + self.scroll_offset - body.y).max(body.h);
     }
 
     fn draw_clean_progress_bar(&self, x: f32, y: f32, w: f32, h: f32, pct: f32) {
