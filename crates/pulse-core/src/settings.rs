@@ -28,6 +28,7 @@ pub struct PulseSettings {
     pub floating_pill_show_bars: bool,
     pub floating_pill_snap_edge: bool,
     pub floating_pill_auto_hide_fullscreen: bool,
+    pub dock_to_taskbar: bool,
     pub launch_at_startup: bool,
     pub minimize_to_tray: bool,
     pub always_on_top: bool,
@@ -58,6 +59,7 @@ impl Default for PulseSettings {
             floating_pill_show_bars: true,
             floating_pill_snap_edge: true,
             floating_pill_auto_hide_fullscreen: true,
+            dock_to_taskbar: false,
             launch_at_startup: false,
             minimize_to_tray: true,
             always_on_top: false,
@@ -123,7 +125,7 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
     };
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"launch_at_startup\": {},\n  \"minimize_to_tray\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"launch_at_startup\": {},\n  \"minimize_to_tray\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -145,6 +147,7 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
         s.floating_pill_show_bars,
         s.floating_pill_snap_edge,
         s.floating_pill_auto_hide_fullscreen,
+        s.dock_to_taskbar,
         s.launch_at_startup,
         s.minimize_to_tray,
         s.always_on_top,
@@ -217,6 +220,8 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
     let floating_pill_auto_hide_fullscreen =
         extract_token(content, "floating_pill_auto_hide_fullscreen")
             .map_or(def.floating_pill_auto_hide_fullscreen, |v| v == "true");
+    let dock_to_taskbar =
+        extract_token(content, "dock_to_taskbar").map_or(def.dock_to_taskbar, |v| v == "true");
     let launch_at_startup =
         extract_token(content, "launch_at_startup").map_or(def.launch_at_startup, |v| v == "true");
     let minimize_to_tray =
@@ -265,6 +270,7 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
         floating_pill_show_bars,
         floating_pill_snap_edge,
         floating_pill_auto_hide_fullscreen,
+        dock_to_taskbar,
         launch_at_startup,
         minimize_to_tray,
         always_on_top,
@@ -278,25 +284,36 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
     }
 }
 
-pub fn load_settings() -> PulseSettings {
-    let Some(path) = settings_file_path() else {
-        return PulseSettings::default();
-    };
+pub(crate) fn load_settings_from(path: &std::path::Path) -> PulseSettings {
     let Ok(content) = std::fs::read_to_string(path) else {
         return PulseSettings::default();
     };
     parse_settings(&content)
 }
 
-pub fn save_settings(settings: &PulseSettings) -> Result<(), CoreError> {
-    let Some(path) = settings_file_path() else {
-        return Ok(());
-    };
+pub(crate) fn save_settings_to(
+    path: &std::path::Path,
+    settings: &PulseSettings,
+) -> Result<(), CoreError> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     std::fs::write(path, serialize_settings(settings))
         .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(5) as u32))
+}
+
+pub fn load_settings() -> PulseSettings {
+    let Some(path) = settings_file_path() else {
+        return PulseSettings::default();
+    };
+    load_settings_from(&path)
+}
+
+pub fn save_settings(settings: &PulseSettings) -> Result<(), CoreError> {
+    let Some(path) = settings_file_path() else {
+        return Ok(());
+    };
+    save_settings_to(&path, settings)
 }
 
 #[cfg(test)]
@@ -321,6 +338,7 @@ mod tests {
             floating_pill_show_bars: false,
             floating_pill_snap_edge: false,
             floating_pill_auto_hide_fullscreen: false,
+            dock_to_taskbar: true,
             launch_at_startup: true,
             minimize_to_tray: false,
             always_on_top: true,
@@ -338,5 +356,53 @@ mod tests {
         let def = PulseSettings::default();
         assert_eq!(parse_settings(&serialize_settings(&def)), def);
         assert_eq!(parse_settings("{}"), def);
+    }
+
+    #[test]
+    fn settings_file_save_and_load_round_trip_preserves_all_fields() {
+        let dir = std::env::temp_dir().join(format!("pulse_settings_test_{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let custom = PulseSettings {
+            auto_clean_mem_threshold: Some(85),
+            auto_clean_interval_mins: Some(60),
+            mem_clean_targets: MemoryCleanTargets {
+                working_sets: true,
+                low_priority_standby: false,
+                standby_list: true,
+                combine_pages: true,
+                system_file_cache: false,
+                modified_page_list: true,
+            },
+            floating_pill_enabled: true,
+            floating_pill_locked: true,
+            floating_pill_pos: Some((-320, 480)),
+            floating_pill_style: 2,
+            floating_pill_opacity: 72,
+            floating_pill_show_cpu: false,
+            floating_pill_show_mem: true,
+            floating_pill_show_net: false,
+            floating_pill_show_gpu: true,
+            floating_pill_show_bars: false,
+            floating_pill_snap_edge: false,
+            floating_pill_auto_hide_fullscreen: false,
+            dock_to_taskbar: true,
+            launch_at_startup: true,
+            minimize_to_tray: false,
+            always_on_top: true,
+            default_tab: 7,
+            tray_icon_style: 0,
+            theme_dark: true,
+            accent_color: 2,
+            row_density: 2,
+            font_scale_pct: 95,
+            sample_interval_ms: 2000,
+        };
+
+        save_settings_to(&path, &custom).expect("save settings");
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, custom);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -19,13 +19,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, GWLP_USERDATA, GetClientRect, GetCursorPos, GetForegroundWindow, GetShellWindow,
-    GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsIconic, IsWindowVisible, LWA_ALPHA, LoadCursorW,
-    RegisterClassW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    DestroyWindow, FindWindowExW, FindWindowW, GWLP_USERDATA, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
+    IsIconic, IsWindowVisible, LWA_ALPHA, LoadCursorW, RegisterClassW, SIZE_MINIMIZED, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{PCWSTR, w};
@@ -51,6 +52,7 @@ pub trait PillHandler: 'static {
     fn pill_snap_edge(&self) -> bool {
         true
     }
+    fn on_pill_workarea_changed(&mut self, _hwnd: HWND) {}
 }
 
 struct PillState<P: PillHandler> {
@@ -224,6 +226,87 @@ pub fn resize_pill_window(hwnd: HWND, width: i32, height: i32) {
             height,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
+    }
+}
+
+pub fn compute_taskbar_dock_rect(pill_w: i32, pill_h: i32) -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let tray = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+        let mut tray_rc = RECT::default();
+        GetWindowRect(tray, &mut tray_rc).ok()?;
+        let tray_w = tray_rc.right - tray_rc.left;
+        let tray_h = tray_rc.bottom - tray_rc.top;
+        if tray_w <= 0 || tray_h <= 0 {
+            return None;
+        }
+        let mut notify_rc = RECT {
+            left: tray_rc.right - 120,
+            top: tray_rc.top,
+            right: tray_rc.right,
+            bottom: tray_rc.bottom,
+        };
+        if let Ok(notify) = FindWindowExW(Some(tray), None, w!("TrayNotifyWnd"), None) {
+            let mut rc = RECT::default();
+            if GetWindowRect(notify, &mut rc).is_ok() && rc.right > rc.left {
+                notify_rc = rc;
+            }
+        }
+        if tray_w >= tray_h {
+            let h = pill_h.min((tray_h - 8).max(22)).max(22);
+            let max_avail_w = (notify_rc.left - tray_rc.left - 16).max(80);
+            let w = pill_w.min(max_avail_w);
+            let x = (notify_rc.left - w - 8).max(tray_rc.left + 8);
+            let y = tray_rc.top + (tray_h - h) / 2;
+            Some((x, y, w, h))
+        } else {
+            let w = pill_w.min((tray_w - 8).max(80));
+            let h = pill_h.min((tray_h / 4).max(24));
+            let x = tray_rc.left + (tray_w - w) / 2;
+            let y = (notify_rc.top - h - 8).max(tray_rc.top + 8);
+            Some((x, y, w, h))
+        }
+    }
+}
+
+pub fn sync_pill_dock_position(
+    hwnd: HWND,
+    pill_w: i32,
+    pill_h: i32,
+    dock: bool,
+    saved_pos: Option<(i32, i32)>,
+) {
+    let (x, y, w, h) = if dock {
+        compute_taskbar_dock_rect(pill_w, pill_h).unwrap_or_else(|| {
+            let (dx, dy) = default_pill_pos(pill_w, pill_h);
+            (dx, dy, pill_w, pill_h)
+        })
+    } else {
+        let (fx, fy) = match saved_pos {
+            Some((px, py)) => clamp_pos_to_nearest_monitor(px, py, pill_w, pill_h),
+            None => default_pill_pos(pill_w, pill_h),
+        };
+        (fx, fy, pill_w, pill_h)
+    };
+    unsafe {
+        let mut cur = RECT::default();
+        let changed = GetWindowRect(hwnd, &mut cur).is_err()
+            || cur.left != x
+            || cur.top != y
+            || (cur.right - cur.left) != w
+            || (cur.bottom - cur.top) != h;
+        if changed {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+        } else if dock {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
 }
 
@@ -515,6 +598,10 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
         }
         WM_RBUTTONUP => {
             state.handler.on_pill_right_click(hwnd);
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            state.handler.on_pill_workarea_changed(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {

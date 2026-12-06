@@ -10,15 +10,19 @@ use windows::Win32::Security::{
     TOKEN_QUERY,
 };
 use windows::Win32::System::Memory::SetSystemFileCacheSize;
-use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+use windows::Win32::System::ProcessStatus::{
+    EmptyWorkingSet, EnumProcesses, GetPerformanceInfo, PERFORMANCE_INFORMATION,
+};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_QUOTA,
+};
 use windows::core::PCWSTR;
 
 const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;
 const SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION: u32 = 130;
 
-const MEMORY_EMPTY_WORKING_SETS: u32 = 2;
 const MEMORY_FLUSH_MODIFIED_LIST: u32 = 3;
 const MEMORY_PURGE_STANDBY_LIST: u32 = 4;
 const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: u32 = 5;
@@ -319,6 +323,65 @@ pub fn clean_system_memory(mode: MemoryCleanMode) -> MemoryCleanReport {
     clean_system_memory_with_targets(mode, MemoryCleanTargets::from_mode(mode))
 }
 
+pub(crate) fn should_clean_working_set_pid(pid: u32, self_pid: u32) -> bool {
+    pid > 4 && pid != self_pid
+}
+
+fn empty_other_working_sets() -> Result<(), u32> {
+    let mut pids = vec![0u32; 1024];
+    let mut bytes_returned = 0u32;
+    loop {
+        let cb = (pids.len() * size_of::<u32>()) as u32;
+        // SAFETY: pids is a writable u32 buffer of size cb bytes.
+        if unsafe { EnumProcesses(pids.as_mut_ptr(), cb, &mut bytes_returned) }.is_err() {
+            return Err(unsafe { GetLastError().0 });
+        }
+        let count = bytes_returned as usize / size_of::<u32>();
+        if count < pids.len() {
+            pids.truncate(count);
+            break;
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+
+    let self_pid = std::process::id();
+    let mut ok_count = 0u32;
+    let mut denied = false;
+    for pid in pids {
+        if !should_clean_working_set_pid(pid, self_pid) {
+            continue;
+        }
+        // SAFETY: OpenProcess opens the target PID with minimal quota/query rights and closes it once.
+        match unsafe {
+            OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        } {
+            Ok(handle) => {
+                // SAFETY: handle is a valid process handle with PROCESS_SET_QUOTA.
+                let res = unsafe { EmptyWorkingSet(handle) };
+                let _ = unsafe { CloseHandle(handle) };
+                if res.is_ok() {
+                    ok_count += 1;
+                }
+            }
+            Err(err) if err.code().0 as u32 == ERROR_ACCESS_DENIED.0 => {
+                denied = true;
+            }
+            Err(_) => {}
+        }
+    }
+    if ok_count > 0 {
+        Ok(())
+    } else if denied {
+        Err(ERROR_ACCESS_DENIED.0)
+    } else {
+        Ok(())
+    }
+}
+
 pub fn clean_system_memory_with_targets(
     mode: MemoryCleanMode,
     targets: MemoryCleanTargets,
@@ -344,9 +407,6 @@ pub fn clean_system_memory_with_targets(
         None
     };
 
-    if targets.working_sets {
-        apply_nt(set_memory_list(MEMORY_EMPTY_WORKING_SETS));
-    }
     if targets.modified_page_list {
         apply_nt(set_memory_list(MEMORY_FLUSH_MODIFIED_LIST));
     }
@@ -359,6 +419,16 @@ pub fn clean_system_memory_with_targets(
         apply_nt(combine_physical_memory());
     }
     drop(apply_nt);
+
+    if targets.working_sets {
+        match empty_other_working_sets() {
+            Ok(()) => succeeded += 1,
+            Err(code) if code == ERROR_PRIVILEGE_NOT_HELD.0 || code == ERROR_ACCESS_DENIED.0 => {
+                privilege_denied = true;
+            }
+            Err(_) => {}
+        }
+    }
 
     if let Some(res) = cache_res {
         match res {
@@ -430,5 +500,14 @@ mod tests {
                 && d.modified_page_list
                 && d.combine_pages
         );
+    }
+
+    #[test]
+    fn working_set_clean_excludes_self_and_system_pids() {
+        let self_pid = std::process::id();
+        assert!(!should_clean_working_set_pid(self_pid, self_pid));
+        assert!(!should_clean_working_set_pid(0, self_pid));
+        assert!(!should_clean_working_set_pid(4, self_pid));
+        assert!(should_clean_working_set_pid(self_pid + 4, self_pid));
     }
 }
