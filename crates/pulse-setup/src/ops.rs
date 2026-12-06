@@ -18,8 +18,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW,
-    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+    RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -148,7 +148,7 @@ fn query_reg_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
             Some(&mut size),
         )
     };
-    if status.is_err() || reg_type != REG_SZ || size == 0 {
+    if status.is_err() || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) || size == 0 {
         return None;
     }
     let mut buf = vec![0u8; size as usize];
@@ -455,6 +455,19 @@ fn should_sync_ifeo_on_install(
     existing_debugger.is_some_and(|dbg| is_pulse_ifeo_debugger(dbg, install_dir))
 }
 
+fn should_recover_ifeo_on_install_failure(
+    existing_debugger: Option<&str>,
+    install_dir: &str,
+    target_exe_exists: bool,
+) -> bool {
+    !target_exe_exists
+        && existing_debugger.is_some_and(|dbg| is_pulse_ifeo_debugger(dbg, install_dir))
+}
+
+fn should_cleanup_ifeo_on_uninstall(existing_debugger: Option<&str>, install_dir: &str) -> bool {
+    existing_debugger.is_some_and(|dbg| is_pulse_ifeo_debugger(dbg, install_dir))
+}
+
 fn set_ifeo(enable: bool, exe_path: &Path) -> Result<(), String> {
     if enable {
         let key = create_reg_key(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY)?;
@@ -489,60 +502,75 @@ where
     let dir_path = Path::new(&install_dir);
     let pulse_exe = dir_path.join("pulse.exe");
     let uninstall_exe = dir_path.join("uninstall.exe");
-
-    on_progress(0.15, "正在结束运行中的 Pulse 进程...");
-    terminate_pulse_in_dir(&install_dir);
-
-    on_progress(0.35, "正在创建安装目录并写入程序文件...");
-    fs::create_dir_all(dir_path).map_err(|e| format!("创建安装目录失败: {e}"))?;
-    fs::write(&pulse_exe, &raw_bytes).map_err(|e| format!("写入 pulse.exe 失败: {e}"))?;
-
-    let current_exe = std::env::current_exe().map_err(|e| format!("获取安装程序路径失败: {e}"))?;
-    if !current_exe
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&uninstall_exe.to_string_lossy())
-    {
-        fs::copy(&current_exe, &uninstall_exe)
-            .map_err(|e| format!("写入 uninstall.exe 失败: {e}"))?;
-    }
-
-    on_progress(0.60, "正在创建快捷方式...");
-    if opts.desktop_shortcut
-        && let Some(desktop) = known_folder_path(&FOLDERID_Desktop)
-    {
-        create_shortcut(
-            &desktop.join("Pulse.lnk"),
-            &pulse_exe,
-            "Pulse — 极简高性能任务管理器",
-        )?;
-    }
-    if opts.start_menu_shortcut
-        && let Some(programs) = known_folder_path(&FOLDERID_Programs)
-    {
-        create_shortcut(
-            &programs.join("Pulse.lnk"),
-            &pulse_exe,
-            "Pulse — 极简高性能任务管理器",
-        )?;
-    }
-
-    on_progress(0.80, "正在注册 Windows 应用与卸载信息...");
-    let uninstaller_size = fs::metadata(&uninstall_exe).map(|m| m.len()).unwrap_or(0);
-    let total_bytes = raw_bytes.len() as u64 + uninstaller_size;
-    let entry = build_uninstall_entry(&install_dir, total_bytes);
-    write_uninstall_registry(&entry)?;
-
-    on_progress(0.92, "正在应用启动与任务管理器选项...");
-    set_autostart(opts.autostart, &pulse_exe)?;
     let existing_debugger = query_reg_sz(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger");
-    if should_sync_ifeo_on_install(
-        opts.replace_taskmgr,
-        existing_debugger.as_deref(),
-        &install_dir,
-    ) {
-        set_ifeo(true, &pulse_exe)?;
+
+    let result = (|| -> Result<(), String> {
+        on_progress(0.15, "正在结束运行中的 Pulse 进程...");
+        terminate_pulse_in_dir(&install_dir);
+
+        on_progress(0.35, "正在创建安装目录并写入程序文件...");
+        fs::create_dir_all(dir_path).map_err(|e| format!("创建安装目录失败: {e}"))?;
+        fs::write(&pulse_exe, &raw_bytes).map_err(|e| format!("写入 pulse.exe 失败: {e}"))?;
+
+        let current_exe =
+            std::env::current_exe().map_err(|e| format!("获取安装程序路径失败: {e}"))?;
+        if !current_exe
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&uninstall_exe.to_string_lossy())
+        {
+            fs::copy(&current_exe, &uninstall_exe)
+                .map_err(|e| format!("写入 uninstall.exe 失败: {e}"))?;
+        }
+
+        on_progress(0.60, "正在创建快捷方式...");
+        if opts.desktop_shortcut
+            && let Some(desktop) = known_folder_path(&FOLDERID_Desktop)
+        {
+            create_shortcut(
+                &desktop.join("Pulse.lnk"),
+                &pulse_exe,
+                "Pulse — 极简高性能任务管理器",
+            )?;
+        }
+        if opts.start_menu_shortcut
+            && let Some(programs) = known_folder_path(&FOLDERID_Programs)
+        {
+            create_shortcut(
+                &programs.join("Pulse.lnk"),
+                &pulse_exe,
+                "Pulse — 极简高性能任务管理器",
+            )?;
+        }
+
+        on_progress(0.80, "正在注册 Windows 应用与卸载信息...");
+        let uninstaller_size = fs::metadata(&uninstall_exe).map(|m| m.len()).unwrap_or(0);
+        let total_bytes = raw_bytes.len() as u64 + uninstaller_size;
+        let entry = build_uninstall_entry(&install_dir, total_bytes);
+        write_uninstall_registry(&entry)?;
+
+        on_progress(0.92, "正在应用启动与任务管理器选项...");
+        set_autostart(opts.autostart, &pulse_exe)?;
+        if should_sync_ifeo_on_install(
+            opts.replace_taskmgr,
+            existing_debugger.as_deref(),
+            &install_dir,
+        ) {
+            set_ifeo(true, &pulse_exe)?;
+        }
+        Ok(())
+    })();
+
+    if result.is_err()
+        && should_recover_ifeo_on_install_failure(
+            existing_debugger.as_deref(),
+            &install_dir,
+            pulse_exe.is_file(),
+        )
+    {
+        let _ = set_ifeo(false, &pulse_exe);
     }
 
+    result?;
     on_progress(1.0, "安装完成");
     Ok(())
 }
@@ -556,9 +584,8 @@ where
     let pulse_exe = dir_path.join("pulse.exe");
 
     on_progress(0.15, "正在恢复默认任务管理器与启动项...");
-    if let Some(debugger) = query_reg_sz(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger")
-        && is_pulse_ifeo_debugger(&debugger, &install_dir)
-    {
+    let existing_debugger = query_reg_sz(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger");
+    if should_cleanup_ifeo_on_uninstall(existing_debugger.as_deref(), &install_dir) {
         delete_reg_value(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger")?;
     }
     delete_reg_value(HKEY_CURRENT_USER, RUN_REG_SUBKEY, APP_NAME)?;
@@ -625,7 +652,10 @@ pub fn launch_pulse(install_dir: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::should_sync_ifeo_on_install;
+    use super::{
+        should_cleanup_ifeo_on_uninstall, should_recover_ifeo_on_install_failure,
+        should_sync_ifeo_on_install,
+    };
 
     #[test]
     fn overwrite_install_syncs_ifeo_when_pulse_debugger_is_active() {
@@ -639,6 +669,11 @@ mod tests {
             Some(r#""D:\Old\Pulse\pulse.exe""#),
             r"C:\Program Files\Pulse"
         ));
+        assert!(should_sync_ifeo_on_install(
+            false,
+            Some(r"C:\Program Files\Pulse\pulse.exe"),
+            r"C:\Program Files\Pulse"
+        ));
         assert!(!should_sync_ifeo_on_install(
             false,
             Some(r#""C:\Sysinternals\procexp64.exe""#),
@@ -646,6 +681,55 @@ mod tests {
         ));
         assert!(!should_sync_ifeo_on_install(
             false,
+            None,
+            r"C:\Program Files\Pulse"
+        ));
+    }
+
+    #[test]
+    fn install_failure_recovers_ifeo_only_when_target_exe_missing_and_pulse_active() {
+        assert!(should_recover_ifeo_on_install_failure(
+            Some(r#""C:\Program Files\Pulse\pulse.exe""#),
+            r"C:\Program Files\Pulse",
+            false
+        ));
+        assert!(should_recover_ifeo_on_install_failure(
+            Some(r"D:\Portable\pulse.exe"),
+            r"C:\Program Files\Pulse",
+            false
+        ));
+        assert!(!should_recover_ifeo_on_install_failure(
+            Some(r#""C:\Program Files\Pulse\pulse.exe""#),
+            r"C:\Program Files\Pulse",
+            true
+        ));
+        assert!(!should_recover_ifeo_on_install_failure(
+            Some(r#""C:\Sysinternals\procexp64.exe""#),
+            r"C:\Program Files\Pulse",
+            false
+        ));
+        assert!(!should_recover_ifeo_on_install_failure(
+            None,
+            r"C:\Program Files\Pulse",
+            false
+        ));
+    }
+
+    #[test]
+    fn uninstall_cleans_up_pulse_ifeo_debugger_only() {
+        assert!(should_cleanup_ifeo_on_uninstall(
+            Some(r#""C:\Program Files\Pulse\pulse.exe""#),
+            r"C:\Program Files\Pulse"
+        ));
+        assert!(should_cleanup_ifeo_on_uninstall(
+            Some(r"D:\Old\pulse.exe"),
+            r"C:\Program Files\Pulse"
+        ));
+        assert!(!should_cleanup_ifeo_on_uninstall(
+            Some(r#""C:\Sysinternals\procexp64.exe""#),
+            r"C:\Program Files\Pulse"
+        ));
+        assert!(!should_cleanup_ifeo_on_uninstall(
             None,
             r"C:\Program Files\Pulse"
         ));

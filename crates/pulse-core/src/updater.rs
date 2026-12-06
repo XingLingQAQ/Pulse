@@ -459,10 +459,27 @@ pub fn download_and_apply_update(download_url: &str) -> Result<PathBuf, String> 
     Ok(new_exe)
 }
 
-fn build_self_replace_script(current_exe: &Path, new_exe: &Path) -> String {
+const TASKMGR_IFEO_REG_PATH: &str =
+    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
+
+fn build_self_replace_script(current_exe: &Path, new_exe: &Path, sync_ifeo: bool) -> String {
     let cur = current_exe.display();
     let new = new_exe.display();
     let bak = format!("{cur}.bak");
+    let ifeo_sync_cmd = if sync_ifeo {
+        format!(
+            "reg add \"{TASKMGR_IFEO_REG_PATH}\" /v Debugger /t REG_SZ /d \"\\\"{cur}\\\"\" /f >nul 2>&1\r\n"
+        )
+    } else {
+        String::new()
+    };
+    let ifeo_recover_cmd = if sync_ifeo {
+        format!(
+            "if not exist \"{cur}\" reg delete \"{TASKMGR_IFEO_REG_PATH}\" /v Debugger /f >nul 2>&1\r\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "@echo off\r\n\
          setlocal\r\n\
@@ -480,11 +497,13 @@ fn build_self_replace_script(current_exe: &Path, new_exe: &Path) -> String {
          move /Y \"{new}\" \"{cur}\" >nul 2>&1\r\n\
          if errorlevel 1 goto rollback\r\n\
          del /F /Q \"{bak}\" >nul 2>&1\r\n\
+         {ifeo_sync_cmd}\
          start \"\" \"{cur}\"\r\n\
          del \"%~f0\" >nul 2>&1\r\n\
          exit /b 0\r\n\
          :rollback\r\n\
          if exist \"{bak}\" move /Y \"{bak}\" \"{cur}\" >nul 2>&1\r\n\
+         {ifeo_recover_cmd}\
          del \"%~f0\" >nul 2>&1\r\n\
          exit /b 1\r\n"
     )
@@ -496,7 +515,8 @@ fn schedule_self_replace(
     update_dir: &Path,
 ) -> Result<(), String> {
     let script_path = update_dir.join("apply-update.cmd");
-    let script = build_self_replace_script(current_exe, new_exe);
+    let sync_ifeo = crate::ifeo::is_taskmgr_replaced_by_any_pulse();
+    let script = build_self_replace_script(current_exe, new_exe, sync_ifeo);
     fs::write(&script_path, script).map_err(|e| e.to_string())?;
 
     Command::new("cmd.exe")
@@ -587,6 +607,7 @@ mod tests {
         let script = build_self_replace_script(
             Path::new(r"C:\Program Files\Pulse\pulse.exe"),
             Path::new(r"C:\Temp\pulse-new.exe"),
+            false,
         );
         assert!(script.contains(
             r#"move /Y "C:\Program Files\Pulse\pulse.exe" "C:\Program Files\Pulse\pulse.exe.bak""#
@@ -600,6 +621,23 @@ mod tests {
             r#"if exist "C:\Program Files\Pulse\pulse.exe.bak" move /Y "C:\Program Files\Pulse\pulse.exe.bak" "C:\Program Files\Pulse\pulse.exe""#
         ));
         assert!(script.contains(r#"del /F /Q "C:\Program Files\Pulse\pulse.exe.bak""#));
+        assert!(!script.contains("reg add"));
+        assert!(!script.contains("reg delete"));
+    }
+
+    #[test]
+    fn self_replace_script_syncs_and_recovers_ifeo_when_enabled() {
+        let script = build_self_replace_script(
+            Path::new(r"C:\Program Files\Pulse\pulse.exe"),
+            Path::new(r"C:\Temp\pulse-new.exe"),
+            true,
+        );
+        assert!(script.contains(
+            r#"reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe" /v Debugger /t REG_SZ /d "\"C:\Program Files\Pulse\pulse.exe\"" /f >nul 2>&1"#
+        ));
+        assert!(script.contains(
+            r#"if not exist "C:\Program Files\Pulse\pulse.exe" reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe" /v Debugger /f >nul 2>&1"#
+        ));
     }
 
     #[test]
