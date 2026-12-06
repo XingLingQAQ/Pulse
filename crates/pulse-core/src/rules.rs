@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::path::PathBuf;
 
 use crate::{CoreError, PriorityClass, ProcessSample, set_efficiency_mode, set_process_priority};
@@ -12,16 +13,25 @@ pub enum RuleAction {
 
 impl RuleAction {
     pub fn label(self) -> String {
+        let mut out = String::new();
+        self.write_label(&mut out);
+        out
+    }
+
+    pub fn write_label(self, out: &mut String) {
+        out.clear();
         match self {
-            Self::Priority(PriorityClass::Idle) => "优先级: 低".to_owned(),
-            Self::Priority(PriorityClass::BelowNormal) => "优先级: 低于正常".to_owned(),
-            Self::Priority(PriorityClass::Normal) => "优先级: 正常".to_owned(),
-            Self::Priority(PriorityClass::AboveNormal) => "优先级: 高于正常".to_owned(),
-            Self::Priority(PriorityClass::High) => "优先级: 高".to_owned(),
-            Self::Priority(PriorityClass::Realtime) => "优先级: 实时".to_owned(),
-            Self::EcoQoS(true) => "开启 EcoQoS".to_owned(),
-            Self::EcoQoS(false) => "关闭 EcoQoS".to_owned(),
-            Self::MemoryAlertMb(mb) => format!("内存告警 ≥ {mb} MB"),
+            Self::Priority(PriorityClass::Idle) => out.push_str("优先级: 低"),
+            Self::Priority(PriorityClass::BelowNormal) => out.push_str("优先级: 低于正常"),
+            Self::Priority(PriorityClass::Normal) => out.push_str("优先级: 正常"),
+            Self::Priority(PriorityClass::AboveNormal) => out.push_str("优先级: 高于正常"),
+            Self::Priority(PriorityClass::High) => out.push_str("优先级: 高"),
+            Self::Priority(PriorityClass::Realtime) => out.push_str("优先级: 实时"),
+            Self::EcoQoS(true) => out.push_str("开启 EcoQoS"),
+            Self::EcoQoS(false) => out.push_str("关闭 EcoQoS"),
+            Self::MemoryAlertMb(mb) => {
+                let _ = write!(out, "内存告警 ≥ {mb} MB");
+            }
         }
     }
 

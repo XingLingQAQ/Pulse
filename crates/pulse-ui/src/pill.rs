@@ -1,3 +1,4 @@
+use std::fmt::Write;
 use windows::Win32::Foundation::HWND;
 
 use crate::painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
@@ -12,6 +13,7 @@ pub struct FloatingPillView {
     pub theme: Theme,
     pub width: f32,
     pub height: f32,
+    text: String,
 }
 
 impl FloatingPillView {
@@ -21,6 +23,7 @@ impl FloatingPillView {
             theme,
             width: PILL_LOGICAL_W,
             height: PILL_LOGICAL_H,
+            text: String::with_capacity(128),
         })
     }
 
@@ -71,9 +74,9 @@ impl FloatingPillView {
         };
         self.painter.fill_circle(13.0, h * 0.5, 3.0, dot_color);
 
-        let text = format_pill_metrics(cpu_pct, mem_pct, rx_bps, tx_bps, gpu_pct);
+        format_pill_metrics_into(&mut self.text, cpu_pct, mem_pct, rx_bps, tx_bps, gpu_pct);
         self.painter.draw_text(
-            &text,
+            &self.text,
             Rect::new(22.0, 0.0, w - 30.0, h),
             FontStyle::SmallMono,
             TextAlign::Left,
@@ -103,16 +106,36 @@ pub fn format_pill_metrics(
     tx_bps: u64,
     gpu_pct: Option<f32>,
 ) -> String {
+    let mut text = String::with_capacity(128);
+    format_pill_metrics_into(&mut text, cpu_pct, mem_pct, rx_bps, tx_bps, gpu_pct);
+    text
+}
+
+pub fn format_pill_metrics_into(
+    text: &mut String,
+    cpu_pct: f32,
+    mem_pct: f32,
+    rx_bps: u64,
+    tx_bps: u64,
+    gpu_pct: Option<f32>,
+) {
+    text.clear();
     let cpu = cpu_pct.round().clamp(0.0, 100.0) as u8;
     let mem = mem_pct.round().clamp(0.0, 100.0) as u8;
-    let rx = format_pill_rate(rx_bps);
-    let tx = format_pill_rate(tx_bps);
-    match gpu_pct {
-        Some(g) => {
-            let gpu = g.round().clamp(0.0, 100.0) as u8;
-            format!("CPU {cpu:>2}% · MEM {mem:>2}% · ↓{rx} ↑{tx} · GPU {gpu:>2}%")
+    let _ = write!(text, "CPU {cpu:>2}% · MEM {mem:>2}% · ↓");
+    for (prefix, bps) in [("", rx_bps), (" ↑", tx_bps)] {
+        text.push_str(prefix);
+        if bps >= 1024 * 1024 {
+            let _ = write!(text, "{:.1}M", bps as f64 / 1048576.0);
+        } else if bps >= 1024 {
+            let _ = write!(text, "{:.0}K", bps as f64 / 1024.0);
+        } else {
+            let _ = write!(text, "{bps}B");
         }
-        None => format!("CPU {cpu:>2}% · MEM {mem:>2}% · ↓{rx} ↑{tx}"),
+    }
+    if let Some(g) = gpu_pct {
+        let gpu = g.round().clamp(0.0, 100.0) as u8;
+        let _ = write!(text, " · GPU {gpu:>2}%");
     }
 }
 

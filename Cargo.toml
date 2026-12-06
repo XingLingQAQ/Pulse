@@ -18,7 +18,7 @@ authors = ["Pulse Contributors"]
 windows = "0.62"
 windows-core = "0.62"
 windows-numerics = "0.3"
-taffy = "0.7"
+taffy = { version = "0.7", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
 
 pulse-core = { path = "crates/pulse-core" }
 pulse-state = { path = "crates/pulse-state" }

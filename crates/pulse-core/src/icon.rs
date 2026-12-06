@@ -54,6 +54,10 @@ impl IconCache {
         self.entries.get(&exe_path.to_lowercase()).cloned()
     }
 
+    pub fn get_cached_key(&self, lowercase_path: &str) -> Option<Option<Arc<IconPixels>>> {
+        self.entries.get(lowercase_path).cloned()
+    }
+
     pub fn insert(&mut self, exe_path: &str, pixels: Option<IconPixels>) {
         if exe_path.is_empty() {
             return;

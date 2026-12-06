@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_HARDWARE,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
-    ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -111,7 +111,15 @@ impl Rect {
     }
 }
 
+struct ChartGeometry {
+    key: (u64, [u32; 5]),
+    area: ID2D1PathGeometry,
+    line: ID2D1PathGeometry,
+}
+
 pub struct Painter {
+    charts: RefCell<[Option<ChartGeometry>; 3]>,
+    pixel_size: (u32, u32),
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
@@ -202,6 +210,8 @@ impl Painter {
                 .CreateStrokeStyle(&dashed_props, Some(&[5.0, 4.0]))
                 .ok();
             Ok(Self {
+                charts: RefCell::new(std::array::from_fn(|_| None)),
+                pixel_size: (0, 0),
                 factory,
                 dwrite,
                 target: None,
@@ -261,6 +271,8 @@ impl Painter {
         let wide = self.utf16_buf.get_mut();
         wide.clear();
         wide.shrink_to(512);
+        *self.charts.get_mut() = std::array::from_fn(|_| None);
+        self.pixel_size = (0, 0);
         self.brush = None;
         self.target = None;
     }
@@ -275,10 +287,11 @@ impl Painter {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || self.pixel_size == (width, height) {
             return;
         }
         if let Some(target) = &self.target {
+            self.pixel_size = (width, height);
             let size = D2D_SIZE_U { width, height };
             unsafe {
                 if target.Resize(&size).is_err() {
@@ -365,6 +378,7 @@ impl Painter {
             )?
         };
 
+        self.pixel_size = (width, height);
         self.target = Some(target);
         self.brush = Some(brush);
         self.backend = backend;
@@ -598,6 +612,8 @@ impl Painter {
 
     pub fn draw_area_chart(
         &self,
+        slot: usize,
+        revision: u64,
         rect: Rect,
         values: &[f32],
         max_val: f32,
@@ -632,11 +648,26 @@ impl Painter {
             }
         };
 
-        // SAFETY: Path geometry is created from the same D2D1Factory and closed before draw.
-        unsafe {
-            target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            if let Ok(area_geo) = self.factory.CreatePathGeometry() {
-                if let Ok(sink) = area_geo.Open() {
+        let key = (
+            revision,
+            [
+                rect.x.to_bits(),
+                rect.y.to_bits(),
+                rect.w.to_bits(),
+                rect.h.to_bits(),
+                max_val.to_bits(),
+            ],
+        );
+        let mut charts = self.charts.borrow_mut();
+        let Some(cached) = charts.get_mut(slot) else {
+            return;
+        };
+        if cached.as_ref().is_none_or(|chart| chart.key != key) {
+            // SAFETY: factory owns both paths; sinks close before rendering.
+            let geometry = unsafe {
+                (|| -> windows_core::Result<ChartGeometry> {
+                    let area = self.factory.CreatePathGeometry()?;
+                    let sink = area.Open()?;
                     let first = point_at(0, values[0]);
                     sink.BeginFigure(
                         Vector2 {
@@ -645,35 +676,38 @@ impl Painter {
                         },
                         D2D1_FIGURE_BEGIN_FILLED,
                     );
-                    sink.AddLine(first);
-                    for (idx, &v) in values.iter().enumerate().skip(1) {
+                    for (idx, &v) in values.iter().enumerate() {
                         sink.AddLine(point_at(idx, v));
                     }
-                    let last_x = rect.x + (values.len() - 1) as f32 * step_x;
                     sink.AddLine(Vector2 {
-                        X: last_x,
+                        X: rect.x + rect.w,
                         Y: rect.y + rect.h,
                     });
                     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    if sink.Close().is_ok() {
-                        brush.SetColor(&fill);
-                        target.FillGeometry(&area_geo, brush, None);
-                    }
-                }
-            }
-
-            if let Ok(line_geo) = self.factory.CreatePathGeometry() {
-                if let Ok(sink) = line_geo.Open() {
-                    sink.BeginFigure(point_at(0, values[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.Close()?;
+                    let line = self.factory.CreatePathGeometry()?;
+                    let sink = line.Open()?;
+                    sink.BeginFigure(first, D2D1_FIGURE_BEGIN_HOLLOW);
                     for (idx, &v) in values.iter().enumerate().skip(1) {
                         sink.AddLine(point_at(idx, v));
                     }
                     sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    if sink.Close().is_ok() {
-                        brush.SetColor(&stroke);
-                        target.DrawGeometry(&line_geo, brush, 1.6, None);
-                    }
+                    sink.Close()?;
+                    Ok(ChartGeometry { key, area, line })
+                })()
+            };
+            *cached = geometry.ok();
+        }
+        if let Some(chart) = cached {
+            // SAFETY: paths are closed and target/brush belong to this painter.
+            unsafe {
+                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                if fill.a > 0.0 {
+                    brush.SetColor(&fill);
+                    target.FillGeometry(&chart.area, brush, None);
                 }
+                brush.SetColor(&stroke);
+                target.DrawGeometry(&chart.line, brush, 1.6, None);
             }
         }
     }
@@ -871,6 +905,19 @@ mod tests {
                 );
             }
             let label = "进程 😀 e\u{301}";
+            let values = [0.0, 50.0, 20.0, 100.0];
+            painter.draw_area_chart(0, 1, rect, &values, 100.0, color, color, color);
+            let first = painter.charts.borrow()[0].as_ref().map(|c| c.line.clone());
+            painter.draw_area_chart(0, 1, rect, &values, 100.0, color, color, color);
+            assert_eq!(
+                first,
+                painter.charts.borrow()[0].as_ref().map(|c| c.line.clone())
+            );
+            painter.draw_area_chart(0, 2, rect, &values, 100.0, color, color, color);
+            assert_ne!(
+                first,
+                painter.charts.borrow()[0].as_ref().map(|c| c.line.clone())
+            );
             let width = painter.measure_text_width(label, FontStyle::Body);
             assert!(width > 0.0);
             let buffer_ptr = painter.utf16_buf.borrow().as_ptr();
@@ -905,6 +952,7 @@ mod tests {
             painter.end();
             painter.discard_resources();
             assert!(painter.target.is_none());
+            assert!(painter.charts.borrow().iter().all(Option::is_none));
             assert!(painter.brush.is_none());
             assert!(painter.bitmap_cache.is_empty());
             assert!(painter.bitmap_order.is_empty());
