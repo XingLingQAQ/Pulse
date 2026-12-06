@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
 use pulse_core::{
-    HistoryPoint, IconCache, ListeningPort, MemoryCleanLogEntry, MemoryCleanTargets,
+    CloseBehavior, HistoryPoint, IconCache, ListeningPort, MemoryCleanLogEntry, MemoryCleanTargets,
     MemoryOverview, ModuleInfo, ONE_DAY_SECS, PortProtocol, PriorityClass, ProcessDetail,
     ProcessEnvInfo, ProcessHandleItem, RuleAction, SEVEN_DAYS_SECS, ServiceInfo, ServiceStartType,
     ServiceStatus, SessionState, SignatureStatus, StartupItem, StartupSource, ThreadInfo,
@@ -184,7 +184,11 @@ pub enum UiAction {
     SetRowDensity(u8),
     SetFontScalePct(u8),
     SetSampleInterval(u64),
-    ToggleMinimizeToTray,
+    SetCloseBehavior(CloseBehavior),
+    CloseModalCancel,
+    CloseModalToggleRemember,
+    CloseModalMinimizeToTray,
+    CloseModalExit,
     ToggleFloatingPill,
     SetFloatingPillStyle(u8),
     SetFloatingPillOpacity(u8),
@@ -358,6 +362,8 @@ pub struct PulseUi {
     pub selected_env: Option<ProcessEnvInfo>,
     pub selected_trust: Option<(u32, TrustReport)>,
     pub wait_chain_modal: Option<WaitChainReport>,
+    pub close_modal_open: bool,
+    pub close_modal_remember: bool,
     pub selected_threads: Vec<ThreadInfo>,
     pub selected_handles: Vec<ProcessHandleItem>,
     pub selected_modules: Vec<ModuleInfo>,
@@ -366,7 +372,7 @@ pub struct PulseUi {
     pub sessions: Vec<UserSession>,
     pub ifeo_enabled: bool,
     pub is_elevated: bool,
-    pub minimize_to_tray: bool,
+    pub close_behavior: CloseBehavior,
     pub floating_pill_enabled: bool,
     pub floating_pill_style: u8,
     pub floating_pill_opacity: u8,
@@ -640,6 +646,8 @@ impl PulseUi {
             selected_env: None,
             selected_trust: None,
             wait_chain_modal: None,
+            close_modal_open: false,
+            close_modal_remember: false,
             selected_threads: Vec::new(),
             selected_handles: Vec::new(),
             selected_modules: Vec::new(),
@@ -648,7 +656,7 @@ impl PulseUi {
             sessions: Vec::new(),
             ifeo_enabled: false,
             is_elevated: false,
-            minimize_to_tray: true,
+            close_behavior: CloseBehavior::Ask,
             floating_pill_enabled: false,
             floating_pill_style: 0,
             floating_pill_opacity: 100,
@@ -1167,6 +1175,24 @@ impl PulseUi {
             || self.palette_open
             || self.context_menu.open
             || self.wait_chain_modal.is_some()
+            || self.close_modal_open
+    }
+
+    pub fn open_close_modal(&mut self) {
+        self.context_menu.open = false;
+        self.col_menu_open = false;
+        self.clear_text_focus();
+        self.close_modal_open = true;
+        self.close_modal_remember = false;
+    }
+
+    pub fn dismiss_close_modal(&mut self) {
+        self.close_modal_open = false;
+        self.close_modal_remember = false;
+    }
+
+    pub fn toggle_close_modal_remember(&mut self) {
+        self.close_modal_remember = !self.close_modal_remember;
     }
 
     fn clamp_list_scroll(&mut self, viewport_h: f32, content_h: f32) {
@@ -1790,6 +1816,7 @@ impl PulseUi {
             || self.palette_open
             || self.wait_chain_modal.is_some()
             || self.col_menu_open
+            || self.close_modal_open
         {
             return false;
         }
@@ -2281,6 +2308,10 @@ impl PulseUi {
                 self.painter
                     .draw_text(toast, tr, FontStyle::Small, TextAlign::Center, fg);
             }
+        }
+
+        if self.close_modal_open {
+            self.draw_close_modal();
         }
 
         self.painter.end();
@@ -7861,12 +7892,28 @@ impl PulseUi {
         self.painter
             .draw_line(px, y + 406.5, px + pw, y + 406.5, 1.0, t.border);
 
-        self.draw_setting_row_switch(
+        self.draw_setting_row_seg(
             Rect::new(px, y + 406.0, pw, 58.0),
-            "关闭按钮最小化到系统托盘",
-            "隐藏窗口时主动释放 Direct2D 画布，将常驻内存压至 5 MB 内",
-            self.minimize_to_tray,
-            UiAction::ToggleMinimizeToTray,
+            "关闭主窗口时",
+            "每次询问，或直接最小化到系统托盘（释放画布省内存）/ 直接退出",
+            &[
+                (
+                    "每次询问",
+                    self.close_behavior == CloseBehavior::Ask,
+                    UiAction::SetCloseBehavior(CloseBehavior::Ask),
+                ),
+                (
+                    "最小化到托盘",
+                    self.close_behavior == CloseBehavior::MinimizeToTray,
+                    UiAction::SetCloseBehavior(CloseBehavior::MinimizeToTray),
+                ),
+                (
+                    "直接退出",
+                    self.close_behavior == CloseBehavior::Exit,
+                    UiAction::SetCloseBehavior(CloseBehavior::Exit),
+                ),
+            ],
+            258.0,
         );
         self.painter
             .draw_line(px, y + 464.5, px + pw, y + 464.5, 1.0, t.border);
@@ -8919,6 +8966,151 @@ impl PulseUi {
         );
     }
 
+    fn draw_close_modal(&mut self) {
+        let t = self.theme;
+        let overlay = D2D1_COLOR_F {
+            r: 0.06,
+            g: 0.09,
+            b: 0.16,
+            a: 0.34,
+        };
+        self.painter
+            .fill_rect(Rect::new(0.0, 0.0, self.width, self.height), overlay);
+        self.hit_regions.push(HitRegion {
+            rect: Rect::new(0.0, 0.0, self.width, self.height),
+            action: UiAction::CloseModalCancel,
+        });
+
+        let mw = 420.0;
+        let mh = 186.0;
+        let card = Rect::new((self.width - mw) * 0.5, (self.height - mh) * 0.5, mw, mh);
+        self.painter.draw_shadow_rounded_rect(card, 12.0, 1.0);
+        self.painter.fill_rounded_rect(card, 12.0, t.surface);
+        self.painter
+            .stroke_rounded_rect(card, 12.0, 1.0, t.border_strong);
+        self.hit_regions.push(HitRegion {
+            rect: card,
+            action: UiAction::None,
+        });
+
+        let px = card.x + 20.0;
+        let pw = card.w - 40.0;
+        self.painter.draw_text(
+            "关闭 Pulse",
+            Rect::new(px, card.y + 18.0, pw, 22.0),
+            FontStyle::Brand,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            "点击关闭按钮时，你希望如何处理？",
+            Rect::new(px, card.y + 44.0, pw, 18.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_2,
+        );
+
+        let chk_row = Rect::new(px, card.y + 80.0, 232.0, 24.0);
+        let chk_hovered = chk_row.contains(self.hover_pos.0, self.hover_pos.1);
+        let chk_pressed = chk_hovered && self.mouse_down;
+        if chk_pressed {
+            self.painter.fill_rounded_rect(
+                Rect::new(
+                    chk_row.x - 4.0,
+                    chk_row.y - 1.0,
+                    chk_row.w + 8.0,
+                    chk_row.h + 2.0,
+                ),
+                6.0,
+                t.selected,
+            );
+        } else if chk_hovered {
+            self.painter.fill_rounded_rect(
+                Rect::new(
+                    chk_row.x - 4.0,
+                    chk_row.y - 1.0,
+                    chk_row.w + 8.0,
+                    chk_row.h + 2.0,
+                ),
+                6.0,
+                t.hover,
+            );
+        }
+        let chk_box = Rect::new(px, card.y + 84.5, 15.0, 15.0);
+        self.painter.fill_rounded_rect(
+            chk_box,
+            4.0,
+            if self.close_modal_remember {
+                t.accent
+            } else {
+                t.subtle
+            },
+        );
+        self.painter.stroke_rounded_rect(
+            chk_box,
+            4.0,
+            1.0,
+            if chk_hovered || self.close_modal_remember {
+                t.accent
+            } else {
+                t.border_strong
+            },
+        );
+        if self.close_modal_remember {
+            self.painter.draw_text(
+                "✓",
+                chk_box,
+                FontStyle::Small,
+                TextAlign::Center,
+                t.accent_inv,
+            );
+        }
+        self.painter.draw_text(
+            "记住我的选择，之后不再询问",
+            Rect::new(px + 22.0, card.y + 80.0, 208.0, 24.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            if chk_hovered { t.text_1 } else { t.text_2 },
+        );
+        self.hit_regions.push(HitRegion {
+            rect: chk_row,
+            action: UiAction::CloseModalToggleRemember,
+        });
+
+        let btn_y = card.y + card.h - 18.0 - 32.0;
+        let cancel_r = Rect::new(card.x + card.w - 20.0 - 68.0, btn_y, 68.0, 32.0);
+        let exit_r = Rect::new(cancel_r.x - 8.0 - 88.0, btn_y, 88.0, 32.0);
+        let min_r = Rect::new(exit_r.x - 8.0 - 108.0, btn_y, 108.0, 32.0);
+
+        self.draw_primary_btn_inner(
+            min_r,
+            "最小化到托盘",
+            UiAction::CloseModalMinimizeToTray,
+            true,
+            1.0,
+        );
+        self.draw_outline_btn_inner(
+            exit_r,
+            "直接退出",
+            false,
+            true,
+            UiAction::CloseModalExit,
+            true,
+            1.0,
+            FontStyle::Small,
+        );
+        self.draw_outline_btn_inner(
+            cancel_r,
+            "取消",
+            false,
+            false,
+            UiAction::CloseModalCancel,
+            true,
+            1.0,
+            FontStyle::Small,
+        );
+    }
+
     fn draw_context_menu(&mut self) {
         let t = self.theme;
         let alpha = self.menu_progress.clamp(0.0, 1.0);
@@ -9924,5 +10116,30 @@ mod tests {
             let tab = ActiveTab::from_nav_index(idx);
             assert_eq!(tab.nav_index(), idx as usize);
         }
+    }
+
+    #[test]
+    fn close_modal_state_and_hit_blocking() {
+        let mut ui = PulseUi::new(96).expect("PulseUi init");
+        assert!(!ui.close_modal_open);
+        assert!(!ui.close_modal_remember);
+        assert!(!ui.any_overlay_open());
+
+        ui.open_close_modal();
+        assert!(ui.close_modal_open);
+        assert!(!ui.close_modal_remember);
+        assert!(ui.any_overlay_open());
+
+        ui.toggle_close_modal_remember();
+        assert!(ui.close_modal_remember);
+        ui.toggle_close_modal_remember();
+        assert!(!ui.close_modal_remember);
+
+        ui.toggle_close_modal_remember();
+        assert!(ui.close_modal_remember);
+        ui.dismiss_close_modal();
+        assert!(!ui.close_modal_open);
+        assert!(!ui.close_modal_remember);
+        assert!(!ui.any_overlay_open());
     }
 }

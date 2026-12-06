@@ -62,10 +62,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconIndirect,
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, EnumWindows, FindWindowW,
-    GA_ROOT, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, EnumWindows,
+    FindWindowW, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM,
     IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, KillTimer,
     LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
@@ -87,6 +87,7 @@ pub const WM_APP_SNAPSHOT: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_ICON_READY: u32 = WM_APP + 3;
 const WM_APP_VISIBILITY: u32 = WM_APP + 4;
+const FORCE_CLOSE_WPARAM: usize = 0x5055_4C53;
 pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP + 5;
 const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
@@ -188,6 +189,9 @@ pub trait WindowHandler: 'static {
         let _ = hwnd;
     }
     fn on_hidden_to_tray(&mut self);
+    fn on_close_requested(&mut self, _hwnd: HWND) -> bool {
+        true
+    }
     fn is_drag_region(&self, x: f32, y: f32) -> bool;
     fn cursor_at(&self, _x: f32, _y: f32) -> CursorKind {
         CursorKind::Arrow
@@ -397,6 +401,12 @@ pub fn close_window(hwnd: HWND) {
     }
 }
 
+pub fn force_close_window(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(FORCE_CLOSE_WPARAM), LPARAM(0));
+    }
+}
+
 pub fn set_capture(hwnd: HWND) {
     unsafe {
         SetCapture(hwnd);
@@ -570,7 +580,8 @@ pub fn close_and_wait_takeover(old_pid: u32) -> Option<SingleInstanceGuard> {
                 if len > 0
                     && String::from_utf16_lossy(&cls[..len as usize]) == "PulseMainWindowClass"
                 {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    let _ =
+                        PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(FORCE_CLOSE_WPARAM), LPARAM(0));
                 }
             }
         }
@@ -1456,6 +1467,15 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     state.handler.on_tray_right_click(hwnd);
                 }
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if wparam.0 == FORCE_CLOSE_WPARAM || state.handler.on_close_requested(hwnd) {
+                // SAFETY: hwnd is a valid live main window and close is approved or forced.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             LRESULT(0)
         }

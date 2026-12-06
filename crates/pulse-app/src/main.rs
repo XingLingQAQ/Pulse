@@ -9,22 +9,22 @@ use std::sync::{Arc, Mutex, mpsc};
 use worker::QueryWorker;
 
 use pulse_core::{
-    CoreError, HistoryPoint, HistoryStore, IconPixels, MemoryCleanLogEntry, MemoryCleanMode,
-    MemoryCleanReport, MemoryCleanTargets, ONE_DAY_SECS, PaletteCommand, PulseSettings,
-    RuleEvaluator, SEVEN_DAYS_SECS, ServiceInfo, ServiceOp, TrustReport, WaitChainReport,
-    WatchdogRule, analyze_process_wait_chain, center_process_window, clean_system_memory,
-    clean_system_memory_with_targets, default_minidump_path, disconnect_session,
-    disconnect_tcp_port_connections, empty_working_set, extract_exe_icon, find_lockers_for_paths,
-    flush_dns_cache, inspect_process, inspect_process_env, inspect_process_handles,
-    inspect_process_modules, inspect_process_threads, is_elevated, is_run_at_startup,
-    is_taskmgr_replaced, list_listening_ports, list_services, list_startup_items,
-    list_user_sessions, load_rules, load_settings, logoff_session, normalize_lock_path,
-    now_unix_secs, parse_lock_paths, parse_palette_command, query_memory_overview, restart_service,
-    resume_process, run_new_task, save_rules, save_settings, set_efficiency_mode,
-    set_process_affinity, set_process_priority, set_run_at_startup, set_startup_enabled,
-    set_taskmgr_replacement, start_service, stop_service, suspend_process, terminate_process,
-    terminate_process_tree, toggle_window_topmost, top5_from_processes, trim_current_working_set,
-    verify_process_trust, write_minidump,
+    CloseBehavior, CoreError, HistoryPoint, HistoryStore, IconPixels, MemoryCleanLogEntry,
+    MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets, ONE_DAY_SECS, PaletteCommand,
+    PulseSettings, RuleEvaluator, SEVEN_DAYS_SECS, ServiceInfo, ServiceOp, TrustReport,
+    WaitChainReport, WatchdogRule, analyze_process_wait_chain, center_process_window,
+    clean_system_memory, clean_system_memory_with_targets, default_minidump_path,
+    disconnect_session, disconnect_tcp_port_connections, empty_working_set, extract_exe_icon,
+    find_lockers_for_paths, flush_dns_cache, inspect_process, inspect_process_env,
+    inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
+    is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
+    list_startup_items, list_user_sessions, load_rules, load_settings, logoff_session,
+    normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
+    query_memory_overview, restart_service, resume_process, run_new_task, save_rules,
+    save_settings, set_efficiency_mode, set_process_affinity, set_process_priority,
+    set_run_at_startup, set_startup_enabled, set_taskmgr_replacement, start_service, stop_service,
+    suspend_process, terminate_process, terminate_process_tree, toggle_window_topmost,
+    top5_from_processes, trim_current_working_set, verify_process_trust, write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
@@ -39,7 +39,7 @@ use pulse_win32::{
     CursorKind, PillHandler, PopupMenuHandler, SingleInstanceGuard, TrayIconStyle, TrayMenuCmd,
     TrayMenuState, WindowBounds, WindowConfig, WindowHandler, activate_existing_instance,
     begin_window_spy, close_and_wait_takeover, close_window, copy_to_clipboard, create_pill_window,
-    end_window_spy_at_cursor, get_window_bounds, hide_to_tray, invalidate,
+    end_window_spy_at_cursor, force_close_window, get_window_bounds, hide_to_tray, invalidate,
     is_foreground_fullscreen, launch_native_taskmgr, open_file_location, pick_files_dialog,
     pick_folder_dialog, post_icon_ready, post_snapshot_ready, read_from_clipboard,
     relaunch_elevated_with_args, release_capture, resize_pill_window, run_window,
@@ -1454,7 +1454,7 @@ impl WindowHandler for PulseApp {
                 ui.row_density = settings_copy.row_density;
                 ui.set_font_scale_pct(settings_copy.font_scale_pct);
                 ui.sample_interval_ms = settings_copy.sample_interval_ms;
-                ui.minimize_to_tray = settings_copy.minimize_to_tray;
+                ui.close_behavior = settings_copy.close_behavior;
                 ui.always_on_top = settings_copy.always_on_top;
                 ui.default_tab = settings_copy.default_tab;
                 ui.tray_icon_style = settings_copy.tray_icon_style;
@@ -1495,7 +1495,7 @@ impl WindowHandler for PulseApp {
                     let _ = set_taskmgr_replacement(false);
                     let _ = launch_native_taskmgr();
                 }
-                close_window(hwnd);
+                force_close_window(hwnd);
                 return;
             }
         }
@@ -2460,16 +2460,57 @@ impl WindowHandler for PulseApp {
                 }
                 self.restart_collector(ms);
             }
-            UiAction::ToggleMinimizeToTray => {
-                let next = {
+            UiAction::SetCloseBehavior(behavior) => {
+                {
                     let mut st = self.pill_shared.borrow_mut();
-                    st.settings.minimize_to_tray = !st.settings.minimize_to_tray;
+                    st.settings.close_behavior = behavior;
                     let _ = save_settings(&st.settings);
-                    st.settings.minimize_to_tray
-                };
-                if let Some(ui) = &mut self.ui {
-                    ui.minimize_to_tray = next;
                 }
+                if let Some(ui) = &mut self.ui {
+                    ui.close_behavior = behavior;
+                }
+            }
+            UiAction::CloseModalCancel => {
+                if let Some(ui) = &mut self.ui {
+                    ui.dismiss_close_modal();
+                }
+            }
+            UiAction::CloseModalToggleRemember => {
+                if let Some(ui) = &mut self.ui {
+                    ui.toggle_close_modal_remember();
+                }
+            }
+            UiAction::CloseModalMinimizeToTray => {
+                let remember = self.ui.as_ref().is_some_and(|u| u.close_modal_remember);
+                if remember {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.close_behavior = CloseBehavior::MinimizeToTray;
+                    let _ = save_settings(&st.settings);
+                }
+                if let Some(ui) = &mut self.ui {
+                    if remember {
+                        ui.close_behavior = CloseBehavior::MinimizeToTray;
+                    }
+                    ui.dismiss_close_modal();
+                }
+                hide_to_tray(hwnd);
+                return;
+            }
+            UiAction::CloseModalExit => {
+                let remember = self.ui.as_ref().is_some_and(|u| u.close_modal_remember);
+                if remember {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.close_behavior = CloseBehavior::Exit;
+                    let _ = save_settings(&st.settings);
+                }
+                if let Some(ui) = &mut self.ui {
+                    if remember {
+                        ui.close_behavior = CloseBehavior::Exit;
+                    }
+                    ui.dismiss_close_modal();
+                }
+                force_close_window(hwnd);
+                return;
             }
             UiAction::ToggleAlwaysOnTop => {
                 let next = {
@@ -3062,14 +3103,9 @@ impl WindowHandler for PulseApp {
                 }
             }
             UiAction::WinMinimize => {
-                let to_tray = self.ui.as_ref().is_some_and(|u| u.minimize_to_tray);
-                if to_tray {
-                    hide_to_tray(hwnd);
-                } else {
-                    // SAFETY: hwnd is the live main window; SW_MINIMIZE preserves its state.
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                    }
+                // SAFETY: hwnd is the live main window; SW_MINIMIZE preserves its state.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 }
                 return;
             }
@@ -3223,6 +3259,17 @@ impl WindowHandler for PulseApp {
                     });
                 }
                 self.sync_caret_timer(hwnd, false);
+                self.ensure_animating(hwnd);
+                invalidate(hwnd);
+            }
+            return;
+        }
+
+        if self.ui.as_ref().is_some_and(|u| u.close_modal_open) {
+            if vk == 0x1B {
+                if let Some(ui) = &mut self.ui {
+                    ui.dismiss_close_modal();
+                }
                 self.ensure_animating(hwnd);
                 invalidate(hwnd);
             }
@@ -3524,7 +3571,10 @@ impl WindowHandler for PulseApp {
             return;
         }
         if self.ui.as_ref().is_some_and(|u| {
-            u.wait_chain_modal.is_some() || u.is_context_menu_open() || u.col_menu_open
+            u.close_modal_open
+                || u.wait_chain_modal.is_some()
+                || u.is_context_menu_open()
+                || u.col_menu_open
         }) {
             return;
         }
@@ -3945,6 +3995,27 @@ impl WindowHandler for PulseApp {
         });
     }
 
+    fn on_close_requested(&mut self, hwnd: HWND) -> bool {
+        let behavior = self.pill_shared.borrow().settings.close_behavior;
+        match behavior {
+            CloseBehavior::Exit => true,
+            CloseBehavior::MinimizeToTray => {
+                hide_to_tray(hwnd);
+                false
+            }
+            CloseBehavior::Ask => {
+                if let Some(ui) = &mut self.ui {
+                    ui.open_close_modal();
+                    self.ensure_animating(hwnd);
+                    invalidate(hwnd);
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
     fn is_drag_region(&self, x: f32, y: f32) -> bool {
         self.ui.as_ref().is_some_and(|u| u.is_drag_region(x, y))
     }
@@ -4079,7 +4150,7 @@ impl WindowHandler for PulseApp {
             5 => self.on_tray_menu_cmd(hwnd, TrayMenuCmd::FlushDns),
             6 => self.on_tray_menu_cmd(hwnd, TrayMenuCmd::ToggleTheme),
             7 => self.on_tray_menu_cmd(hwnd, TrayMenuCmd::ToggleAlwaysOnTop),
-            8 => close_window(hwnd),
+            8 => force_close_window(hwnd),
             _ => {}
         }
     }
