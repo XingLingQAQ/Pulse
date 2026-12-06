@@ -1,12 +1,15 @@
 #![windows_subsystem = "windows"]
 
+use std::sync::{Arc, Mutex};
+
 use pulse_core::{
-    CoreError, default_minidump_path, disconnect_session, empty_working_set, find_file_lockers,
-    inspect_process, inspect_process_handles, inspect_process_modules, inspect_process_threads,
-    is_elevated, is_taskmgr_replaced, list_services, list_startup_items, list_user_sessions,
-    logoff_session, restart_service, resume_process, run_new_task, set_efficiency_mode,
-    set_process_affinity, set_process_priority, set_startup_enabled, set_taskmgr_replacement,
-    start_service, stop_service, suspend_process, terminate_process, terminate_process_tree,
+    CoreError, TrustReport, analyze_process_wait_chain, default_minidump_path, disconnect_session,
+    empty_working_set, find_file_lockers, inspect_process, inspect_process_env,
+    inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
+    is_taskmgr_replaced, list_services, list_startup_items, list_user_sessions, logoff_session,
+    restart_service, resume_process, run_new_task, set_efficiency_mode, set_process_affinity,
+    set_process_priority, set_startup_enabled, set_taskmgr_replacement, start_service,
+    stop_service, suspend_process, terminate_process, terminate_process_tree, verify_process_trust,
     write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
@@ -24,6 +27,7 @@ use windows::Win32::Foundation::HWND;
 struct PulseApp {
     state: AppState,
     shared: SharedSnapshot,
+    pending_trust: Arc<Mutex<Option<(u32, TrustReport)>>>,
     collector: Option<CollectorLoop>,
     ui: Option<PulseUi>,
     hwnd: Option<HWND>,
@@ -36,6 +40,7 @@ impl PulseApp {
         Self {
             state: AppState::new(),
             shared: SharedSnapshot::new(),
+            pending_trust: Arc::new(Mutex::new(None)),
             collector: None,
             ui: None,
             hwnd: None,
@@ -88,10 +93,34 @@ impl PulseApp {
             .unwrap_or(&[]);
 
         let drawer_tab = self.state.drawer_tab;
+        let mut need_trust = false;
+        let mut proc_name = String::new();
+        let mut exe_path = String::new();
         if let Some(ui) = &mut self.ui {
             ui.selected_detail = inspect_process(pid).ok();
+            need_trust = ui
+                .selected_trust
+                .as_ref()
+                .is_none_or(|(cached_pid, _)| *cached_pid != pid);
+            if need_trust {
+                proc_name = self
+                    .state
+                    .latest
+                    .as_ref()
+                    .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                exe_path = ui
+                    .selected_detail
+                    .as_ref()
+                    .map(|d| d.exe_path.clone())
+                    .unwrap_or_default();
+            }
             match drawer_tab {
                 DrawerTab::Overview => {}
+                DrawerTab::Environment => {
+                    ui.selected_env = inspect_process_env(pid).ok();
+                }
                 DrawerTab::Threads => {
                     ui.selected_threads = inspect_process_threads(pid).unwrap_or_default();
                 }
@@ -101,6 +130,19 @@ impl PulseApp {
                 DrawerTab::Modules => {
                     ui.selected_modules = inspect_process_modules(pid).unwrap_or_default();
                 }
+            }
+        }
+        if need_trust {
+            if let Some(hwnd) = self.hwnd {
+                let raw_hwnd = hwnd.0 as isize;
+                let slot = self.pending_trust.clone();
+                std::thread::spawn(move || {
+                    let report = verify_process_trust(&exe_path, &proc_name);
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some((pid, report));
+                    }
+                    post_snapshot_ready(raw_hwnd);
+                });
             }
         }
     }
@@ -466,6 +508,23 @@ impl WindowHandler for PulseApp {
                 };
                 if let Some(ui) = &mut self.ui {
                     ui.show_toast(msg);
+                }
+            }
+            UiAction::AnalyzeWaitChainPid(pid) => match analyze_process_wait_chain(pid) {
+                Ok(report) => {
+                    if let Some(ui) = &mut self.ui {
+                        ui.wait_chain_modal = Some(report);
+                    }
+                }
+                Err(e) => {
+                    if let Some(ui) = &mut self.ui {
+                        ui.show_toast(format!("等待链分析失败: {e}"));
+                    }
+                }
+            },
+            UiAction::CloseWaitChainModal => {
+                if let Some(ui) = &mut self.ui {
+                    ui.wait_chain_modal = None;
                 }
             }
             UiAction::EndSelected => {
@@ -1006,11 +1065,14 @@ impl WindowHandler for PulseApp {
             return;
         }
 
-        // Esc: close context menu -> unfocus/clear search -> exit Pro drawer
+        // Esc: close wait chain -> close context menu -> unfocus/clear search -> exit Pro drawer
         if vk == 0x1B {
             let mut handled = false;
             if let Some(ui) = &mut self.ui {
-                if ui.is_context_menu_open() {
+                if ui.wait_chain_modal.is_some() {
+                    ui.wait_chain_modal = None;
+                    handled = true;
+                } else if ui.is_context_menu_open() {
                     ui.close_context_menu();
                     handled = true;
                 } else if ui.search_focused || !self.state.search_query.is_empty() {
@@ -1206,6 +1268,13 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_snapshot_ready(&mut self, hwnd: HWND) {
+        if let Ok(mut guard) = self.pending_trust.lock() {
+            if let Some(trust) = guard.take() {
+                if let Some(ui) = &mut self.ui {
+                    ui.selected_trust = Some(trust);
+                }
+            }
+        }
         if let Some(snap) = self.shared.load() {
             self.state.apply_snapshot(snap);
             if self.state.mode == ViewMode::Pro
