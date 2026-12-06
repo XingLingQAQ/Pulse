@@ -3,6 +3,8 @@ pub mod pill;
 pub mod theme;
 
 use std::collections::HashSet;
+use std::fmt::{self, Write};
+use std::ops::Range;
 use std::time::Instant;
 
 use painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
@@ -266,7 +268,7 @@ struct DoubleClickRegion {
 #[derive(Debug, Clone)]
 struct RClickRegion {
     rect: Rect,
-    title: String,
+    title: Range<usize>,
     target: ContextTarget,
 }
 
@@ -323,6 +325,8 @@ pub struct PulseUi {
     pub hunter_port_focused: bool,
     pub icon_cache: IconCache,
     painter: Painter,
+    fmt_buf: String,
+    context_titles: String,
     hit_regions: Vec<HitRegion>,
     dbl_regions: Vec<DoubleClickRegion>,
     rclick_regions: Vec<RClickRegion>,
@@ -434,6 +438,8 @@ impl PulseUi {
             hunter_port_focused: false,
             icon_cache: IconCache::new(),
             painter: Painter::new(dpi)?,
+            fmt_buf: String::with_capacity(256),
+            context_titles: String::with_capacity(2048),
             hit_regions: Vec::with_capacity(180),
             dbl_regions: Vec::with_capacity(64),
             rclick_regions: Vec::with_capacity(64),
@@ -495,6 +501,20 @@ impl PulseUi {
 
     pub fn discard_resources(&mut self) {
         self.painter.discard_resources();
+        self.fmt_buf.clear();
+        self.fmt_buf.shrink_to(256);
+        self.context_titles.clear();
+        self.context_titles.shrink_to(2048);
+        self.hit_regions.clear();
+        self.dbl_regions.clear();
+        self.rclick_regions.clear();
+        self.text_input_rects.clear();
+        self.cached_proc_items.clear();
+        self.cached_proc_items.shrink_to_fit();
+        self.proc_cache_key = None;
+        self.cached_details.clear();
+        self.cached_details.shrink_to_fit();
+        self.detail_cache_key = None;
     }
 
     pub fn set_render_preference(&mut self, pref: RenderPreference) {
@@ -894,7 +914,12 @@ impl PulseUi {
             .iter()
             .rev()
             .find(|r| r.rect.contains(x, y))
-            .map(|r| (r.title.clone(), r.target.clone()));
+            .map(|r| {
+                (
+                    self.context_titles[r.title.clone()].to_owned(),
+                    r.target.clone(),
+                )
+            });
         let Some((title, target)) = matched else {
             self.context_menu.open = false;
             self.context_menu.anchor = None;
@@ -1357,6 +1382,7 @@ impl PulseUi {
         self.hit_regions.clear();
         self.dbl_regions.clear();
         self.rclick_regions.clear();
+        self.context_titles.clear();
         self.text_input_rects.clear();
         self.pending_icons.clear();
         self.pending_icon_set.clear();
@@ -2152,9 +2178,12 @@ impl PulseUi {
 
             let (primary_raw, secondary_exe) = row.display_name();
             let primary = if !is_pro && !item.is_group_child && row.child_count > 1 {
-                format!("{primary_raw}  ({})", row.child_count)
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!("{primary_raw}  ({})", row.child_count),
+                )
             } else {
-                primary_raw.to_owned()
+                primary_raw
             };
 
             let label_x = icon_r.x + icon_r.w + 8.0;
@@ -2199,7 +2228,7 @@ impl PulseUi {
             let mut vx = rr.x + 10.0 + name_w;
             if is_pro {
                 self.painter.draw_text(
-                    &row.pid.to_string(),
+                    format_text(&mut self.fmt_buf, format_args!("{}", row.pid)),
                     Rect::new(vx, rr.y, pid_w, rr.h),
                     FontStyle::Mono,
                     TextAlign::Right,
@@ -2257,7 +2286,7 @@ impl PulseUi {
             }
             vx += status_w;
             self.painter.draw_text(
-                &format!("{:.1}%", row.cpu_percent),
+                format_text(&mut self.fmt_buf, format_args!("{:.1}%", row.cpu_percent)),
                 Rect::new(vx, rr.y, cpu_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Right,
@@ -2269,7 +2298,7 @@ impl PulseUi {
             );
             vx += cpu_w;
             self.painter.draw_text(
-                &format_mem(row.memory_bytes),
+                format_mem_into(&mut self.fmt_buf, row.memory_bytes),
                 Rect::new(vx, rr.y, mem_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Right,
@@ -2279,15 +2308,21 @@ impl PulseUi {
 
             let (last_text, last_color) = if is_pro {
                 if let Some(p) = row.primary_port {
-                    (format!(":{p}"), t.text_1)
+                    (
+                        format_text(&mut self.fmt_buf, format_args!(":{p}")),
+                        t.text_1,
+                    )
                 } else {
-                    ("—".to_owned(), t.text_3)
+                    ("—", t.text_3)
                 }
             } else {
                 (
-                    format!(
-                        "{:.1} MB/s",
-                        row.disk_bytes_per_sec as f64 / (1024.0 * 1024.0)
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!(
+                            "{:.1} MB/s",
+                            row.disk_bytes_per_sec as f64 / (1024.0 * 1024.0)
+                        ),
                     ),
                     t.text_3,
                 )
@@ -2318,9 +2353,11 @@ impl PulseUi {
                 rect: rr,
                 action: dbl_action,
             });
+            let title_start = self.context_titles.len();
+            let _ = write!(self.context_titles, "{} · PID {}", row.name, row.pid);
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
-                title: format!("{} · PID {}", row.name, row.pid),
+                title: title_start..self.context_titles.len(),
                 target: ContextTarget::Process {
                     pid: row.pid,
                     has_children: item.has_children,
@@ -2880,7 +2917,10 @@ impl PulseUi {
     fn draw_drawer_threads(&mut self, r: Rect, row: &ProcessRow) {
         let t = self.theme;
         self.painter.draw_text(
-            &format!("活跃线程 ({})", row.threads),
+            format_text(
+                &mut self.fmt_buf,
+                format_args!("活跃线程 ({})", row.threads),
+            ),
             Rect::new(r.x, r.y, 160.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -2931,14 +2971,17 @@ impl PulseUi {
                 ThreadState::Unknown => "Unknown",
             };
             self.painter.draw_text(
-                &format!("TID {} · {} ({})", th.tid, st, th.wait_reason),
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!("TID {} · {} ({})", th.tid, st, th.wait_reason),
+                ),
                 Rect::new(mr.x + 9.0, mr.y + 3.0, mr.w - 76.0, 16.0),
                 FontStyle::SmallMono,
                 TextAlign::Left,
                 t.text_1,
             );
             self.painter.draw_text(
-                &format!("0x{:X}", th.start_address),
+                format_text(&mut self.fmt_buf, format_args!("0x{:X}", th.start_address)),
                 Rect::new(mr.x + 9.0, mr.y + 19.0, mr.w - 76.0, 15.0),
                 FontStyle::SmallMono,
                 TextAlign::Left,
@@ -2946,14 +2989,14 @@ impl PulseUi {
             );
             let cpu_ms = (th.kernel_time_100ns + th.user_time_100ns) / 10_000;
             self.painter.draw_text(
-                &format!("{cpu_ms}ms"),
+                format_text(&mut self.fmt_buf, format_args!("{cpu_ms}ms")),
                 Rect::new(mr.x + mr.w - 64.0, mr.y + 3.0, 55.0, 16.0),
                 FontStyle::SmallMono,
                 TextAlign::Right,
                 t.text_1,
             );
             self.painter.draw_text(
-                &format!("P{}", th.priority),
+                format_text(&mut self.fmt_buf, format_args!("P{}", th.priority)),
                 Rect::new(mr.x + mr.w - 64.0, mr.y + 19.0, 55.0, 15.0),
                 FontStyle::SmallMono,
                 TextAlign::Right,
@@ -3085,12 +3128,11 @@ impl PulseUi {
                 TextAlign::Left,
                 t.text_1,
             );
+            self.fmt_buf.clear();
+            let _ = write!(self.fmt_buf, "0x{:X} · ", m.base_addr);
+            write_mem(&mut self.fmt_buf, u64::from(m.size_bytes));
             self.painter.draw_text(
-                &format!(
-                    "0x{:X} · {}",
-                    m.base_addr,
-                    format_mem(u64::from(m.size_bytes))
-                ),
+                &self.fmt_buf,
                 Rect::new(mr.x + mr.w - meta_w - 8.0, mr.y, meta_w, mr.h),
                 FontStyle::SmallMono,
                 TextAlign::Right,
@@ -3878,9 +3920,11 @@ impl PulseUi {
             );
             let sw_r = Rect::new(rr.x + rr.w - 42.0, rr.y + 9.0, 32.0, 18.0);
             self.draw_pill_switch(sw_r, enabled, UiAction::ToggleStartup(idx));
+            let title_start = self.context_titles.len();
+            let _ = write!(self.context_titles, "{}", name);
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
-                title: name,
+                title: title_start..self.context_titles.len(),
                 target: ContextTarget::Startup {
                     index: idx,
                     enabled,
@@ -3982,9 +4026,15 @@ impl PulseUi {
             }
             self.draw_process_icon("", Rect::new(rr.x + 10.0, rr.y + 9.0, 18.0, 18.0));
             let uname = if u.domain.is_empty() {
-                format!("{}  ({})", u.username, u.process_count)
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!("{}  ({})", u.username, u.process_count),
+                )
             } else {
-                format!("{}\\{}  ({})", u.domain, u.username, u.process_count)
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!("{}\\{}  ({})", u.domain, u.username, u.process_count),
+                )
             };
             self.painter.draw_text(
                 &uname,
@@ -3995,9 +4045,9 @@ impl PulseUi {
             );
             let mut vx = rr.x + 10.0 + user_w;
             let sname = if u.session_name.is_empty() {
-                format!("S{}", u.session_id)
+                format_text(&mut self.fmt_buf, format_args!("S{}", u.session_id))
             } else {
-                u.session_name.clone()
+                u.session_name.as_str()
             };
             self.painter.draw_text(
                 &sname,
@@ -4018,7 +4068,7 @@ impl PulseUi {
             self.draw_mini_badge(Rect::new(vx, rr.y + 8.0, 52.0, 20.0), st_label);
             vx += st_w;
             self.painter.draw_text(
-                &format!("{:.1}%", u.cpu_percent),
+                format_text(&mut self.fmt_buf, format_args!("{:.1}%", u.cpu_percent)),
                 Rect::new(vx, rr.y, cpu_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Right,
@@ -4026,7 +4076,7 @@ impl PulseUi {
             );
             vx += cpu_w;
             self.painter.draw_text(
-                &format_mem(u.memory_bytes),
+                format_mem_into(&mut self.fmt_buf, u.memory_bytes),
                 Rect::new(vx, rr.y, mem_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Right,
@@ -4053,9 +4103,11 @@ impl PulseUi {
                 rect: logoff_r,
                 action: UiAction::LogoffSession(u.session_id),
             });
+            let title_start = self.context_titles.len();
+            let _ = write!(self.context_titles, "{} · S{}", u.username, u.session_id);
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
-                title: format!("{} · S{}", u.username, u.session_id),
+                title: title_start..self.context_titles.len(),
                 target: ContextTarget::UserSession {
                     session_id: u.session_id,
                 },
@@ -4189,7 +4241,7 @@ impl PulseUi {
 
             let mut vx = rr.x + 10.0 + name_w;
             self.painter.draw_text(
-                &row.pid.to_string(),
+                format_text(&mut self.fmt_buf, format_args!("{}", row.pid)),
                 Rect::new(vx, rr.y, pid_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Right,
@@ -4221,7 +4273,7 @@ impl PulseUi {
             );
             vx += user_w;
             self.painter.draw_text(
-                &format!("{:.1}%", row.cpu_percent),
+                format_text(&mut self.fmt_buf, format_args!("{:.1}%", row.cpu_percent)),
                 Rect::new(vx, rr.y, cpu_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Right,
@@ -4229,7 +4281,7 @@ impl PulseUi {
             );
             vx += cpu_w;
             self.painter.draw_text(
-                &format_mem(row.memory_bytes),
+                format_mem_into(&mut self.fmt_buf, row.memory_bytes),
                 Rect::new(vx, rr.y, mem_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Right,
@@ -4264,9 +4316,11 @@ impl PulseUi {
                 rect: rr,
                 action: DoubleClickAction::OpenProInspector(row.pid),
             });
+            let title_start = self.context_titles.len();
+            let _ = write!(self.context_titles, "{} · PID {}", row.name, row.pid);
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
-                title: format!("{} · PID {}", row.name, row.pid),
+                title: title_start..self.context_titles.len(),
                 target: ContextTarget::Process {
                     pid: row.pid,
                     has_children: false,
@@ -4405,7 +4459,11 @@ impl PulseUi {
                 t.text_1,
             );
             vx += name_w;
-            let pid_str = s.pid.map_or_else(|| "—".to_owned(), |p| p.to_string());
+            let pid_str = if let Some(pid) = s.pid {
+                format_text(&mut self.fmt_buf, format_args!("{pid}"))
+            } else {
+                "—"
+            };
             self.painter.draw_text(
                 &pid_str,
                 Rect::new(vx, rr.y, pid_w, rr.h),
@@ -4482,9 +4540,11 @@ impl PulseUi {
                 rect: restart_r,
                 action: UiAction::RestartService(svc_idx),
             });
+            let title_start = self.context_titles.len();
+            let _ = write!(self.context_titles, "{}", s.name.clone());
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
-                title: s.name.clone(),
+                title: title_start..self.context_titles.len(),
                 target: ContextTarget::Service {
                     index: svc_idx,
                     running: is_running,
@@ -4925,7 +4985,7 @@ impl PulseUi {
 
                     let mut rx = vx + proc_w;
                     self.painter.draw_text(
-                        &row.pid.to_string(),
+                        format_text(&mut self.fmt_buf, format_args!("{}", row.pid)),
                         Rect::new(rx, rr.y, pid_w, rr.h),
                         FontStyle::Mono,
                         TextAlign::Right,
@@ -4934,11 +4994,14 @@ impl PulseUi {
                     rx += pid_w;
 
                     let status_txt = if row.is_suspended {
-                        "已挂起".to_owned()
+                        "已挂起"
                     } else if !row.service_name.is_empty() {
-                        format!("{} · {}", row.app_type, row.service_name)
+                        format_text(
+                            &mut self.fmt_buf,
+                            format_args!("{} · {}", row.app_type, row.service_name),
+                        )
                     } else {
-                        row.app_type.to_owned()
+                        row.app_type
                     };
                     self.painter.draw_text(
                         &status_txt,
@@ -4995,9 +5058,15 @@ impl PulseUi {
                         rect: rr,
                         action: DoubleClickAction::OpenProInspector(row.pid),
                     });
+                    let title_start = self.context_titles.len();
+                    let _ = write!(
+                        self.context_titles,
+                        "{} · PID {}",
+                        row.process_name, row.pid
+                    );
                     self.rclick_regions.push(RClickRegion {
                         rect: rr,
-                        title: format!("{} · PID {}", row.process_name, row.pid),
+                        title: title_start..self.context_titles.len(),
                         target: ContextTarget::Process {
                             pid: row.pid,
                             has_children: false,
@@ -5117,7 +5186,10 @@ impl PulseUi {
                     self.draw_mini_badge(Rect::new(vx, rr.y + 8.0, 38.0, 20.0), proto_txt);
                     vx += proto_w;
 
-                    let addr_port = format!("{}:{}", p.local_addr, p.local_port);
+                    let addr_port = format_text(
+                        &mut self.fmt_buf,
+                        format_args!("{}:{}", p.local_addr, p.local_port),
+                    );
                     self.painter.draw_text(
                         &addr_port,
                         Rect::new(vx, rr.y, addr_w - 8.0, rr.h),
@@ -5140,7 +5212,7 @@ impl PulseUi {
                         .latest
                         .as_ref()
                         .and_then(|s| s.processes.iter().find(|proc| proc.pid == p.pid))
-                        .map(|proc| proc.exe_path.as_str())
+                        .map(|proc| proc.exe_path.as_ref())
                         .unwrap_or("");
                     self.draw_process_icon(
                         exe_path,
@@ -5156,7 +5228,7 @@ impl PulseUi {
                     vx += proc_w;
 
                     self.painter.draw_text(
-                        &p.pid.to_string(),
+                        format_text(&mut self.fmt_buf, format_args!("{}", p.pid)),
                         Rect::new(vx, rr.y, pid_w, rr.h),
                         FontStyle::Mono,
                         TextAlign::Right,
@@ -5194,9 +5266,15 @@ impl PulseUi {
                         rect: rr,
                         action: DoubleClickAction::OpenProInspector(p.pid),
                     });
+                    let title_start = self.context_titles.len();
+                    let _ = write!(
+                        self.context_titles,
+                        ":{} · {}",
+                        p.local_port, p.process_name
+                    );
                     self.rclick_regions.push(RClickRegion {
                         rect: rr,
-                        title: format!(":{} · {}", p.local_port, p.process_name),
+                        title: title_start..self.context_titles.len(),
                         target: ContextTarget::HunterPort {
                             index: idx,
                             pid: p.pid,
@@ -6530,15 +6608,33 @@ fn fade_color(mut c: D2D1_COLOR_F, alpha: f32) -> D2D1_COLOR_F {
     c
 }
 
-fn format_mem(bytes: u64) -> String {
+fn format_text<'a>(buf: &'a mut String, args: fmt::Arguments<'_>) -> &'a str {
+    buf.clear();
+    let _ = buf.write_fmt(args);
+    buf
+}
+
+fn format_mem_into(buf: &mut String, bytes: u64) -> &str {
+    buf.clear();
+    write_mem(buf, bytes);
+    buf
+}
+
+fn write_mem(buf: &mut String, bytes: u64) {
     let mb = bytes as f64 / (1024.0 * 1024.0);
     if mb >= 1024.0 {
-        format!("{:.2} GB", mb / 1024.0)
+        let _ = write!(buf, "{:.2} GB", mb / 1024.0);
     } else if mb >= 50.0 {
-        format!("{mb:.0} MB")
+        let _ = write!(buf, "{mb:.0} MB");
     } else {
-        format!("{mb:.1} MB")
+        let _ = write!(buf, "{mb:.1} MB");
     }
+}
+
+fn format_mem(bytes: u64) -> String {
+    let mut buf = String::new();
+    format_mem_into(&mut buf, bytes);
+    buf
 }
 
 fn format_uptime(secs: u64) -> String {
@@ -6564,4 +6660,66 @@ pub fn extract_exe_from_cmd(cmd: &str) -> String {
         .next()
         .unwrap_or_default()
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_formatting_reuses_storage_and_preserves_units() {
+        let mut buf = String::with_capacity(256);
+        let ptr = buf.as_ptr();
+        for (bytes, expected) in [
+            (0, "0.0 MB"),
+            (1_572_864, "1.5 MB"),
+            (50 * 1024 * 1024, "50 MB"),
+            (1024 * 1024 * 1024, "1.00 GB"),
+            (u64::MAX, "17179869184.00 GB"),
+        ] {
+            assert_eq!(format_mem_into(&mut buf, bytes), expected);
+            assert_eq!(buf.as_ptr(), ptr);
+        }
+        assert_eq!(
+            format_text(&mut buf, format_args!("{:.1}%", 12.25)),
+            "12.2%"
+        );
+        assert_eq!(format_text(&mut buf, format_args!(":{}", 65535)), ":65535");
+        assert_eq!(
+            format_text(&mut buf, format_args!("{}  ({})", "浏览器 😀", 12)),
+            "浏览器 😀  (12)"
+        );
+        assert_eq!(buf.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn context_titles_survive_repaint_and_release() -> windows_core::Result<()> {
+        let mut ui = PulseUi::new(96)?;
+        for _ in 0..2 {
+            ui.rclick_regions.clear();
+            ui.context_titles.clear();
+            ui.context_titles.push_str("前一行");
+            let start = ui.context_titles.len();
+            ui.context_titles.push_str("浏览器 😀 · PID 123");
+            ui.rclick_regions.push(RClickRegion {
+                rect: Rect::new(0.0, 0.0, 100.0, 30.0),
+                title: start..ui.context_titles.len(),
+                target: ContextTarget::Process {
+                    pid: 123,
+                    has_children: false,
+                    is_expanded: false,
+                    is_suspended: false,
+                    has_exe: true,
+                    has_window: false,
+                },
+            });
+            assert!(ui.open_context_menu_at(10.0, 10.0));
+            assert_eq!(ui.context_menu.title, "浏览器 😀 · PID 123");
+        }
+        ui.discard_resources();
+        assert!(!ui.open_context_menu_at(10.0, 10.0));
+        assert!(ui.proc_cache_key.is_none());
+        assert!(ui.detail_cache_key.is_none());
+        Ok(())
+    }
 }

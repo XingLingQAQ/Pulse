@@ -34,7 +34,7 @@ pub use process::{
     default_minidump_path, empty_working_set, inspect_process, inspect_process_handles,
     inspect_process_modules, inspect_process_threads, resume_process, run_new_task,
     set_efficiency_mode, set_process_affinity, set_process_priority, suspend_process,
-    terminate_process_tree, write_minidump,
+    terminate_process_tree, trim_current_working_set, write_minidump,
 };
 pub use rules::{
     PaletteCommand, RuleAction, RuleAlert, RuleEvaluator, ServiceOp, WatchdogRule, load_rules,
@@ -57,8 +57,9 @@ pub use window_ops::{
     center_process_window, find_main_window_for_pid, is_window_topmost, toggle_window_topmost,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 use std::time::Instant;
 
 use windows::Win32::Foundation::{
@@ -96,11 +97,11 @@ pub struct ProcessSample {
     pub read_total_bytes: u64,
     pub write_total_bytes: u64,
     pub create_time: i64,
-    pub exe_path: String,
-    pub file_description: String,
+    pub exe_path: Arc<str>,
+    pub file_description: Arc<str>,
     pub window_title: String,
     pub subprocess_role: String,
-    pub user: String,
+    pub user: Arc<str>,
     pub arch: String,
     pub integrity: String,
     pub is_efficiency_mode: bool,
@@ -218,7 +219,8 @@ pub struct SystemCollector {
     previous: HashMap<u32, ProcessCounters>,
     current: HashMap<u32, ProcessCounters>,
     meta_cache: HashMap<(u32, i64), process::ProcessMeta>,
-    desc_cache: HashMap<String, String>,
+    desc_cache: HashMap<Arc<str>, Arc<str>>,
+    user_cache: HashSet<Arc<str>>,
     last_sample: Option<Instant>,
     logical_cpus: u32,
     cpu_name: String,
@@ -241,6 +243,7 @@ impl SystemCollector {
             current: HashMap::new(),
             meta_cache: HashMap::new(),
             desc_cache: HashMap::new(),
+            user_cache: HashSet::new(),
             last_sample: None,
             logical_cpus: info.dwNumberOfProcessors,
             cpu_name,
@@ -297,7 +300,6 @@ impl SystemCollector {
         self.current.clear();
         let window_titles = process::collect_window_titles();
         let mut processes = Vec::with_capacity(records.len());
-        let mut next_meta_cache = HashMap::with_capacity(records.len());
         for (mut process, counters) in records {
             let (cpu, kernel_pct, user_pct, disk) = counters.rates(
                 self.previous.get(&process.pid),
@@ -318,10 +320,13 @@ impl SystemCollector {
 
             if process.pid > 4 {
                 let key = (process.pid, process.create_time);
-                let meta = match self.meta_cache.remove(&key) {
-                    Some(cached) => cached,
-                    None => process::query_process_meta(process.pid, &mut self.desc_cache),
-                };
+                let meta = self.meta_cache.entry(key).or_insert_with(|| {
+                    process::query_process_meta(
+                        process.pid,
+                        &mut self.desc_cache,
+                        &mut self.user_cache,
+                    )
+                });
                 process.exe_path = meta.exe_path.clone();
                 process.file_description = meta.file_description.clone();
                 process.subprocess_role = meta.subprocess_role.clone();
@@ -333,9 +338,8 @@ impl SystemCollector {
                     process.is_hung = *hung;
                 }
                 process.is_efficiency_mode = process::query_efficiency_mode(process.pid);
-                next_meta_cache.insert(key, meta);
             } else {
-                process.user = "SYSTEM".to_owned();
+                process.user = "SYSTEM".into();
                 process.arch = "x64".to_owned();
                 process.integrity = "系统".to_owned();
             }
@@ -351,7 +355,14 @@ impl SystemCollector {
             self.current.insert(process.pid, counters);
             processes.push(process);
         }
-        self.meta_cache = next_meta_cache;
+        self.meta_cache.retain(|&(pid, created), _| {
+            self.current
+                .get(&pid)
+                .is_some_and(|p| p.create_time == created)
+        });
+        self.desc_cache
+            .retain(|path, _| Arc::strong_count(path) > 1);
+        self.user_cache.retain(|user| Arc::strong_count(user) > 1);
         summary.total_cpu_percent = summary.total_cpu_percent.clamp(0.0, 100.0);
         let ports = ports::collect(&mut self.port_buffer, &processes)?;
         std::mem::swap(&mut self.previous, &mut self.current);

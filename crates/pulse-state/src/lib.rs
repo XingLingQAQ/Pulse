@@ -51,11 +51,11 @@ pub struct ProcessRow {
     pub pid: u32,
     pub ppid: u32,
     pub name: String,
-    pub desc: String,
+    pub desc: Arc<str>,
     pub window_title: String,
     pub subprocess_role: String,
-    pub exe_path: String,
-    pub user: String,
+    pub exe_path: Arc<str>,
+    pub user: Arc<str>,
     pub session_id: u32,
     pub arch: String,
     pub integrity: String,
@@ -85,7 +85,7 @@ impl ProcessRow {
         } else if !self.subprocess_role.is_empty() {
             self.subprocess_role.as_str()
         } else if !self.desc.is_empty() {
-            self.desc.as_str()
+            self.desc.as_ref()
         } else {
             self.name.as_str()
         };

@@ -25,11 +25,11 @@ fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSample {
         read_total_bytes: 100,
         write_total_bytes: 50,
         create_time: 1000,
-        exe_path: format!("C:\\App\\{name}"),
-        file_description: format!("{name} Desc"),
+        exe_path: format!("C:\\App\\{name}").into(),
+        file_description: format!("{name} Desc").into(),
         window_title: String::new(),
         subprocess_role: String::new(),
-        user: "Tester".to_owned(),
+        user: "Tester".into(),
         arch: "x64".to_owned(),
         integrity: "中".to_owned(),
         is_efficiency_mode: false,
@@ -87,6 +87,19 @@ fn tree_positions(state: &AppState) -> Vec<(u32, u16)> {
         .into_iter()
         .map(|row| (row.pid, row.depth))
         .collect()
+}
+
+#[test]
+fn process_rows_share_metadata_with_snapshots_and_clones() {
+    let sample = process(10, "browser.exe", 1024, 1.0);
+    let row = ProcessRow::from(&sample);
+    let cloned = row.clone();
+    assert!(Arc::ptr_eq(&sample.exe_path, &row.exe_path));
+    assert!(Arc::ptr_eq(&sample.file_description, &row.desc));
+    assert!(Arc::ptr_eq(&sample.user, &row.user));
+    assert!(Arc::ptr_eq(&cloned.exe_path, &row.exe_path));
+    assert!(Arc::ptr_eq(&cloned.desc, &row.desc));
+    assert!(Arc::ptr_eq(&cloned.user, &row.user));
 }
 
 #[test]
@@ -749,7 +762,7 @@ fn lifecycle_flash_tracks_new_and_exited_processes_for_two_seconds() {
 #[test]
 fn process_row_display_name_and_status_label_prioritize_friendly_names_and_states() {
     let mut sample = process(100, "chrome.exe", 1024, 2.0);
-    sample.file_description = "Google Chrome".to_owned();
+    sample.file_description = "Google Chrome".into();
     sample.window_title = "Pulse - GitHub".to_owned();
     sample.is_efficiency_mode = true;
 
@@ -762,7 +775,7 @@ fn process_row_display_name_and_status_label_prioritize_friendly_names_and_state
     assert_eq!(hung_row.status_label(), Some("无响应"));
 
     let mut desc_only = process(101, "svchost.exe", 512, 0.5);
-    desc_only.file_description = "Windows 服务主进程".to_owned();
+    desc_only.file_description = "Windows 服务主进程".into();
     let row2 = ProcessRow::from(&desc_only);
     assert_eq!(
         row2.display_name(),
@@ -771,7 +784,7 @@ fn process_row_display_name_and_status_label_prioritize_friendly_names_and_state
     assert_eq!(row2.status_label(), None);
 
     let mut gpu_child = process(102, "msedge.exe", 512, 0.5);
-    gpu_child.file_description = "Microsoft Edge".to_owned();
+    gpu_child.file_description = "Microsoft Edge".into();
     gpu_child.subprocess_role = "GPU 进程".to_owned();
     let row3 = ProcessRow::from(&gpu_child);
     assert_eq!(row3.display_name(), ("GPU 进程", Some("msedge.exe")));
