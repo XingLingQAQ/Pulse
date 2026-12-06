@@ -4,16 +4,16 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, mpsc};
 
 use pulse_core::{
-    CoreError, IconPixels, PaletteCommand, RuleEvaluator, ServiceOp, TrustReport, WatchdogRule,
-    analyze_process_wait_chain, default_minidump_path, disconnect_session, empty_working_set,
-    extract_exe_icon, find_lockers_for_paths, inspect_process, inspect_process_env,
-    inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
-    is_taskmgr_replaced, list_services, list_startup_items, list_user_sessions, load_rules,
-    logoff_session, normalize_lock_path, parse_lock_paths, parse_palette_command, restart_service,
-    resume_process, run_new_task, save_rules, set_efficiency_mode, set_process_affinity,
-    set_process_priority, set_startup_enabled, set_taskmgr_replacement, start_service,
-    stop_service, suspend_process, terminate_process, terminate_process_tree, verify_process_trust,
-    write_minidump,
+    CoreError, IconPixels, PaletteCommand, RuleEvaluator, ServiceOp, TrustReport, WaitChainReport,
+    WatchdogRule, analyze_process_wait_chain, default_minidump_path, disconnect_session,
+    empty_working_set, extract_exe_icon, find_lockers_for_paths, inspect_process,
+    inspect_process_env, inspect_process_handles, inspect_process_modules, inspect_process_threads,
+    is_elevated, is_taskmgr_replaced, list_services, list_startup_items, list_user_sessions,
+    load_rules, logoff_session, normalize_lock_path, parse_lock_paths, parse_palette_command,
+    restart_service, resume_process, run_new_task, save_rules, set_efficiency_mode,
+    set_process_affinity, set_process_priority, set_startup_enabled, set_taskmgr_replacement,
+    start_service, stop_service, suspend_process, terminate_process, terminate_process_tree,
+    verify_process_trust, write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::theme::Theme;
@@ -33,6 +33,7 @@ struct PulseApp {
     state: AppState,
     shared: SharedSnapshot,
     pending_trust: Arc<Mutex<Option<(u32, TrustReport)>>>,
+    pending_wait_chain: Arc<Mutex<Option<Result<WaitChainReport, String>>>>,
     icon_tx: Option<mpsc::Sender<String>>,
     icon_ready: Arc<Mutex<Vec<(String, Option<IconPixels>)>>>,
     icon_queued: HashSet<String>,
@@ -50,6 +51,7 @@ impl PulseApp {
             state: AppState::new(),
             shared: SharedSnapshot::new(),
             pending_trust: Arc::new(Mutex::new(None)),
+            pending_wait_chain: Arc::new(Mutex::new(None)),
             icon_tx: None,
             icon_ready: Arc::new(Mutex::new(Vec::new())),
             icon_queued: HashSet::new(),
@@ -771,6 +773,9 @@ impl WindowHandler for PulseApp {
             }
             UiAction::SelectProcess(pid) => {
                 self.state.selected_pid = Some(pid);
+                if let Some(ui) = &mut self.ui {
+                    ui.reset_drawer_scroll();
+                }
                 self.refresh_selected_detail();
             }
             UiAction::ToggleExpandPid(pid) => {
@@ -788,6 +793,9 @@ impl WindowHandler for PulseApp {
             }
             UiAction::SetDrawerTab(dt) => {
                 self.state.drawer_tab = dt;
+                if let Some(ui) = &mut self.ui {
+                    ui.reset_drawer_scroll();
+                }
                 self.refresh_selected_detail();
             }
             UiAction::OpenProInspectorPid(pid) => {
@@ -795,6 +803,7 @@ impl WindowHandler for PulseApp {
                 self.state.mode = ViewMode::Pro;
                 if let Some(ui) = &mut self.ui {
                     ui.active_tab = ActiveTab::Processes;
+                    ui.reset_drawer_scroll();
                 }
                 self.refresh_selected_detail();
             }
@@ -901,18 +910,20 @@ impl WindowHandler for PulseApp {
                     ui.show_toast(msg);
                 }
             }
-            UiAction::AnalyzeWaitChainPid(pid) => match analyze_process_wait_chain(pid) {
-                Ok(report) => {
-                    if let Some(ui) = &mut self.ui {
-                        ui.wait_chain_modal = Some(report);
-                    }
+            UiAction::AnalyzeWaitChainPid(pid) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(format!("正在分析 PID {pid} 等待链..."));
                 }
-                Err(e) => {
-                    if let Some(ui) = &mut self.ui {
-                        ui.show_toast(format!("等待链分析失败: {e}"));
+                let slot = self.pending_wait_chain.clone();
+                let raw_hwnd = hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let res = analyze_process_wait_chain(pid).map_err(|e| e.to_string());
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(res);
                     }
-                }
-            },
+                    post_snapshot_ready(raw_hwnd);
+                });
+            }
             UiAction::CloseWaitChainModal => {
                 if let Some(ui) = &mut self.ui {
                     ui.wait_chain_modal = None;
@@ -1449,7 +1460,10 @@ impl WindowHandler for PulseApp {
             Some(ActiveTab::Settings) => 24,
             _ => 0,
         };
-        let moved = self.ui.as_mut().is_some_and(|ui| ui.scroll(delta, count));
+        let moved = self
+            .ui
+            .as_mut()
+            .is_some_and(|ui| ui.scroll_at(ui.hover_pos.0, ui.hover_pos.1, delta, count));
         if moved {
             self.ensure_animating(hwnd);
             invalidate(hwnd);
@@ -1866,6 +1880,16 @@ impl WindowHandler for PulseApp {
             if let Some(trust) = guard.take() {
                 if let Some(ui) = &mut self.ui {
                     ui.selected_trust = Some(trust);
+                }
+            }
+        }
+        if let Ok(mut guard) = self.pending_wait_chain.lock() {
+            if let Some(res) = guard.take() {
+                if let Some(ui) = &mut self.ui {
+                    match res {
+                        Ok(report) => ui.wait_chain_modal = Some(report),
+                        Err(e) => ui.show_toast(format!("等待链分析失败: {e}")),
+                    }
                 }
             }
         }
