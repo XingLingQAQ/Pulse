@@ -1,8 +1,10 @@
 mod pill;
+mod popup_menu;
 pub use pill::{
-    PillHandler, PillMenuCmd, create_pill_window, destroy_pill_window, is_foreground_fullscreen,
-    resize_pill_window, set_pill_visible, toggle_main_window_visibility,
+    PillHandler, create_pill_window, destroy_pill_window, is_foreground_fullscreen,
+    resize_pill_window, set_pill_opacity, set_pill_visible, toggle_main_window_visibility,
 };
+pub use popup_menu::{PopupMenuHandler, show_popup_menu};
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -57,27 +59,25 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DispatchMessageW, EnumWindows, FindWindowW, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClassNameW,
-    GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW,
-    IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON, IsIconic,
-    IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW,
-    LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-    WindowFromPoint,
+    CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconIndirect,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, EnumWindows, FindWindowW,
+    GA_ROOT, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM,
+    IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, KillTimer,
+    LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
+    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -89,15 +89,6 @@ pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP + 5;
 const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 1;
-const MENU_SHOW: usize = 1001;
-const MENU_EXIT: usize = 1002;
-const MENU_TOGGLE_PILL: usize = 1003;
-const MENU_CLEAN_GENTLE: usize = 1004;
-const MENU_CLEAN_DEEP: usize = 1005;
-const MENU_FLUSH_DNS: usize = 1006;
-const MENU_TOGGLE_THEME: usize = 1007;
-const MENU_TOGGLE_TOPMOST: usize = 1008;
-const MENU_ELEVATE: usize = 1009;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayIconStyle {
@@ -203,6 +194,7 @@ pub trait WindowHandler: 'static {
         TrayMenuState::default()
     }
     fn on_tray_menu_cmd(&mut self, _hwnd: HWND, _cmd: TrayMenuCmd) {}
+    fn on_tray_right_click(&mut self, _hwnd: HWND) {}
 }
 
 static ANIM_PERIOD_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -861,77 +853,6 @@ pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32, style: T
     }
 }
 
-fn show_tray_menu(hwnd: HWND, state: TrayMenuState) -> Option<TrayMenuCmd> {
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return None;
-        };
-        let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("打开 / 隐藏 Pulse"));
-        let pill_flags = MF_STRING
-            | if state.pill_enabled {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            };
-        let _ = AppendMenuW(
-            menu,
-            pill_flags,
-            MENU_TOGGLE_PILL,
-            w!("显示 / 隐藏桌面悬浮条"),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, MENU_CLEAN_GENTLE, w!("温和清理内存"));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_CLEAN_DEEP, w!("深度清理内存"));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_FLUSH_DNS, w!("刷新 DNS 缓存"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_THEME, w!("切换深/浅色主题"));
-        let top_flags = MF_STRING
-            | if state.always_on_top {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            };
-        let _ = AppendMenuW(menu, top_flags, MENU_TOGGLE_TOPMOST, w!("主窗口始终置顶"));
-        let elev_flags = MF_STRING
-            | if state.is_elevated {
-                MF_GRAYED
-            } else {
-                MF_UNCHECKED
-            };
-        let _ = AppendMenuW(menu, elev_flags, MENU_ELEVATE, w!("以管理员身份重启"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("退出 Pulse"));
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            Some(0),
-            hwnd,
-            None,
-        )
-        .0 as usize;
-        let _ = DestroyMenu(menu);
-
-        match cmd {
-            MENU_SHOW => Some(TrayMenuCmd::ToggleMainWindow),
-            MENU_TOGGLE_PILL => Some(TrayMenuCmd::ToggleFloatingPill),
-            MENU_CLEAN_GENTLE => Some(TrayMenuCmd::CleanMemoryGentle),
-            MENU_CLEAN_DEEP => Some(TrayMenuCmd::CleanMemoryDeep),
-            MENU_FLUSH_DNS => Some(TrayMenuCmd::FlushDns),
-            MENU_TOGGLE_THEME => Some(TrayMenuCmd::ToggleTheme),
-            MENU_TOGGLE_TOPMOST => Some(TrayMenuCmd::ToggleAlwaysOnTop),
-            MENU_ELEVATE => Some(TrayMenuCmd::RestartElevated),
-            MENU_EXIT => Some(TrayMenuCmd::Exit),
-            _ => None,
-        }
-    }
-}
-
 fn update_ime_candidate_pos(hwnd: HWND, x: i32, y: i32) {
     // SAFETY: Standard IMM32 composition and candidate window positioning.
     unsafe {
@@ -1469,14 +1390,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     invalidate(hwnd);
                 }
                 WM_RBUTTONUP => {
-                    let st = state.handler.tray_menu_state();
-                    if let Some(cmd) = show_tray_menu(hwnd, st) {
-                        match cmd {
-                            TrayMenuCmd::ToggleMainWindow => toggle_main_window_visibility(hwnd),
-                            TrayMenuCmd::Exit => close_window(hwnd),
-                            other => state.handler.on_tray_menu_cmd(hwnd, other),
-                        }
-                    }
+                    state.handler.on_tray_right_click(hwnd);
                 }
                 _ => {}
             }

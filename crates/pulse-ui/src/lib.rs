@@ -1,3 +1,4 @@
+pub mod menu;
 pub mod painter;
 pub mod pill;
 pub mod theme;
@@ -10,19 +11,19 @@ use std::time::Instant;
 
 use painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
 use pulse_core::{
-    HistoryPoint, IconCache, ListeningPort, MemoryCleanTargets, ModuleInfo, ONE_DAY_SECS,
-    PortProtocol, PriorityClass, ProcessDetail, ProcessEnvInfo, ProcessHandleItem, RuleAction,
-    SEVEN_DAYS_SECS, ServiceInfo, ServiceStartType, ServiceStatus, SessionState, SignatureStatus,
-    StartupItem, StartupSource, ThreadInfo, ThreadState, TrustReport, UserSession, WaitChainReport,
-    WatchdogRule, format_filetime_local, format_process_uptime, format_unix_local, now_unix_secs,
-    summarize_history,
+    HistoryPoint, IconCache, ListeningPort, MemoryCleanLogEntry, MemoryCleanTargets,
+    MemoryOverview, ModuleInfo, ONE_DAY_SECS, PortProtocol, PriorityClass, ProcessDetail,
+    ProcessEnvInfo, ProcessHandleItem, RuleAction, SEVEN_DAYS_SECS, ServiceInfo, ServiceStartType,
+    ServiceStatus, SessionState, SignatureStatus, StartupItem, StartupSource, ThreadInfo,
+    ThreadState, TrustReport, UserSession, WaitChainReport, WatchdogRule, format_filetime_local,
+    format_freed_bytes, format_process_uptime, format_unix_local, now_unix_secs, summarize_history,
 };
 use pulse_state::{
     AppState, DrawerTab, LifecycleState, ProcessFilter, ProcessListItem, ProcessRow, SortColumn,
     UserSessionRow, ViewMode,
 };
 use taffy::prelude::*;
-use theme::{Theme, ThemeMode};
+use theme::{AccentColor, Theme, ThemeMode};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
@@ -35,6 +36,7 @@ pub enum ActiveTab {
     Details,
     Services,
     Hunter,
+    MemoryCleaner,
     Settings,
 }
 
@@ -48,6 +50,7 @@ impl ActiveTab {
             Self::Details => "详细信息",
             Self::Services => "服务",
             Self::Hunter => "占用与端口",
+            Self::MemoryCleaner => "内存清理",
             Self::Settings => "设置",
         }
     }
@@ -61,7 +64,8 @@ impl ActiveTab {
             Self::Details => 4,
             Self::Services => 5,
             Self::Hunter => 6,
-            Self::Settings => 7,
+            Self::MemoryCleaner => 7,
+            Self::Settings => 8,
         }
     }
 
@@ -73,7 +77,8 @@ impl ActiveTab {
             4 => Self::Details,
             5 => Self::Services,
             6 => Self::Hunter,
-            7 => Self::Settings,
+            7 => Self::MemoryCleaner,
+            8 => Self::Settings,
             _ => Self::Processes,
         }
     }
@@ -171,9 +176,22 @@ pub enum UiAction {
     LocatePortPid(u32),
     KillPortPid(u32),
     SetThemeDark(bool),
+    SetAccentColor(u8),
+    SetRowDensity(u8),
+    SetFontScalePct(u8),
     SetSampleInterval(u64),
     ToggleMinimizeToTray,
     ToggleFloatingPill,
+    SetFloatingPillStyle(u8),
+    SetFloatingPillOpacity(u8),
+    ToggleFloatingPillShowCpu,
+    ToggleFloatingPillShowMem,
+    ToggleFloatingPillShowNet,
+    ToggleFloatingPillShowGpu,
+    ToggleFloatingPillShowBars,
+    ToggleFloatingPillLocked,
+    ToggleFloatingPillSnapEdge,
+    ToggleFloatingPillAutoHide,
     ToggleIfeo,
     StartWindowSpy,
     ToggleWindowTopmostPid(u32),
@@ -187,10 +205,10 @@ pub enum UiAction {
     ToggleAlwaysOnTop,
     CycleDefaultTab,
     SetTrayIconStyle(u8),
-    ToggleFloatingPillShowGpu,
-    ToggleFloatingPillAutoHide,
     ToggleMemTarget(usize),
+    ApplyMemPreset(u8),
     CleanMemoryCustom,
+    OpenMemoryCleanerTab,
     ToggleColMenu,
     ToggleProcCol(usize),
     RequestElevation,
@@ -198,6 +216,7 @@ pub enum UiAction {
     SetMemoryCleanMode(bool),
     CleanSystemMemory,
     SetAutoCleanThreshold(Option<u8>),
+    SetAutoCleanInterval(Option<u16>),
     OpenRunModal,
     CloseRunModal,
     SubmitRunModal,
@@ -330,17 +349,33 @@ pub struct PulseUi {
     pub is_elevated: bool,
     pub minimize_to_tray: bool,
     pub floating_pill_enabled: bool,
+    pub floating_pill_style: u8,
+    pub floating_pill_opacity: u8,
+    pub floating_pill_show_cpu: bool,
+    pub floating_pill_show_mem: bool,
+    pub floating_pill_show_net: bool,
     pub floating_pill_show_gpu: bool,
+    pub floating_pill_show_bars: bool,
+    pub floating_pill_locked: bool,
+    pub floating_pill_snap_edge: bool,
     pub floating_pill_auto_hide_fullscreen: bool,
     pub launch_at_startup: bool,
     pub always_on_top: bool,
     pub default_tab: u8,
     pub tray_icon_style: u8,
+    pub accent_color: AccentColor,
+    pub row_density: u8,
+    pub font_scale_pct: u8,
     pub sample_interval_ms: u64,
     pub mem_clean_deep: bool,
     pub mem_targets: MemoryCleanTargets,
+    pub memory_overview: MemoryOverview,
+    pub mem_clean_logs: Vec<MemoryCleanLogEntry>,
+    pub mem_session_freed_bytes: u64,
+    pub mem_last_freed_bytes: Option<u64>,
     pub last_mem_clean_summary: Option<String>,
     pub auto_clean_mem_threshold: Option<u8>,
+    pub auto_clean_interval_mins: Option<u16>,
     pub history_points: Vec<HistoryPoint>,
     pub history_window_7d: bool,
     pub history_chart_io: bool,
@@ -439,7 +474,6 @@ const PAGE_HEADER_H: f32 = 54.0;
 const KPI_H: f32 = 62.0;
 const SUBBAR_H: f32 = 40.0;
 const COLHDR_H: f32 = 30.0;
-const ROW_H: f32 = 36.0;
 const DRAWER_W: f32 = 360.0;
 
 #[inline]
@@ -508,17 +542,33 @@ impl PulseUi {
             is_elevated: false,
             minimize_to_tray: true,
             floating_pill_enabled: false,
+            floating_pill_style: 0,
+            floating_pill_opacity: 100,
+            floating_pill_show_cpu: true,
+            floating_pill_show_mem: true,
+            floating_pill_show_net: true,
             floating_pill_show_gpu: true,
+            floating_pill_show_bars: true,
+            floating_pill_locked: false,
+            floating_pill_snap_edge: true,
             floating_pill_auto_hide_fullscreen: true,
             launch_at_startup: false,
             always_on_top: false,
             default_tab: 0,
             tray_icon_style: 1,
+            accent_color: AccentColor::Mono,
+            row_density: 1,
+            font_scale_pct: 100,
             sample_interval_ms: 1000,
             mem_clean_deep: false,
             mem_targets: MemoryCleanTargets::gentle(),
+            memory_overview: MemoryOverview::default(),
+            mem_clean_logs: Vec::new(),
+            mem_session_freed_bytes: 0,
+            mem_last_freed_bytes: None,
             last_mem_clean_summary: None,
             auto_clean_mem_threshold: None,
+            auto_clean_interval_mins: None,
             history_points: Vec::new(),
             history_window_7d: false,
             history_chart_io: false,
@@ -751,6 +801,28 @@ impl PulseUi {
         self.painter.set_render_preference(pref);
     }
 
+    pub fn row_height(&self) -> f32 {
+        match self.row_density {
+            0 => 28.0,
+            2 => 40.0,
+            _ => 34.0,
+        }
+    }
+
+    pub fn set_accent_color(&mut self, accent: AccentColor) {
+        self.accent_color = accent;
+        self.theme.set_accent(accent);
+    }
+
+    pub fn set_font_scale_pct(&mut self, pct: u8) {
+        let clamped = match pct {
+            95 | 100 | 110 => pct,
+            _ => 100,
+        };
+        self.font_scale_pct = clamped;
+        self.painter.set_font_scale(clamped);
+    }
+
     pub fn toggle_software_render(&mut self) {
         self.painter.toggle_software();
     }
@@ -824,7 +896,7 @@ impl PulseUi {
     pub fn scroll_to_pid(&mut self, state: &AppState, pid: u32) {
         let items = state.visible_process_items();
         if let Some(idx) = items.iter().position(|item| item.row.pid == pid) {
-            let stride = ROW_H + 1.0;
+            let stride = self.row_height() + 1.0;
             let view_h = self.list_viewport.h.max(200.0);
             let y = (idx as f32 * stride - view_h * 0.35).max(0.0);
             self.scroll_offset = y;
@@ -1002,7 +1074,7 @@ impl PulseUi {
         }
         let action = self.hit_test(x, y);
         let row_idx = if self.list_viewport.contains(x, y) {
-            let stride = ROW_H + 1.0;
+            let stride = self.row_height() + 1.0;
             Some(((y - self.list_viewport.y + self.scroll_offset) / stride).floor() as isize)
         } else {
             None
@@ -1018,7 +1090,9 @@ impl PulseUi {
     }
 
     pub fn scroll(&mut self, wheel_steps: f32, total_rows: usize) -> bool {
-        let content_h = self.list_content_h.max((total_rows as f32) * (ROW_H + 1.0));
+        let content_h = self
+            .list_content_h
+            .max((total_rows as f32) * (self.row_height() + 1.0));
         let max_scroll = (content_h - self.list_viewport.h).max(0.0);
         let prev = self.scroll_target;
         self.scroll_target = (self.scroll_target - wheel_steps * 84.0).clamp(0.0, max_scroll);
@@ -1071,16 +1145,20 @@ impl PulseUi {
     }
 
     pub fn scroll_by_page(&mut self, pages: f32, total_rows: usize) -> bool {
-        let content_h = self.list_content_h.max((total_rows as f32) * (ROW_H + 1.0));
+        let content_h = self
+            .list_content_h
+            .max((total_rows as f32) * (self.row_height() + 1.0));
         let max_scroll = (content_h - self.list_viewport.h).max(0.0);
-        let step = (self.list_viewport.h * 0.85).max(ROW_H * 4.0);
+        let step = (self.list_viewport.h * 0.85).max(self.row_height() * 4.0);
         let prev = self.scroll_target;
         self.scroll_target = (self.scroll_target + pages * step).clamp(0.0, max_scroll);
         (self.scroll_target - prev).abs() > 0.1
     }
 
     pub fn scroll_to_edge(&mut self, bottom: bool, total_rows: usize) -> bool {
-        let content_h = self.list_content_h.max((total_rows as f32) * (ROW_H + 1.0));
+        let content_h = self
+            .list_content_h
+            .max((total_rows as f32) * (self.row_height() + 1.0));
         let max_scroll = (content_h - self.list_viewport.h).max(0.0);
         let prev = self.scroll_target;
         self.scroll_target = if bottom { max_scroll } else { 0.0 };
@@ -1257,9 +1335,9 @@ impl PulseUi {
         if self.list_viewport.h <= 0.0 {
             return;
         }
-        let stride = ROW_H + 1.0;
+        let stride = self.row_height() + 1.0;
         let top = row_index as f32 * stride;
-        let bottom = top + ROW_H + 4.0;
+        let bottom = top + self.row_height() + 4.0;
         if top < self.scroll_target {
             self.scroll_target = top;
         } else if bottom > self.scroll_target + self.list_viewport.h {
@@ -1395,6 +1473,8 @@ impl PulseUi {
             50.0 + idx as f32 * 35.0 + 7.5
         } else if idx == 6 {
             50.0 + 6.0 * 35.0 + 12.0 + 7.5
+        } else if idx == 7 {
+            50.0 + 6.0 * 35.0 + 12.0 + 35.0 + 7.5
         } else {
             (self.height - 53.0).round() + 0.5 + 10.0 + 7.5
         }
@@ -1939,6 +2019,7 @@ impl PulseUi {
             ActiveTab::Details => self.draw_details_tab(body_r, state),
             ActiveTab::Services => self.draw_services_tab(body_r, state),
             ActiveTab::Hunter => self.draw_hunter_tab(body_r, state),
+            ActiveTab::MemoryCleaner => self.draw_memory_cleaner_tab(body_r, state),
             ActiveTab::Settings => self.draw_settings_tab(body_r, state),
         }
         self.cached_proc_items = proc_items;
@@ -2108,6 +2189,13 @@ impl PulseUi {
             "占用与端口",
             hunter_badge,
         );
+        y += 35.0;
+
+        let cleaner_btn = Rect::new(r.x + 10.0, y, r.w - 20.0, 33.0);
+        if self.active_tab == ActiveTab::MemoryCleaner {
+            active_indicator_y = Some(cleaner_btn.y + 7.5);
+        }
+        self.draw_nav_button(cleaner_btn, ActiveTab::MemoryCleaner, "✦", "内存清理", None);
 
         let footer_y = (r.y + r.h - 53.0).round() + 0.5;
         self.painter
@@ -2124,8 +2212,11 @@ impl PulseUi {
             .get_or_insert(active_indicator_y.unwrap_or(fallback_y));
 
         // Smooth sliding 3px active indicator pill
-        self.painter
-            .fill_rounded_rect(Rect::new(r.x + 12.0, indicator_y, 3.0, 18.0), 1.5, t.ink);
+        self.painter.fill_rounded_rect(
+            Rect::new(r.x + 12.0, indicator_y, 3.0, 18.0),
+            1.5,
+            t.accent,
+        );
     }
 
     fn draw_nav_button(
@@ -2706,7 +2797,7 @@ impl PulseUi {
         let list_y = r.y + COLHDR_H;
         let list_h = (r.y + r.h - list_y).max(1.0);
         self.list_viewport = Rect::new(r.x, list_y, r.w, list_h);
-        let stride = ROW_H + 1.0;
+        let stride = self.row_height() + 1.0;
         self.list_content_h = items.len() as f32 * stride + 8.0;
         self.clamp_list_scroll(list_h, self.list_content_h);
 
@@ -2720,10 +2811,10 @@ impl PulseUi {
         for (offset_i, item) in items.iter().enumerate().skip(first_idx).take(visible_cnt) {
             let row = &item.row;
             let ry = (list_y + 2.0 + (offset_i as f32) * stride - self.scroll_offset).round();
-            if ry + ROW_H < list_y || ry > r.y + r.h {
+            if ry + self.row_height() < list_y || ry > r.y + r.h {
                 continue;
             }
-            let rr = Rect::new(r.x + 10.0, ry, r.w - 22.0, ROW_H);
+            let rr = Rect::new(r.x + 10.0, ry, r.w - 22.0, self.row_height());
             self.hit_regions.push(HitRegion {
                 rect: rr,
                 action: UiAction::SelectProcess(row.pid),
@@ -4549,7 +4640,7 @@ impl PulseUi {
                 self.painter.pop_clip();
             }
         } else {
-            let mut area_fill = t.ink;
+            let mut area_fill = t.accent;
             area_fill.a = if t.mode == ThemeMode::Dark {
                 0.14
             } else {
@@ -4564,7 +4655,7 @@ impl PulseUi {
                 ),
                 &series,
                 max_val,
-                t.ink,
+                t.accent,
                 area_fill,
                 t.border,
             );
@@ -4630,6 +4721,14 @@ impl PulseUi {
                 );
             }
             let clean_now_r = Rect::new(panel_r.x + panel_r.w - 102.0, panel_r.y + 8.0, 88.0, 26.0);
+            let open_panel_r = Rect::new(clean_now_r.x - 86.0, panel_r.y + 8.0, 78.0, 26.0);
+            self.draw_outline_btn(
+                open_panel_r,
+                "清理面板",
+                false,
+                false,
+                UiAction::OpenMemoryCleanerTab,
+            );
             self.draw_primary_btn(clean_now_r, "立即清理", UiAction::CleanMemoryCustom);
 
             let items = [
@@ -4652,13 +4751,13 @@ impl PulseUi {
                 );
                 let box_r = Rect::new(ir.x, ir.y + 4.0, 16.0, 16.0);
                 if checked {
-                    self.painter.fill_rounded_rect(box_r, 4.0, t.ink);
+                    self.painter.fill_rounded_rect(box_r, 4.0, t.accent);
                     self.painter.draw_text(
                         "✓",
                         box_r,
                         FontStyle::Small,
                         TextAlign::Center,
-                        t.ink_inv,
+                        t.accent_inv,
                     );
                 } else {
                     self.painter.fill_rounded_rect(box_r, 4.0, t.subtle);
@@ -4819,14 +4918,14 @@ impl PulseUi {
         self.painter
             .draw_area_chart(plot_r, &mem_vals, chart_max, t.text_3, mem_fill, t.border);
 
-        let mut cpu_fill = t.ink;
+        let mut cpu_fill = t.accent;
         cpu_fill.a = if t.mode == ThemeMode::Dark {
             0.14
         } else {
             0.07
         };
         self.painter
-            .draw_area_chart(plot_r, &cpu_vals, chart_max, t.ink, cpu_fill, t.border);
+            .draw_area_chart(plot_r, &cpu_vals, chart_max, t.accent, cpu_fill, t.border);
 
         self.hit_regions.push(HitRegion {
             rect: chart_r,
@@ -5035,7 +5134,7 @@ impl PulseUi {
 
         let list_y = body.y + COLHDR_H;
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
-        let stride = ROW_H + 1.0;
+        let stride = self.row_height() + 1.0;
         self.list_content_h = self.startups.len() as f32 * stride + 8.0;
         self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
         let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
@@ -5048,10 +5147,10 @@ impl PulseUi {
 
         for idx in first_idx..(first_idx + visible_cnt).min(startups.len()) {
             let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
-            if ry + ROW_H < list_y || ry > body.y + body.h {
+            if ry + self.row_height() < list_y || ry > body.y + body.h {
                 continue;
             }
-            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
+            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
             let ctx_selected = self.is_context_startup(idx);
             if ctx_selected {
                 self.painter.fill_rounded_rect(rr, 8.0, t.selected);
@@ -5188,7 +5287,7 @@ impl PulseUi {
 
         let list_y = body.y + COLHDR_H;
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
-        let stride = ROW_H + 1.0;
+        let stride = self.row_height() + 1.0;
         self.list_content_h = rows.len() as f32 * stride + 8.0;
         self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
         let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
@@ -5200,10 +5299,10 @@ impl PulseUi {
 
         for (idx, u) in rows.iter().enumerate().skip(first_idx).take(visible_cnt) {
             let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
-            if ry + ROW_H < list_y || ry > body.y + body.h {
+            if ry + self.row_height() < list_y || ry > body.y + body.h {
                 continue;
             }
-            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
+            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
             let ctx_selected = self.is_context_session(u.session_id);
             if ctx_selected {
                 self.painter.fill_rounded_rect(rr, 8.0, t.selected);
@@ -5410,7 +5509,7 @@ impl PulseUi {
 
         let list_y = body.y + COLHDR_H;
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
-        let stride = ROW_H + 1.0;
+        let stride = self.row_height() + 1.0;
         self.list_content_h = rows.len() as f32 * stride + 8.0;
         self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
         let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
@@ -5425,10 +5524,10 @@ impl PulseUi {
                 continue;
             };
             let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
-            if ry + ROW_H < list_y || ry > body.y + body.h {
+            if ry + self.row_height() < list_y || ry > body.y + body.h {
                 continue;
             }
-            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
+            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
             let ctx_selected = self.is_context_pid(row.pid);
             let selected = state.selected_pid == Some(row.pid) || ctx_selected;
             let hovered = !self.run_modal_open
@@ -5652,7 +5751,7 @@ impl PulseUi {
 
         let list_y = body.y + COLHDR_H;
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
-        let stride = ROW_H + 1.0;
+        let stride = self.row_height() + 1.0;
         self.list_content_h = matching_indices.len() as f32 * stride + 8.0;
         self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
         let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
@@ -5670,10 +5769,10 @@ impl PulseUi {
         {
             let s = &self.services[svc_idx];
             let ry = (list_y + 2.0 + disp_i as f32 * stride - self.scroll_offset).round();
-            if ry + ROW_H < list_y || ry > body.y + body.h {
+            if ry + self.row_height() < list_y || ry > body.y + body.h {
                 continue;
             }
-            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
+            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
             let ctx_selected = self.is_context_service(svc_idx);
             if ctx_selected {
                 self.painter.fill_rounded_rect(rr, 8.0, t.selected);
@@ -6186,7 +6285,7 @@ impl PulseUi {
                     return;
                 }
 
-                let stride = ROW_H + 1.0;
+                let stride = self.row_height() + 1.0;
                 self.list_content_h = self.hunter_lockers.len() as f32 * stride + 8.0;
                 self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
                 let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
@@ -6199,10 +6298,10 @@ impl PulseUi {
 
                 for (idx, row) in lockers.iter().enumerate().skip(first_idx).take(visible_cnt) {
                     let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
-                    if ry + ROW_H < list_y || ry > body.y + body.h {
+                    if ry + self.row_height() < list_y || ry > body.y + body.h {
                         continue;
                     }
-                    let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
+                    let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
                     let ctx_selected = self.is_context_pid(row.pid);
                     if ctx_selected {
                         self.painter.fill_rounded_rect(rr, 8.0, t.selected);
@@ -6217,7 +6316,7 @@ impl PulseUi {
                     let vx = rr.x + 10.0;
                     self.draw_process_icon(
                         &row.exe_path,
-                        Rect::new(vx, rr.y + (ROW_H - 18.0) * 0.5, 18.0, 18.0),
+                        Rect::new(vx, rr.y + (self.row_height() - 18.0) * 0.5, 18.0, 18.0),
                     );
                     self.painter.draw_text(
                         &row.process_name,
@@ -6405,7 +6504,7 @@ impl PulseUi {
                     return;
                 }
 
-                let stride = ROW_H + 1.0;
+                let stride = self.row_height() + 1.0;
                 self.list_content_h = filtered_ports.len() as f32 * stride + 8.0;
                 self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
                 let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
@@ -6425,10 +6524,10 @@ impl PulseUi {
                         continue;
                     };
                     let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
-                    if ry + ROW_H < list_y || ry > body.y + body.h {
+                    if ry + self.row_height() < list_y || ry > body.y + body.h {
                         continue;
                     }
-                    let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
+                    let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
                     let ctx_selected = self.is_context_hunter_port(idx);
                     if ctx_selected {
                         self.painter.fill_rounded_rect(rr, 8.0, t.selected);
@@ -6478,7 +6577,7 @@ impl PulseUi {
                         .unwrap_or("");
                     self.draw_process_icon(
                         exe_path,
-                        Rect::new(vx, rr.y + (ROW_H - 18.0) * 0.5, 18.0, 18.0),
+                        Rect::new(vx, rr.y + (self.row_height() - 18.0) * 0.5, 18.0, 18.0),
                     );
                     self.painter.draw_text(
                         &p.process_name,
@@ -6551,6 +6650,536 @@ impl PulseUi {
         }
     }
 
+    fn draw_memory_cleaner_tab(&mut self, r: Rect, _state: &AppState) {
+        let t = self.theme;
+        let body = self.draw_page_header(
+            r,
+            "内存清理",
+            "Mem Reduct 风格系统内存全景、精细清理区域与自动清理策略",
+            "",
+        );
+        self.list_viewport = body;
+        let pw = (body.w - 64.0)
+            .clamp(540.0, 820.0)
+            .min(body.w - 32.0)
+            .max(280.0);
+        let px = (body.x + (body.w - pw) * 0.5).floor();
+        let mut y = body.y + 18.0 - self.scroll_offset;
+
+        let hit_start = self.hit_regions.len();
+        let dbl_start = self.dbl_regions.len();
+        let rclick_start = self.rclick_regions.len();
+        self.painter.push_clip(body);
+
+        let ov = self.memory_overview;
+        let phys_pct = if ov.phys_total_bytes > 0 {
+            (ov.phys_used_bytes as f32 / ov.phys_total_bytes as f32) * 100.0
+        } else {
+            0.0
+        };
+        let commit_pct = if ov.commit_limit_bytes > 0 {
+            (ov.commit_total_bytes as f32 / ov.commit_limit_bytes as f32) * 100.0
+        } else {
+            0.0
+        };
+
+        // Top 3-column overview card
+        let ov_card_h = 166.0;
+        let ov_card = Rect::new(px, y, pw, ov_card_h);
+        self.painter.fill_rounded_rect(ov_card, 10.0, t.panel);
+        self.painter
+            .stroke_rounded_rect(ov_card, 10.0, 1.0, t.border);
+
+        let col_w = ((pw - 32.0) / 3.0).max(120.0);
+        // Col 1: Physical Memory
+        let c1 = Rect::new(px + 16.0, y + 14.0, col_w - 12.0, 92.0);
+        self.painter.draw_text(
+            "物理内存 (Physical)",
+            Rect::new(c1.x, c1.y, c1.w, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        self.painter.draw_text(
+            &format!("{:.1}%", phys_pct),
+            Rect::new(c1.x, c1.y + 20.0, c1.w, 26.0),
+            FontStyle::KpiValue,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.draw_clean_progress_bar(c1.x, c1.y + 52.0, c1.w, 5.0, phys_pct);
+        self.painter.draw_text(
+            &format!(
+                "已用 {} / {} · 可用 {}",
+                format_freed_bytes(ov.phys_used_bytes),
+                format_freed_bytes(ov.phys_total_bytes),
+                format_freed_bytes(ov.phys_avail_bytes),
+            ),
+            Rect::new(c1.x, c1.y + 64.0, c1.w, 16.0),
+            FontStyle::SmallMono,
+            TextAlign::Left,
+            t.text_2,
+        );
+
+        // Col 2: Commit / Page File
+        let c2 = Rect::new(px + 16.0 + col_w, y + 14.0, col_w - 12.0, 92.0);
+        self.painter.draw_line(
+            c2.x - 8.0,
+            c2.y + 4.0,
+            c2.x - 8.0,
+            c2.y + 80.0,
+            1.0,
+            t.border,
+        );
+        self.painter.draw_text(
+            "提交内存 (Commit / Page)",
+            Rect::new(c2.x, c2.y, c2.w, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        self.painter.draw_text(
+            &format!("{:.1}%", commit_pct),
+            Rect::new(c2.x, c2.y + 20.0, c2.w, 26.0),
+            FontStyle::KpiValue,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.draw_clean_progress_bar(c2.x, c2.y + 52.0, c2.w, 5.0, commit_pct);
+        self.painter.draw_text(
+            &format!(
+                "已提交 {} / {}",
+                format_freed_bytes(ov.commit_total_bytes),
+                format_freed_bytes(ov.commit_limit_bytes),
+            ),
+            Rect::new(c2.x, c2.y + 64.0, c2.w, 16.0),
+            FontStyle::SmallMono,
+            TextAlign::Left,
+            t.text_2,
+        );
+
+        // Col 3: System Cache & Kernel Pool
+        let c3 = Rect::new(px + 16.0 + col_w * 2.0, y + 14.0, col_w - 12.0, 92.0);
+        self.painter.draw_line(
+            c3.x - 8.0,
+            c3.y + 4.0,
+            c3.x - 8.0,
+            c3.y + 80.0,
+            1.0,
+            t.border,
+        );
+        self.painter.draw_text(
+            "系统缓存与内核池",
+            Rect::new(c3.x, c3.y, c3.w, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        self.painter.draw_text(
+            &format!("文件缓存 {}", format_freed_bytes(ov.system_cache_bytes)),
+            Rect::new(c3.x, c3.y + 24.0, c3.w, 18.0),
+            FontStyle::BodyMedium,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            &format!("分页内核池 {}", format_freed_bytes(ov.kernel_paged_bytes)),
+            Rect::new(c3.x, c3.y + 46.0, c3.w, 16.0),
+            FontStyle::SmallMono,
+            TextAlign::Left,
+            t.text_2,
+        );
+        self.painter.draw_text(
+            &format!("非分页池 {}", format_freed_bytes(ov.kernel_nonpaged_bytes)),
+            Rect::new(c3.x, c3.y + 64.0, c3.w, 16.0),
+            FontStyle::SmallMono,
+            TextAlign::Left,
+            t.text_2,
+        );
+
+        // Overview Card Footer Action Bar
+        let bar_y = y + 112.0;
+        self.painter
+            .draw_line(px, bar_y + 0.5, px + pw, bar_y + 0.5, 1.0, t.border);
+        let btn_y = bar_y + 12.0;
+        self.draw_primary_btn(
+            Rect::new(px + 16.0, btn_y, 112.0, 30.0),
+            "立即清理内存",
+            UiAction::CleanMemoryCustom,
+        );
+        let gentle_on = self.mem_targets == MemoryCleanTargets::gentle();
+        let deep_on = self.mem_targets == MemoryCleanTargets::deep();
+        let ws_only = self.mem_targets
+            == MemoryCleanTargets {
+                working_sets: true,
+                low_priority_standby: false,
+                standby_list: false,
+                system_file_cache: false,
+                modified_page_list: false,
+                combine_pages: false,
+            };
+        self.draw_outline_btn(
+            Rect::new(px + 138.0, btn_y + 2.0, 72.0, 26.0),
+            "温和推荐",
+            gentle_on,
+            false,
+            UiAction::ApplyMemPreset(0),
+        );
+        self.draw_outline_btn(
+            Rect::new(px + 216.0, btn_y + 2.0, 72.0, 26.0),
+            "深度全清",
+            deep_on,
+            false,
+            UiAction::ApplyMemPreset(1),
+        );
+        self.draw_outline_btn(
+            Rect::new(px + 294.0, btn_y + 2.0, 72.0, 26.0),
+            "仅工作集",
+            ws_only,
+            false,
+            UiAction::ApplyMemPreset(2),
+        );
+
+        let last_txt = self
+            .mem_last_freed_bytes
+            .map(format_freed_bytes)
+            .unwrap_or_else(|| "—".to_owned());
+        let total_txt = format_freed_bytes(self.mem_session_freed_bytes);
+        self.painter.draw_text(
+            &format!("上次释放 {last_txt} · 会话累计 {total_txt}"),
+            Rect::new(px + 374.0, btn_y, (pw - 390.0).max(60.0), 30.0),
+            FontStyle::SmallMono,
+            TextAlign::Right,
+            t.text_2,
+        );
+        y += ov_card_h + 20.0;
+
+        // 6-item Checkable Clean Region Matrix (2-column grid)
+        self.painter.draw_text(
+            "清理区域矩阵（勾选状态自动持久化）",
+            Rect::new(px, y, pw, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        y += 22.0;
+
+        let targets = [
+            (
+                0usize,
+                "进程工作集 (Working Sets)",
+                "收缩进程闲置物理页，立竿见影",
+                "安全",
+                false,
+                self.mem_targets.working_sets,
+            ),
+            (
+                1,
+                "低优先级备用列表 (Standby · Low)",
+                "释放低优先级系统缓存页，几乎无感",
+                "安全",
+                false,
+                self.mem_targets.low_priority_standby,
+            ),
+            (
+                2,
+                "全量备用列表 (Standby · Full)",
+                "强力释放全部备用缓存，冷启动略慢",
+                "强力",
+                true,
+                self.mem_targets.standby_list,
+            ),
+            (
+                5,
+                "物理页合并去重 (Combine Lists)",
+                "合并相同只读物理页降低实际占用",
+                "安全",
+                false,
+                self.mem_targets.combine_pages,
+            ),
+            (
+                3,
+                "系统文件缓存 (System File Cache)",
+                "清空 Windows 系统文件读写缓存",
+                "强力",
+                true,
+                self.mem_targets.system_file_cache,
+            ),
+            (
+                4,
+                "已修改页面落盘 (Modified List)",
+                "将未落盘脏页写入页面文件后释放",
+                "强力",
+                true,
+                self.mem_targets.modified_page_list,
+            ),
+        ];
+
+        let cell_gap = 10.0;
+        let cell_w = ((pw - cell_gap) * 0.5).max(160.0);
+        let cell_h = 66.0;
+        for (i, (idx, name, desc, tag, is_power, checked)) in targets.into_iter().enumerate() {
+            let col = i % 2;
+            let row = i / 2;
+            let cx = px + col as f32 * (cell_w + cell_gap);
+            let cy = y + row as f32 * (cell_h + cell_gap);
+            let cr = Rect::new(cx, cy, cell_w, cell_h);
+            let hovered =
+                !self.any_overlay_open() && cr.contains(self.hover_pos.0, self.hover_pos.1);
+            self.painter
+                .fill_rounded_rect(cr, 9.0, if hovered { t.hover } else { t.panel });
+            self.painter.stroke_rounded_rect(
+                cr,
+                9.0,
+                1.0,
+                if checked { t.accent } else { t.border },
+            );
+
+            let box_r = Rect::new(cr.x + 14.0, cr.y + 14.0, 16.0, 16.0);
+            if checked {
+                self.painter.fill_rounded_rect(box_r, 4.0, t.accent);
+                self.painter.draw_text(
+                    "✓",
+                    box_r,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.accent_inv,
+                );
+            } else {
+                self.painter.fill_rounded_rect(box_r, 4.0, t.subtle);
+                self.painter
+                    .stroke_rounded_rect(box_r, 4.0, 1.0, t.border_strong);
+            }
+
+            let tag_r = Rect::new(cr.x + cr.w - 50.0, cr.y + 12.0, 36.0, 18.0);
+            self.painter.fill_rounded_rect(
+                tag_r,
+                4.0,
+                if is_power {
+                    fade_color(t.amber, 0.16)
+                } else {
+                    t.subtle
+                },
+            );
+            self.painter.draw_text(
+                tag,
+                tag_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                if is_power { t.amber } else { t.text_2 },
+            );
+
+            self.painter.draw_text(
+                name,
+                Rect::new(cr.x + 38.0, cr.y + 12.0, (cr.w - 94.0).max(40.0), 20.0),
+                FontStyle::BodyMedium,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.painter.draw_text(
+                desc,
+                Rect::new(cr.x + 38.0, cr.y + 36.0, (cr.w - 52.0).max(40.0), 16.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+
+            self.hit_regions.push(HitRegion {
+                rect: cr,
+                action: UiAction::ToggleMemTarget(idx),
+            });
+        }
+        y += 3.0 * (cell_h + cell_gap) + 12.0;
+
+        // Auto-Clean Policy Card
+        self.painter.draw_text(
+            "自动清理策略",
+            Rect::new(px, y, pw, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        y += 22.0;
+
+        let policy_h = 116.0;
+        let policy_card = Rect::new(px, y, pw, policy_h);
+        self.painter.fill_rounded_rect(policy_card, 10.0, t.panel);
+        self.painter
+            .stroke_rounded_rect(policy_card, 10.0, 1.0, t.border);
+
+        // Row 1: Threshold
+        self.painter.draw_text(
+            "物理内存超阈值自动清理",
+            Rect::new(px + 16.0, y + 10.0, pw - 310.0, 18.0),
+            FontStyle::BodyMedium,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            "达到设定物理内存百分比后自动执行清理（5 分钟冷却防抖）",
+            Rect::new(px + 16.0, y + 30.0, pw - 310.0, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        let thresh_opts: [(Option<u8>, &str); 5] = [
+            (None, "关闭"),
+            (Some(75), "75%"),
+            (Some(80), "80%"),
+            (Some(85), "85%"),
+            (Some(90), "90%"),
+        ];
+        let tb_w = 48.0;
+        let tb_gap = 6.0;
+        let mut tbx = px + pw - 16.0 - (5.0 * tb_w + 4.0 * tb_gap);
+        for (val, lbl) in thresh_opts {
+            self.draw_outline_btn(
+                Rect::new(tbx, y + 15.0, tb_w, 28.0),
+                lbl,
+                self.auto_clean_mem_threshold == val,
+                false,
+                UiAction::SetAutoCleanThreshold(val),
+            );
+            tbx += tb_w + tb_gap;
+        }
+        self.painter
+            .draw_line(px, y + 58.5, px + pw, y + 58.5, 1.0, t.border);
+
+        // Row 2: Interval
+        self.painter.draw_text(
+            "定时周期自动清理",
+            Rect::new(px + 16.0, y + 68.0, pw - 290.0, 18.0),
+            FontStyle::BodyMedium,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            "按固定周期在后台自动按当前勾选区域清理内存",
+            Rect::new(px + 16.0, y + 88.0, pw - 290.0, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        let int_opts: [(Option<u16>, &str); 4] = [
+            (None, "关闭"),
+            (Some(15), "15 分钟"),
+            (Some(30), "30 分钟"),
+            (Some(60), "60 分钟"),
+        ];
+        let ib_w = 60.0;
+        let mut ibx = px + pw - 16.0 - (4.0 * ib_w + 3.0 * tb_gap);
+        for (val, lbl) in int_opts {
+            self.draw_outline_btn(
+                Rect::new(ibx, y + 73.0, ib_w, 28.0),
+                lbl,
+                self.auto_clean_interval_mins == val,
+                false,
+                UiAction::SetAutoCleanInterval(val),
+            );
+            ibx += ib_w + tb_gap;
+        }
+        y += policy_h + 22.0;
+
+        // Clean Logs Card
+        self.painter.draw_text(
+            "最近清理记录",
+            Rect::new(px, y, pw, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        y += 22.0;
+
+        let log_rows = self.mem_clean_logs.len().max(1);
+        let log_card_h = (log_rows as f32 * 40.0 + 8.0).max(56.0);
+        let log_card = Rect::new(px, y, pw, log_card_h);
+        self.painter.fill_rounded_rect(log_card, 10.0, t.panel);
+        self.painter
+            .stroke_rounded_rect(log_card, 10.0, 1.0, t.border);
+
+        if self.mem_clean_logs.is_empty() {
+            self.painter.draw_text(
+                "暂无清理记录 · 点击上方「立即清理内存」开始首次记录",
+                log_card,
+                FontStyle::Small,
+                TextAlign::Center,
+                t.text_3,
+            );
+        } else {
+            for (idx, entry) in self.mem_clean_logs.iter().enumerate() {
+                let ry = y + 4.0 + idx as f32 * 40.0;
+                if idx > 0 {
+                    self.painter.draw_line(
+                        px + 16.0,
+                        ry + 0.5,
+                        px + pw - 16.0,
+                        ry + 0.5,
+                        1.0,
+                        t.border,
+                    );
+                }
+                let time_str = format_unix_local(entry.timestamp_unix);
+                let short_time = time_str.split_whitespace().last().unwrap_or(&time_str);
+                self.painter.draw_text(
+                    short_time,
+                    Rect::new(px + 16.0, ry, 76.0, 40.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                let trig_r = Rect::new(px + 96.0, ry + 10.0, 44.0, 20.0);
+                self.painter.fill_rounded_rect(trig_r, 5.0, t.accent_soft);
+                self.painter.draw_text(
+                    entry.trigger,
+                    trig_r,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.text_1,
+                );
+                let summary = if entry.freed_bytes > 0 {
+                    format!(
+                        "{}% → {}% · 释放 {}",
+                        entry.before_pct,
+                        entry.after_pct,
+                        format_freed_bytes(entry.freed_bytes)
+                    )
+                } else {
+                    format!("{}% → {}% · 已整理", entry.before_pct, entry.after_pct)
+                };
+                self.painter.draw_text(
+                    &summary,
+                    Rect::new(px + 150.0, ry, pw - 166.0, 40.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Right,
+                    t.text_1,
+                );
+            }
+        }
+        y += log_card_h + 24.0;
+
+        self.painter.pop_clip();
+        self.clip_regions_since(hit_start, dbl_start, rclick_start, body);
+        self.list_content_h = (y + self.scroll_offset - body.y).max(body.h);
+    }
+
+    fn draw_clean_progress_bar(&self, x: f32, y: f32, w: f32, h: f32, pct: f32) {
+        let t = self.theme;
+        self.painter
+            .fill_rounded_rect(Rect::new(x, y, w, h), h * 0.5, t.track);
+        let fill_w = (w * (pct.clamp(0.0, 100.0) / 100.0)).max(if pct > 0.0 { 3.0 } else { 0.0 });
+        if fill_w > 0.0 {
+            let color = if pct > 90.0 {
+                t.danger
+            } else if pct > 75.0 {
+                t.amber
+            } else {
+                t.accent
+            };
+            self.painter
+                .fill_rounded_rect(Rect::new(x, y, fill_w, h), h * 0.5, color);
+        }
+    }
+
     fn draw_settings_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
         let body = self.draw_page_header(r, "设置", "外观、系统接管、自动规则与渲染配置", "");
@@ -6569,41 +7198,124 @@ impl PulseUi {
         self.painter.push_clip(body);
 
         self.painter.draw_text(
-            "外观与显示",
+            "外观与样式",
             Rect::new(px, y, pw, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
         );
         y += 22.0;
-        let card1_h = 348.0;
+        let card1_h = 522.0;
         let card1 = Rect::new(px, y, pw, card1_h);
         self.painter.fill_rounded_rect(card1, 10.0, t.panel);
         self.painter.stroke_rounded_rect(card1, 10.0, 1.0, t.border);
 
         self.draw_setting_row_seg(
             Rect::new(px, y, pw, 58.0),
-            "主题外观",
-            "极简纯白浅色或单色深色主题",
+            "主题模式",
+            "极简纯白 (Light) 或曜石深黑 (Dark) 主题",
             &[
                 (
-                    "浅色",
+                    "极简纯白",
                     t.mode == ThemeMode::Light,
                     UiAction::SetThemeDark(false),
                 ),
                 (
-                    "深色",
+                    "曜石深黑",
                     t.mode == ThemeMode::Dark,
                     UiAction::SetThemeDark(true),
                 ),
             ],
-            108.0,
+            152.0,
         );
         self.painter
             .draw_line(px, y + 58.5, px + pw, y + 58.5, 1.0, t.border);
 
         self.draw_setting_row_seg(
             Rect::new(px, y + 58.0, pw, 58.0),
+            "强调色 (Accent Color)",
+            "全局应用于指示条、开关、进度条、图表曲线与浮窗点缀",
+            &[
+                (
+                    "纯黑白",
+                    self.accent_color == AccentColor::Mono,
+                    UiAction::SetAccentColor(0),
+                ),
+                (
+                    "电光蓝",
+                    self.accent_color == AccentColor::Cobalt,
+                    UiAction::SetAccentColor(1),
+                ),
+                (
+                    "翡翠绿",
+                    self.accent_color == AccentColor::Emerald,
+                    UiAction::SetAccentColor(2),
+                ),
+                (
+                    "博朗朱橙",
+                    self.accent_color == AccentColor::Orange,
+                    UiAction::SetAccentColor(3),
+                ),
+            ],
+            272.0,
+        );
+        self.painter
+            .draw_line(px, y + 116.5, px + pw, y + 116.5, 1.0, t.border);
+
+        self.draw_setting_row_seg(
+            Rect::new(px, y + 116.0, pw, 58.0),
+            "列表行密度",
+            "调整进程、服务、启动项等列表的行高间距",
+            &[
+                (
+                    "紧凑 28px",
+                    self.row_density == 0,
+                    UiAction::SetRowDensity(0),
+                ),
+                (
+                    "标准 34px",
+                    self.row_density == 1,
+                    UiAction::SetRowDensity(1),
+                ),
+                (
+                    "舒适 40px",
+                    self.row_density == 2,
+                    UiAction::SetRowDensity(2),
+                ),
+            ],
+            234.0,
+        );
+        self.painter
+            .draw_line(px, y + 174.5, px + pw, y + 174.5, 1.0, t.border);
+
+        self.draw_setting_row_seg(
+            Rect::new(px, y + 174.0, pw, 58.0),
+            "界面字号缩放",
+            "即时重建 DirectWrite 文本格式，清晰无模糊",
+            &[
+                (
+                    "95%",
+                    self.font_scale_pct == 95,
+                    UiAction::SetFontScalePct(95),
+                ),
+                (
+                    "100%",
+                    self.font_scale_pct == 100,
+                    UiAction::SetFontScalePct(100),
+                ),
+                (
+                    "110%",
+                    self.font_scale_pct == 110,
+                    UiAction::SetFontScalePct(110),
+                ),
+            ],
+            168.0,
+        );
+        self.painter
+            .draw_line(px, y + 232.5, px + pw, y + 232.5, 1.0, t.border);
+
+        self.draw_setting_row_seg(
+            Rect::new(px, y + 232.0, pw, 58.0),
             "刷新频率",
             "系统快照采样间隔",
             &[
@@ -6626,10 +7338,10 @@ impl PulseUi {
             162.0,
         );
         self.painter
-            .draw_line(px, y + 116.5, px + pw, y + 116.5, 1.0, t.border);
+            .draw_line(px, y + 290.5, px + pw, y + 290.5, 1.0, t.border);
 
         self.draw_setting_row_seg(
-            Rect::new(px, y + 116.0, pw, 58.0),
+            Rect::new(px, y + 290.0, pw, 58.0),
             "托盘图标样式",
             "纯白瑞士极简托盘图标风格",
             &[
@@ -6652,7 +7364,7 @@ impl PulseUi {
             226.0,
         );
         self.painter
-            .draw_line(px, y + 174.5, px + pw, y + 174.5, 1.0, t.border);
+            .draw_line(px, y + 348.5, px + pw, y + 348.5, 1.0, t.border);
 
         let def_tab_name = match self.default_tab {
             1 => "性能",
@@ -6661,9 +7373,10 @@ impl PulseUi {
             4 => "详细信息",
             5 => "服务",
             6 => "占用与端口",
+            7 => "内存清理",
             _ => "进程",
         };
-        let dt_row = Rect::new(px, y + 174.0, pw, 58.0);
+        let dt_row = Rect::new(px, y + 348.0, pw, 58.0);
         self.painter.draw_text(
             "默认启动页面",
             Rect::new(dt_row.x + 16.0, dt_row.y + 10.0, dt_row.w - 140.0, 18.0),
@@ -6686,20 +7399,20 @@ impl PulseUi {
             UiAction::CycleDefaultTab,
         );
         self.painter
-            .draw_line(px, y + 232.5, px + pw, y + 232.5, 1.0, t.border);
+            .draw_line(px, y + 406.5, px + pw, y + 406.5, 1.0, t.border);
 
         self.draw_setting_row_switch(
-            Rect::new(px, y + 232.0, pw, 58.0),
+            Rect::new(px, y + 406.0, pw, 58.0),
             "关闭按钮最小化到系统托盘",
             "隐藏窗口时主动释放 Direct2D 画布，将常驻内存压至 5 MB 内",
             self.minimize_to_tray,
             UiAction::ToggleMinimizeToTray,
         );
         self.painter
-            .draw_line(px, y + 290.5, px + pw, y + 290.5, 1.0, t.border);
+            .draw_line(px, y + 464.5, px + pw, y + 464.5, 1.0, t.border);
 
         self.draw_setting_row_switch(
-            Rect::new(px, y + 290.0, pw, 58.0),
+            Rect::new(px, y + 464.0, pw, 58.0),
             "主窗口始终置顶",
             "保持 Pulse 主窗口位于其他普通窗口之上",
             self.always_on_top,
@@ -6708,43 +7421,176 @@ impl PulseUi {
         y += card1_h + 22.0;
 
         self.painter.draw_text(
-            "桌面悬浮占用条",
+            "桌面浮窗",
             Rect::new(px, y, pw, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
         );
         y += 22.0;
-        let pill_card = Rect::new(px, y, pw, 174.0);
+        let pill_card_h = 406.0;
+        let pill_card = Rect::new(px, y, pw, pill_card_h);
         self.painter.fill_rounded_rect(pill_card, 10.0, t.panel);
         self.painter
             .stroke_rounded_rect(pill_card, 10.0, 1.0, t.border);
         self.draw_setting_row_switch(
             Rect::new(px, y, pw, 58.0),
-            "开启桌面悬浮占用条",
-            "置顶单行显示 CPU · 内存 · 网速，支持拖拽贴边与双击呼出主窗口",
+            "开启桌面浮窗",
+            "独立置顶监控浮窗，支持双击呼出主窗口与右键自定义菜单",
             self.floating_pill_enabled,
             UiAction::ToggleFloatingPill,
         );
         self.painter
             .draw_line(px, y + 58.5, px + pw, y + 58.5, 1.0, t.border);
-        self.draw_setting_row_switch(
+
+        self.draw_setting_row_seg(
             Rect::new(px, y + 58.0, pw, 58.0),
-            "悬浮条叠加显示 GPU%",
-            "存在独立 GPU 遥测时在悬浮条末尾显示 GPU 占用率",
-            self.floating_pill_show_gpu,
-            UiAction::ToggleFloatingPillShowGpu,
+            "浮窗样式",
+            "极简胶囊 / 双行卡片（含快捷清理）/ 24px 微标条",
+            &[
+                (
+                    "极简胶囊",
+                    self.floating_pill_style == 0,
+                    UiAction::SetFloatingPillStyle(0),
+                ),
+                (
+                    "双行卡片",
+                    self.floating_pill_style == 1,
+                    UiAction::SetFloatingPillStyle(1),
+                ),
+                (
+                    "微标条",
+                    self.floating_pill_style == 2,
+                    UiAction::SetFloatingPillStyle(2),
+                ),
+            ],
+            222.0,
         );
         self.painter
             .draw_line(px, y + 116.5, px + pw, y + 116.5, 1.0, t.border);
-        self.draw_setting_row_switch(
+
+        self.draw_setting_row_seg(
             Rect::new(px, y + 116.0, pw, 58.0),
+            "浮窗透明度",
+            "通过 WS_EX_LAYERED 调节浮窗整体不透明度",
+            &[
+                (
+                    "100%",
+                    self.floating_pill_opacity == 100,
+                    UiAction::SetFloatingPillOpacity(100),
+                ),
+                (
+                    "92%",
+                    self.floating_pill_opacity == 92,
+                    UiAction::SetFloatingPillOpacity(92),
+                ),
+                (
+                    "82%",
+                    self.floating_pill_opacity == 82,
+                    UiAction::SetFloatingPillOpacity(82),
+                ),
+                (
+                    "72%",
+                    self.floating_pill_opacity == 72,
+                    UiAction::SetFloatingPillOpacity(72),
+                ),
+            ],
+            212.0,
+        );
+        self.painter
+            .draw_line(px, y + 174.5, px + pw, y + 174.5, 1.0, t.border);
+
+        // Display items row (CPU / MEM / NET / GPU / BARS)
+        let items_row = Rect::new(px, y + 174.0, pw, 58.0);
+        self.painter.draw_text(
+            "显示指标项",
+            Rect::new(items_row.x + 16.0, items_row.y + 10.0, 160.0, 18.0),
+            FontStyle::BodyMedium,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            "自由开关浮窗内显示的指标与迷你进度条",
+            Rect::new(items_row.x + 16.0, items_row.y + 30.0, pw - 330.0, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        let item_pills = [
+            (
+                "CPU",
+                self.floating_pill_show_cpu,
+                UiAction::ToggleFloatingPillShowCpu,
+                46.0,
+            ),
+            (
+                "内存",
+                self.floating_pill_show_mem,
+                UiAction::ToggleFloatingPillShowMem,
+                46.0,
+            ),
+            (
+                "网速",
+                self.floating_pill_show_net,
+                UiAction::ToggleFloatingPillShowNet,
+                46.0,
+            ),
+            (
+                "GPU",
+                self.floating_pill_show_gpu,
+                UiAction::ToggleFloatingPillShowGpu,
+                46.0,
+            ),
+            (
+                "进度条",
+                self.floating_pill_show_bars,
+                UiAction::ToggleFloatingPillShowBars,
+                56.0,
+            ),
+        ];
+        let total_pills_w: f32 = item_pills.iter().map(|p| p.3).sum::<f32>() + 4.0 * 6.0;
+        let mut ipx = items_row.x + items_row.w - 16.0 - total_pills_w;
+        for (lbl, on, act, bw) in item_pills {
+            self.draw_outline_btn(
+                Rect::new(ipx, items_row.y + 15.0, bw, 28.0),
+                lbl,
+                on,
+                false,
+                act,
+            );
+            ipx += bw + 6.0;
+        }
+        self.painter
+            .draw_line(px, y + 232.5, px + pw, y + 232.5, 1.0, t.border);
+
+        self.draw_setting_row_switch(
+            Rect::new(px, y + 232.0, pw, 58.0),
+            "锁定浮窗位置",
+            "开启后禁止左键拖拽移动浮窗，防止误触",
+            self.floating_pill_locked,
+            UiAction::ToggleFloatingPillLocked,
+        );
+        self.painter
+            .draw_line(px, y + 290.5, px + pw, y + 290.5, 1.0, t.border);
+
+        self.draw_setting_row_switch(
+            Rect::new(px, y + 290.0, pw, 58.0),
+            "拖拽贴边吸附",
+            "拖动浮窗靠近屏幕边缘时自动对齐吸附",
+            self.floating_pill_snap_edge,
+            UiAction::ToggleFloatingPillSnapEdge,
+        );
+        self.painter
+            .draw_line(px, y + 348.5, px + pw, y + 348.5, 1.0, t.border);
+
+        self.draw_setting_row_switch(
+            Rect::new(px, y + 348.0, pw, 58.0),
             "前台全屏应用时自动隐藏",
-            "检测到全屏游戏或视频时自动隐藏悬浮条，退出全屏后恢复",
+            "检测到全屏游戏或视频时自动隐藏浮窗，退出全屏后恢复",
             self.floating_pill_auto_hide_fullscreen,
             UiAction::ToggleFloatingPillAutoHide,
         );
-        y += 196.0;
+        y += pill_card_h + 22.0;
 
         self.painter.draw_text(
             "系统集成",
@@ -6781,22 +7627,27 @@ impl PulseUi {
         let uac_row = Rect::new(px, y + 116.0, pw, 58.0);
         self.painter.draw_text(
             "管理员权限",
-            Rect::new(uac_row.x + 16.0, uac_row.y + 10.0, uac_row.w - 160.0, 18.0),
+            Rect::new(uac_row.x + 16.0, uac_row.y + 10.0, uac_row.w - 220.0, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
             t.text_1,
         );
         self.painter.draw_text(
             "读取完整系统进程命令行、内核句柄与修改服务/启动项需要提权",
-            Rect::new(uac_row.x + 16.0, uac_row.y + 30.0, uac_row.w - 160.0, 16.0),
+            Rect::new(uac_row.x + 16.0, uac_row.y + 30.0, uac_row.w - 220.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
         );
         if self.is_elevated {
-            self.draw_mini_badge(
-                Rect::new(uac_row.x + uac_row.w - 86.0, uac_row.y + 18.0, 70.0, 22.0),
-                "已提权",
+            let badge_r = Rect::new(uac_row.x + uac_row.w - 190.0, uac_row.y + 17.0, 174.0, 24.0);
+            self.painter.fill_rounded_rect(badge_r, 6.0, t.accent_soft);
+            self.painter.draw_text(
+                "当前权限：管理员（已提权）",
+                badge_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                t.text_1,
             );
         } else {
             self.draw_outline_btn(
@@ -6924,15 +7775,16 @@ impl PulseUi {
             TextAlign::Left,
             t.text_3,
         );
-        let opts: [(Option<u8>, &str); 4] = [
+        let opts: [(Option<u8>, &str); 5] = [
             (None, "关闭"),
+            (Some(75), "75%"),
             (Some(80), "80%"),
             (Some(85), "85%"),
             (Some(90), "90%"),
         ];
-        let btn_w = 50.0;
+        let btn_w = 46.0;
         let gap = 6.0;
-        let mut bx = px + pw - 16.0 - (4.0 * btn_w + 3.0 * gap);
+        let mut bx = px + pw - 16.0 - (5.0 * btn_w + 4.0 * gap);
         for (val, lbl) in opts {
             let br = Rect::new(bx, y + 14.0, btn_w, 28.0);
             self.draw_outline_btn(
@@ -7803,10 +8655,14 @@ impl PulseUi {
     fn draw_pill_switch(&mut self, sw_r: Rect, on: bool, action: UiAction) {
         let t = self.theme;
         self.painter
-            .fill_rounded_rect(sw_r, 9.0, if on { t.ink } else { t.border_strong });
+            .fill_rounded_rect(sw_r, 9.0, if on { t.accent } else { t.border_strong });
         let knob_x = if on { sw_r.x + 23.0 } else { sw_r.x + 9.0 };
-        self.painter
-            .fill_circle(knob_x, sw_r.y + 9.0, 7.0, t.ink_inv);
+        self.painter.fill_circle(
+            knob_x,
+            sw_r.y + 9.0,
+            7.0,
+            if on { t.accent_inv } else { t.ink_inv },
+        );
         self.hit_regions.push(HitRegion { rect: sw_r, action });
     }
 
@@ -7858,9 +8714,12 @@ impl PulseUi {
         let t = self.theme;
         let hovered = allow_hover && rect.contains(self.hover_pos.0, self.hover_pos.1);
         let pressed = hovered && self.mouse_down;
-        if pressed || active {
+        if pressed {
             self.painter
                 .fill_rounded_rect(rect, 6.0, fade_color(t.selected, alpha));
+        } else if active {
+            self.painter
+                .fill_rounded_rect(rect, 6.0, fade_color(t.accent_soft, alpha));
         } else if hovered {
             self.painter
                 .fill_rounded_rect(rect, 6.0, fade_color(t.hover, alpha));
@@ -7870,8 +8729,8 @@ impl PulseUi {
             6.0,
             1.0,
             fade_color(
-                if hovered && !active {
-                    t.ink
+                if active || hovered {
+                    t.accent
                 } else {
                     t.border_strong
                 },
@@ -7911,7 +8770,7 @@ impl PulseUi {
     ) {
         let t = self.theme;
         let hovered = allow_hover && rect.contains(self.hover_pos.0, self.hover_pos.1);
-        let mut bg = t.ink;
+        let mut bg = t.accent;
         if hovered && self.mouse_down {
             bg.a = 0.72 * alpha;
         } else if hovered {
@@ -7925,7 +8784,7 @@ impl PulseUi {
             rect,
             FontStyle::Small,
             TextAlign::Center,
-            fade_color(t.ink_inv, alpha),
+            fade_color(t.accent_inv, alpha),
         );
         self.hit_regions.push(HitRegion { rect, action });
     }
@@ -8448,6 +9307,7 @@ mod tests {
                 ActiveTab::Performance,
                 ActiveTab::Startup,
                 ActiveTab::Hunter,
+                ActiveTab::MemoryCleaner,
                 ActiveTab::Settings,
             ] {
                 let mut custom_ui = PulseUi::new(96)?;
@@ -8469,5 +9329,21 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
         result
+    }
+
+    #[test]
+    fn row_density_and_nav_index_round_trip() {
+        let mut ui = PulseUi::new(96).expect("PulseUi init");
+        ui.row_density = 0;
+        assert_eq!(ui.row_height(), 28.0);
+        ui.row_density = 1;
+        assert_eq!(ui.row_height(), 34.0);
+        ui.row_density = 2;
+        assert_eq!(ui.row_height(), 40.0);
+
+        for idx in 0..=8 {
+            let tab = ActiveTab::from_nav_index(idx);
+            assert_eq!(tab.nav_index(), idx as usize);
+        }
     }
 }
