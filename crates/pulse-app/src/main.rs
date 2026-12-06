@@ -1495,6 +1495,224 @@ impl PulseApp {
             }
         }
     }
+
+    fn focused_text_is_empty(&self) -> bool {
+        let Some(ui) = &self.ui else {
+            return true;
+        };
+        if ui.palette_open {
+            ui.palette_input.is_empty()
+        } else if ui.run_modal_open && ui.run_input_focused {
+            ui.run_input.is_empty()
+        } else if ui.rule_input_focused {
+            ui.rule_input.is_empty()
+        } else if ui.hunter_file_focused {
+            ui.hunter_file_input.is_empty()
+        } else if ui.hunter_port_focused {
+            ui.hunter_port_input.is_empty()
+        } else if ui.search_focused {
+            self.state.search_query.is_empty()
+        } else {
+            true
+        }
+    }
+
+    fn clear_focused_text(&mut self) -> bool {
+        let Some(ui) = &mut self.ui else {
+            return false;
+        };
+        ui.text_selected_all = false;
+        if ui.palette_open {
+            ui.palette_input.clear();
+            ui.palette_selected = 0;
+            true
+        } else if ui.run_modal_open && ui.run_input_focused {
+            ui.run_input.clear();
+            true
+        } else if ui.rule_input_focused {
+            ui.rule_input.clear();
+            true
+        } else if ui.hunter_file_focused {
+            ui.hunter_file_input.clear();
+            true
+        } else if ui.hunter_port_focused {
+            ui.hunter_port_input.clear();
+            ui.reset_scroll();
+            true
+        } else if ui.search_focused {
+            self.state.search_query.clear();
+            ui.reset_scroll();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pop_char_focused_text(&mut self) -> bool {
+        let Some(ui) = &mut self.ui else {
+            return false;
+        };
+        if ui.text_selected_all {
+            return self.clear_focused_text();
+        }
+        if ui.palette_open {
+            ui.palette_input.pop();
+            ui.palette_selected = 0;
+            true
+        } else if ui.run_modal_open && ui.run_input_focused {
+            ui.run_input.pop();
+            true
+        } else if ui.rule_input_focused {
+            ui.rule_input.pop();
+            true
+        } else if ui.hunter_file_focused {
+            ui.hunter_file_input.pop();
+            true
+        } else if ui.hunter_port_focused {
+            ui.hunter_port_input.pop();
+            ui.reset_scroll();
+            true
+        } else if ui.search_focused {
+            self.state.search_query.pop();
+            ui.reset_scroll();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pop_word_focused_text(&mut self) -> bool {
+        let Some(ui) = &mut self.ui else {
+            return false;
+        };
+        if ui.text_selected_all {
+            return self.clear_focused_text();
+        }
+        if ui.palette_open {
+            pop_word_segment(&mut ui.palette_input);
+            ui.palette_selected = 0;
+            true
+        } else if ui.run_modal_open && ui.run_input_focused {
+            pop_word_segment(&mut ui.run_input);
+            true
+        } else if ui.rule_input_focused {
+            pop_word_segment(&mut ui.rule_input);
+            true
+        } else if ui.hunter_file_focused {
+            pop_word_segment(&mut ui.hunter_file_input);
+            true
+        } else if ui.hunter_port_focused {
+            pop_word_segment(&mut ui.hunter_port_input);
+            ui.reset_scroll();
+            true
+        } else if ui.search_focused {
+            pop_word_segment(&mut self.state.search_query);
+            ui.reset_scroll();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert_str_focused_text(&mut self, text: &str) -> bool {
+        let Some(ui) = &mut self.ui else {
+            return false;
+        };
+        let replace = ui.text_selected_all;
+        ui.text_selected_all = false;
+        if ui.palette_open {
+            if replace {
+                ui.palette_input.clear();
+            }
+            ui.palette_input.push_str(text);
+            ui.palette_selected = 0;
+            true
+        } else if ui.run_modal_open && ui.run_input_focused {
+            if replace {
+                ui.run_input.clear();
+            }
+            ui.run_input.push_str(text);
+            true
+        } else if ui.rule_input_focused {
+            if replace {
+                ui.rule_input.clear();
+            }
+            ui.rule_input.push_str(text);
+            true
+        } else if ui.hunter_file_focused {
+            if replace {
+                ui.hunter_file_input.clear();
+            }
+            ui.hunter_file_input.push_str(text);
+            true
+        } else if ui.hunter_port_focused {
+            if replace {
+                ui.hunter_port_input.clear();
+            }
+            ui.hunter_port_input.push_str(text);
+            ui.reset_scroll();
+            true
+        } else if ui.search_focused {
+            if replace {
+                self.state.search_query.clear();
+            }
+            self.state.search_query.push_str(text);
+            ui.reset_scroll();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert_char_focused_text(&mut self, ch: char) -> bool {
+        let Some(ui) = &mut self.ui else {
+            return false;
+        };
+        let replace = ui.text_selected_all;
+        ui.text_selected_all = false;
+        if ui.palette_open {
+            if replace {
+                ui.palette_input.clear();
+            }
+            ui.palette_input.push(ch);
+            ui.palette_selected = 0;
+            true
+        } else if ui.run_modal_open && ui.run_input_focused {
+            if replace {
+                ui.run_input.clear();
+            }
+            ui.run_input.push(ch);
+            true
+        } else if ui.rule_input_focused {
+            if replace {
+                ui.rule_input.clear();
+            }
+            ui.rule_input.push(ch);
+            true
+        } else if ui.hunter_file_focused {
+            if replace {
+                ui.hunter_file_input.clear();
+            }
+            ui.hunter_file_input.push(ch);
+            true
+        } else if ui.hunter_port_focused {
+            if replace {
+                ui.hunter_port_input.clear();
+            }
+            ui.hunter_port_input.push(ch);
+            ui.reset_scroll();
+            true
+        } else if ui.search_focused {
+            if replace {
+                self.state.search_query.clear();
+            }
+            self.state.search_query.push(ch);
+            ui.reset_scroll();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl WindowHandler for PulseApp {
@@ -1793,7 +2011,7 @@ impl WindowHandler for PulseApp {
             if action != UiAction::None {
                 ui.close_context_menu();
             }
-            ui.search_focused = action == UiAction::FocusSearch;
+            ui.search_focused = matches!(action, UiAction::FocusSearch | UiAction::ClearSearch);
             ui.rule_input_focused = action == UiAction::FocusRuleInput;
             if action != UiAction::FocusHunterInput {
                 ui.hunter_file_focused = false;
@@ -1802,6 +2020,7 @@ impl WindowHandler for PulseApp {
             if ui.run_modal_open {
                 ui.run_input_focused = action == UiAction::FocusRunInput;
             }
+            ui.text_selected_all = false;
         }
 
         if matches!(
@@ -1907,6 +2126,7 @@ impl WindowHandler for PulseApp {
                     ui.hunter_selected_summary = None;
                     ui.hunter_lockers.clear();
                     ui.hunter_error = None;
+                    ui.text_selected_all = false;
                     ui.reset_scroll();
                 }
             }
@@ -1940,6 +2160,7 @@ impl WindowHandler for PulseApp {
             UiAction::ClearHunterPort => {
                 if let Some(ui) = &mut self.ui {
                     ui.hunter_port_input.clear();
+                    ui.text_selected_all = false;
                     ui.reset_scroll();
                 }
             }
@@ -3161,16 +3382,33 @@ impl WindowHandler for PulseApp {
                 }
             }
             UiAction::FocusSearch | UiAction::FocusRunInput | UiAction::FocusRuleInput => {}
+            UiAction::ClearSearch => {
+                self.state.search_query.clear();
+                if let Some(ui) = &mut self.ui {
+                    ui.search_focused = true;
+                    ui.text_selected_all = false;
+                    ui.reset_scroll();
+                }
+            }
             UiAction::OpenPalette => {
                 if let Some(ui) = &mut self.ui {
                     ui.palette_open = true;
                     ui.palette_input.clear();
                     ui.palette_selected = 0;
+                    ui.text_selected_all = false;
                 }
             }
             UiAction::ClosePalette => {
                 if let Some(ui) = &mut self.ui {
                     ui.palette_open = false;
+                    ui.text_selected_all = false;
+                }
+            }
+            UiAction::ClearPaletteInput => {
+                if let Some(ui) = &mut self.ui {
+                    ui.palette_input.clear();
+                    ui.palette_selected = 0;
+                    ui.text_selected_all = false;
                 }
             }
             UiAction::ExecutePaletteIdx(idx) => {
@@ -3333,31 +3571,38 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool) {
+        if ctrl && (vk == b'A' as u16) {
+            if self
+                .ui
+                .as_ref()
+                .is_some_and(PulseUi::has_focused_text_input)
+            {
+                if !self.focused_text_is_empty()
+                    && let Some(ui) = &mut self.ui
+                {
+                    ui.text_selected_all = true;
+                }
+                self.sync_caret_timer(hwnd, true);
+                invalidate(hwnd);
+            }
+            return;
+        }
+
         if ctrl && (vk == b'V' as u16) {
             if let Some(clip) = read_from_clipboard(hwnd) {
                 let text = clip.lines().next().unwrap_or("").trim();
-                if !text.is_empty() {
-                    if let Some(ui) = &mut self.ui {
-                        if ui.palette_open {
-                            ui.palette_input.push_str(text);
-                            ui.palette_selected = 0;
-                        } else if ui.run_modal_open && ui.run_input_focused {
-                            ui.run_input.push_str(text);
-                        } else if ui.rule_input_focused {
-                            ui.rule_input.push_str(text);
-                        } else if ui.hunter_file_focused {
-                            ui.hunter_file_input.push_str(text);
-                        } else if ui.hunter_port_focused {
-                            ui.hunter_port_input.push_str(text);
-                            ui.reset_scroll();
-                        } else if ui.search_focused {
-                            self.state.search_query.push_str(text);
-                            ui.reset_scroll();
-                        }
-                    }
+                if !text.is_empty() && self.insert_str_focused_text(text) {
                     self.sync_caret_timer(hwnd, true);
                     invalidate(hwnd);
                 }
+            }
+            return;
+        }
+
+        if ctrl && vk == 0x08 {
+            if self.pop_word_focused_text() {
+                self.sync_caret_timer(hwnd, true);
+                invalidate(hwnd);
             }
             return;
         }
@@ -3368,6 +3613,7 @@ impl WindowHandler for PulseApp {
                 if let Some(ui) = &mut self.ui {
                     ui.run_modal_open = false;
                     ui.run_input_focused = false;
+                    ui.text_selected_all = false;
                 }
                 self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
@@ -3381,6 +3627,7 @@ impl WindowHandler for PulseApp {
                 if let Some(ui) = &mut self.ui {
                     ui.run_modal_open = false;
                     ui.run_input_focused = false;
+                    ui.text_selected_all = false;
                 }
                 if !cmd.trim().is_empty() {
                     let launched = self.launched_command.clone();
@@ -3396,6 +3643,17 @@ impl WindowHandler for PulseApp {
                 }
                 self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
+                invalidate(hwnd);
+            } else if vk == 0x2E && self.ui.as_ref().is_some_and(|u| u.text_selected_all) {
+                self.clear_focused_text();
+                self.sync_caret_timer(hwnd, true);
+                invalidate(hwnd);
+            } else if matches!(vk, 0x23..=0x28)
+                && let Some(ui) = &mut self.ui
+                && ui.text_selected_all
+            {
+                ui.text_selected_all = false;
+                self.sync_caret_timer(hwnd, true);
                 invalidate(hwnd);
             }
             return;
@@ -3471,18 +3729,37 @@ impl WindowHandler for PulseApp {
             match vk {
                 0x1B => {
                     if let Some(ui) = &mut self.ui {
-                        ui.palette_open = false;
+                        if !ui.palette_input.is_empty() {
+                            ui.palette_input.clear();
+                            ui.palette_selected = 0;
+                            ui.text_selected_all = false;
+                        } else {
+                            ui.palette_open = false;
+                            ui.text_selected_all = false;
+                        }
                     }
                 }
                 0x26 => {
                     if let Some(ui) = &mut self.ui {
                         ui.palette_selected = ui.palette_selected.saturating_sub(1);
+                        ui.text_selected_all = false;
                     }
                 }
                 0x28 => {
                     if let Some(ui) = &mut self.ui {
                         let max_idx = ui.palette_suggestions(&self.state).len().saturating_sub(1);
                         ui.palette_selected = (ui.palette_selected + 1).min(max_idx);
+                        ui.text_selected_all = false;
+                    }
+                }
+                0x23..=0x25 | 0x27 => {
+                    if let Some(ui) = &mut self.ui {
+                        ui.text_selected_all = false;
+                    }
+                }
+                0x2E => {
+                    if self.ui.as_ref().is_some_and(|u| u.text_selected_all) {
+                        self.clear_focused_text();
                     }
                 }
                 0x0D => {
@@ -3499,12 +3776,17 @@ impl WindowHandler for PulseApp {
                     });
                     if let Some(ui) = &mut self.ui {
                         ui.palette_open = false;
+                        ui.text_selected_all = false;
                     }
                     self.execute_palette_command(&raw);
                 }
                 _ => {}
             }
-            self.sync_caret_timer(hwnd, false);
+            let keep_caret = self
+                .ui
+                .as_ref()
+                .is_some_and(PulseUi::has_focused_text_input);
+            self.sync_caret_timer(hwnd, keep_caret);
             self.ensure_animating(hwnd);
             invalidate(hwnd);
             return;
@@ -3515,13 +3797,14 @@ impl WindowHandler for PulseApp {
                 ui.close_context_menu();
                 ui.clear_text_focus();
                 ui.search_focused = true;
+                ui.text_selected_all = !self.state.search_query.is_empty();
             }
             self.sync_caret_timer(hwnd, true);
             invalidate(hwnd);
             return;
         }
 
-        // Esc: close wait chain -> close context menu -> unfocus/clear search -> exit Pro drawer
+        // Esc: close wait chain -> close context menu -> clear/unfocus text input -> exit Pro drawer
         if vk == 0x1B {
             let mut handled = false;
             if let Some(ui) = &mut self.ui {
@@ -3531,15 +3814,44 @@ impl WindowHandler for PulseApp {
                 } else if ui.is_context_menu_open() {
                     ui.close_context_menu();
                     handled = true;
-                } else if ui.rule_input_focused || ui.hunter_file_focused || ui.hunter_port_focused
-                {
-                    ui.rule_input_focused = false;
-                    ui.hunter_file_focused = false;
-                    ui.hunter_port_focused = false;
+                } else if ui.rule_input_focused {
+                    if !ui.rule_input.is_empty() {
+                        ui.rule_input.clear();
+                    } else {
+                        ui.rule_input_focused = false;
+                    }
+                    ui.text_selected_all = false;
                     handled = true;
-                } else if ui.search_focused || !self.state.search_query.is_empty() {
-                    ui.search_focused = false;
+                } else if ui.hunter_file_focused {
+                    if !ui.hunter_file_input.is_empty() {
+                        ui.hunter_file_input.clear();
+                    } else {
+                        ui.hunter_file_focused = false;
+                    }
+                    ui.text_selected_all = false;
+                    handled = true;
+                } else if ui.hunter_port_focused {
+                    if !ui.hunter_port_input.is_empty() {
+                        ui.hunter_port_input.clear();
+                        ui.reset_scroll();
+                    } else {
+                        ui.hunter_port_focused = false;
+                    }
+                    ui.text_selected_all = false;
+                    handled = true;
+                } else if ui.search_focused {
+                    if !self.state.search_query.is_empty() {
+                        self.state.search_query.clear();
+                        ui.reset_scroll();
+                    } else {
+                        ui.search_focused = false;
+                    }
+                    ui.text_selected_all = false;
+                    handled = true;
+                } else if !self.state.search_query.is_empty() {
                     self.state.search_query.clear();
+                    ui.text_selected_all = false;
+                    ui.reset_scroll();
                     handled = true;
                 } else if ui.drawer_open {
                     ui.drawer_open = false;
@@ -3551,7 +3863,11 @@ impl WindowHandler for PulseApp {
                 self.state.mode = ViewMode::Normal;
                 self.detail_request = None;
             }
-            self.sync_caret_timer(hwnd, false);
+            let keep_caret = self
+                .ui
+                .as_ref()
+                .is_some_and(PulseUi::has_focused_text_input);
+            self.sync_caret_timer(hwnd, keep_caret);
             self.ensure_animating(hwnd);
             invalidate(hwnd);
             return;
@@ -3587,6 +3903,17 @@ impl WindowHandler for PulseApp {
                 }
                 self.ensure_animating(hwnd);
                 invalidate(hwnd);
+            } else if vk == 0x2E && self.ui.as_ref().is_some_and(|u| u.text_selected_all) {
+                self.clear_focused_text();
+                self.sync_caret_timer(hwnd, true);
+                invalidate(hwnd);
+            } else if matches!(vk, 0x23..=0x28)
+                && let Some(ui) = &mut self.ui
+                && ui.text_selected_all
+            {
+                ui.text_selected_all = false;
+                self.sync_caret_timer(hwnd, true);
+                invalidate(hwnd);
             }
             return;
         }
@@ -3596,9 +3923,37 @@ impl WindowHandler for PulseApp {
             if vk == 0x0D {
                 if let Some(ui) = &mut self.ui {
                     ui.hunter_port_focused = false;
+                    ui.text_selected_all = false;
                 }
                 self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
+                invalidate(hwnd);
+            } else if vk == 0x2E && self.ui.as_ref().is_some_and(|u| u.text_selected_all) {
+                self.clear_focused_text();
+                self.sync_caret_timer(hwnd, true);
+                invalidate(hwnd);
+            } else if matches!(vk, 0x23..=0x28)
+                && let Some(ui) = &mut self.ui
+                && ui.text_selected_all
+            {
+                ui.text_selected_all = false;
+                self.sync_caret_timer(hwnd, true);
+                invalidate(hwnd);
+            }
+            return;
+        }
+
+        if self.ui.as_ref().is_some_and(|u| u.rule_input_focused) {
+            if vk == 0x2E && self.ui.as_ref().is_some_and(|u| u.text_selected_all) {
+                self.clear_focused_text();
+                self.sync_caret_timer(hwnd, true);
+                invalidate(hwnd);
+            } else if matches!(vk, 0x23..=0x28)
+                && let Some(ui) = &mut self.ui
+                && ui.text_selected_all
+            {
+                ui.text_selected_all = false;
+                self.sync_caret_timer(hwnd, true);
                 invalidate(hwnd);
             }
             return;
@@ -3616,6 +3971,7 @@ impl WindowHandler for PulseApp {
                             ui.drawer_open = true;
                             ui.set_active_tab(ActiveTab::Processes);
                             ui.search_focused = false;
+                            ui.text_selected_all = false;
                         }
                         self.refresh_selected_detail();
                     }
@@ -3624,6 +3980,17 @@ impl WindowHandler for PulseApp {
                 }
                 self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
+                invalidate(hwnd);
+            } else if vk == 0x2E && self.ui.as_ref().is_some_and(|u| u.text_selected_all) {
+                self.clear_focused_text();
+                self.sync_caret_timer(hwnd, true);
+                invalidate(hwnd);
+            } else if matches!(vk, 0x23..=0x28)
+                && let Some(ui) = &mut self.ui
+                && ui.text_selected_all
+            {
+                ui.text_selected_all = false;
+                self.sync_caret_timer(hwnd, true);
                 invalidate(hwnd);
             }
             return;
@@ -3718,69 +4085,17 @@ impl WindowHandler for PulseApp {
         }) {
             return;
         }
-        let mut handled = false;
-        if let Some(ui) = &mut self.ui {
-            if ui.palette_open {
-                if ch == '\u{8}' {
-                    ui.palette_input.pop();
-                    ui.palette_selected = 0;
-                } else if !ch.is_control() {
-                    ui.palette_input.push(ch);
-                    ui.palette_selected = 0;
-                }
-                handled = true;
-            } else if ui.rule_input_focused {
-                if ch == '\u{8}' {
-                    ui.rule_input.pop();
-                } else if !ch.is_control() {
-                    ui.rule_input.push(ch);
-                }
-                handled = true;
-            } else if ui.hunter_file_focused {
-                if ch == '\u{8}' {
-                    ui.hunter_file_input.pop();
-                } else if !ch.is_control() {
-                    ui.hunter_file_input.push(ch);
-                }
-                handled = true;
-            } else if ui.hunter_port_focused {
-                if ch == '\u{8}' {
-                    ui.hunter_port_input.pop();
-                    ui.reset_scroll();
-                } else if !ch.is_control() {
-                    ui.hunter_port_input.push(ch);
-                    ui.reset_scroll();
-                }
-                handled = true;
-            } else if ui.run_modal_open && ui.run_input_focused {
-                if ch == '\u{8}' {
-                    ui.run_input.pop();
-                } else if !ch.is_control() {
-                    ui.run_input.push(ch);
-                }
-                handled = true;
-            }
-        }
-        if handled {
+        let changed = if ch == '\u{8}' {
+            self.pop_char_focused_text()
+        } else if !ch.is_control() {
+            self.insert_char_focused_text(ch)
+        } else {
+            false
+        };
+        if changed {
             self.sync_caret_timer(hwnd, true);
             invalidate(hwnd);
-            return;
         }
-
-        let focused = self.ui.as_ref().is_some_and(|u| u.search_focused);
-        if !focused {
-            return;
-        }
-        if ch == '\u{8}' {
-            self.state.search_query.pop();
-        } else if !ch.is_control() {
-            self.state.search_query.push(ch);
-        }
-        if let Some(ui) = &mut self.ui {
-            ui.reset_scroll();
-        }
-        self.sync_caret_timer(hwnd, true);
-        invalidate(hwnd);
     }
 
     fn on_timer(&mut self, hwnd: HWND) {
@@ -4420,6 +4735,29 @@ fn resolve_process_path(pid: u32, cached_path: String) -> String {
     }
 }
 
+fn pop_word_segment(s: &mut String) {
+    while s.chars().next_back().is_some_and(char::is_whitespace) {
+        s.pop();
+    }
+    let Some(last) = s.chars().next_back() else {
+        return;
+    };
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    if is_word(last) {
+        while s.chars().next_back().is_some_and(is_word) {
+            s.pop();
+        }
+    } else {
+        while s
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace() && !is_word(c))
+        {
+            s.pop();
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LaunchArgs {
     recover_taskmgr: bool,
@@ -4740,6 +5078,113 @@ mod tests {
             .map(|(page, _)| page);
         assert_eq!(completed_page, current_page);
         eprintln!("3 page switches with blocked enumeration: {elapsed:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn search_box_ctrl_a_select_all_delete_backspace_and_replace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = PulseApp::new(None, None, None);
+        app.ui = Some(PulseUi::new(96)?);
+        let hwnd = HWND::default();
+
+        // Ctrl+F focuses search box
+        app.on_key_down(hwnd, b'F' as u16, true);
+        assert!(app.ui.as_ref().is_some_and(|u| u.search_focused));
+
+        for ch in "chrome".chars() {
+            app.on_char(hwnd, ch);
+        }
+        assert_eq!(app.state.search_query, "chrome");
+
+        // Ctrl+A + Backspace clears all
+        app.on_key_down(hwnd, b'A' as u16, true);
+        assert!(app.ui.as_ref().is_some_and(|u| u.text_selected_all));
+        app.on_char(hwnd, '\u{8}');
+        assert_eq!(app.state.search_query, "");
+        assert!(app.ui.as_ref().is_some_and(|u| !u.text_selected_all));
+
+        // Ctrl+A + Delete clears all
+        for ch in "edge".chars() {
+            app.on_char(hwnd, ch);
+        }
+        app.on_key_down(hwnd, b'A' as u16, true);
+        assert!(app.ui.as_ref().is_some_and(|u| u.text_selected_all));
+        app.on_key_down(hwnd, 0x2E, false);
+        assert_eq!(app.state.search_query, "");
+        assert!(app.ui.as_ref().is_some_and(|u| !u.text_selected_all));
+
+        // Ctrl+A + typing replaces all
+        for ch in "firefox".chars() {
+            app.on_char(hwnd, ch);
+        }
+        app.on_key_down(hwnd, b'A' as u16, true);
+        app.on_char(hwnd, 'p');
+        assert_eq!(app.state.search_query, "p");
+        assert!(app.ui.as_ref().is_some_and(|u| !u.text_selected_all));
+
+        // Arrow key cancels selection without deleting text
+        app.on_key_down(hwnd, b'A' as u16, true);
+        assert!(app.ui.as_ref().is_some_and(|u| u.text_selected_all));
+        app.on_key_down(hwnd, 0x25, false);
+        assert_eq!(app.state.search_query, "p");
+        assert!(app.ui.as_ref().is_some_and(|u| !u.text_selected_all));
+        Ok(())
+    }
+
+    #[test]
+    fn ctrl_backspace_esc_and_secondary_inputs_clear_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = PulseApp::new(None, None, None);
+        app.ui = Some(PulseUi::new(96)?);
+        let hwnd = HWND::default();
+
+        // Ctrl+Backspace deletes by word/segment
+        app.on_key_down(hwnd, b'F' as u16, true);
+        for ch in "foo bar".chars() {
+            app.on_char(hwnd, ch);
+        }
+        app.on_key_down(hwnd, 0x08, true);
+        assert_eq!(app.state.search_query, "foo ");
+        app.on_key_down(hwnd, 0x08, true);
+        assert_eq!(app.state.search_query, "");
+
+        // First Esc clears non-empty search while keeping focus; second Esc unfocuses
+        for ch in "node".chars() {
+            app.on_char(hwnd, ch);
+        }
+        app.on_key_down(hwnd, 0x1B, false);
+        assert_eq!(app.state.search_query, "");
+        assert!(app.ui.as_ref().is_some_and(|u| u.search_focused));
+        app.on_key_down(hwnd, 0x1B, false);
+        assert!(app.ui.as_ref().is_some_and(|u| !u.search_focused));
+
+        // Hunter file input: Ctrl+Backspace on path + Ctrl+A + Delete
+        if let Some(ui) = &mut app.ui {
+            ui.hunter_file_focused = true;
+            ui.hunter_file_input = r"D:\logs\app.log".to_owned();
+        }
+        app.on_key_down(hwnd, 0x08, true);
+        assert_eq!(
+            app.ui.as_ref().map(|u| u.hunter_file_input.as_str()),
+            Some(r"D:\logs\app.")
+        );
+        app.on_key_down(hwnd, b'A' as u16, true);
+        app.on_key_down(hwnd, 0x2E, false);
+        assert_eq!(
+            app.ui.as_ref().map(|u| u.hunter_file_input.as_str()),
+            Some("")
+        );
+
+        // Ctrl+K command palette: Ctrl+A + typing replaces all
+        app.on_key_down(hwnd, b'K' as u16, true);
+        assert!(app.ui.as_ref().is_some_and(|u| u.palette_open));
+        for ch in "kill :8080".chars() {
+            app.on_char(hwnd, ch);
+        }
+        app.on_key_down(hwnd, b'A' as u16, true);
+        app.on_char(hwnd, 'e');
+        assert_eq!(app.ui.as_ref().map(|u| u.palette_input.as_str()), Some("e"));
         Ok(())
     }
 }
