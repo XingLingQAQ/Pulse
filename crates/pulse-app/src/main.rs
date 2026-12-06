@@ -24,8 +24,9 @@ use pulse_core::{
     query_memory_overview, restart_service, resume_process, run_new_task, save_clean_history,
     save_rules, save_settings, set_efficiency_mode, set_process_affinity, set_process_priority,
     set_run_at_startup, set_startup_enabled, set_taskmgr_replacement, start_service, stop_service,
-    suspend_process, terminate_process, terminate_process_tree, toggle_window_topmost,
-    top5_from_processes, trim_current_working_set, verify_process_trust, write_minidump,
+    suspend_process, sync_taskmgr_replacement_if_needed, terminate_process, terminate_process_tree,
+    toggle_window_topmost, top5_from_processes, trim_current_working_set, verify_process_trust,
+    write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
@@ -43,9 +44,9 @@ use pulse_win32::{
     end_window_spy_at_cursor, force_close_window, get_window_bounds, hide_to_tray, invalidate,
     is_foreground_fullscreen, launch_native_taskmgr, open_file_location, pick_files_dialog,
     pick_folder_dialog, post_icon_ready, post_snapshot_ready, read_from_clipboard,
-    relaunch_elevated_with_args, release_capture, resize_pill_window, restore_and_focus_window,
-    run_window, set_animation_timer, set_capture, set_caret_timer, set_pill_opacity,
-    set_pill_visible, set_window_topmost, show_message_box, show_popup_menu,
+    relaunch_elevated, relaunch_elevated_with_args, release_capture, resize_pill_window,
+    restore_and_focus_window, run_window, set_animation_timer, set_capture, set_caret_timer,
+    set_pill_opacity, set_pill_visible, set_window_topmost, show_message_box, show_popup_menu,
     sync_pill_dock_position, toggle_main_window_visibility, toggle_maximize_window,
     try_acquire_single_instance, update_tray_icon_metrics,
 };
@@ -1144,7 +1145,7 @@ impl PulseApp {
 
     fn refresh_selected_detail(&mut self) {
         let Some(ui) = &mut self.ui else { return };
-        if self.state.mode != ViewMode::Pro || ui.active_tab != ActiveTab::Processes {
+        if !ui.drawer_open || ui.active_tab != ActiveTab::Processes {
             self.detail_request = None;
             self.detail_in_flight = false;
             return;
@@ -1467,6 +1468,7 @@ impl PulseApp {
                         self.state.selected_pid = Some(pid);
                         self.state.mode = ViewMode::Pro;
                         if let Some(ui) = &mut self.ui {
+                            ui.drawer_open = true;
                             ui.set_active_tab(ActiveTab::Processes);
                         }
                         self.refresh_selected_detail();
@@ -1670,6 +1672,7 @@ impl WindowHandler for PulseApp {
                 self.state.mode = ViewMode::Pro;
                 self.state.search_query.clear();
                 if let Some(ui) = &mut self.ui {
+                    ui.drawer_open = true;
                     ui.set_active_tab(ActiveTab::Processes);
                     ui.scroll_to_pid(&self.state, pid);
                     let name = self
@@ -1813,6 +1816,9 @@ impl WindowHandler for PulseApp {
             }
             UiAction::SetMode(mode) => {
                 self.state.mode = mode;
+                if let Some(ui) = &mut self.ui {
+                    ui.drawer_open = mode == ViewMode::Pro;
+                }
                 self.refresh_selected_detail();
             }
             UiAction::SetFilter(filter) => {
@@ -1823,6 +1829,9 @@ impl WindowHandler for PulseApp {
             }
             UiAction::ToggleTreeView => {
                 self.state.tree_view = !self.state.tree_view;
+                if let Some(ui) = &mut self.ui {
+                    ui.reset_scroll();
+                }
             }
             UiAction::ToggleCpuGrid => {
                 if let Some(ui) = &mut self.ui {
@@ -1980,10 +1989,17 @@ impl WindowHandler for PulseApp {
                 }
                 self.refresh_selected_detail();
             }
+            UiAction::CloseDrawer => {
+                if let Some(ui) = &mut self.ui {
+                    ui.drawer_open = false;
+                }
+                self.detail_request = None;
+            }
             UiAction::OpenProInspectorPid(pid) => {
                 self.state.selected_pid = Some(pid);
                 self.state.mode = ViewMode::Pro;
                 if let Some(ui) = &mut self.ui {
+                    ui.drawer_open = true;
                     ui.set_active_tab(ActiveTab::Processes);
                     ui.reset_drawer_scroll();
                 }
@@ -2448,6 +2464,7 @@ impl WindowHandler for PulseApp {
                 self.state.mode = ViewMode::Pro;
                 self.state.search_query.clear();
                 if let Some(ui) = &mut self.ui {
+                    ui.drawer_open = true;
                     ui.set_active_tab(ActiveTab::Processes);
                     ui.reset_scroll();
                     ui.show_toast(format!("已定位 PID {pid}"));
@@ -3282,6 +3299,7 @@ impl WindowHandler for PulseApp {
                 self.state.selected_pid = Some(pid);
                 self.state.mode = ViewMode::Pro;
                 if let Some(ui) = &mut self.ui {
+                    ui.drawer_open = true;
                     ui.set_active_tab(ActiveTab::Processes);
                 }
                 self.refresh_selected_detail();
@@ -3524,6 +3542,10 @@ impl WindowHandler for PulseApp {
                     ui.search_focused = false;
                     self.state.search_query.clear();
                     handled = true;
+                } else if ui.drawer_open {
+                    ui.drawer_open = false;
+                    self.detail_request = None;
+                    handled = true;
                 }
             }
             if !handled && self.state.mode == ViewMode::Pro {
@@ -3592,6 +3614,7 @@ impl WindowHandler for PulseApp {
                         self.state.selected_pid = Some(first_pid);
                         self.state.mode = ViewMode::Pro;
                         if let Some(ui) = &mut self.ui {
+                            ui.drawer_open = true;
                             ui.set_active_tab(ActiveTab::Processes);
                             ui.search_focused = false;
                         }
@@ -3652,7 +3675,7 @@ impl WindowHandler for PulseApp {
                             let items = self.state.visible_process_items();
                             if let Some(item) = items.iter().find(|i| i.row.pid == pid) {
                                 if item.has_children {
-                                    if self.state.tree_view {
+                                    if self.state.mode == ViewMode::Pro && self.state.tree_view {
                                         self.state.toggle_tree_node(pid);
                                     } else {
                                         self.state.toggle_group_expanded(&item.row.name);
@@ -3665,6 +3688,7 @@ impl WindowHandler for PulseApp {
                         }
                         self.state.mode = ViewMode::Pro;
                         if let Some(ui) = &mut self.ui {
+                            ui.drawer_open = true;
                             ui.set_active_tab(ActiveTab::Processes);
                         }
                         self.refresh_selected_detail();
@@ -4417,6 +4441,7 @@ fn resolve_process_path(pid: u32, cached_path: String) -> String {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LaunchArgs {
     recover_taskmgr: bool,
+    no_elevate: bool,
     takeover_pid: Option<u32>,
     bounds: Option<WindowBounds>,
     tab: Option<u8>,
@@ -4451,6 +4476,8 @@ fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
     while let Some(arg) = iter.next() {
         if arg.eq_ignore_ascii_case("--recover-taskmgr") {
             out.recover_taskmgr = true;
+        } else if arg.eq_ignore_ascii_case("--no-elevate") {
+            out.no_elevate = true;
         } else if arg.eq_ignore_ascii_case("--takeover-pid") {
             if let Some(val) = iter.next() {
                 out.takeover_pid = val.trim().parse::<u32>().ok().filter(|&p| p > 0);
@@ -4505,7 +4532,7 @@ fn main() {
         return;
     }
 
-    let instance_guard = if launch.takeover_pid.is_none() {
+    let mut instance_guard = if launch.takeover_pid.is_none() {
         let Some(guard) = try_acquire_single_instance() else {
             let _ = activate_existing_instance();
             return;
@@ -4514,6 +4541,20 @@ fn main() {
     } else {
         None
     };
+
+    if launch.takeover_pid.is_none() && !launch.no_elevate && !is_elevated() {
+        drop(instance_guard.take());
+        if relaunch_elevated() {
+            return;
+        }
+        instance_guard = try_acquire_single_instance();
+        if instance_guard.is_none() {
+            let _ = activate_existing_instance();
+            return;
+        }
+    }
+
+    sync_taskmgr_replacement_if_needed();
 
     let mut config = WindowConfig::default();
     if let Some(b) = launch.bounds {
@@ -4549,6 +4590,7 @@ mod tests {
             parsed,
             LaunchArgs {
                 recover_taskmgr: false,
+                no_elevate: false,
                 takeover_pid: Some(4242),
                 bounds: Some(WindowBounds {
                     x: 120,
@@ -4612,7 +4654,9 @@ mod tests {
     fn detail_refresh_keeps_visible_data_and_does_not_queue_behind_slow_queries()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut app = PulseApp::new(None, None, None);
-        app.ui = Some(PulseUi::new(96)?);
+        let mut ui = PulseUi::new(96)?;
+        ui.drawer_open = true;
+        app.ui = Some(ui);
         app.state.mode = ViewMode::Pro;
         app.state.selected_pid = Some(std::process::id());
         let detail = inspect_process(std::process::id())?;
