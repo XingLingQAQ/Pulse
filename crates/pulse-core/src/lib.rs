@@ -250,7 +250,7 @@ impl SystemCollector {
         let (cpu_name, cpu_mhz) = cpu::read_info();
         Ok(Self {
             buffer: vec![0; 64 * 1024],
-            port_buffer: vec![0; 4096],
+            port_buffer: Vec::new(),
             previous: HashMap::new(),
             current: HashMap::new(),
             meta_cache: HashMap::new(),
@@ -267,6 +267,13 @@ impl SystemCollector {
     }
 
     pub fn collect(&mut self) -> Result<SystemSnapshot, CoreError> {
+        self.collect_with_ports(true)
+    }
+
+    pub fn collect_with_ports(&mut self, include_ports: bool) -> Result<SystemSnapshot, CoreError> {
+        if !include_ports {
+            self.port_buffer = Vec::new();
+        }
         let length = nt::query_processes(&mut self.buffer)?;
         let sampled_at = Instant::now();
         // SAFETY: GetTickCount64 has no pointer arguments or preconditions.
@@ -278,6 +285,7 @@ impl SystemCollector {
         // SAFETY: memory is initialized and dwLength matches its layout.
         unsafe { GlobalMemoryStatusEx(&mut memory) }.map_err(win32_error)?;
         let records = nt::parse_processes(&self.buffer[..length])?;
+        nt::shrink_process_buffer(&mut self.buffer, length);
         let elapsed_secs = self
             .last_sample
             .map_or(0.0, |last| sampled_at.duration_since(last).as_secs_f64());
@@ -310,7 +318,7 @@ impl SystemCollector {
             ..Default::default()
         };
         self.current.clear();
-        let window_titles = process::collect_window_titles();
+        let mut window_titles = process::collect_window_titles();
         let mut processes = Vec::with_capacity(records.len());
         for (mut process, counters) in records {
             let (cpu, kernel_pct, user_pct, disk) = counters.rates(
@@ -346,9 +354,9 @@ impl SystemCollector {
                 process.user = meta.user.clone();
                 process.arch = meta.arch.clone();
                 process.integrity = meta.integrity.clone();
-                if let Some((title, hung)) = window_titles.get(&process.pid) {
-                    process.window_title = title.clone();
-                    process.is_hung = *hung;
+                if let Some((title, hung)) = window_titles.remove(&process.pid) {
+                    process.window_title = title;
+                    process.is_hung = hung;
                 }
                 process.is_efficiency_mode = process::query_efficiency_mode(process.pid);
             } else {
@@ -366,6 +374,8 @@ impl SystemCollector {
                 summary.self_private_bytes = process.private_working_set;
             }
             self.current.insert(process.pid, counters);
+            process.name.shrink_to_fit();
+            process.window_title.shrink_to_fit();
             processes.push(process);
         }
         self.meta_cache.retain(|&(pid, created), _| {
@@ -377,7 +387,11 @@ impl SystemCollector {
             .retain(|path, _| Arc::strong_count(path) > 1);
         self.user_cache.retain(|user| Arc::strong_count(user) > 1);
         summary.total_cpu_percent = summary.total_cpu_percent.clamp(0.0, 100.0);
-        let ports = ports::collect(&mut self.port_buffer, &processes)?;
+        let ports = if include_ports {
+            ports::collect(&mut self.port_buffer, &processes)?
+        } else {
+            Vec::new()
+        };
         std::mem::swap(&mut self.previous, &mut self.current);
         self.last_sample = Some(sampled_at);
         self.previous_network = Some(network);
@@ -388,6 +402,10 @@ impl SystemCollector {
             ports,
         })
     }
+}
+
+pub fn list_listening_ports(processes: &[ProcessSample]) -> Result<Vec<ListeningPort>, CoreError> {
+    ports::collect(&mut Vec::new(), processes)
 }
 
 fn decode_utf16_nul(value: &[u16]) -> String {

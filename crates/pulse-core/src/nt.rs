@@ -180,6 +180,15 @@ pub(super) fn query_processes(buffer: &mut Vec<u8>) -> Result<usize, CoreError> 
     }
 }
 
+// Call after parsing: NT image-name pointers refer into the original allocation.
+pub(super) fn shrink_process_buffer(buffer: &mut Vec<u8>, returned: usize) {
+    if buffer.capacity() > 512 * 1024 && returned < buffer.capacity() / 2 {
+        let target = (returned + returned / 4).max(64 * 1024);
+        buffer.truncate(target);
+        buffer.shrink_to(target);
+    }
+}
+
 pub(super) fn parse_processes(
     buffer: &[u8],
 ) -> Result<Vec<(ProcessSample, ProcessCounters)>, CoreError> {
