@@ -7,7 +7,10 @@ pub use pill::{
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
@@ -28,6 +31,9 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
@@ -53,18 +59,19 @@ use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
     CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DispatchMessageW, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEWE,
-    IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR,
-    LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SC_MAXIMIZE, SC_RESTORE,
-    SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    DispatchMessageW, EnumWindows, FindWindowW, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClassNameW,
+    GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON, IsIconic,
+    IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW,
+    LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
+    TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
     WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
@@ -78,6 +85,7 @@ pub const WM_APP_SNAPSHOT: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_ICON_READY: u32 = WM_APP + 3;
 const WM_APP_VISIBILITY: u32 = WM_APP + 4;
+pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP + 5;
 const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 1;
@@ -139,20 +147,26 @@ pub enum CursorKind {
 
 pub struct WindowConfig {
     pub title: String,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
     pub width: i32,
     pub height: i32,
     pub min_width: i32,
     pub min_height: i32,
+    pub maximized: bool,
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
             title: "Pulse".to_string(),
+            x: None,
+            y: None,
             width: 1240,
             height: 780,
             min_width: 720,
             min_height: 480,
+            maximized: false,
         }
     }
 }
@@ -464,23 +478,153 @@ pub fn read_from_clipboard(hwnd: HWND) -> Option<String> {
     }
 }
 
-pub fn relaunch_elevated() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub maximized: bool,
+}
+
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: self.0 is a valid mutex handle owned by this guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
+    // SAFETY: CreateMutexW with a static local-session mutex name is safe.
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, w!("Local\\PulseTaskManagerSingleInstance"))
+        else {
+            return None;
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
+pub fn activate_existing_instance() -> bool {
+    // SAFETY: FindWindowW + PostMessageW with a custom WM_APP message is safe.
+    unsafe {
+        let Ok(hwnd) = FindWindowW(w!("PulseMainWindowClass"), None) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        PostMessageW(Some(hwnd), WM_APP_ACTIVATE_INSTANCE, WPARAM(0), LPARAM(0)).is_ok()
+    }
+}
+
+pub fn get_window_bounds(hwnd: HWND) -> Option<WindowBounds> {
+    // SAFETY: Standard GetWindowRect / IsZoomed / GetWindowPlacement queries on a valid HWND.
+    unsafe {
+        let maximized = IsZoomed(hwnd).as_bool();
+        if maximized {
+            let mut wp = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                let r = wp.rcNormalPosition;
+                return Some(WindowBounds {
+                    x: r.left,
+                    y: r.top,
+                    w: (r.right - r.left).max(1),
+                    h: (r.bottom - r.top).max(1),
+                    maximized: true,
+                });
+            }
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        Some(WindowBounds {
+            x: rect.left,
+            y: rect.top,
+            w: (rect.right - rect.left).max(1),
+            h: (rect.bottom - rect.top).max(1),
+            maximized,
+        })
+    }
+}
+
+pub fn close_and_wait_takeover(old_pid: u32) -> Option<SingleInstanceGuard> {
+    unsafe extern "system" fn enum_close_cb(hwnd: HWND, lparam: LPARAM) -> windows_core::BOOL {
+        let target_pid = lparam.0 as u32;
+        let mut pid = 0u32;
+        // SAFETY: Standard Win32 window enumeration callback inspecting PID and class name.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == target_pid {
+                let mut cls = [0u16; 64];
+                let len = GetClassNameW(hwnd, &mut cls);
+                if len > 0
+                    && String::from_utf16_lossy(&cls[..len as usize]) == "PulseMainWindowClass"
+                {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        windows_core::BOOL(1)
+    }
+
+    // SAFETY: EnumWindows + OpenProcess(PROCESS_SYNCHRONIZE) + WaitForSingleObject are safe on valid PIDs.
+    unsafe {
+        let _ = EnumWindows(Some(enum_close_cb), LPARAM(old_pid as isize));
+        if let Ok(proc_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) {
+            let _ = WaitForSingleObject(proc_handle, 3000);
+            let _ = CloseHandle(proc_handle);
+        }
+    }
+
+    for _ in 0..10 {
+        if let Some(guard) = try_acquire_single_instance() {
+            return Some(guard);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    None
+}
+
+pub fn relaunch_elevated_with_args(args: &str) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     let exe_w = to_wide(&exe.to_string_lossy());
+    let args_w = to_wide(args);
+    let params = if args.is_empty() {
+        PCWSTR::null()
+    } else {
+        PCWSTR(args_w.as_ptr())
+    };
     // SAFETY: Standard ShellExecuteW("runas") UAC elevation request for the current binary.
     let res = unsafe {
         ShellExecuteW(
             None,
             w!("runas"),
             PCWSTR(exe_w.as_ptr()),
-            None,
+            params,
             None,
             SW_SHOW,
         )
     };
     res.0 as isize > 32
+}
+
+pub fn relaunch_elevated() -> bool {
+    relaunch_elevated_with_args("")
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -923,8 +1067,8 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title_wide.as_ptr()),
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            config.x.unwrap_or(CW_USEDEFAULT),
+            config.y.unwrap_or(CW_USEDEFAULT),
             config.width,
             config.height,
             None,
@@ -966,7 +1110,14 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             0,
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(
+            hwnd,
+            if config.maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOW
+            },
+        );
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1303,6 +1454,11 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         }
         WM_APP_ICON_READY => {
             state.handler.on_icon_ready(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_ACTIVATE_INSTANCE => {
+            restore_from_tray(hwnd);
+            invalidate(hwnd);
             LRESULT(0)
         }
         WM_APP_TRAY => {
