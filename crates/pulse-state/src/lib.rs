@@ -1,3 +1,6 @@
+//! Pure-Rust state management for Pulse: lock-free/minimal-lock snapshot store,
+//! fixed-capacity history rings, Normal-mode app aggregation, and Pro-mode PPID trees.
+
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, mpsc};
@@ -168,6 +171,7 @@ impl From<&ProcessSample> for ProcessRow {
     }
 }
 
+/// Fixed-capacity chronological ring buffer backed by stack storage.
 pub struct RingBuffer<const N: usize> {
     values: [f32; N],
     next: usize,
@@ -236,6 +240,7 @@ impl<const N: usize> RingBuffer<N> {
 }
 
 #[derive(Clone, Default)]
+/// Latest published [`SystemSnapshot`] shared between the collector thread and UI thread.
 pub struct SharedSnapshot {
     snapshot: Arc<RwLock<Option<Arc<SystemSnapshot>>>>,
 }
@@ -276,6 +281,7 @@ enum CollectorCommand {
     Refresh,
 }
 
+/// Background telemetry sampling thread with on-demand wakeups and port-collection gating.
 pub struct CollectorLoop {
     command_sender: mpsc::Sender<CollectorCommand>,
     collect_ports: bool,
@@ -376,6 +382,7 @@ impl Drop for CollectorLoop {
     }
 }
 
+/// UI-thread state store holding process rows, history rings, filters, sort order, and selection.
 pub struct AppState {
     pub mode: ViewMode,
     pub tree_view: bool,

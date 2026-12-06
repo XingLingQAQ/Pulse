@@ -1,3 +1,5 @@
+//! Pulse Task Manager desktop binary wiring `pulse-core`, `pulse-state`, `pulse-win32`, and `pulse-ui`.
+
 #![windows_subsystem = "windows"]
 
 mod worker;
@@ -52,6 +54,15 @@ use pulse_win32::{
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_MINIMIZE, ShowWindow};
+
+fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: hwnd is a valid window handle on the UI thread; GetDpiForWindow returns 0 on invalid handles.
+    unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96)
+}
+
+fn window_scale(hwnd: HWND) -> f32 {
+    window_dpi(hwnd) as f32 / 96.0
+}
 
 struct AppPopupMenuHandler {
     view: PopupMenuView,
@@ -125,8 +136,7 @@ impl PillHandler for AppPillHandler {
             )
         };
         let (lw, lh) = pill_dimensions(&cfg, has_gpu);
-        let scale =
-            unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+        let scale = window_scale(hwnd);
         let pw = (lw * scale).round() as i32;
         let ph = (lh * scale).round() as i32;
         if (pw, ph) != self.last_dims {
@@ -139,7 +149,17 @@ impl PillHandler for AppPillHandler {
         }
         if let Some(view) = &mut self.view {
             view.theme = theme;
-            view.paint(hwnd, &cfg, cpu, mem, rx, tx, gpu);
+            view.paint(
+                hwnd,
+                &cfg,
+                pulse_ui::pill::PillMetrics {
+                    cpu_pct: cpu,
+                    mem_pct: mem,
+                    rx_bps: rx,
+                    tx_bps: tx,
+                    gpu_pct: gpu,
+                },
+            );
         }
     }
 
@@ -182,8 +202,7 @@ impl PillHandler for AppPillHandler {
         };
         if dock {
             let (lw, lh) = pill_dimensions(&cfg, has_gpu);
-            let scale =
-                unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+            let scale = window_scale(hwnd);
             let pw = (lw * scale).round() as i32;
             let ph = (lh * scale).round() as i32;
             self.last_dims = (pw, ph);
@@ -326,7 +345,7 @@ impl PillHandler for AppPillHandler {
                 danger: false,
             },
         ];
-        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96);
+        let dpi = window_dpi(hwnd);
         let Ok(view) = PopupMenuView::new(dpi, theme, entries, RenderPreference::Auto) else {
             return;
         };
@@ -354,7 +373,7 @@ impl PillHandler for AppPillHandler {
                     }
                 });
             }
-            2 | 3 | 4 => {
+            2..=4 => {
                 let next_style = (cmd - 2) as u8;
                 let main_hwnd = {
                     let mut st = self.shared.borrow_mut();
@@ -367,7 +386,7 @@ impl PillHandler for AppPillHandler {
                     invalidate(mh);
                 }
             }
-            5 | 6 | 7 | 8 => {
+            5..=8 => {
                 let next_op = match cmd {
                     5 => 100,
                     6 => 92,
@@ -422,9 +441,7 @@ impl PillHandler for AppPillHandler {
                     )
                 };
                 let (lw, lh) = pill_dimensions(&cfg, has_gpu);
-                let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96)
-                    as f32
-                    / 96.0;
+                let scale = window_scale(hwnd);
                 let pw = (lw * scale).round() as i32;
                 let ph = (lh * scale).round() as i32;
                 self.last_dims = (pw, ph);
@@ -493,13 +510,18 @@ enum UpdateWorkerMsg {
     },
 }
 
+type TabWorker = QueryWorker<(ActiveTab, u64), (u64, Result<TabData, CoreError>)>;
+type TrustWorker = QueryWorker<(u32, i64, u64, String, String), (u32, i64, u64, TrustReport)>;
+type LockerWorker =
+    QueryWorker<(Vec<String>, Option<Arc<pulse_core::SystemSnapshot>>, u64), PendingHunterLockers>;
+type IconReadyQueue = Arc<Mutex<Vec<(String, Option<IconPixels>)>>>;
+
 struct PulseApp {
     state: AppState,
     shared: SharedSnapshot,
-    tab_worker: Option<QueryWorker<(ActiveTab, u64), (u64, Result<TabData, CoreError>)>>,
+    tab_worker: Option<TabWorker>,
     detail_worker: Option<QueryWorker<(u32, i64, DrawerTab, u64), DetailData>>,
-    trust_worker:
-        Option<QueryWorker<(u32, i64, u64, String, String), (u32, i64, u64, TrustReport)>>,
+    trust_worker: Option<TrustWorker>,
     copy_path_worker: Option<QueryWorker<u32, String>>,
     detail_request: Option<(u32, i64, DrawerTab, u64)>,
     detail_in_flight: bool,
@@ -512,14 +534,9 @@ struct PulseApp {
     pending_clean: Arc<Mutex<Option<(&'static str, pulse_core::MemoryCleanReport)>>>,
     launched_command: Arc<Mutex<Option<String>>>,
     pending_services: Arc<Mutex<Option<()>>>,
-    locker_worker: Option<
-        QueryWorker<
-            (Vec<String>, Option<Arc<pulse_core::SystemSnapshot>>, u64),
-            PendingHunterLockers,
-        >,
-    >,
+    locker_worker: Option<LockerWorker>,
     icon_tx: Option<mpsc::Sender<String>>,
-    icon_ready: Arc<Mutex<Vec<(String, Option<IconPixels>)>>>,
+    icon_ready: IconReadyQueue,
     icon_queued: HashSet<String>,
     pill_shared: Rc<RefCell<PillShared>>,
     last_auto_clean: Option<std::time::Instant>,
@@ -756,15 +773,14 @@ impl PulseApp {
             self.maintenance = Some(tx);
         }
         self.pill_shared.borrow_mut().maintenance = self.maintenance.clone();
-        if self.tab_worker.is_none()
+        if (self.tab_worker.is_none()
             || self.detail_worker.is_none()
             || self.trust_worker.is_none()
             || self.copy_path_worker.is_none()
-            || self.maintenance.is_none()
+            || self.maintenance.is_none())
+            && let Some(ui) = &mut self.ui
         {
-            if let Some(ui) = &mut self.ui {
-                ui.show_toast("无法启动后台工作线程");
-            }
+            ui.show_toast("无法启动后台工作线程");
         }
     }
 
@@ -835,10 +851,10 @@ impl PulseApp {
             return;
         }
         self.update_in_flight = true;
-        if delay_secs == 0 {
-            if let Some(ui) = &mut self.ui {
-                ui.update_status = UpdateStatus::Checking;
-            }
+        if delay_secs == 0
+            && let Some(ui) = &mut self.ui
+        {
+            ui.update_status = UpdateStatus::Checking;
         }
         let tx = self.update_tx.clone();
         std::thread::spawn(move || {
@@ -1089,13 +1105,12 @@ impl PulseApp {
         if let Some(collector) = &mut self.collector {
             collector.set_collect_ports(needed);
         }
-        if !needed {
-            if let Some(snapshot) = self.state.latest.as_mut().and_then(Arc::get_mut) {
-                if snapshot.ports.capacity() != 0 {
-                    snapshot.ports = Vec::new();
-                    self.state.view_rev = self.state.view_rev.wrapping_add(1);
-                }
-            }
+        if !needed
+            && let Some(snapshot) = self.state.latest.as_mut().and_then(Arc::get_mut)
+            && snapshot.ports.capacity() != 0
+        {
+            snapshot.ports = Vec::new();
+            self.state.view_rev = self.state.view_rev.wrapping_add(1);
         }
     }
 
@@ -1212,12 +1227,9 @@ impl PulseApp {
     }
 
     fn terminate_pid_with_toast(&mut self, pid: u32) {
-        self.run_task(move || {
-            let msg = match terminate_process(pid) {
-                Ok(()) => format!("已结束进程 PID {pid}"),
-                Err(e) => format!("结束失败: {e}"),
-            };
-            msg
+        self.run_task(move || match terminate_process(pid) {
+            Ok(()) => format!("已结束进程 PID {pid}"),
+            Err(e) => format!("结束失败: {e}"),
         });
     }
 
@@ -1234,7 +1246,8 @@ impl PulseApp {
             } else {
                 suspend_process(pid)
             };
-            let msg = match res {
+
+            match res {
                 Ok(()) => {
                     if suspended {
                         format!("已恢复 PID {pid}")
@@ -1243,8 +1256,7 @@ impl PulseApp {
                     }
                 }
                 Err(e) => format!("操作失败: {e}"),
-            };
-            msg
+            }
         });
     }
 
@@ -1463,17 +1475,17 @@ impl PulseApp {
                         return;
                     }
                 }
-                if let Some(pid_str) = lower.strip_prefix("pid ") {
-                    if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                        self.state.selected_pid = Some(pid);
-                        self.state.mode = ViewMode::Pro;
-                        if let Some(ui) = &mut self.ui {
-                            ui.drawer_open = true;
-                            ui.set_active_tab(ActiveTab::Processes);
-                        }
-                        self.refresh_selected_detail();
-                        return;
+                if let Some(pid_str) = lower.strip_prefix("pid ")
+                    && let Ok(pid) = pid_str.trim().parse::<u32>()
+                {
+                    self.state.selected_pid = Some(pid);
+                    self.state.mode = ViewMode::Pro;
+                    if let Some(ui) = &mut self.ui {
+                        ui.drawer_open = true;
+                        ui.set_active_tab(ActiveTab::Processes);
                     }
+                    self.refresh_selected_detail();
+                    return;
                 }
                 self.state.search_query = q;
                 if let Some(ui) = &mut self.ui {
@@ -1570,12 +1582,12 @@ impl WindowHandler for PulseApp {
                 return;
             }
         }
-        if settings_copy.floating_pill_enabled {
-            if let Some(ph) = self.ensure_pill_created() {
-                let hide_fs = settings_copy.floating_pill_auto_hide_fullscreen
-                    && is_foreground_fullscreen(hwnd, ph);
-                set_pill_visible(ph, !hide_fs);
-            }
+        if settings_copy.floating_pill_enabled
+            && let Some(ph) = self.ensure_pill_created()
+        {
+            let hide_fs = settings_copy.floating_pill_auto_hide_fullscreen
+                && is_foreground_fullscreen(hwnd, ph);
+            set_pill_visible(ph, !hide_fs);
         }
         self.start_workers(hwnd.0 as isize);
         self.refresh_tab_data();
@@ -1628,10 +1640,10 @@ impl WindowHandler for PulseApp {
                 }
             }
         }
-        if let Some(old_pid) = self.takeover_pid.take() {
-            if let Some(guard) = close_and_wait_takeover(old_pid) {
-                self.instance_guard = Some(guard);
-            }
+        if let Some(old_pid) = self.takeover_pid.take()
+            && let Some(guard) = close_and_wait_takeover(old_pid)
+        {
+            self.instance_guard = Some(guard);
         }
     }
 
@@ -1759,12 +1771,11 @@ impl WindowHandler for PulseApp {
             return;
         }
 
-        if let Some(ui) = &mut self.ui {
-            if ui.col_menu_open
-                && !matches!(action, UiAction::ToggleColMenu | UiAction::ToggleProcCol(_))
-            {
-                ui.col_menu_open = false;
-            }
+        if let Some(ui) = &mut self.ui
+            && ui.col_menu_open
+            && !matches!(action, UiAction::ToggleColMenu | UiAction::ToggleProcCol(_))
+        {
+            ui.col_menu_open = false;
         }
 
         if action == UiAction::StartWindowSpy {
@@ -1800,10 +1811,9 @@ impl WindowHandler for PulseApp {
                 | UiAction::CopyCommandLine
                 | UiAction::CopyStartupCommand(_)
                 | UiAction::CopyServiceName(_)
-        ) {
-            if let Some(worker) = &self.copy_path_worker {
-                worker.cancel();
-            }
+        ) && let Some(worker) = &self.copy_path_worker
+        {
+            worker.cancel();
         }
         match action {
             UiAction::None | UiAction::CloseContextMenu => {}
@@ -2305,28 +2315,21 @@ impl WindowHandler for PulseApp {
                             .unwrap_or(0),
                     );
                     let slot = self.pending_services.clone();
-                    self.run_task(move || {
-                        let msg = match set_startup_enabled(&item, target) {
-                            Ok(()) => {
-                                if let Ok(mut slot) = slot.lock() {
-                                    *slot = Some(());
-                                }
-                                format!(
-                                    "{} {}",
-                                    item.name,
-                                    if target { "已启用" } else { "已禁用" }
-                                )
+                    self.run_task(move || match set_startup_enabled(&item, target) {
+                        Ok(()) => {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(());
                             }
-                            Err(CoreError::AccessDenied) => {
-                                if relaunch_elevated_with_args(&takeover_args) {
-                                    "系统启动项需管理员权限，已请求 UAC".to_string()
-                                } else {
-                                    "需要管理员权限才能修改此启动项".to_string()
-                                }
+                            format!("{} {}", item.name, if target { "已启用" } else { "已禁用" })
+                        }
+                        Err(CoreError::AccessDenied) => {
+                            if relaunch_elevated_with_args(&takeover_args) {
+                                "系统启动项需管理员权限，已请求 UAC".to_string()
+                            } else {
+                                "需要管理员权限才能修改此启动项".to_string()
                             }
-                            Err(e) => format!("修改启动项失败: {e}"),
-                        };
-                        msg
+                        }
+                        Err(e) => format!("修改启动项失败: {e}"),
                     });
                 }
             }
@@ -2841,22 +2844,18 @@ impl WindowHandler for PulseApp {
                         st.settings.floating_pill_pos,
                     )
                 };
-                if enabled {
-                    if let Some(ph) = self.ensure_pill_created() {
-                        let (lw, lh) = pill_dimensions(&cfg, has_gpu);
-                        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(ph) }
-                            .max(96) as f32
-                            / 96.0;
-                        sync_pill_dock_position(
-                            ph,
-                            (lw * scale).round() as i32,
-                            (lh * scale).round() as i32,
-                            next_dock,
-                            saved_pos,
-                        );
-                        set_pill_visible(ph, true);
-                        invalidate(ph);
-                    }
+                if enabled && let Some(ph) = self.ensure_pill_created() {
+                    let (lw, lh) = pill_dimensions(&cfg, has_gpu);
+                    let scale = window_scale(ph);
+                    sync_pill_dock_position(
+                        ph,
+                        (lw * scale).round() as i32,
+                        (lh * scale).round() as i32,
+                        next_dock,
+                        saved_pos,
+                    );
+                    set_pill_visible(ph, true);
+                    invalidate(ph);
                 }
                 if let Some(ui) = &mut self.ui {
                     ui.dock_to_taskbar = next_dock;
@@ -3220,26 +3219,26 @@ impl WindowHandler for PulseApp {
                 }
             }
             UiAction::ToggleRule(idx) => {
-                if let Some(ui) = &mut self.ui {
-                    if let Some(rule) = ui.rules.get_mut(idx) {
-                        rule.enabled = !rule.enabled;
-                        self.rules = ui.rules.clone().into();
-                        if let Some(tx) = &self.maintenance {
-                            let _ = tx.send(Maintenance::Rules(ui.rules.clone()));
-                        }
+                if let Some(ui) = &mut self.ui
+                    && let Some(rule) = ui.rules.get_mut(idx)
+                {
+                    rule.enabled = !rule.enabled;
+                    self.rules = ui.rules.clone().into();
+                    if let Some(tx) = &self.maintenance {
+                        let _ = tx.send(Maintenance::Rules(ui.rules.clone()));
                     }
                 }
             }
             UiAction::DeleteRule(idx) => {
-                if let Some(ui) = &mut self.ui {
-                    if idx < ui.rules.len() {
-                        let removed = ui.rules.remove(idx);
-                        self.rules = ui.rules.clone().into();
-                        if let Some(tx) = &self.maintenance {
-                            let _ = tx.send(Maintenance::Rules(ui.rules.clone()));
-                        }
-                        ui.show_toast(format!("已删除规则: {}", removed.process_pattern));
+                if let Some(ui) = &mut self.ui
+                    && idx < ui.rules.len()
+                {
+                    let removed = ui.rules.remove(idx);
+                    self.rules = ui.rules.clone().into();
+                    if let Some(tx) = &self.maintenance {
+                        let _ = tx.send(Maintenance::Rules(ui.rules.clone()));
                     }
+                    ui.show_toast(format!("已删除规则: {}", removed.process_pattern));
                 }
             }
             UiAction::WinMinimize => {
@@ -3310,19 +3309,19 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_mouse_wheel(&mut self, hwnd: HWND, x: f32, y: f32, delta: f32) {
-        if let Some(ui) = &mut self.ui {
-            if ui.palette_open {
-                let len = ui.palette_suggestions(&self.state).len();
-                if len > 0 {
-                    if delta < 0.0 {
-                        ui.palette_selected = (ui.palette_selected + 1).min(len - 1);
-                    } else {
-                        ui.palette_selected = ui.palette_selected.saturating_sub(1);
-                    }
-                    invalidate(hwnd);
+        if let Some(ui) = &mut self.ui
+            && ui.palette_open
+        {
+            let len = ui.palette_suggestions(&self.state).len();
+            if len > 0 {
+                if delta < 0.0 {
+                    ui.palette_selected = (ui.palette_selected + 1).min(len - 1);
+                } else {
+                    ui.palette_selected = ui.palette_selected.saturating_sub(1);
                 }
-                return;
+                invalidate(hwnd);
             }
+            return;
         }
         let moved = self
             .ui
@@ -3631,9 +3630,7 @@ impl WindowHandler for PulseApp {
         }
 
         let active_tab = self.ui.as_ref().map(|u| u.active_tab);
-        if matches!(vk, 0x21 | 0x22 | 0x23 | 0x24)
-            && !self.ui.as_ref().is_some_and(|u| u.any_overlay_open())
-        {
+        if matches!(vk, 0x21..=0x24) && !self.ui.as_ref().is_some_and(|u| u.any_overlay_open()) {
             let total = 0;
             let moved = self.ui.as_mut().is_some_and(|ui| match vk {
                 0x21 => ui.scroll_by_page(-1.0, total),
@@ -3673,17 +3670,17 @@ impl WindowHandler for PulseApp {
                     if let Some(pid) = self.state.selected_pid {
                         if active_tab == Some(ActiveTab::Processes) {
                             let items = self.state.visible_process_items();
-                            if let Some(item) = items.iter().find(|i| i.row.pid == pid) {
-                                if item.has_children {
-                                    if self.state.mode == ViewMode::Pro && self.state.tree_view {
-                                        self.state.toggle_tree_node(pid);
-                                    } else {
-                                        self.state.toggle_group_expanded(&item.row.name);
-                                    }
-                                    self.ensure_animating(hwnd);
-                                    invalidate(hwnd);
-                                    return;
+                            if let Some(item) = items.iter().find(|i| i.row.pid == pid)
+                                && item.has_children
+                            {
+                                if self.state.mode == ViewMode::Pro && self.state.tree_view {
+                                    self.state.toggle_tree_node(pid);
+                                } else {
+                                    self.state.toggle_group_expanded(&item.row.name);
                                 }
+                                self.ensure_animating(hwnd);
+                                invalidate(hwnd);
+                                return;
                             }
                         }
                         self.state.mode = ViewMode::Pro;
@@ -3886,12 +3883,10 @@ impl WindowHandler for PulseApp {
             .lock()
             .ok()
             .and_then(|mut slot| slot.take())
+            && let Some(ui) = &mut self.ui
+            && ui.run_input == command
         {
-            if let Some(ui) = &mut self.ui {
-                if ui.run_input == command {
-                    ui.run_input.clear();
-                }
-            }
+            ui.run_input.clear();
         }
         if let Some((trigger, report)) = self
             .pending_clean
@@ -3900,10 +3895,10 @@ impl WindowHandler for PulseApp {
             .and_then(|mut slot| slot.take())
         {
             self.record_memory_clean(trigger, &report);
-            if trigger == "浮窗" {
-                if let Some(ui) = &mut self.ui {
-                    ui.show_toast(report.message);
-                }
+            if trigger == "浮窗"
+                && let Some(ui) = &mut self.ui
+            {
+                ui.show_toast(report.message);
             }
             dirty = true;
         }
@@ -3917,38 +3912,37 @@ impl WindowHandler for PulseApp {
             self.refresh_tab_data();
         }
         if let Some(pending) = self.locker_worker.as_ref().and_then(QueryWorker::take) {
-            if let Some(ui) = &mut self.ui {
-                if ui.active_tab == ActiveTab::Hunter
-                    && ui.hunter_mode == HunterMode::File
-                    && ui.page_generation == pending.page
-                    && ui.hunter_file_input == pending.display_input
-                {
-                    dirty = true;
-                    ui.hunter_selected_summary = pending.summary;
-                    ui.hunter_queried_path = Some(pending.display_input);
-                    match pending.result {
-                        Ok(rows) => {
-                            let cnt = rows.len();
-                            let first_desc = rows
-                                .first()
-                                .map(|r| format!("{} (PID {})", r.process_name, r.pid))
-                                .unwrap_or_default();
-                            ui.hunter_lockers = rows;
-                            ui.hunter_error = None;
-                            if cnt == 0 {
-                                ui.show_toast(format!("{} 当前无进程占用", pending.short_label));
-                            } else {
-                                ui.show_toast(format!(
-                                    "{} 被 {} 等 {cnt} 个进程占用",
-                                    pending.short_label, first_desc
-                                ));
-                            }
+            if let Some(ui) = &mut self.ui
+                && ui.active_tab == ActiveTab::Hunter
+                && ui.hunter_mode == HunterMode::File
+                && ui.page_generation == pending.page
+                && ui.hunter_file_input == pending.display_input
+            {
+                dirty = true;
+                ui.hunter_selected_summary = pending.summary;
+                ui.hunter_queried_path = Some(pending.display_input);
+                match pending.result {
+                    Ok(rows) => {
+                        let cnt = rows.len();
+                        let first_desc = rows
+                            .first()
+                            .map(|r| format!("{} (PID {})", r.process_name, r.pid))
+                            .unwrap_or_default();
+                        ui.hunter_lockers = rows;
+                        ui.hunter_error = None;
+                        if cnt == 0 {
+                            ui.show_toast(format!("{} 当前无进程占用", pending.short_label));
+                        } else {
+                            ui.show_toast(format!(
+                                "{} 被 {} 等 {cnt} 个进程占用",
+                                pending.short_label, first_desc
+                            ));
                         }
-                        Err(err_msg) => {
-                            ui.hunter_lockers.clear();
-                            ui.hunter_error = Some(err_msg.clone());
-                            ui.show_toast(err_msg);
-                        }
+                    }
+                    Err(err_msg) => {
+                        ui.hunter_lockers.clear();
+                        ui.hunter_error = Some(err_msg.clone());
+                        ui.show_toast(err_msg);
                     }
                 }
             }
@@ -3976,63 +3970,54 @@ impl WindowHandler for PulseApp {
         }
         if let Some((pid, created, page, trust)) =
             self.trust_worker.as_ref().and_then(QueryWorker::take)
-        {
-            if self
+            && self
                 .detail_request
                 .is_some_and(|key| (key.0, key.1, key.3) == (pid, created, page))
-            {
-                if let Some(ui) = &mut self.ui {
-                    if ui.active_tab == ActiveTab::Processes
-                        && ui.page_generation == page
-                        && self.state.selected_pid == Some(pid)
-                    {
-                        dirty = true;
-                        ui.selected_trust = Some((pid, trust));
-                    }
-                }
-            }
+            && let Some(ui) = &mut self.ui
+            && ui.active_tab == ActiveTab::Processes
+            && ui.page_generation == page
+            && self.state.selected_pid == Some(pid)
+        {
+            dirty = true;
+            ui.selected_trust = Some((pid, trust));
         }
         if let Some(result) = self.detail_worker.as_ref().and_then(QueryWorker::take) {
             let key = (result.pid, result.create_time, result.tab, result.page);
             if self.detail_request == Some(key)
                 && self.state.selected_pid == Some(result.pid)
                 && self.state.mode == ViewMode::Pro
+                && let Some(ui) = &mut self.ui
+                && ui.active_tab == ActiveTab::Processes
+                && ui.page_generation == result.page
+                && self.state.drawer_tab == result.tab
             {
-                if let Some(ui) = &mut self.ui {
-                    if ui.active_tab == ActiveTab::Processes
-                        && ui.page_generation == result.page
-                        && self.state.drawer_tab == result.tab
-                    {
-                        dirty = true;
-                        self.detail_in_flight = false;
-                        ui.detail_loading = false;
-                        ui.selected_detail = result.detail;
-                        ui.selected_env = result.env;
-                        ui.selected_threads = result.threads;
-                        ui.selected_handles = result.handles;
-                        ui.selected_modules = result.modules;
-                    }
-                }
+                dirty = true;
+                self.detail_in_flight = false;
+                ui.detail_loading = false;
+                ui.selected_detail = result.detail;
+                ui.selected_env = result.env;
+                ui.selected_threads = result.threads;
+                ui.selected_handles = result.handles;
+                ui.selected_modules = result.modules;
             }
         }
-        if let Some((page, result)) = self.tab_worker.as_ref().and_then(QueryWorker::take) {
-            if let Some(ui) = &mut self.ui {
-                if page == ui.page_generation {
-                    dirty = true;
-                    match result {
-                        Ok(TabData::Startup(items)) if ui.active_tab == ActiveTab::Startup => {
-                            ui.set_startups(items)
-                        }
-                        Ok(TabData::Users(items)) if ui.active_tab == ActiveTab::Users => {
-                            ui.set_sessions(items)
-                        }
-                        Ok(TabData::Services(items)) if ui.active_tab == ActiveTab::Services => {
-                            ui.set_services(items)
-                        }
-                        Err(e) => ui.show_toast(format!("读取页面数据失败: {e}")),
-                        _ => {}
-                    }
+        if let Some((page, result)) = self.tab_worker.as_ref().and_then(QueryWorker::take)
+            && let Some(ui) = &mut self.ui
+            && page == ui.page_generation
+        {
+            dirty = true;
+            match result {
+                Ok(TabData::Startup(items)) if ui.active_tab == ActiveTab::Startup => {
+                    ui.set_startups(items)
                 }
+                Ok(TabData::Users(items)) if ui.active_tab == ActiveTab::Users => {
+                    ui.set_sessions(items)
+                }
+                Ok(TabData::Services(items)) if ui.active_tab == ActiveTab::Services => {
+                    ui.set_services(items)
+                }
+                Err(e) => ui.show_toast(format!("读取页面数据失败: {e}")),
+                _ => {}
             }
         }
         while let Ok(result) = self.maintenance_ready.try_recv() {
@@ -4053,13 +4038,13 @@ impl WindowHandler for PulseApp {
                 }
             }
         }
-        if let Some(res) = self.wait_worker.as_ref().and_then(QueryWorker::take) {
-            if let Some(ui) = &mut self.ui {
-                dirty = true;
-                match res {
-                    Ok(report) => ui.wait_chain_modal = Some(report),
-                    Err(e) => ui.show_toast(format!("等待链分析失败: {e}")),
-                }
+        if let Some(res) = self.wait_worker.as_ref().and_then(QueryWorker::take)
+            && let Some(ui) = &mut self.ui
+        {
+            dirty = true;
+            match res {
+                Ok(report) => ui.wait_chain_modal = Some(report),
+                Err(e) => ui.show_toast(format!("等待链分析失败: {e}")),
             }
         }
 
@@ -4086,19 +4071,18 @@ impl WindowHandler for PulseApp {
                     st.settings.mem_clean_targets,
                 )
             };
-            if let Some(thresh) = auto_thresh {
-                if mem_pct >= f32::from(thresh)
-                    && self
-                        .last_auto_clean
-                        .is_none_or(|t| t.elapsed().as_secs() >= 300)
-                {
-                    self.last_auto_clean = Some(std::time::Instant::now());
-                    self.run_memory_clean_targets_with_trigger(
-                        MemoryCleanMode::Gentle,
-                        mem_targets,
-                        "阈值",
-                    );
-                }
+            if let Some(thresh) = auto_thresh
+                && mem_pct >= f32::from(thresh)
+                && self
+                    .last_auto_clean
+                    .is_none_or(|t| t.elapsed().as_secs() >= 300)
+            {
+                self.last_auto_clean = Some(std::time::Instant::now());
+                self.run_memory_clean_targets_with_trigger(
+                    MemoryCleanMode::Gentle,
+                    mem_targets,
+                    "阈值",
+                );
             }
             if let Some(mins) = auto_interval {
                 let due = self
@@ -4113,10 +4097,10 @@ impl WindowHandler for PulseApp {
                     );
                 }
             }
-            if let Some(ui) = &mut self.ui {
-                if ui.active_tab == ActiveTab::MemoryCleaner {
-                    ui.memory_overview = query_memory_overview();
-                }
+            if let Some(ui) = &mut self.ui
+                && ui.active_tab == ActiveTab::MemoryCleaner
+            {
+                ui.memory_overview = query_memory_overview();
             }
             {
                 let mut st = self.pill_shared.borrow_mut();
@@ -4155,9 +4139,7 @@ impl WindowHandler for PulseApp {
                     let hide_fs = pill_auto_hide && is_foreground_fullscreen(hwnd, ph);
                     if !hide_fs && dock {
                         let (lw, lh) = pill_dimensions(&cfg, has_gpu);
-                        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(ph) }
-                            .max(96) as f32
-                            / 96.0;
+                        let scale = window_scale(ph);
                         sync_pill_dock_position(
                             ph,
                             (lw * scale).round() as i32,
@@ -4416,11 +4398,11 @@ impl WindowHandler for PulseApp {
                 invalidate(hwnd);
             }
             TrayMenuCmd::RestartElevated => {
-                if !self.request_elevated_takeover(Some(hwnd)) {
-                    if let Some(ui) = &mut self.ui {
-                        ui.show_toast("已取消或未能发起 UAC 提权");
-                        invalidate(hwnd);
-                    }
+                if !self.request_elevated_takeover(Some(hwnd))
+                    && let Some(ui) = &mut self.ui
+                {
+                    ui.show_toast("已取消或未能发起 UAC 提权");
+                    invalidate(hwnd);
                 }
             }
             TrayMenuCmd::ToggleMainWindow | TrayMenuCmd::Exit => {}
@@ -4486,10 +4468,10 @@ fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
             if let Some(val) = iter.next() {
                 out.bounds = parse_bounds(&val);
             }
-        } else if arg.eq_ignore_ascii_case("--tab") {
-            if let Some(val) = iter.next() {
-                out.tab = val.trim().parse::<u8>().ok().filter(|&t| t <= 8);
-            }
+        } else if arg.eq_ignore_ascii_case("--tab")
+            && let Some(val) = iter.next()
+        {
+            out.tab = val.trim().parse::<u8>().ok().filter(|&t| t <= 8);
         }
     }
     out

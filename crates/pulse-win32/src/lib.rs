@@ -1,3 +1,6 @@
+//! Win32 windowing shell for Pulse: borderless rounded main window, Per-Monitor V2 DPI,
+//! Chinese IME candidate positioning, floating pill window, popup menus, and tray lifecycle.
+
 mod pill;
 mod popup_menu;
 pub use pill::{
@@ -169,6 +172,7 @@ impl Default for WindowConfig {
     }
 }
 
+/// Win32 event callbacks implemented by the application shell on the UI thread.
 pub trait WindowHandler: 'static {
     fn on_create(&mut self, hwnd: HWND, dpi: u32);
     fn on_paint(&mut self, hwnd: HWND);
@@ -381,6 +385,7 @@ pub fn hide_to_tray(hwnd: HWND) {
 }
 
 pub fn restore_from_tray(hwnd: HWND) {
+    // SAFETY: hwnd is a live main window handle on the UI thread.
     unsafe {
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd);
@@ -408,6 +413,7 @@ pub fn restore_and_focus_window(hwnd: HWND) {
 }
 
 pub fn toggle_maximize_window(hwnd: HWND) {
+    // SAFETY: hwnd is a valid window handle on the UI thread.
     unsafe {
         let cmd = if IsZoomed(hwnd).as_bool() {
             SC_RESTORE
@@ -419,24 +425,28 @@ pub fn toggle_maximize_window(hwnd: HWND) {
 }
 
 pub fn close_window(hwnd: HWND) {
+    // SAFETY: Posting WM_CLOSE to a valid window handle is thread-safe.
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
 }
 
 pub fn force_close_window(hwnd: HWND) {
+    // SAFETY: Posting WM_CLOSE with FORCE_CLOSE_WPARAM to a valid window handle.
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(FORCE_CLOSE_WPARAM), LPARAM(0));
     }
 }
 
 pub fn set_capture(hwnd: HWND) {
+    // SAFETY: hwnd is a valid window handle on the UI thread.
     unsafe {
         SetCapture(hwnd);
     }
 }
 
 pub fn release_capture() {
+    // SAFETY: Releases mouse capture held by the calling thread.
     unsafe {
         let _ = ReleaseCapture();
     }
@@ -663,6 +673,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 fn load_app_icon(size: i32) -> HICON {
+    // SAFETY: Loads the embedded application icon (ID 1) from the current module or falls back to IDI_APPLICATION.
     unsafe {
         let Ok(hinstance) = GetModuleHandleW(None) else {
             return LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
@@ -674,15 +685,14 @@ fn load_app_icon(size: i32) -> HICON {
         };
         if let Ok(handle) = LoadImageW(
             Some(hinstance.into()),
-            PCWSTR(1 as *const u16),
+            PCWSTR(std::ptr::dangling::<u16>()),
             IMAGE_ICON,
             size,
             size,
             flags,
-        ) {
-            if !handle.is_invalid() {
-                return HICON(handle.0);
-            }
+        ) && !handle.is_invalid()
+        {
+            return HICON(handle.0);
         }
         LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
     }
@@ -709,6 +719,7 @@ fn add_tray_icon(hwnd: HWND) -> bool {
 }
 
 fn remove_tray_icon(hwnd: HWND) {
+    // SAFETY: hwnd is the window handle that registered TRAY_ICON_ID via Shell_NotifyIconW(NIM_ADD).
     unsafe {
         let nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -721,6 +732,7 @@ fn remove_tray_icon(hwnd: HWND) {
 }
 
 pub fn set_window_topmost(hwnd: HWND, topmost: bool) {
+    // SAFETY: hwnd is a valid window handle on the UI thread.
     unsafe {
         let insert = if topmost {
             HWND_TOPMOST
@@ -740,8 +752,9 @@ pub fn set_window_topmost(hwnd: HWND, topmost: bool) {
 }
 
 pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32, style: TrayIconStyle) {
+    type TrayIconKey = (isize, TrayIconStyle, u32, u32, u32, u32, bool);
     thread_local! {
-        static LAST: Cell<Option<(isize, TrayIconStyle, u32, u32, u32, u32, bool)>> = const { Cell::new(None) };
+        static LAST: Cell<Option<TrayIconKey>> = const { Cell::new(None) };
     }
     let key = (
         hwnd.0 as isize,
@@ -957,6 +970,7 @@ fn update_ime_candidate_pos(hwnd: HWND, x: i32, y: i32) {
 }
 
 pub fn begin_window_spy(hwnd: HWND) {
+    // SAFETY: hwnd is a valid window handle on the UI thread; IDC_CROSS is a standard system cursor.
     unsafe {
         SetCapture(hwnd);
         if let Ok(cur) = LoadCursorW(None, IDC_CROSS) {
@@ -966,6 +980,7 @@ pub fn begin_window_spy(hwnd: HWND) {
 }
 
 pub fn end_window_spy_at_cursor(main_hwnd: HWND) -> Option<u32> {
+    // SAFETY: Releases capture and queries the window/PID at the current cursor position.
     unsafe {
         let _ = ReleaseCapture();
         let mut pt = POINT::default();
@@ -996,6 +1011,7 @@ pub fn show_message_box(title: &str, text: &str, is_error: bool) {
         } else {
             MB_ICONINFORMATION
         };
+    // SAFETY: text_w and title_w are NUL-terminated UTF-16 buffers that outlive MessageBoxW.
     unsafe {
         MessageBoxW(
             None,
@@ -1007,6 +1023,7 @@ pub fn show_message_box(title: &str, text: &str, is_error: bool) {
 }
 
 pub fn launch_native_taskmgr() -> bool {
+    // SAFETY: "open" and "taskmgr.exe" are static NUL-terminated wide literals.
     unsafe {
         ShellExecuteW(
             None,
@@ -1021,6 +1038,7 @@ pub fn launch_native_taskmgr() -> bool {
     }
 }
 
+/// Creates the borderless main window, initializes DWM/tray/IME, and runs the Win32 message loop.
 pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows_core::Result<()> {
     // SAFETY: Standard Win32 process DPI awareness and window class registration.
     unsafe {
@@ -1172,8 +1190,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_CREATE {
+        // SAFETY: Win32 passes a valid CREATESTRUCTW pointer in lparam during WM_CREATE.
         let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let state_ptr = cs.lpCreateParams as *mut WindowState<H>;
+        // SAFETY: state_ptr was allocated via Box::into_raw in run_window and stored in GWLP_USERDATA.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
             if let Some(state) = state_ptr.as_mut() {
@@ -1188,8 +1208,11 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         return LRESULT(0);
     }
 
+    // SAFETY: GWLP_USERDATA holds the WindowState pointer from WM_CREATE until WM_DESTROY.
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState<H> };
+    // SAFETY: state_ptr is null before WM_CREATE / after WM_DESTROY, otherwise valid on the UI thread.
     let Some(state) = (unsafe { state_ptr.as_mut() }) else {
+        // SAFETY: No WindowState attached yet or already destroyed; forward to DefWindowProcW.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
 
@@ -1197,6 +1220,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         WM_NCCALCSIZE => LRESULT(0),
         WM_ERASEBKGND => LRESULT(1),
         WM_GETMINMAXINFO => {
+            // SAFETY: Win32 passes a valid MINMAXINFO pointer in lparam for WM_GETMINMAXINFO.
             let mmi = unsafe {
                 &mut *(lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO)
             };
@@ -1211,11 +1235,13 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
             };
             let mut rect = RECT::default();
+            // SAFETY: hwnd is valid and pt/rect are stack-allocated Win32 structs.
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
                 let _ = GetClientRect(hwnd, &mut rect);
             }
             let border = ((6.0 * state.dpi as f32) / 96.0).round() as i32;
+            // SAFETY: hwnd is a valid window handle on the UI thread.
             let maximized = unsafe { IsZoomed(hwnd).as_bool() };
 
             if !maximized {
@@ -1297,7 +1323,9 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             let dpi = (wparam.0 & 0xFFFF) as u32;
             state.dpi = if dpi == 0 { 96 } else { dpi };
             state.handler.on_dpi_changed(hwnd, state.dpi);
+            // SAFETY: Win32 passes a valid suggested RECT pointer in lparam for WM_DPICHANGED.
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            // SAFETY: hwnd is a valid window handle and suggested bounds are finite screen coordinates.
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -1325,10 +1353,12 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 let scale = state.dpi as f32 / 96.0;
                 update_ime_candidate_pos(hwnd, (lx * scale) as i32, (ly * scale) as i32);
             }
+            // SAFETY: Standard Win32 IME default processing after positioning the candidate window.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
+            // SAFETY: hwnd is a valid window handle in WM_PAINT; BeginPaint/EndPaint are paired.
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
             }
@@ -1336,6 +1366,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
                 state.handler.on_paint(hwnd);
             }
+            // SAFETY: ps was initialized by BeginPaint for hwnd above.
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
@@ -1417,6 +1448,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 x: (lparam.0 & 0xFFFF) as i16 as i32,
                 y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
             };
+            // SAFETY: hwnd is valid and pt is a stack-allocated POINT.
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
@@ -1441,6 +1473,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_KEYDOWN => {
+            // SAFETY: GetKeyState reads the thread message queue key state for VK_CONTROL.
             let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
             state.handler.on_key_down(hwnd, wparam.0 as u16, ctrl);
             LRESULT(0)
@@ -1468,6 +1501,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             let hit = (lparam.0 & 0xFFFF) as u16 as isize;
             if hit == HTCLIENT as isize {
                 let mut pt = POINT::default();
+                // SAFETY: hwnd is valid and pt is a stack-allocated POINT.
                 let kind = unsafe {
                     if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
                         let scale = state.dpi as f32 / 96.0;
@@ -1485,6 +1519,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     CursorKind::Cross => IDC_CROSS,
                     CursorKind::SizeWE => IDC_SIZEWE,
                 };
+                // SAFETY: cursor_id is a standard system cursor resource ID.
                 unsafe {
                     if let Ok(hcursor) = LoadCursorW(None, cursor_id) {
                         SetCursor(Some(hcursor));
@@ -1492,6 +1527,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 }
                 return LRESULT(1);
             }
+            // SAFETY: Standard Win32 default cursor handling for non-client areas.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_APP_SNAPSHOT => {
@@ -1538,6 +1574,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         }
         WM_DESTROY => {
             if ANIM_PERIOD_ACTIVE.swap(false, Ordering::Relaxed) {
+                // SAFETY: Balances the matching timeBeginPeriod(1) call when animation timer started.
                 unsafe {
                     let _ = timeEndPeriod(1);
                 }
@@ -1545,6 +1582,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             if state.tray_added {
                 remove_tray_icon(hwnd);
             }
+            // SAFETY: state_ptr was allocated via Box::into_raw in run_window; zero GWLP_USERDATA before freeing.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(state_ptr));
@@ -1552,6 +1590,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             }
             LRESULT(0)
         }
+        // SAFETY: Standard Win32 default window procedure for unhandled messages.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }

@@ -644,9 +644,11 @@ fn query_token_info(handle: HANDLE) -> (String, String) {
     let _token_guard = unsafe { OwnedHandle::from_raw_handle(token.0) };
 
     let mut needed = 0u32;
+    // SAFETY: token is valid; passing None/0 queries the required buffer size into needed.
     let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
     let user = if needed > 0 {
         let mut buf = vec![0u8; needed as usize];
+        // SAFETY: token is valid and buf is sized to needed bytes for TokenUser.
         if unsafe {
             GetTokenInformation(
                 token,
@@ -692,9 +694,11 @@ fn query_token_info(handle: HANDLE) -> (String, String) {
     };
 
     let mut ineeded = 0u32;
+    // SAFETY: token is valid; passing None/0 queries the required buffer size into ineeded.
     let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut ineeded) };
     let integrity = if ineeded > 0 {
         let mut buf = vec![0u8; ineeded as usize];
+        // SAFETY: token is valid and buf is sized to ineeded bytes for TokenIntegrityLevel.
         if unsafe {
             GetTokenInformation(
                 token,

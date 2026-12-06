@@ -37,12 +37,12 @@ where
             if !norm.is_empty() {
                 opts.install_dir = Some(norm);
             }
-        } else if s.eq_ignore_ascii_case("--install-dir") || s.eq_ignore_ascii_case("--dir") {
-            if let Some(next) = iter.next() {
-                let norm = normalize_install_dir(next.as_ref());
-                if !norm.is_empty() {
-                    opts.install_dir = Some(norm);
-                }
+        } else if (s.eq_ignore_ascii_case("--install-dir") || s.eq_ignore_ascii_case("--dir"))
+            && let Some(next) = iter.next()
+        {
+            let norm = normalize_install_dir(next.as_ref());
+            if !norm.is_empty() {
+                opts.install_dir = Some(norm);
             }
         }
     }
