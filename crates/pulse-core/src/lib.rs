@@ -1,4 +1,5 @@
 mod cpu;
+mod gpu;
 mod icon;
 mod ifeo;
 mod lock;
@@ -100,6 +101,10 @@ pub struct SystemSummary {
     pub thread_count: u32,
     pub handle_count: u32,
     pub logical_cpus: u32,
+    pub per_core_cpu: Vec<f32>,
+    pub gpu_name: String,
+    pub gpu_vram_total_bytes: u64,
+    pub gpu_utilization_percent: f32,
     pub self_private_bytes: u64,
     pub uptime_secs: u64,
 }
@@ -195,6 +200,8 @@ pub struct SystemCollector {
     logical_cpus: u32,
     cpu_name: String,
     cpu_mhz: u32,
+    previous_cores: Vec<nt::CorePerfCounters>,
+    gpu: gpu::GpuCollector,
     previous_network: Option<net::NetworkCounters>,
 }
 
@@ -215,6 +222,8 @@ impl SystemCollector {
             logical_cpus: info.dwNumberOfProcessors,
             cpu_name,
             cpu_mhz,
+            previous_cores: Vec::new(),
+            gpu: gpu::GpuCollector::new(),
             previous_network: None,
         })
     }
@@ -237,6 +246,10 @@ impl SystemCollector {
         let (network, net_adapter_name) = net::collect()?;
         let (net_rx_bytes_per_sec, net_tx_bytes_per_sec) =
             network.rates(self.previous_network.as_ref(), elapsed_secs);
+        let curr_cores = nt::query_core_counters(self.logical_cpus);
+        let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
+        self.previous_cores = curr_cores;
+        let gpu_utilization_percent = self.gpu.sample_utilization();
         let mut summary = SystemSummary {
             memory_used_bytes: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
             memory_total_bytes: memory.ullTotalPhys,
@@ -251,6 +264,10 @@ impl SystemCollector {
             net_adapter_name,
             process_count: records.len() as u32,
             logical_cpus: self.logical_cpus,
+            per_core_cpu,
+            gpu_name: self.gpu.name.clone(),
+            gpu_vram_total_bytes: self.gpu.dedicated_vram_bytes,
+            gpu_utilization_percent,
             uptime_secs: timestamp_ms / 1000,
             ..Default::default()
         };

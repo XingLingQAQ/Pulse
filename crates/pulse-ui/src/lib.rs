@@ -9,7 +9,8 @@ use pulse_core::{
     WaitChainReport,
 };
 use pulse_state::{
-    AppState, DrawerTab, ProcessFilter, ProcessListItem, ProcessRow, SortColumn, ViewMode,
+    AppState, DrawerTab, LifecycleState, ProcessFilter, ProcessListItem, ProcessRow, SortColumn,
+    ViewMode,
 };
 use taffy::prelude::*;
 use theme::{Theme, ThemeMode};
@@ -62,6 +63,7 @@ pub enum PerfMetric {
     Memory,
     Disk,
     Network,
+    Gpu,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +81,7 @@ pub enum UiAction {
     SetMode(ViewMode),
     SetFilter(ProcessFilter),
     ToggleTreeView,
+    ToggleCpuGrid,
     CycleSort,
     TogglePause,
     EndSelected,
@@ -209,6 +212,7 @@ pub struct PulseUi {
     pub theme: Theme,
     pub active_tab: ActiveTab,
     pub active_metric: PerfMetric,
+    pub cpu_grid_mode: bool,
     pub search_focused: bool,
     pub scroll_offset: f32,
     pub scroll_target: f32,
@@ -273,6 +277,7 @@ impl PulseUi {
             theme: Theme::light(),
             active_tab: ActiveTab::Processes,
             active_metric: PerfMetric::Cpu,
+            cpu_grid_mode: false,
             search_focused: false,
             scroll_offset: 0.0,
             scroll_target: 0.0,
@@ -1563,6 +1568,28 @@ impl PulseUi {
 
             if selected {
                 self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+            } else if item.lifecycle == LifecycleState::New {
+                self.painter.fill_rounded_rect(
+                    rr,
+                    8.0,
+                    D2D1_COLOR_F {
+                        r: 0.09,
+                        g: 0.64,
+                        b: 0.29,
+                        a: 0.11,
+                    },
+                );
+            } else if item.lifecycle == LifecycleState::Exited {
+                self.painter.fill_rounded_rect(
+                    rr,
+                    8.0,
+                    D2D1_COLOR_F {
+                        r: 0.86,
+                        g: 0.15,
+                        b: 0.15,
+                        a: 0.10,
+                    },
+                );
             } else if hovered {
                 self.painter.fill_rounded_rect(rr, 8.0, t.hover);
             }
@@ -2397,59 +2424,74 @@ impl PulseUi {
         self.painter
             .draw_line(div_x, left_r.y, div_x, left_r.y + left_r.h, 1.0, t.border);
 
-        let (cpu_v, cpu_sub, mem_v, mem_sub, dsk_v, net_v, net_sub) = if let Some(snap) =
-            &state.latest
-        {
-            let s = &snap.summary;
-            let mem_pct = if s.memory_total_bytes == 0 {
-                0.0
-            } else {
-                s.memory_used_bytes as f64 / s.memory_total_bytes as f64 * 100.0
-            };
-            (
-                format!("{:.0}%", s.total_cpu_percent),
-                format!(
-                    "{:.2} GHz · {} 核",
-                    s.cpu_mhz as f64 / 1000.0,
-                    s.logical_cpus
-                ),
-                format!("{mem_pct:.0}%"),
-                format!(
-                    "{:.1} / {:.1} GB",
-                    s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                    s.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                ),
-                format!(
-                    "{:.1} MB/s",
-                    s.disk_total_bytes_per_sec as f64 / (1024.0 * 1024.0)
-                ),
-                format!(
-                    "{:.1} MB/s",
-                    (s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f64 / (1024.0 * 1024.0)
-                ),
-                if s.net_adapter_name.is_empty() {
-                    "IP Helper".to_owned()
+        let (cpu_v, cpu_sub, mem_v, mem_sub, dsk_v, net_v, net_sub, gpu_v, gpu_sub) =
+            if let Some(snap) = &state.latest {
+                let s = &snap.summary;
+                let mem_pct = if s.memory_total_bytes == 0 {
+                    0.0
                 } else {
-                    s.net_adapter_name.clone()
-                },
-            )
-        } else {
-            (
-                "—".to_owned(),
-                "—".to_owned(),
-                "—".to_owned(),
-                "—".to_owned(),
-                "—".to_owned(),
-                "—".to_owned(),
-                "—".to_owned(),
-            )
-        };
+                    s.memory_used_bytes as f64 / s.memory_total_bytes as f64 * 100.0
+                };
+                let gpu_v = if s.gpu_name.is_empty() {
+                    "—".to_owned()
+                } else {
+                    format!("{:.0}%", s.gpu_utilization_percent)
+                };
+                let gpu_sub = if s.gpu_name.is_empty() {
+                    "无独立 GPU".to_owned()
+                } else {
+                    s.gpu_name.clone()
+                };
+                (
+                    format!("{:.0}%", s.total_cpu_percent),
+                    format!(
+                        "{:.2} GHz · {} 核",
+                        s.cpu_mhz as f64 / 1000.0,
+                        s.logical_cpus
+                    ),
+                    format!("{mem_pct:.0}%"),
+                    format!(
+                        "{:.1} / {:.1} GB",
+                        s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        s.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    ),
+                    format!(
+                        "{:.1} MB/s",
+                        s.disk_total_bytes_per_sec as f64 / (1024.0 * 1024.0)
+                    ),
+                    format!(
+                        "{:.1} MB/s",
+                        (s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f64
+                            / (1024.0 * 1024.0)
+                    ),
+                    if s.net_adapter_name.is_empty() {
+                        "IP Helper".to_owned()
+                    } else {
+                        s.net_adapter_name.clone()
+                    },
+                    gpu_v,
+                    gpu_sub,
+                )
+            } else {
+                (
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                )
+            };
 
         let cards = [
             (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
             (PerfMetric::Memory, "内存", mem_v, mem_sub),
             (PerfMetric::Disk, "磁盘", dsk_v, "进程总 I/O".to_owned()),
             (PerfMetric::Network, "网络", net_v, net_sub),
+            (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
         ];
 
         let mut cy = left_r.y + 14.0;
@@ -2638,25 +2680,76 @@ impl PulseUi {
                 };
                 (title, big, vals, (peak * 1.2).max(2.0), stats)
             }
+            PerfMetric::Gpu => {
+                let vals = state.gpu_history.to_vec();
+                let s = state.latest.as_ref().map(|x| &x.summary);
+                let title = s
+                    .map(|x| {
+                        if x.gpu_name.is_empty() {
+                            "GPU · 未检测到独立适配器".to_owned()
+                        } else {
+                            format!("GPU · {}", x.gpu_name)
+                        }
+                    })
+                    .unwrap_or_else(|| "GPU".to_owned());
+                let big = s
+                    .map(|x| {
+                        if x.gpu_name.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            format!("{:.1}%", x.gpu_utilization_percent)
+                        }
+                    })
+                    .unwrap_or_else(|| "—".to_owned());
+                let stats = if let Some(x) = s {
+                    [
+                        ("专用显存", format_mem(x.gpu_vram_total_bytes)),
+                        ("当前占用", big.clone()),
+                        ("枚举方式", "DXGI 1.1".to_owned()),
+                        ("采样间隔", format!("{} ms", self.sample_interval_ms)),
+                    ]
+                } else {
+                    [
+                        ("专用显存", "—".into()),
+                        ("当前占用", "—".into()),
+                        ("枚举方式", "—".into()),
+                        ("采样间隔", "—".into()),
+                    ]
+                };
+                (title, big, vals, 100.0, stats)
+            }
         };
 
         self.painter.draw_text(
             &title,
-            Rect::new(px, right_r.y + 22.0, pw - 140.0, 22.0),
+            Rect::new(px, right_r.y + 22.0, pw - 240.0, 22.0),
             FontStyle::Brand,
             TextAlign::Left,
             t.text_1,
         );
         self.painter.draw_text(
             "60 秒定长环形缓冲 · 按需局部重绘",
-            Rect::new(px, right_r.y + 44.0, pw - 140.0, 16.0),
+            Rect::new(px, right_r.y + 44.0, pw - 240.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
         );
+        if self.active_metric == PerfMetric::Cpu {
+            self.draw_outline_btn(
+                Rect::new(px + pw - 236.0, right_r.y + 22.0, 94.0, 26.0),
+                if self.cpu_grid_mode {
+                    "总览曲线"
+                } else {
+                    "逻辑核心"
+                },
+                self.cpu_grid_mode,
+                false,
+                UiAction::ToggleCpuGrid,
+            );
+        }
         self.painter.draw_text(
             &big_val,
-            Rect::new(px + pw - 140.0, right_r.y + 22.0, 140.0, 28.0),
+            Rect::new(px + pw - 134.0, right_r.y + 22.0, 134.0, 28.0),
             FontStyle::KpiValue,
             TextAlign::Right,
             t.text_1,
@@ -2667,25 +2760,90 @@ impl PulseUi {
         self.painter
             .stroke_rounded_rect(chart_r, 12.0, 1.0, t.border);
 
-        let mut area_fill = t.ink;
-        area_fill.a = if t.mode == ThemeMode::Dark {
-            0.14
+        if self.active_metric == PerfMetric::Cpu && self.cpu_grid_mode {
+            let cores = state
+                .latest
+                .as_ref()
+                .map(|s| s.summary.per_core_cpu.as_slice())
+                .unwrap_or(&[]);
+            if cores.is_empty() {
+                self.painter.draw_text(
+                    "等待第二次采样以计算每核占用...",
+                    chart_r,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.text_3,
+                );
+            } else {
+                let cols = if cores.len() <= 4 {
+                    2
+                } else if cores.len() <= 16 {
+                    4
+                } else {
+                    8
+                };
+                let rows_cnt = cores.len().div_ceil(cols).max(1);
+                let pad = 12.0;
+                let gap = 8.0;
+                let cell_w = (chart_r.w - pad * 2.0 - gap * (cols - 1) as f32) / cols as f32;
+                let cell_h = ((chart_r.h - pad * 2.0 - gap * (rows_cnt - 1) as f32)
+                    / rows_cnt as f32)
+                    .max(24.0);
+                for (idx, &pct) in cores.iter().enumerate() {
+                    let c = idx % cols;
+                    let rr = idx / cols;
+                    let cr = Rect::new(
+                        chart_r.x + pad + c as f32 * (cell_w + gap),
+                        chart_r.y + pad + rr as f32 * (cell_h + gap),
+                        cell_w,
+                        cell_h,
+                    );
+                    self.painter.fill_rounded_rect(cr, 6.0, t.subtle);
+                    let fill_h = ((cr.h - 4.0) * (pct / 100.0)).max(2.0);
+                    let mut bar_c = t.ink;
+                    bar_c.a = 0.16;
+                    self.painter.fill_rounded_rect(
+                        Rect::new(cr.x + 2.0, cr.y + cr.h - 2.0 - fill_h, cr.w - 4.0, fill_h),
+                        4.0,
+                        bar_c,
+                    );
+                    self.painter.draw_text(
+                        &format!("C{idx}"),
+                        Rect::new(cr.x + 6.0, cr.y + 4.0, 28.0, 14.0),
+                        FontStyle::SmallMono,
+                        TextAlign::Left,
+                        t.text_3,
+                    );
+                    self.painter.draw_text(
+                        &format!("{pct:.0}%"),
+                        Rect::new(cr.x + 6.0, cr.y + cr.h - 20.0, cr.w - 12.0, 16.0),
+                        FontStyle::SmallMono,
+                        TextAlign::Right,
+                        t.text_1,
+                    );
+                }
+            }
         } else {
-            0.08
-        };
-        self.painter.draw_area_chart(
-            Rect::new(
-                chart_r.x + 12.0,
-                chart_r.y + 10.0,
-                chart_r.w - 24.0,
-                chart_r.h - 20.0,
-            ),
-            &series,
-            max_val,
-            t.ink,
-            area_fill,
-            t.border,
-        );
+            let mut area_fill = t.ink;
+            area_fill.a = if t.mode == ThemeMode::Dark {
+                0.14
+            } else {
+                0.08
+            };
+            self.painter.draw_area_chart(
+                Rect::new(
+                    chart_r.x + 12.0,
+                    chart_r.y + 10.0,
+                    chart_r.w - 24.0,
+                    chart_r.h - 20.0,
+                ),
+                &series,
+                max_val,
+                t.ink,
+                area_fill,
+                t.border,
+            );
+        }
 
         let stats_y = chart_r.y + chart_r.h + 24.0;
         let sw = (pw - 48.0) / 4.0;

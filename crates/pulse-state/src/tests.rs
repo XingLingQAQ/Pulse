@@ -710,3 +710,34 @@ fn colon_port_search_filters_processes_by_primary_port() {
     assert_eq!(rows[0].pid, 10);
     assert_eq!(app.visible_detail_rows().len(), 1);
 }
+
+#[test]
+fn lifecycle_flash_tracks_new_and_exited_processes_for_two_seconds() {
+    let mut app = AppState::new();
+    let mut s1 = snapshot(vec![process(10, "a.exe", 100, 1.0)]);
+    s1.timestamp_ms = 1000;
+    app.apply_snapshot(Arc::new(s1));
+    assert!(app.new_pids.is_empty());
+
+    let mut s2 = snapshot(vec![process(20, "b.exe", 200, 2.0)]);
+    s2.timestamp_ms = 2000;
+    app.apply_snapshot(Arc::new(s2));
+    let items = app.visible_process_items();
+    assert!(
+        items
+            .iter()
+            .any(|i| i.row.pid == 20 && i.lifecycle == LifecycleState::New)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i.row.pid == 10 && i.lifecycle == LifecycleState::Exited)
+    );
+
+    let mut s3 = snapshot(vec![process(20, "b.exe", 200, 2.0)]);
+    s3.timestamp_ms = 5000;
+    app.apply_snapshot(Arc::new(s3));
+    let later = app.visible_process_items();
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].lifecycle, LifecycleState::Normal);
+}
