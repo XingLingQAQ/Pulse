@@ -2961,9 +2961,9 @@ impl PulseUi {
 
         self.painter.draw_text(
             "名称",
-            Rect::new(hdr_r.x, hdr_r.y, name_w, hdr_r.h),
+            Rect::new(hdr_r.x + 12.0, hdr_r.y, (name_w - 12.0).max(20.0), hdr_r.h),
             FontStyle::Small,
-            TextAlign::Center,
+            TextAlign::Left,
             t.text_3,
         );
         let mut cx = hdr_r.x + name_w;
@@ -3214,7 +3214,7 @@ impl PulseUi {
                     format_text(&mut self.fmt_buf, format_args!("{}", row.pid)),
                     Rect::new(vx, rr.y, pid_w, rr.h),
                     FontStyle::Mono,
-                    TextAlign::Right,
+                    TextAlign::Center,
                     t.text_3,
                 );
                 vx += pid_w;
@@ -3279,7 +3279,7 @@ impl PulseUi {
                 format_text(&mut self.fmt_buf, format_args!("{:.1}%", row.cpu_percent)),
                 Rect::new(vx, rr.y, cpu_w, rr.h),
                 FontStyle::Mono,
-                TextAlign::Right,
+                TextAlign::Center,
                 if row.cpu_percent >= 5.0 {
                     t.text_1
                 } else {
@@ -3297,7 +3297,7 @@ impl PulseUi {
                     gpu_txt,
                     Rect::new(vx, rr.y, gpu_w, rr.h),
                     FontStyle::Mono,
-                    TextAlign::Right,
+                    TextAlign::Center,
                     if row.gpu_percent >= 1.0 {
                         t.text_1
                     } else {
@@ -3310,7 +3310,7 @@ impl PulseUi {
                 format_mem_into(&mut self.fmt_buf, row.memory_bytes),
                 Rect::new(vx, rr.y, mem_w, rr.h),
                 FontStyle::Mono,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_2,
             );
             vx += mem_w;
@@ -3326,7 +3326,7 @@ impl PulseUi {
                     dsk_txt,
                     Rect::new(vx, rr.y, disk_w, rr.h),
                     FontStyle::Mono,
-                    TextAlign::Right,
+                    TextAlign::Center,
                     t.text_3,
                 );
                 vx += disk_w;
@@ -3351,7 +3351,7 @@ impl PulseUi {
                     net_txt,
                     Rect::new(vx, rr.y, net_w, rr.h),
                     FontStyle::Mono,
-                    TextAlign::Right,
+                    TextAlign::Center,
                     if row.net_bps > 0 { t.text_1 } else { t.text_3 },
                 );
                 vx += net_w;
@@ -3365,7 +3365,7 @@ impl PulseUi {
                     th_txt,
                     Rect::new(vx, rr.y, thr_w, rr.h),
                     FontStyle::SmallMono,
-                    TextAlign::Right,
+                    TextAlign::Center,
                     t.text_3,
                 );
                 vx += thr_w;
@@ -3381,9 +3381,9 @@ impl PulseUi {
                 };
                 self.painter.draw_text(
                     port_txt,
-                    Rect::new(vx, rr.y, (port_w - 4.0).max(16.0), rr.h),
+                    Rect::new(vx, rr.y, port_w, rr.h),
                     FontStyle::Mono,
-                    TextAlign::Right,
+                    TextAlign::Center,
                     port_color,
                 );
             }
@@ -5549,17 +5549,22 @@ impl PulseUi {
 
         self.painter.draw_text(
             "应用",
-            Rect::new(hdr.x, hdr.y, name_w, hdr.h),
+            Rect::new(hdr.x + 12.0, hdr.y, (name_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
-            TextAlign::Center,
+            TextAlign::Left,
             t.text_3,
         );
         self.push_col_divider(hdr.x + name_w, hdr, 3, 0, 200.0, 120.0, 720.0, false);
         self.painter.draw_text(
             "命令行 / 路径",
-            Rect::new(hdr.x + name_w, hdr.y, cmd_w, hdr.h),
+            Rect::new(
+                hdr.x + name_w + 12.0,
+                hdr.y,
+                (cmd_w - 12.0).max(20.0),
+                hdr.h,
+            ),
             FontStyle::Small,
-            TextAlign::Center,
+            TextAlign::Left,
             t.text_3,
         );
         self.push_col_divider(hdr.x + name_w + cmd_w, hdr, 3, 1, 104.0, 56.0, 320.0, true);
@@ -5619,7 +5624,12 @@ impl PulseUi {
             );
             self.painter.draw_text(
                 &item.command,
-                Rect::new(rr.x + 10.0 + name_w, rr.y, cmd_w - 12.0, rr.h),
+                Rect::new(
+                    rr.x + 10.0 + name_w + 12.0,
+                    rr.y,
+                    (cmd_w - 20.0).max(20.0),
+                    rr.h,
+                ),
                 FontStyle::SmallMono,
                 TextAlign::Left,
                 t.text_3,
@@ -5633,10 +5643,16 @@ impl PulseUi {
                 src_label,
                 Rect::new(rr.x + 10.0 + name_w + cmd_w, rr.y, src_w, rr.h),
                 FontStyle::SmallMono,
-                TextAlign::Left,
+                TextAlign::Center,
                 t.text_3,
             );
-            let sw_r = Rect::new(rr.x + rr.w - 42.0, rr.y + 9.0, 32.0, 18.0);
+            let state_x = rr.x + 10.0 + name_w + cmd_w + src_w;
+            let sw_r = Rect::new(
+                (state_x + (state_w - 32.0) * 0.5).round(),
+                rr.y + 9.0,
+                32.0,
+                18.0,
+            );
             self.draw_pill_switch(sw_r, item.enabled, UiAction::ToggleStartup(idx));
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{}", item.name);
@@ -5689,9 +5705,9 @@ impl PulseUi {
 
         self.painter.draw_text(
             "用户",
-            Rect::new(hdr.x, hdr.y, user_w, hdr.h),
+            Rect::new(hdr.x + 12.0, hdr.y, (user_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
-            TextAlign::Center,
+            TextAlign::Left,
             t.text_3,
         );
         let mut cx = hdr.x + user_w;
@@ -5797,7 +5813,7 @@ impl PulseUi {
                 &sname,
                 Rect::new(vx, rr.y, sess_w, rr.h),
                 FontStyle::SmallMono,
-                TextAlign::Left,
+                TextAlign::Center,
                 t.text_3,
             );
             vx += sess_w;
@@ -5809,13 +5825,15 @@ impl PulseUi {
                 SessionState::Listen => "监听",
                 SessionState::Other(_) => "其他",
             };
-            self.draw_mini_badge(Rect::new(vx, rr.y + 8.0, 52.0, 20.0), st_label);
+            let badge_w = 52.0;
+            let badge_x = (vx + (st_w - badge_w) * 0.5).round();
+            self.draw_mini_badge(Rect::new(badge_x, rr.y + 8.0, badge_w, 20.0), st_label);
             vx += st_w;
             self.painter.draw_text(
                 format_text(&mut self.fmt_buf, format_args!("{:.1}%", u.cpu_percent)),
                 Rect::new(vx, rr.y, cpu_w, rr.h),
                 FontStyle::Mono,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_2,
             );
             vx += cpu_w;
@@ -5823,20 +5841,26 @@ impl PulseUi {
                 format_mem_into(&mut self.fmt_buf, u.memory_bytes),
                 Rect::new(vx, rr.y, mem_w, rr.h),
                 FontStyle::Mono,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_2,
             );
             vx += mem_w;
 
-            let disc_r = Rect::new(vx + act_w - 78.0, rr.y, 34.0, rr.h);
-            let logoff_r = Rect::new(vx + act_w - 38.0, rr.y, 34.0, rr.h);
-            self.painter
-                .draw_text("断开", disc_r, FontStyle::Small, TextAlign::Right, t.text_2);
+            let act_start = (vx + (act_w - 74.0) * 0.5).round();
+            let disc_r = Rect::new(act_start, rr.y, 34.0, rr.h);
+            let logoff_r = Rect::new(act_start + 40.0, rr.y, 34.0, rr.h);
+            self.painter.draw_text(
+                "断开",
+                disc_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                t.text_2,
+            );
             self.painter.draw_text(
                 "注销",
                 logoff_r,
                 FontStyle::Small,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.danger,
             );
             self.hit_regions.push(HitRegion {
@@ -5896,9 +5920,9 @@ impl PulseUi {
 
         self.painter.draw_text(
             "名称",
-            Rect::new(hdr.x, hdr.y, name_w, hdr.h),
+            Rect::new(hdr.x + 12.0, hdr.y, (name_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
-            TextAlign::Center,
+            TextAlign::Left,
             t.text_3,
         );
         let mut cx = hdr.x + name_w;
@@ -5959,9 +5983,9 @@ impl PulseUi {
         self.draw_static_col_divider(cx, hdr);
         self.painter.draw_text(
             "描述",
-            Rect::new(cx, hdr.y, desc_w, hdr.h),
+            Rect::new(cx + 12.0, hdr.y, (desc_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
-            TextAlign::Center,
+            TextAlign::Left,
             t.text_3,
         );
 
@@ -6017,7 +6041,7 @@ impl PulseUi {
                 format_text(&mut label_buf, format_args!("{}", row.pid)),
                 Rect::new(vx, rr.y, pid_w, rr.h),
                 FontStyle::Mono,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_3,
             );
             vx += pid_w;
@@ -6027,9 +6051,9 @@ impl PulseUi {
                 } else {
                     "正在运行"
                 },
-                Rect::new(vx + 10.0, rr.y, st_w - 10.0, rr.h),
+                Rect::new(vx, rr.y, st_w, rr.h),
                 FontStyle::Small,
-                TextAlign::Left,
+                TextAlign::Center,
                 t.text_2,
             );
             vx += st_w;
@@ -6039,9 +6063,9 @@ impl PulseUi {
                 } else {
                     &row.user
                 },
-                Rect::new(vx, rr.y, user_w - 6.0, rr.h),
+                Rect::new(vx + 4.0, rr.y, (user_w - 8.0).max(16.0), rr.h),
                 FontStyle::Small,
-                TextAlign::Left,
+                TextAlign::Center,
                 t.text_3,
             );
             vx += user_w;
@@ -6049,7 +6073,7 @@ impl PulseUi {
                 format_text(&mut label_buf, format_args!("{:.1}%", row.cpu_percent)),
                 Rect::new(vx, rr.y, cpu_w, rr.h),
                 FontStyle::Mono,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_2,
             );
             vx += cpu_w;
@@ -6057,7 +6081,7 @@ impl PulseUi {
                 format_mem_into(&mut self.fmt_buf, row.private_working_set),
                 Rect::new(vx, rr.y, mem_w, rr.h),
                 FontStyle::Mono,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_2,
             );
             vx += mem_w;
@@ -6069,7 +6093,7 @@ impl PulseUi {
                 },
                 Rect::new(vx, rr.y, arch_w, rr.h),
                 FontStyle::SmallMono,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_3,
             );
             vx += arch_w;
@@ -6164,9 +6188,9 @@ impl PulseUi {
 
         self.painter.draw_text(
             "名称",
-            Rect::new(hdr.x, hdr.y, name_w, hdr.h),
+            Rect::new(hdr.x + 12.0, hdr.y, (name_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
-            TextAlign::Center,
+            TextAlign::Left,
             t.text_3,
         );
         let mut cx = hdr.x + name_w;
@@ -6182,9 +6206,9 @@ impl PulseUi {
         self.push_col_divider(cx, hdr, 2, 1, 66.0, 56.0, 320.0, false);
         self.painter.draw_text(
             "描述",
-            Rect::new(cx, hdr.y, desc_w, hdr.h),
+            Rect::new(cx + 12.0, hdr.y, (desc_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
-            TextAlign::Center,
+            TextAlign::Left,
             t.text_3,
         );
         cx += desc_w;
@@ -6253,7 +6277,7 @@ impl PulseUi {
             let mut vx = rr.x + 10.0;
             self.painter.draw_text(
                 &s.name,
-                Rect::new(vx, rr.y, name_w - 8.0, rr.h),
+                Rect::new(vx + 12.0, rr.y, (name_w - 18.0).max(20.0), rr.h),
                 FontStyle::Mono,
                 TextAlign::Left,
                 t.text_1,
@@ -6268,7 +6292,7 @@ impl PulseUi {
                 &pid_str,
                 Rect::new(vx, rr.y, pid_w, rr.h),
                 FontStyle::Mono,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_3,
             );
             vx += pid_w;
@@ -6294,7 +6318,9 @@ impl PulseUi {
                 ServiceStatus::StopPending => "正在停止",
                 ServiceStatus::Other(_) => "其他",
             };
-            self.draw_mini_badge(Rect::new(vx, rr.y + 8.0, 60.0, 20.0), st_txt);
+            let badge_w = 60.0;
+            let badge_x = (vx + (st_w - badge_w) * 0.5).round();
+            self.draw_mini_badge(Rect::new(badge_x, rr.y + 8.0, badge_w, 20.0), st_txt);
             vx += st_w;
 
             let type_txt = match s.start_type {
@@ -6310,26 +6336,27 @@ impl PulseUi {
                 type_txt,
                 Rect::new(vx, rr.y, type_w, rr.h),
                 FontStyle::Small,
-                TextAlign::Left,
+                TextAlign::Center,
                 t.text_3,
             );
             vx += type_w;
 
-            let toggle_r = Rect::new(vx + act_w - 78.0, rr.y, 34.0, rr.h);
-            let restart_r = Rect::new(vx + act_w - 38.0, rr.y, 34.0, rr.h);
+            let act_start = (vx + (act_w - 74.0) * 0.5).round();
+            let toggle_r = Rect::new(act_start, rr.y, 34.0, rr.h);
+            let restart_r = Rect::new(act_start + 40.0, rr.y, 34.0, rr.h);
             let is_running = s.status == ServiceStatus::Running;
             self.painter.draw_text(
                 if is_running { "停止" } else { "启动" },
                 toggle_r,
                 FontStyle::Small,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_2,
             );
             self.painter.draw_text(
                 "重启",
                 restart_r,
                 FontStyle::Small,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_2,
             );
             self.hit_regions.push(HitRegion {
@@ -6673,9 +6700,9 @@ impl PulseUi {
 
                 self.painter.draw_text(
                     "进程",
-                    Rect::new(hdr.x, hdr.y, proc_w, hdr.h),
+                    Rect::new(hdr.x + 12.0, hdr.y, (proc_w - 12.0).max(20.0), hdr.h),
                     FontStyle::Small,
-                    TextAlign::Center,
+                    TextAlign::Left,
                     t.text_3,
                 );
                 let mut cx = hdr.x + proc_w;
@@ -6700,9 +6727,9 @@ impl PulseUi {
                 self.draw_static_col_divider(cx, hdr);
                 self.painter.draw_text(
                     "完整路径",
-                    Rect::new(cx, hdr.y, path_w, hdr.h),
+                    Rect::new(cx + 12.0, hdr.y, (path_w - 12.0).max(20.0), hdr.h),
                     FontStyle::Small,
-                    TextAlign::Center,
+                    TextAlign::Left,
                     t.text_3,
                 );
                 cx += path_w;
@@ -6810,7 +6837,7 @@ impl PulseUi {
                         format_text(&mut label_buf, format_args!("{}", row.pid)),
                         Rect::new(rx, rr.y, pid_w, rr.h),
                         FontStyle::Mono,
-                        TextAlign::Right,
+                        TextAlign::Center,
                         t.text_3,
                     );
                     rx += pid_w;
@@ -6827,9 +6854,9 @@ impl PulseUi {
                     };
                     self.painter.draw_text(
                         &status_txt,
-                        Rect::new(rx + 12.0, rr.y, type_w - 18.0, rr.h),
+                        Rect::new(rx + 4.0, rr.y, (type_w - 8.0).max(20.0), rr.h),
                         FontStyle::Small,
-                        TextAlign::Left,
+                        TextAlign::Center,
                         t.text_2,
                     );
                     rx += type_w;
@@ -6843,27 +6870,28 @@ impl PulseUi {
                     };
                     self.painter.draw_text(
                         path_txt,
-                        Rect::new(rx, rr.y, path_w - 10.0, rr.h),
+                        Rect::new(rx + 12.0, rr.y, (path_w - 18.0).max(20.0), rr.h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
                         t.text_3,
                     );
                     rx += path_w;
 
-                    let detail_r = Rect::new(rx + act_w - 122.0, rr.y, 56.0, rr.h);
-                    let kill_r = Rect::new(rx + act_w - 60.0, rr.y, 56.0, rr.h);
+                    let act_start = (rx + (act_w - 118.0) * 0.5).round();
+                    let detail_r = Rect::new(act_start, rr.y, 56.0, rr.h);
+                    let kill_r = Rect::new(act_start + 62.0, rr.y, 56.0, rr.h);
                     self.painter.draw_text(
                         "查看详情",
                         detail_r,
                         FontStyle::Small,
-                        TextAlign::Right,
+                        TextAlign::Center,
                         t.text_2,
                     );
                     self.painter.draw_text(
                         "结束任务",
                         kill_r,
                         FontStyle::Small,
-                        TextAlign::Right,
+                        TextAlign::Center,
                         if row.pid > 4 { t.danger } else { t.text_3 },
                     );
                     self.hit_regions.push(HitRegion {
@@ -6947,9 +6975,9 @@ impl PulseUi {
                 self.push_col_divider(cx, hdr, 4, 1, 86.0, 56.0, 320.0, false);
                 self.painter.draw_text(
                     "所属进程",
-                    Rect::new(cx, hdr.y, proc_w, hdr.h),
+                    Rect::new(cx + 12.0, hdr.y, (proc_w - 12.0).max(20.0), hdr.h),
                     FontStyle::Small,
-                    TextAlign::Center,
+                    TextAlign::Left,
                     t.text_3,
                 );
                 cx += proc_w;
@@ -7028,7 +7056,12 @@ impl PulseUi {
                         PortProtocol::Tcp => "TCP",
                         PortProtocol::Udp => "UDP",
                     };
-                    self.draw_mini_badge(Rect::new(vx, rr.y + 8.0, 38.0, 20.0), proto_txt);
+                    let proto_badge_w = 38.0;
+                    let proto_badge_x = (vx + (proto_w - proto_badge_w) * 0.5).round();
+                    self.draw_mini_badge(
+                        Rect::new(proto_badge_x, rr.y + 8.0, proto_badge_w, 20.0),
+                        proto_txt,
+                    );
                     vx += proto_w;
 
                     let addr_port = format_text(
@@ -7037,18 +7070,18 @@ impl PulseUi {
                     );
                     self.painter.draw_text(
                         &addr_port,
-                        Rect::new(vx, rr.y, addr_w - 8.0, rr.h),
+                        Rect::new(vx + 4.0, rr.y, (addr_w - 8.0).max(20.0), rr.h),
                         FontStyle::SmallMono,
-                        TextAlign::Left,
+                        TextAlign::Center,
                         t.text_1,
                     );
                     vx += addr_w;
 
                     self.painter.draw_text(
                         p.state,
-                        Rect::new(vx, rr.y, state_w - 8.0, rr.h),
+                        Rect::new(vx, rr.y, state_w, rr.h),
                         FontStyle::Small,
-                        TextAlign::Left,
+                        TextAlign::Center,
                         t.text_3,
                     );
                     vx += state_w;
@@ -7065,11 +7098,16 @@ impl PulseUi {
                         .unwrap_or("");
                     self.draw_process_icon(
                         exe_path,
-                        Rect::new(vx, rr.y + (self.row_height() - 18.0) * 0.5, 18.0, 18.0),
+                        Rect::new(
+                            vx + 12.0,
+                            rr.y + (self.row_height() - 18.0) * 0.5,
+                            18.0,
+                            18.0,
+                        ),
                     );
                     self.painter.draw_text(
                         &p.process_name,
-                        Rect::new(vx + 26.0, rr.y, proc_w - 32.0, rr.h),
+                        Rect::new(vx + 38.0, rr.y, (proc_w - 44.0).max(20.0), rr.h),
                         FontStyle::BodyMedium,
                         TextAlign::Left,
                         t.text_1,
@@ -7080,25 +7118,26 @@ impl PulseUi {
                         format_text(&mut label_buf, format_args!("{}", p.pid)),
                         Rect::new(vx, rr.y, pid_w, rr.h),
                         FontStyle::Mono,
-                        TextAlign::Right,
+                        TextAlign::Center,
                         t.text_3,
                     );
                     vx += pid_w;
 
-                    let detail_r = Rect::new(vx + act_w - 122.0, rr.y, 56.0, rr.h);
-                    let release_r = Rect::new(vx + act_w - 60.0, rr.y, 56.0, rr.h);
+                    let act_start = (vx + (act_w - 118.0) * 0.5).round();
+                    let detail_r = Rect::new(act_start, rr.y, 56.0, rr.h);
+                    let release_r = Rect::new(act_start + 62.0, rr.y, 56.0, rr.h);
                     self.painter.draw_text(
                         "查看详情",
                         detail_r,
                         FontStyle::Small,
-                        TextAlign::Right,
+                        TextAlign::Center,
                         t.text_2,
                     );
                     self.painter.draw_text(
                         "释放端口",
                         release_r,
                         FontStyle::Small,
-                        TextAlign::Right,
+                        TextAlign::Center,
                         if p.pid > 4 { t.danger } else { t.text_3 },
                     );
                     self.hit_regions.push(HitRegion {
