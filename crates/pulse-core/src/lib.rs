@@ -58,7 +58,8 @@ pub use session::{
     SessionState, UserSession, disconnect_session, list_user_sessions, logoff_session,
 };
 pub use settings::{
-    PulseSettings, is_run_at_startup, load_settings, save_settings, set_run_at_startup,
+    CloseBehavior, PulseSettings, is_run_at_startup, load_settings, save_settings,
+    set_run_at_startup,
 };
 pub use startup::{StartupItem, StartupSource, list_startup_items, set_startup_enabled};
 pub use trust::{SignatureStatus, TrustReport, verify_process_trust};

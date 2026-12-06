@@ -11,6 +11,33 @@ use crate::{CoreError, MemoryCleanTargets};
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloseBehavior {
+    #[default]
+    Ask,
+    MinimizeToTray,
+    Exit,
+}
+
+impl CloseBehavior {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::MinimizeToTray => "minimize_to_tray",
+            Self::Exit => "exit",
+        }
+    }
+
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token.trim().trim_matches('"') {
+            "ask" => Some(Self::Ask),
+            "minimize_to_tray" => Some(Self::MinimizeToTray),
+            "exit" => Some(Self::Exit),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PulseSettings {
     pub auto_clean_mem_threshold: Option<u8>,
@@ -30,7 +57,7 @@ pub struct PulseSettings {
     pub floating_pill_auto_hide_fullscreen: bool,
     pub dock_to_taskbar: bool,
     pub launch_at_startup: bool,
-    pub minimize_to_tray: bool,
+    pub close_behavior: CloseBehavior,
     pub always_on_top: bool,
     pub default_tab: u8,
     pub tray_icon_style: u8,
@@ -61,7 +88,7 @@ impl Default for PulseSettings {
             floating_pill_auto_hide_fullscreen: true,
             dock_to_taskbar: false,
             launch_at_startup: false,
-            minimize_to_tray: true,
+            close_behavior: CloseBehavior::Ask,
             always_on_top: false,
             default_tab: 0,
             tray_icon_style: 1,
@@ -125,7 +152,7 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
     };
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"launch_at_startup\": {},\n  \"minimize_to_tray\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -149,7 +176,7 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
         s.floating_pill_auto_hide_fullscreen,
         s.dock_to_taskbar,
         s.launch_at_startup,
-        s.minimize_to_tray,
+        s.close_behavior.as_str(),
         s.always_on_top,
         s.default_tab,
         s.tray_icon_style,
@@ -224,8 +251,20 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
         extract_token(content, "dock_to_taskbar").map_or(def.dock_to_taskbar, |v| v == "true");
     let launch_at_startup =
         extract_token(content, "launch_at_startup").map_or(def.launch_at_startup, |v| v == "true");
-    let minimize_to_tray =
-        extract_token(content, "minimize_to_tray").map_or(def.minimize_to_tray, |v| v == "true");
+    let close_behavior = extract_token(content, "close_behavior")
+        .and_then(CloseBehavior::from_token)
+        .or_else(|| {
+            extract_token(content, "close_to_tray")
+                .or_else(|| extract_token(content, "minimize_to_tray"))
+                .map(|v| {
+                    if v == "true" {
+                        CloseBehavior::MinimizeToTray
+                    } else {
+                        CloseBehavior::Exit
+                    }
+                })
+        })
+        .unwrap_or(def.close_behavior);
     let always_on_top =
         extract_token(content, "always_on_top").map_or(def.always_on_top, |v| v == "true");
     let default_tab = extract_token(content, "default_tab")
@@ -272,7 +311,7 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
         floating_pill_auto_hide_fullscreen,
         dock_to_taskbar,
         launch_at_startup,
-        minimize_to_tray,
+        close_behavior,
         always_on_top,
         default_tab,
         tray_icon_style,
@@ -340,7 +379,7 @@ mod tests {
             floating_pill_auto_hide_fullscreen: false,
             dock_to_taskbar: true,
             launch_at_startup: true,
-            minimize_to_tray: false,
+            close_behavior: CloseBehavior::Exit,
             always_on_top: true,
             default_tab: 8,
             tray_icon_style: 2,
@@ -389,7 +428,7 @@ mod tests {
             floating_pill_auto_hide_fullscreen: false,
             dock_to_taskbar: true,
             launch_at_startup: true,
-            minimize_to_tray: false,
+            close_behavior: CloseBehavior::MinimizeToTray,
             always_on_top: true,
             default_tab: 7,
             tray_icon_style: 0,
@@ -404,5 +443,43 @@ mod tests {
         let loaded = load_settings_from(&path);
         assert_eq!(loaded, custom);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_behavior_three_state_round_trip_and_legacy_fallback() {
+        for behavior in [
+            CloseBehavior::Ask,
+            CloseBehavior::MinimizeToTray,
+            CloseBehavior::Exit,
+        ] {
+            let s = PulseSettings {
+                close_behavior: behavior,
+                ..PulseSettings::default()
+            };
+            let raw = serialize_settings(&s);
+            assert_eq!(parse_settings(&raw).close_behavior, behavior);
+        }
+
+        assert_eq!(
+            parse_settings(r#"{"close_to_tray": true}"#).close_behavior,
+            CloseBehavior::MinimizeToTray
+        );
+        assert_eq!(
+            parse_settings(r#"{"close_to_tray": false}"#).close_behavior,
+            CloseBehavior::Exit
+        );
+        assert_eq!(
+            parse_settings(r#"{"minimize_to_tray": true}"#).close_behavior,
+            CloseBehavior::MinimizeToTray
+        );
+        assert_eq!(
+            parse_settings(r#"{"minimize_to_tray": false}"#).close_behavior,
+            CloseBehavior::Exit
+        );
+        assert_eq!(
+            parse_settings(r#"{"close_to_tray": true, "close_behavior": "ask"}"#).close_behavior,
+            CloseBehavior::Ask
+        );
+        assert_eq!(PulseSettings::default().close_behavior, CloseBehavior::Ask);
     }
 }
