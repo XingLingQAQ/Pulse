@@ -7,8 +7,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_HARDWARE,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -427,6 +428,62 @@ impl Painter {
                     width,
                     None,
                 );
+            }
+        }
+    }
+
+    pub fn draw_dashed_rect(
+        &self,
+        rect: Rect,
+        dash: f32,
+        gap: f32,
+        width: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        let step = (dash + gap).max(2.0);
+        let x0 = rect.x.round() + 0.5;
+        let y0 = rect.y.round() + 0.5;
+        let x1 = (rect.x + rect.w).round() - 0.5;
+        let y1 = (rect.y + rect.h).round() - 0.5;
+
+        let mut x = x0;
+        while x < x1 {
+            let end = (x + dash).min(x1);
+            self.draw_line(x, y0, end, y0, width, color);
+            self.draw_line(x, y1, end, y1, width, color);
+            x += step;
+        }
+        let mut y = y0;
+        while y < y1 {
+            let end = (y + dash).min(y1);
+            self.draw_line(x0, y, x0, end, width, color);
+            self.draw_line(x1, y, x1, end, width, color);
+            y += step;
+        }
+    }
+
+    pub fn push_clip(&self, rect: Rect) {
+        if let Some(target) = &self.target {
+            // SAFETY: target is active between begin() and end(); paired with pop_clip().
+            unsafe {
+                target.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: rect.x,
+                        top: rect.y,
+                        right: rect.x + rect.w,
+                        bottom: rect.y + rect.h,
+                    },
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        if let Some(target) = &self.target {
+            // SAFETY: Paired with push_clip() on the active render target.
+            unsafe {
+                target.PopAxisAlignedClip();
             }
         }
     }
