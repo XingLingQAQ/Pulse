@@ -1,4 +1,5 @@
 pub mod painter;
+pub mod pill;
 pub mod theme;
 
 use std::collections::HashSet;
@@ -153,6 +154,7 @@ pub enum UiAction {
     SetThemeDark(bool),
     SetSampleInterval(u64),
     ToggleMinimizeToTray,
+    ToggleFloatingPill,
     ToggleIfeo,
     RequestElevation,
     SetRenderPref(RenderPreference),
@@ -288,6 +290,7 @@ pub struct PulseUi {
     pub ifeo_enabled: bool,
     pub is_elevated: bool,
     pub minimize_to_tray: bool,
+    pub floating_pill_enabled: bool,
     pub sample_interval_ms: u64,
     pub mem_clean_deep: bool,
     pub auto_clean_mem_threshold: Option<u8>,
@@ -398,6 +401,7 @@ impl PulseUi {
             ifeo_enabled: false,
             is_elevated: false,
             minimize_to_tray: true,
+            floating_pill_enabled: false,
             sample_interval_ms: 1000,
             mem_clean_deep: false,
             auto_clean_mem_threshold: None,
@@ -5106,7 +5110,7 @@ impl PulseUi {
             t.text_3,
         );
         y += 22.0;
-        let card1 = Rect::new(px, y, pw, 174.0);
+        let card1 = Rect::new(px, y, pw, 232.0);
         self.painter.fill_rounded_rect(card1, 10.0, t.panel);
         self.painter.stroke_rounded_rect(card1, 10.0, 1.0, t.border);
 
@@ -5164,7 +5168,17 @@ impl PulseUi {
             self.minimize_to_tray,
             UiAction::ToggleMinimizeToTray,
         );
-        y += 196.0;
+        self.painter
+            .draw_line(px, y + 174.5, px + pw, y + 174.5, 1.0, t.border);
+
+        self.draw_setting_row_switch(
+            Rect::new(px, y + 174.0, pw, 58.0),
+            "桌面悬浮占用条",
+            "置顶单行显示 CPU · 内存 · 网速，支持拖拽贴边与全屏自动隐藏",
+            self.floating_pill_enabled,
+            UiAction::ToggleFloatingPill,
+        );
+        y += 254.0;
 
         self.painter.draw_text(
             "系统集成",
