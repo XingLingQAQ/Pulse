@@ -261,9 +261,11 @@ pub enum UiAction {
     ToggleRunAsAdmin,
     FocusRunInput,
     FocusSearch,
+    ClearSearch,
     CloseContextMenu,
     OpenPalette,
     ClosePalette,
+    ClearPaletteInput,
     ExecutePaletteIdx(usize),
     ToggleRule(usize),
     DeleteRule(usize),
@@ -385,6 +387,7 @@ pub struct PulseUi {
     pub active_metric: PerfMetric,
     pub cpu_grid_mode: bool,
     pub search_focused: bool,
+    pub text_selected_all: bool,
     pub caret_visible: bool,
     pub scroll_offset: f32,
     pub scroll_target: f32,
@@ -686,6 +689,7 @@ impl PulseUi {
             active_metric: PerfMetric::Cpu,
             cpu_grid_mode: false,
             search_focused: false,
+            text_selected_all: false,
             scroll_offset: 0.0,
             scroll_target: 0.0,
             hover_pos: (-1.0, -1.0),
@@ -884,6 +888,7 @@ impl PulseUi {
         self.rule_input_focused = false;
         self.hunter_file_focused = false;
         self.hunter_port_focused = false;
+        self.text_selected_all = false;
     }
 
     fn release_inactive_tab_data(&mut self) {
@@ -1204,14 +1209,17 @@ impl PulseUi {
         self.text_input_rects.iter().any(|r| r.contains(x, y))
     }
 
+    pub fn has_focused_text_input(&self) -> bool {
+        self.palette_open
+            || (self.run_modal_open && self.run_input_focused)
+            || self.search_focused
+            || self.rule_input_focused
+            || self.hunter_file_focused
+            || self.hunter_port_focused
+    }
+
     pub fn has_text_focus(&self) -> bool {
-        self.window_focused
-            && (self.palette_open
-                || (self.run_modal_open && self.run_input_focused)
-                || self.search_focused
-                || self.rule_input_focused
-                || self.hunter_file_focused
-                || self.hunter_port_focused)
+        self.window_focused && self.has_focused_text_input()
     }
 
     pub fn reset_caret(&mut self) {
@@ -1326,12 +1334,30 @@ impl PulseUi {
             let text_w = self.painter.measure_text_width(text, style);
             let overflow = (text_w - (rect.w - 3.0)).max(0.0);
             let text_rect = Rect::new(rect.x - overflow, rect.y, text_w + 8.0, rect.h);
+            let selected = focused && self.text_selected_all;
+            if selected {
+                let sel_h = match style {
+                    FontStyle::Small | FontStyle::SmallMono => 16.0,
+                    _ => 18.0,
+                };
+                let sel_y = (rect.y + (rect.h - sel_h) * 0.5).round();
+                self.painter.fill_rounded_rect(
+                    Rect::new(
+                        (rect.x - overflow).round(),
+                        sel_y,
+                        text_w.ceil().max(4.0),
+                        sel_h,
+                    ),
+                    3.0,
+                    fade_color(t.accent, alpha),
+                );
+            }
             self.painter.draw_text(
                 text,
                 text_rect,
                 style,
                 TextAlign::Left,
-                fade_color(t.text_1, alpha),
+                fade_color(if selected { t.accent_inv } else { t.text_1 }, alpha),
             );
         }
         if focused {
@@ -1344,7 +1370,10 @@ impl PulseUi {
             let caret_y = (rect.y + (rect.h - caret_h) * 0.5).round();
             self.active_ime_pos
                 .set(Some((caret_x, caret_y + caret_h + 2.0)));
-            if self.window_focused && self.caret_visible {
+            if self.window_focused
+                && self.caret_visible
+                && !(self.text_selected_all && !text.is_empty())
+            {
                 self.painter.fill_rect(
                     Rect::new(caret_x, caret_y, 1.5, caret_h),
                     fade_color(t.ink, alpha),
@@ -2799,30 +2828,58 @@ impl PulseUi {
                 },
             );
 
+            let has_query = !state.search_query.is_empty();
+            let text_right_pad = if has_query { 34.0 } else { 50.0 };
             self.draw_text_with_caret(
                 &state.search_query,
                 "搜索进程、服务、:端口 或拖入文件查占用",
                 Rect::new(
                     search_r.x + 12.0,
                     search_r.y,
-                    (search_r.w - 62.0).max(0.0),
+                    (search_r.w - 12.0 - text_right_pad).max(0.0),
                     search_r.h,
                 ),
                 FontStyle::Small,
                 self.search_focused,
                 1.0,
             );
-            self.painter.draw_text(
-                "Ctrl+F",
-                Rect::new(search_r.x + search_r.w - 50.0, search_r.y, 40.0, search_r.h),
-                FontStyle::SmallMono,
-                TextAlign::Right,
-                t.text_3,
-            );
             self.hit_regions.push(HitRegion {
                 rect: search_r,
                 action: UiAction::FocusSearch,
             });
+            if has_query {
+                let clear_r =
+                    Rect::new(search_r.x + search_r.w - 26.0, search_r.y + 4.0, 20.0, 20.0);
+                let clear_hovered = !self.any_overlay_open()
+                    && !self.col_menu_open
+                    && clear_r.contains(self.hover_pos.0, self.hover_pos.1);
+                if clear_hovered {
+                    self.painter.fill_rounded_rect(
+                        clear_r,
+                        5.0,
+                        if self.mouse_down { t.selected } else { t.hover },
+                    );
+                }
+                self.painter.draw_text(
+                    "×",
+                    clear_r,
+                    FontStyle::BodyMedium,
+                    TextAlign::Center,
+                    if clear_hovered { t.text_1 } else { t.text_3 },
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: clear_r,
+                    action: UiAction::ClearSearch,
+                });
+            } else {
+                self.painter.draw_text(
+                    "Ctrl+F",
+                    Rect::new(search_r.x + search_r.w - 50.0, search_r.y, 40.0, search_r.h),
+                    FontStyle::SmallMono,
+                    TextAlign::Right,
+                    t.text_3,
+                );
+            }
             #[cfg(test)]
             self.header_control_rects.push(search_r);
         } else {
@@ -9283,21 +9340,51 @@ impl PulseUi {
         self.painter.fill_rounded_rect(inp, 8.0, t.subtle);
         self.painter
             .stroke_rounded_rect(inp, 8.0, 1.0, t.border_strong);
+        let has_palette_input = !self.palette_input.is_empty();
+        let palette_right_pad = if has_palette_input { 36.0 } else { 58.0 };
         self.draw_text_with_caret(
             &self.palette_input,
             "输入指令 (kill :8080 / eco / trim / svc / theme) 或搜索进程...",
-            Rect::new(inp.x + 12.0, inp.y, inp.w - 58.0, inp.h),
+            Rect::new(
+                inp.x + 12.0,
+                inp.y,
+                (inp.w - 12.0 - palette_right_pad).max(0.0),
+                inp.h,
+            ),
             FontStyle::SmallMono,
             true,
             1.0,
         );
-        self.painter.draw_text(
-            "Esc",
-            Rect::new(inp.x + inp.w - 46.0, inp.y, 36.0, inp.h),
-            FontStyle::SmallMono,
-            TextAlign::Right,
-            t.text_3,
-        );
+        if has_palette_input {
+            let clear_r = Rect::new(inp.x + inp.w - 30.0, inp.y + 7.0, 22.0, 22.0);
+            let clear_hovered = clear_r.contains(self.hover_pos.0, self.hover_pos.1);
+            if clear_hovered {
+                self.painter.fill_rounded_rect(
+                    clear_r,
+                    5.0,
+                    if self.mouse_down { t.selected } else { t.hover },
+                );
+            }
+            self.painter.draw_text(
+                "×",
+                clear_r,
+                FontStyle::BodyMedium,
+                TextAlign::Center,
+                if clear_hovered { t.text_1 } else { t.text_3 },
+            );
+            self.hit_regions.push(HitRegion {
+                rect: clear_r,
+                action: UiAction::ClearPaletteInput,
+            });
+        } else {
+            self.painter.draw_text(
+                "Esc",
+                Rect::new(inp.x + inp.w - 46.0, inp.y, 36.0, inp.h),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                t.text_3,
+            );
+        }
 
         let mut sy = card.y + 60.0;
         let sel = self
@@ -11356,6 +11443,82 @@ mod tests {
             assert_eq!(ui.col_w(0, 1, 78.0), 73.0);
             assert_eq!(ui.col_w(0, 0, 60.0) + ui.col_w(0, 1, 78.0), sum_before);
 
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn search_and_palette_clear_buttons_hit_test_and_selection_render()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+        // SAFETY: CreateWindowExW creates a temporary hidden STATIC popup window for offscreen UI testing.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("PulseUiSearchClearTest"),
+                WS_POPUP,
+                0,
+                0,
+                1240,
+                780,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut state = AppState::new();
+            state.search_query = "chrome.exe".to_owned();
+
+            let mut ui = PulseUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.search_focused = true;
+            ui.text_selected_all = true;
+            ui.paint(hwnd, &state);
+
+            let clear_region = ui
+                .hit_regions
+                .iter()
+                .find(|r| r.action == UiAction::ClearSearch)
+                .map(|r| r.rect)
+                .expect("ClearSearch hit region missing when search_query is non-empty");
+            assert!(clear_region.x >= ui.search_rect.x + ui.search_rect.w - 32.0);
+            assert_eq!(
+                ui.hit_test(
+                    clear_region.x + clear_region.w * 0.5,
+                    clear_region.y + clear_region.h * 0.5,
+                ),
+                UiAction::ClearSearch
+            );
+            assert_eq!(
+                ui.hit_test(ui.search_rect.x + 16.0, ui.search_rect.y + 14.0),
+                UiAction::FocusSearch
+            );
+
+            ui.palette_open = true;
+            ui.palette_input = "kill :8080".to_owned();
+            ui.paint(hwnd, &state);
+            let palette_clear = ui
+                .hit_regions
+                .iter()
+                .find(|r| r.action == UiAction::ClearPaletteInput)
+                .map(|r| r.rect)
+                .expect("ClearPaletteInput hit region missing when palette_input is non-empty");
+            assert_eq!(
+                ui.hit_test(
+                    palette_clear.x + palette_clear.w * 0.5,
+                    palette_clear.y + palette_clear.h * 0.5,
+                ),
+                UiAction::ClearPaletteInput
+            );
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.
