@@ -97,6 +97,7 @@ pub fn format_unix_local(unix_secs: u64) -> String {
         dwHighDateTime: (ft_ticks >> 32) as u32,
     };
     let mut local_ft = FILETIME::default();
+    // SAFETY: utc_ft and local_ft are valid stack-allocated FILETIME structs.
     let local_ticks = unsafe {
         if FileTimeToLocalFileTime(&utc_ft, &mut local_ft).is_ok() {
             ((local_ft.dwHighDateTime as u64) << 32) | (local_ft.dwLowDateTime as u64)

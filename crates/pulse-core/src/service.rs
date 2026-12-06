@@ -225,6 +225,7 @@ fn query_service_meta(
     };
     if ok.is_err() && needed as usize > config_buf.len() {
         config_buf.resize(needed as usize, 0);
+        // SAFETY: svc.0 is a live SC_HANDLE and config_buf was resized to needed bytes.
         let _ = unsafe {
             QueryServiceConfigW(
                 svc.0,
@@ -280,6 +281,7 @@ fn query_service_meta(
     };
     if dok.is_err() && dneed as usize > desc_buf.len() {
         desc_buf.resize(dneed as usize, 0);
+        // SAFETY: svc.0 is a live SC_HANDLE and desc_buf was resized to dneed bytes.
         let _ = unsafe {
             QueryServiceConfig2W(
                 svc.0,

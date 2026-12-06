@@ -305,7 +305,7 @@ fn decode_name(
     name: &UnicodeString,
     threads_end: usize,
 ) -> Result<String, CoreError> {
-    if name.length % 2 != 0 || name.length > name.maximum_length {
+    if !name.length.is_multiple_of(2) || name.length > name.maximum_length {
         return Err(invalid_data());
     }
     let start = (name.buffer as usize)
