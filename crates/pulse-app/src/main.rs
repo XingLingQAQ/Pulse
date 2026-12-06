@@ -11,13 +11,14 @@ use worker::QueryWorker;
 use pulse_core::{
     CloseBehavior, CoreError, HistoryPoint, HistoryStore, IconPixels, MAX_CLEAN_LOG_ENTRIES,
     MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets, ONE_DAY_SECS,
-    PaletteCommand, PulseSettings, RuleEvaluator, SEVEN_DAYS_SECS, ServiceInfo, ServiceOp,
-    TrustReport, WaitChainReport, WatchdogRule, analyze_process_wait_chain, center_process_window,
-    clean_system_memory, clean_system_memory_with_targets, default_minidump_path,
-    disconnect_session, disconnect_tcp_port_connections, empty_working_set, extract_exe_icon,
-    find_lockers_for_paths, flush_dns_cache, inspect_process, inspect_process_env,
-    inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
-    is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
+    PaletteCommand, PulseSettings, ReleaseInfo, RuleEvaluator, SEVEN_DAYS_SECS, ServiceInfo,
+    ServiceOp, TrustReport, WaitChainReport, WatchdogRule, analyze_process_wait_chain,
+    center_process_window, check_latest_release, clean_system_memory,
+    clean_system_memory_with_targets, default_minidump_path, disconnect_session,
+    disconnect_tcp_port_connections, download_and_apply_update, empty_working_set,
+    extract_exe_icon, find_lockers_for_paths, flush_dns_cache, inspect_process,
+    inspect_process_env, inspect_process_handles, inspect_process_modules, inspect_process_threads,
+    is_elevated, is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
     list_startup_items, list_user_sessions, load_clean_history, load_rules, load_settings,
     logoff_session, normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
     query_memory_overview, restart_service, resume_process, run_new_task, save_clean_history,
@@ -33,7 +34,7 @@ use pulse_ui::pill::{FloatingPillView, PillDisplayConfig, PillStyle, pill_dimens
 use pulse_ui::theme::{AccentColor, Theme, ThemeMode};
 use pulse_ui::{
     ActiveTab, AffinityPreset, DoubleClickAction, HunterLockRow, HunterMode, PulseUi, UiAction,
-    extract_exe_from_cmd,
+    UpdateStatus, extract_exe_from_cmd,
 };
 use pulse_win32::{
     CursorKind, PillHandler, PopupMenuHandler, SingleInstanceGuard, TrayIconStyle, TrayMenuCmd,
@@ -483,6 +484,14 @@ enum MaintenanceResult {
     Alert(String),
 }
 
+enum UpdateWorkerMsg {
+    Checked(Result<ReleaseInfo, String>),
+    Downloaded {
+        tag_name: String,
+        result: Result<(), String>,
+    },
+}
+
 struct PulseApp {
     state: AppState,
     shared: SharedSnapshot,
@@ -524,6 +533,10 @@ struct PulseApp {
     takeover_pid: Option<u32>,
     initial_tab: Option<u8>,
     instance_guard: Option<SingleInstanceGuard>,
+    update_tx: mpsc::Sender<UpdateWorkerMsg>,
+    update_rx: mpsc::Receiver<UpdateWorkerMsg>,
+    update_in_flight: bool,
+    update_toast_shown: bool,
 }
 
 impl PulseApp {
@@ -760,6 +773,7 @@ impl PulseApp {
         instance_guard: Option<SingleInstanceGuard>,
     ) -> Self {
         let (maintenance_output, maintenance_ready) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
         let pending_clean = Arc::new(Mutex::new(None));
         Self {
             state: AppState::new(),
@@ -808,7 +822,55 @@ impl PulseApp {
             takeover_pid,
             initial_tab,
             instance_guard,
+            update_tx,
+            update_rx,
+            update_in_flight: false,
+            update_toast_shown: false,
         }
+    }
+
+    fn spawn_update_check(&mut self, raw_hwnd: isize, delay_secs: u64) {
+        if self.update_in_flight {
+            return;
+        }
+        self.update_in_flight = true;
+        if delay_secs == 0 {
+            if let Some(ui) = &mut self.ui {
+                ui.update_status = UpdateStatus::Checking;
+            }
+        }
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            if delay_secs > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+            }
+            let res = check_latest_release(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string());
+            let _ = tx.send(UpdateWorkerMsg::Checked(res));
+            post_snapshot_ready(raw_hwnd);
+        });
+    }
+
+    fn spawn_update_download(&mut self, raw_hwnd: isize, tag_name: String, download_url: String) {
+        if self.update_in_flight {
+            return;
+        }
+        self.update_in_flight = true;
+        if let Some(ui) = &mut self.ui {
+            ui.update_status = UpdateStatus::Downloading {
+                latest_tag: tag_name.clone(),
+            };
+        }
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let res = download_and_apply_update(&download_url)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateWorkerMsg::Downloaded {
+                tag_name,
+                result: res,
+            });
+            post_snapshot_ready(raw_hwnd);
+        });
     }
 
     fn request_elevated_takeover(&self, hwnd: Option<HWND>) -> bool {
@@ -1457,6 +1519,8 @@ impl WindowHandler for PulseApp {
                 ui.sample_interval_ms = settings_copy.sample_interval_ms;
                 ui.close_behavior = settings_copy.close_behavior;
                 ui.always_on_top = settings_copy.always_on_top;
+                ui.auto_check_update = settings_copy.auto_check_update;
+                ui.auto_update = settings_copy.auto_update;
                 ui.default_tab = settings_copy.default_tab;
                 ui.tray_icon_style = settings_copy.tray_icon_style;
                 ui.launch_at_startup = startup_on;
@@ -1514,6 +1578,9 @@ impl WindowHandler for PulseApp {
         self.start_workers(hwnd.0 as isize);
         self.refresh_tab_data();
         self.restart_collector(settings_copy.sample_interval_ms);
+        if settings_copy.auto_check_update {
+            self.spawn_update_check(hwnd.0 as isize, 4);
+        }
         let (tx, rx) = mpsc::channel::<String>();
         let ready = self.icon_ready.clone();
         let raw_hwnd = hwnd.0 as isize;
@@ -2533,6 +2600,57 @@ impl WindowHandler for PulseApp {
                         "已取消主窗口置顶"
                     });
                 }
+            }
+            UiAction::ToggleAutoCheckUpdate => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.auto_check_update = !st.settings.auto_check_update;
+                    let _ = save_settings(&st.settings);
+                    st.settings.auto_check_update
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.auto_check_update = next;
+                }
+            }
+            UiAction::ToggleAutoUpdate => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.auto_update = !st.settings.auto_update;
+                    let _ = save_settings(&st.settings);
+                    st.settings.auto_update
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.auto_update = next;
+                }
+            }
+            UiAction::CheckForUpdates => {
+                self.spawn_update_check(hwnd.0 as isize, 0);
+            }
+            UiAction::InstallUpdate => {
+                let target = self.ui.as_ref().and_then(|ui| match &ui.update_status {
+                    UpdateStatus::Available {
+                        latest_tag,
+                        download_url: Some(url),
+                        ..
+                    } => Some((latest_tag.clone(), url.clone())),
+                    _ => None,
+                });
+                if let Some((tag, url)) = target {
+                    self.spawn_update_download(hwnd.0 as isize, tag, url);
+                }
+            }
+            UiAction::OpenReleasePage => {
+                let url = self
+                    .ui
+                    .as_ref()
+                    .and_then(|ui| match &ui.update_status {
+                        UpdateStatus::Available { html_url, .. } => Some(html_url.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "https://github.com/XingLingQAQ/Pulse/releases".to_owned());
+                let _ = std::process::Command::new("rundll32.exe")
+                    .args(["url.dll,FileProtocolHandler", &url])
+                    .spawn();
             }
             UiAction::CycleDefaultTab => {
                 let next = {
@@ -3677,6 +3795,68 @@ impl WindowHandler for PulseApp {
 
     fn on_snapshot_ready(&mut self, hwnd: HWND) {
         let mut dirty = false;
+        while let Ok(msg) = self.update_rx.try_recv() {
+            dirty = true;
+            self.update_in_flight = false;
+            match msg {
+                UpdateWorkerMsg::Checked(Ok(info)) => {
+                    if info.is_newer {
+                        let auto_dl = self
+                            .pill_shared
+                            .borrow()
+                            .settings
+                            .auto_update
+                            .then(|| info.download_url.clone())
+                            .flatten();
+                        let tag = info.tag_name.clone();
+                        if let Some(ui) = &mut self.ui {
+                            ui.update_status = UpdateStatus::Available {
+                                latest_tag: info.tag_name,
+                                html_url: info.html_url,
+                                download_url: info.download_url,
+                                summary: info.body_summary,
+                            };
+                            if !self.update_toast_shown {
+                                self.update_toast_shown = true;
+                                ui.show_toast(format!("发现新版本 {tag}，可在设置中更新"));
+                            }
+                        }
+                        if let Some(url) = auto_dl {
+                            self.spawn_update_download(hwnd.0 as isize, tag, url);
+                        }
+                    } else if let Some(ui) = &mut self.ui {
+                        ui.update_status = UpdateStatus::UpToDate {
+                            latest_tag: info.tag_name,
+                        };
+                    }
+                }
+                UpdateWorkerMsg::Checked(Err(err)) => {
+                    if let Some(ui) = &mut self.ui {
+                        ui.update_status = UpdateStatus::Error(err);
+                    }
+                }
+                UpdateWorkerMsg::Downloaded {
+                    tag_name,
+                    result: Ok(()),
+                } => {
+                    if let Some(ui) = &mut self.ui {
+                        ui.update_status = UpdateStatus::ReadyToRestart {
+                            latest_tag: tag_name,
+                        };
+                    }
+                    force_close_window(hwnd);
+                    return;
+                }
+                UpdateWorkerMsg::Downloaded {
+                    result: Err(err), ..
+                } => {
+                    if let Some(ui) = &mut self.ui {
+                        ui.update_status = UpdateStatus::Error(err.clone());
+                        ui.show_toast(format!("自动更新失败：{err}"));
+                    }
+                }
+            }
+        }
         if let Some(command) = self
             .launched_command
             .lock()

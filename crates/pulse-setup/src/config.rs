@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "Pulse";
-pub const APP_VERSION: &str = "0.1.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_PUBLISHER: &str = "XingLingQAQ";
 pub const DEFAULT_INSTALL_DIR: &str = r"C:\Program Files\Pulse";
 pub const UNINSTALL_REG_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Pulse";
@@ -160,7 +160,7 @@ mod tests {
     fn build_uninstall_entry_populates_standard_fields() {
         let entry = build_uninstall_entry(r"C:\Program Files\Pulse\", 2_097_152);
         assert_eq!(entry.display_name, "Pulse");
-        assert_eq!(entry.display_version, "0.1.0");
+        assert_eq!(entry.display_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(entry.publisher, "XingLingQAQ");
         assert_eq!(entry.install_location, r"C:\Program Files\Pulse");
         assert_eq!(entry.display_icon, r"C:\Program Files\Pulse\pulse.exe,0");
