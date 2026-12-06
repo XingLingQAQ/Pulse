@@ -30,14 +30,16 @@ use pulse_ui::{
     extract_exe_from_cmd,
 };
 use pulse_win32::{
-    CursorKind, PillHandler, PillMenuCmd, TrayIconStyle, TrayMenuCmd, TrayMenuState, WindowConfig,
-    WindowHandler, begin_window_spy, close_window, copy_to_clipboard, create_pill_window,
-    end_window_spy_at_cursor, hide_to_tray, invalidate, is_foreground_fullscreen,
-    launch_native_taskmgr, open_file_location, pick_files_dialog, pick_folder_dialog,
-    post_icon_ready, post_snapshot_ready, read_from_clipboard, relaunch_elevated, release_capture,
-    resize_pill_window, run_window, set_animation_timer, set_capture, set_caret_timer,
-    set_pill_visible, set_window_topmost, show_message_box, toggle_main_window_visibility,
-    toggle_maximize_window, update_tray_icon_metrics,
+    CursorKind, PillHandler, PillMenuCmd, SingleInstanceGuard, TrayIconStyle, TrayMenuCmd,
+    TrayMenuState, WindowBounds, WindowConfig, WindowHandler, activate_existing_instance,
+    begin_window_spy, close_and_wait_takeover, close_window, copy_to_clipboard, create_pill_window,
+    end_window_spy_at_cursor, get_window_bounds, hide_to_tray, invalidate,
+    is_foreground_fullscreen, launch_native_taskmgr, open_file_location, pick_files_dialog,
+    pick_folder_dialog, post_icon_ready, post_snapshot_ready, read_from_clipboard,
+    relaunch_elevated_with_args, release_capture, resize_pill_window, run_window,
+    set_animation_timer, set_capture, set_caret_timer, set_pill_visible, set_window_topmost,
+    show_message_box, toggle_main_window_visibility, toggle_maximize_window,
+    try_acquire_single_instance, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_MINIMIZE, ShowWindow};
@@ -172,10 +174,17 @@ struct PulseApp {
     animating: bool,
     caret_timer_on: bool,
     window_spy_active: bool,
+    takeover_pid: Option<u32>,
+    initial_tab: Option<u8>,
+    instance_guard: Option<SingleInstanceGuard>,
 }
 
 impl PulseApp {
-    fn new() -> Self {
+    fn new(
+        takeover_pid: Option<u32>,
+        initial_tab: Option<u8>,
+        instance_guard: Option<SingleInstanceGuard>,
+    ) -> Self {
         Self {
             state: AppState::new(),
             shared: SharedSnapshot::new(),
@@ -209,7 +218,22 @@ impl PulseApp {
             animating: false,
             caret_timer_on: false,
             window_spy_active: false,
+            takeover_pid,
+            initial_tab,
+            instance_guard,
         }
+    }
+
+    fn request_elevated_takeover(&self, hwnd: Option<HWND>) -> bool {
+        let old_pid = std::process::id();
+        let bounds = hwnd.and_then(get_window_bounds);
+        let tab = self
+            .ui
+            .as_ref()
+            .map(|u| u.active_tab.nav_index() as u8)
+            .unwrap_or(0);
+        let args = format_takeover_args(old_pid, bounds, tab);
+        relaunch_elevated_with_args(&args)
     }
 
     fn ensure_pill_created(&mut self) -> Option<HWND> {
@@ -784,12 +808,12 @@ impl PulseApp {
                 }
             }
             PaletteCommand::Elevate => {
-                let ok = relaunch_elevated();
+                let ok = self.request_elevated_takeover(self.hwnd);
                 if let Some(ui) = &mut self.ui {
                     ui.show_toast(if ok {
                         "正在请求 UAC 提权..."
                     } else {
-                        "未能发起 UAC 提权"
+                        "已取消或未能发起 UAC 提权"
                     });
                 }
             }
@@ -893,14 +917,18 @@ impl WindowHandler for PulseApp {
                 ui.launch_at_startup = startup_on;
                 ui.floating_pill_show_gpu = pill_show_gpu;
                 ui.floating_pill_auto_hide_fullscreen = pill_auto_hide;
-                ui.active_tab = match default_tab {
-                    1 => ActiveTab::Performance,
-                    2 => ActiveTab::Startup,
-                    3 => ActiveTab::Users,
-                    4 => ActiveTab::Details,
-                    5 => ActiveTab::Services,
-                    6 => ActiveTab::Hunter,
-                    _ => ActiveTab::Processes,
+                ui.active_tab = if let Some(tab_idx) = self.initial_tab {
+                    ActiveTab::from_nav_index(tab_idx)
+                } else {
+                    match default_tab {
+                        1 => ActiveTab::Performance,
+                        2 => ActiveTab::Startup,
+                        3 => ActiveTab::Users,
+                        4 => ActiveTab::Details,
+                        5 => ActiveTab::Services,
+                        6 => ActiveTab::Hunter,
+                        _ => ActiveTab::Processes,
+                    }
                 };
                 ui.ifeo_enabled = is_taskmgr_replaced();
                 ui.is_elevated = is_elevated();
@@ -959,6 +987,11 @@ impl WindowHandler for PulseApp {
                 if self.icon_queued.insert(path.to_lowercase()) {
                     let _ = tx.send(path);
                 }
+            }
+        }
+        if let Some(old_pid) = self.takeover_pid.take() {
+            if let Some(guard) = close_and_wait_takeover(old_pid) {
+                self.instance_guard = Some(guard);
             }
         }
     }
@@ -1601,7 +1634,7 @@ impl WindowHandler for PulseApp {
                             format!("{} {}", item.name, if target { "已启用" } else { "已禁用" })
                         }
                         Err(CoreError::AccessDenied) => {
-                            if relaunch_elevated() {
+                            if self.request_elevated_takeover(Some(hwnd)) {
                                 "系统启动项需管理员权限，已请求 UAC".to_string()
                             } else {
                                 "需要管理员权限才能修改此启动项".to_string()
@@ -2031,7 +2064,7 @@ impl WindowHandler for PulseApp {
                         }
                     }
                     Err(CoreError::AccessDenied) => {
-                        if relaunch_elevated() {
+                        if self.request_elevated_takeover(Some(hwnd)) {
                             "需要管理员权限，已请求 UAC 提权".to_string()
                         } else {
                             "需要管理员权限才能修改 IFEO".to_string()
@@ -2044,12 +2077,12 @@ impl WindowHandler for PulseApp {
                 }
             }
             UiAction::RequestElevation => {
-                let ok = relaunch_elevated();
+                let ok = self.request_elevated_takeover(Some(hwnd));
                 if let Some(ui) = &mut self.ui {
                     ui.show_toast(if ok {
                         "正在请求 UAC 管理员提权..."
                     } else {
-                        "未能发起 UAC 提权"
+                        "已取消或未能发起 UAC 提权"
                     });
                 }
             }
@@ -3052,15 +3085,88 @@ impl WindowHandler for PulseApp {
                 invalidate(hwnd);
             }
             TrayMenuCmd::RestartElevated => {
-                let _ = relaunch_elevated();
+                if !self.request_elevated_takeover(Some(hwnd)) {
+                    if let Some(ui) = &mut self.ui {
+                        ui.show_toast("已取消或未能发起 UAC 提权");
+                        invalidate(hwnd);
+                    }
+                }
             }
             TrayMenuCmd::ToggleMainWindow | TrayMenuCmd::Exit => {}
         }
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LaunchArgs {
+    recover_taskmgr: bool,
+    takeover_pid: Option<u32>,
+    bounds: Option<WindowBounds>,
+    tab: Option<u8>,
+}
+
+fn parse_bounds(spec: &str) -> Option<WindowBounds> {
+    let mut parts = spec.split(',');
+    let x = parts.next()?.trim().parse::<i32>().ok()?;
+    let y = parts.next()?.trim().parse::<i32>().ok()?;
+    let w = parts.next()?.trim().parse::<i32>().ok()?;
+    let h = parts.next()?.trim().parse::<i32>().ok()?;
+    let maximized = match parts.next()?.trim() {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    if parts.next().is_some() || w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(WindowBounds {
+        x,
+        y,
+        w,
+        h,
+        maximized,
+    })
+}
+
+fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
+    let mut out = LaunchArgs::default();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg.eq_ignore_ascii_case("--recover-taskmgr") {
+            out.recover_taskmgr = true;
+        } else if arg.eq_ignore_ascii_case("--takeover-pid") {
+            if let Some(val) = iter.next() {
+                out.takeover_pid = val.trim().parse::<u32>().ok().filter(|&p| p > 0);
+            }
+        } else if arg.eq_ignore_ascii_case("--bounds") {
+            if let Some(val) = iter.next() {
+                out.bounds = parse_bounds(&val);
+            }
+        } else if arg.eq_ignore_ascii_case("--tab") {
+            if let Some(val) = iter.next() {
+                out.tab = val.trim().parse::<u8>().ok().filter(|&t| t <= 7);
+            }
+        }
+    }
+    out
+}
+
+fn format_takeover_args(old_pid: u32, bounds: Option<WindowBounds>, tab: u8) -> String {
+    let mut args = format!("--takeover-pid {old_pid}");
+    if let Some(b) = bounds {
+        let max_flag = u8::from(b.maximized);
+        args.push_str(&format!(
+            " --bounds {},{},{},{},{}",
+            b.x, b.y, b.w, b.h, max_flag
+        ));
+    }
+    args.push_str(&format!(" --tab {}", tab.min(7)));
+    args
+}
+
 fn main() {
-    if std::env::args().any(|a| a.eq_ignore_ascii_case("--recover-taskmgr")) {
+    let launch = parse_launch_args(std::env::args().skip(1));
+    if launch.recover_taskmgr {
         match set_taskmgr_replacement(false) {
             Ok(()) => {
                 show_message_box(
@@ -3082,8 +3188,104 @@ fn main() {
         return;
     }
 
-    if run_window(WindowConfig::default(), PulseApp::new()).is_err() && is_taskmgr_replaced() {
+    let instance_guard = if launch.takeover_pid.is_none() {
+        let Some(guard) = try_acquire_single_instance() else {
+            let _ = activate_existing_instance();
+            return;
+        };
+        Some(guard)
+    } else {
+        None
+    };
+
+    let mut config = WindowConfig::default();
+    if let Some(b) = launch.bounds {
+        config.x = Some(b.x);
+        config.y = Some(b.y);
+        config.width = b.w.max(config.min_width);
+        config.height = b.h.max(config.min_height);
+        config.maximized = b.maximized;
+    }
+
+    let app = PulseApp::new(launch.takeover_pid, launch.tab, instance_guard);
+    if run_window(config, app).is_err() && is_taskmgr_replaced() {
         let _ = set_taskmgr_replacement(false);
         let _ = launch_native_taskmgr();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_args_parse_takeover_bounds_and_tab() {
+        let parsed = parse_launch_args([
+            "--takeover-pid".to_string(),
+            "4242".to_string(),
+            "--bounds".to_string(),
+            "120,80,1280,820,0".to_string(),
+            "--tab".to_string(),
+            "4".to_string(),
+        ]);
+        assert_eq!(
+            parsed,
+            LaunchArgs {
+                recover_taskmgr: false,
+                takeover_pid: Some(4242),
+                bounds: Some(WindowBounds {
+                    x: 120,
+                    y: 80,
+                    w: 1280,
+                    h: 820,
+                    maximized: false,
+                }),
+                tab: Some(4),
+            }
+        );
+
+        let max_multi_mon = parse_launch_args([
+            "--bounds".to_string(),
+            "-1920,0,1920,1080,1".to_string(),
+            "--tab".to_string(),
+            "7".to_string(),
+        ]);
+        assert_eq!(
+            max_multi_mon.bounds,
+            Some(WindowBounds {
+                x: -1920,
+                y: 0,
+                w: 1920,
+                h: 1080,
+                maximized: true,
+            })
+        );
+        assert_eq!(max_multi_mon.tab, Some(7));
+
+        let invalid = parse_launch_args([
+            "--takeover-pid".to_string(),
+            "0".to_string(),
+            "--bounds".to_string(),
+            "10,20,0,500,2".to_string(),
+            "--tab".to_string(),
+            "99".to_string(),
+        ]);
+        assert_eq!(invalid, LaunchArgs::default());
+
+        let formatted = format_takeover_args(
+            4242,
+            Some(WindowBounds {
+                x: -100,
+                y: 50,
+                w: 1100,
+                h: 700,
+                maximized: true,
+            }),
+            5,
+        );
+        assert_eq!(
+            formatted,
+            "--takeover-pid 4242 --bounds -100,50,1100,700,1 --tab 5"
+        );
     }
 }
