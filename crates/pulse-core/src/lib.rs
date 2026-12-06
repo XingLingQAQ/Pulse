@@ -135,6 +135,17 @@ pub struct ProcessSample {
     pub gpu_percent: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkAdapterSample {
+    pub luid: u64,
+    pub name: String,
+    pub description: String,
+    pub is_hardware: bool,
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+    pub link_speed_bps: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SystemSummary {
     pub total_cpu_percent: f32,
@@ -148,6 +159,9 @@ pub struct SystemSummary {
     pub cpu_name: String,
     pub cpu_mhz: u32,
     pub net_adapter_name: String,
+    pub net_adapters: Vec<NetworkAdapterSample>,
+    pub active_net_adapter_luid: Option<u64>,
+    pub net_link_speed_bps: u64,
     pub process_count: u32,
     pub thread_count: u32,
     pub handle_count: u32,
@@ -255,7 +269,8 @@ pub struct SystemCollector {
     cpu_mhz: u32,
     previous_cores: Vec<nt::CorePerfCounters>,
     gpu: gpu::GpuCollector,
-    previous_network: Option<net::NetworkCounters>,
+    previous_net_adapters: HashMap<u64, net::NetworkCounters>,
+    selected_net_adapter: Option<u64>,
     net_tracker: net::ProcessNetTracker,
 }
 
@@ -279,9 +294,14 @@ impl SystemCollector {
             cpu_mhz,
             previous_cores: Vec::new(),
             gpu: gpu::GpuCollector::new(),
-            previous_network: None,
+            previous_net_adapters: HashMap::new(),
+            selected_net_adapter: None,
             net_tracker: net::ProcessNetTracker::default(),
         })
+    }
+
+    pub fn set_net_adapter(&mut self, luid: Option<u64>) {
+        self.selected_net_adapter = luid;
     }
 
     pub fn collect(&mut self) -> Result<SystemSnapshot, CoreError> {
@@ -307,9 +327,26 @@ impl SystemCollector {
         let elapsed_secs = self
             .last_sample
             .map_or(0.0, |last| sampled_at.duration_since(last).as_secs_f64());
-        let (network, net_adapter_name) = net::collect()?;
-        let (net_rx_bytes_per_sec, net_tx_bytes_per_sec) =
-            network.rates(self.previous_network.as_ref(), elapsed_secs);
+        let raw_adapters = net::collect_adapters()?;
+        let mut next_net_adapters = HashMap::with_capacity(raw_adapters.len());
+        let mut net_adapters = Vec::with_capacity(raw_adapters.len());
+        for adapter in raw_adapters {
+            let (rx_bytes_per_sec, tx_bytes_per_sec) = adapter
+                .counters
+                .rates(self.previous_net_adapters.get(&adapter.luid), elapsed_secs);
+            next_net_adapters.insert(adapter.luid, adapter.counters);
+            net_adapters.push(NetworkAdapterSample {
+                luid: adapter.luid,
+                name: adapter.name,
+                description: adapter.description,
+                is_hardware: adapter.is_hardware,
+                rx_bytes_per_sec,
+                tx_bytes_per_sec,
+                link_speed_bps: adapter.link_speed_bps,
+            });
+        }
+        let (net_rx_bytes_per_sec, net_tx_bytes_per_sec, net_adapter_name, net_link_speed_bps) =
+            select_network_summary(&net_adapters, self.selected_net_adapter);
         let curr_cores = nt::query_core_counters(self.logical_cpus);
         let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
         self.previous_cores = curr_cores;
@@ -327,6 +364,9 @@ impl SystemCollector {
             cpu_name: self.cpu_name.clone(),
             cpu_mhz: self.cpu_mhz,
             net_adapter_name,
+            net_adapters,
+            active_net_adapter_luid: self.selected_net_adapter,
+            net_link_speed_bps,
             process_count: records.len() as u32,
             logical_cpus: self.logical_cpus,
             per_core_cpu,
@@ -414,7 +454,7 @@ impl SystemCollector {
         };
         std::mem::swap(&mut self.previous, &mut self.current);
         self.last_sample = Some(sampled_at);
-        self.previous_network = Some(network);
+        self.previous_net_adapters = next_net_adapters;
         Ok(SystemSnapshot {
             timestamp_ms,
             summary,
@@ -422,6 +462,37 @@ impl SystemCollector {
             ports,
         })
     }
+}
+
+fn select_network_summary(
+    adapters: &[NetworkAdapterSample],
+    selected_luid: Option<u64>,
+) -> (u64, u64, String, u64) {
+    if let Some(luid) = selected_luid {
+        return match adapters.iter().find(|a| a.luid == luid) {
+            Some(a) => (
+                a.rx_bytes_per_sec,
+                a.tx_bytes_per_sec,
+                a.name.clone(),
+                a.link_speed_bps,
+            ),
+            None => (0, 0, "所选网卡已断开".to_owned(), 0),
+        };
+    }
+    let mut rx = 0_u64;
+    let mut tx = 0_u64;
+    let mut max_link = 0_u64;
+    for a in adapters {
+        rx = rx.saturating_add(a.rx_bytes_per_sec);
+        tx = tx.saturating_add(a.tx_bytes_per_sec);
+        max_link = max_link.max(a.link_speed_bps);
+    }
+    let label = match adapters {
+        [] => String::new(),
+        [only] => only.name.clone(),
+        many => format!("全部网卡 ({})", many.len()),
+    };
+    (rx, tx, label, max_link)
 }
 
 pub fn list_listening_ports(processes: &[ProcessSample]) -> Result<Vec<ListeningPort>, CoreError> {

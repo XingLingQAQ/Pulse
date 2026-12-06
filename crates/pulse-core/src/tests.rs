@@ -282,3 +282,45 @@ fn collect_uses_cached_cpu_information() -> Result<(), CoreError> {
     }
     Ok(())
 }
+
+#[test]
+fn select_network_summary_aggregates_all_or_filters_single_adapter() {
+    let adapters = vec![
+        NetworkAdapterSample {
+            luid: 100,
+            name: "以太网".to_owned(),
+            description: "Realtek PCIe".to_owned(),
+            is_hardware: true,
+            rx_bytes_per_sec: 1_200,
+            tx_bytes_per_sec: 300,
+            link_speed_bps: 1_000_000_000,
+        },
+        NetworkAdapterSample {
+            luid: 200,
+            name: "WLAN".to_owned(),
+            description: "Intel Wi-Fi 6".to_owned(),
+            is_hardware: true,
+            rx_bytes_per_sec: 800,
+            tx_bytes_per_sec: 500,
+            link_speed_bps: 2_400_000_000,
+        },
+    ];
+
+    assert_eq!(
+        select_network_summary(&adapters, None),
+        (2_000, 800, "全部网卡 (2)".to_owned(), 2_400_000_000)
+    );
+    assert_eq!(
+        select_network_summary(&adapters[..1], None),
+        (1_200, 300, "以太网".to_owned(), 1_000_000_000)
+    );
+    assert_eq!(
+        select_network_summary(&adapters, Some(200)),
+        (800, 500, "WLAN".to_owned(), 2_400_000_000)
+    );
+    assert_eq!(
+        select_network_summary(&adapters, Some(999)),
+        (0, 0, "所选网卡已断开".to_owned(), 0)
+    );
+    assert_eq!(select_network_summary(&[], None), (0, 0, String::new(), 0));
+}
