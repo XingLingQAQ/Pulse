@@ -107,6 +107,7 @@ struct PillShared {
     rx_bps: u64,
     tx_bps: u64,
     gpu_pct: Option<f32>,
+    cpu_spark: [f32; 16],
     pill_hwnd: Option<HWND>,
     main_hwnd: Option<HWND>,
     pending_clean: Arc<Mutex<Option<(&'static str, MemoryCleanReport)>>>,
@@ -120,7 +121,7 @@ struct AppPillHandler {
 
 impl PillHandler for AppPillHandler {
     fn on_pill_paint(&mut self, hwnd: HWND) {
-        let (cfg, has_gpu, theme, cpu, mem, rx, tx, gpu, dock, saved_pos) = {
+        let (cfg, has_gpu, theme, cpu, mem, rx, tx, gpu, cpu_spark, dock, saved_pos) = {
             let st = self.shared.borrow();
             (
                 pill_cfg_from_settings(&st.settings),
@@ -131,6 +132,7 @@ impl PillHandler for AppPillHandler {
                 st.rx_bps,
                 st.tx_bps,
                 st.gpu_pct,
+                st.cpu_spark,
                 st.settings.dock_to_taskbar,
                 st.settings.floating_pill_pos,
             )
@@ -158,6 +160,7 @@ impl PillHandler for AppPillHandler {
                     rx_bps: rx,
                     tx_bps: tx,
                     gpu_pct: gpu,
+                    cpu_spark,
                 },
             );
         }
@@ -823,6 +826,7 @@ impl PulseApp {
                 rx_bps: 0,
                 tx_bps: 0,
                 gpu_pct: None,
+                cpu_spark: [0.0; 16],
                 pill_hwnd: None,
                 main_hwnd: None,
                 pending_clean,
@@ -1510,6 +1514,8 @@ impl PulseApp {
             ui.run_input.is_empty()
         } else if ui.rule_input_focused {
             ui.rule_input.is_empty()
+        } else if ui.custom_accent_focused {
+            ui.custom_accent_input.is_empty()
         } else if ui.hunter_file_focused {
             ui.hunter_file_input.is_empty()
         } else if ui.hunter_port_focused {
@@ -1535,6 +1541,9 @@ impl PulseApp {
             true
         } else if ui.rule_input_focused {
             ui.rule_input.clear();
+            true
+        } else if ui.custom_accent_focused {
+            ui.custom_accent_input.clear();
             true
         } else if ui.hunter_file_focused {
             ui.hunter_file_input.clear();
@@ -1569,6 +1578,9 @@ impl PulseApp {
         } else if ui.rule_input_focused {
             ui.rule_input.pop();
             true
+        } else if ui.custom_accent_focused {
+            ui.custom_accent_input.pop();
+            true
         } else if ui.hunter_file_focused {
             ui.hunter_file_input.pop();
             true
@@ -1601,6 +1613,9 @@ impl PulseApp {
             true
         } else if ui.rule_input_focused {
             pop_word_segment(&mut ui.rule_input);
+            true
+        } else if ui.custom_accent_focused {
+            ui.custom_accent_input.clear();
             true
         } else if ui.hunter_file_focused {
             pop_word_segment(&mut ui.hunter_file_input);
@@ -1642,6 +1657,16 @@ impl PulseApp {
                 ui.rule_input.clear();
             }
             ui.rule_input.push_str(text);
+            true
+        } else if ui.custom_accent_focused {
+            if replace {
+                ui.custom_accent_input.clear();
+            }
+            for c in text.chars() {
+                if ui.custom_accent_input.len() < 7 && (c == '#' || c.is_ascii_hexdigit()) {
+                    ui.custom_accent_input.push(c.to_ascii_uppercase());
+                }
+            }
             true
         } else if ui.hunter_file_focused {
             if replace {
@@ -1693,6 +1718,16 @@ impl PulseApp {
             }
             ui.rule_input.push(ch);
             true
+        } else if ui.custom_accent_focused {
+            if replace {
+                ui.custom_accent_input.clear();
+            }
+            if ui.custom_accent_input.len() < 7 && (ch == '#' || ch.is_ascii_hexdigit()) {
+                ui.custom_accent_input.push(ch.to_ascii_uppercase());
+                true
+            } else {
+                false
+            }
         } else if ui.hunter_file_focused {
             if replace {
                 ui.hunter_file_input.clear();
@@ -1732,7 +1767,7 @@ impl WindowHandler for PulseApp {
             } else {
                 ThemeMode::Light
             };
-            st.theme = Theme::with_accent(mode, accent);
+            st.theme = Theme::with_custom_accent(mode, accent, st.settings.custom_accent_hex);
             st.settings.clone()
         };
         let startup_on = is_run_at_startup();
@@ -1748,8 +1783,8 @@ impl WindowHandler for PulseApp {
                 } else {
                     ThemeMode::Light
                 };
-                ui.theme = Theme::with_accent(mode, accent);
-                ui.accent_color = accent;
+                ui.set_custom_accent(accent, settings_copy.custom_accent_hex);
+                ui.theme = Theme::with_custom_accent(mode, accent, settings_copy.custom_accent_hex);
                 ui.row_density = settings_copy.row_density;
                 ui.set_font_scale_pct(settings_copy.font_scale_pct);
                 ui.sample_interval_ms = settings_copy.sample_interval_ms;
@@ -1996,7 +2031,10 @@ impl WindowHandler for PulseApp {
 
         if let Some(ui) = &mut self.ui
             && ui.col_menu_open
-            && !matches!(action, UiAction::ToggleColMenu | UiAction::ToggleProcCol(_))
+            && !matches!(
+                action,
+                UiAction::ToggleColMenu | UiAction::ToggleProcCol(_) | UiAction::ToggleTreeView
+            )
         {
             ui.col_menu_open = false;
         }
@@ -2018,6 +2056,7 @@ impl WindowHandler for PulseApp {
             }
             ui.search_focused = matches!(action, UiAction::FocusSearch | UiAction::ClearSearch);
             ui.rule_input_focused = action == UiAction::FocusRuleInput;
+            ui.custom_accent_focused = action == UiAction::FocusCustomAccentInput;
             if action != UiAction::FocusHunterInput {
                 ui.hunter_file_focused = false;
                 ui.hunter_port_focused = false;
@@ -2043,6 +2082,13 @@ impl WindowHandler for PulseApp {
             UiAction::None | UiAction::CloseContextMenu => {}
             UiAction::SelectTab(tab) => self.select_tab(tab),
             UiAction::SelectMetric(metric) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.active_metric = metric;
+                    ui.reset_scroll();
+                }
+            }
+            UiAction::JumpPerfMetric(metric) => {
+                self.select_tab(ActiveTab::Performance);
                 if let Some(ui) = &mut self.ui {
                     ui.active_metric = metric;
                     ui.reset_scroll();
@@ -2230,6 +2276,68 @@ impl WindowHandler for PulseApp {
                     ui.drawer_open = false;
                 }
                 self.detail_request = None;
+            }
+            UiAction::ToggleDrawer => {
+                let opened = if let Some(ui) = &mut self.ui {
+                    ui.drawer_open = !ui.drawer_open;
+                    ui.drawer_open
+                } else {
+                    false
+                };
+                if opened {
+                    self.refresh_selected_detail();
+                } else {
+                    self.detail_request = None;
+                }
+            }
+            UiAction::FocusCustomAccentInput => {}
+            UiAction::JumpSettingsSection(idx) => {
+                if let Some(ui) = &mut self.ui
+                    && let Some(&target_y) = ui.settings_section_ys.get(idx)
+                {
+                    ui.scroll_target = target_y.max(0.0);
+                    ui.scroll_offset = ui.scroll_target;
+                }
+            }
+            UiAction::ApplyCustomAccent => {
+                let raw = self
+                    .ui
+                    .as_ref()
+                    .map(|u| {
+                        u.custom_accent_input
+                            .trim()
+                            .trim_start_matches('#')
+                            .to_owned()
+                    })
+                    .unwrap_or_default();
+                if raw.len() == 6
+                    && let Ok(hex) = u32::from_str_radix(&raw, 16)
+                {
+                    let dark = self.pill_shared.borrow().settings.theme_dark;
+                    let mode = if dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    };
+                    let theme = Theme::with_custom_accent(mode, AccentColor::Custom, Some(hex));
+                    {
+                        let mut st = self.pill_shared.borrow_mut();
+                        st.theme = theme;
+                        st.settings.accent_color = AccentColor::Custom as u8;
+                        st.settings.custom_accent_hex = Some(hex);
+                        let _ = save_settings(&st.settings);
+                    }
+                    if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                        invalidate(ph);
+                    }
+                    if let Some(ui) = &mut self.ui {
+                        ui.set_custom_accent(AccentColor::Custom, Some(hex));
+                        ui.custom_accent_focused = false;
+                        ui.show_toast(format!("已应用自定义主题色 #{hex:06X}"));
+                    }
+                } else if let Some(ui) = &mut self.ui {
+                    ui.show_toast("请输入 6 位十六进制色值，例如 #3B82F6");
+                }
             }
             UiAction::OpenProInspectorPid(pid) => {
                 self.state.selected_pid = Some(pid);
@@ -4008,6 +4116,17 @@ impl WindowHandler for PulseApp {
                     }
                 } else if query.contains('\\') || query.contains('/') {
                     self.inspect_file_locks(&query);
+                } else if !query.is_empty()
+                    && let Some(ui) = &mut self.ui
+                {
+                    if !matches!(
+                        ui.active_tab,
+                        ActiveTab::Processes | ActiveTab::Services | ActiveTab::Details
+                    ) {
+                        ui.set_active_tab(ActiveTab::Processes);
+                    }
+                    ui.search_focused = false;
+                    ui.text_selected_all = false;
                 }
                 self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
@@ -4140,6 +4259,17 @@ impl WindowHandler for PulseApp {
         }
         if dirty {
             invalidate(hwnd);
+            let pill_hwnd = {
+                let st = self.pill_shared.borrow();
+                if st.settings.floating_pill_enabled {
+                    st.pill_hwnd
+                } else {
+                    None
+                }
+            };
+            if let Some(ph) = pill_hwnd {
+                invalidate(ph);
+            }
         }
     }
 
@@ -4449,11 +4579,20 @@ impl WindowHandler for PulseApp {
                 ui.memory_overview = query_memory_overview();
             }
             {
+                let mut spark_full = [0.0f32; 60];
+                let vals = self.state.cpu_history.copy_values(&mut spark_full);
+                let mut cpu_spark = [0.0f32; 16];
+                let start = vals.len().saturating_sub(16);
+                let slice = &vals[start..];
+                let offset = 16 - slice.len();
+                cpu_spark[offset..].copy_from_slice(slice);
+
                 let mut st = self.pill_shared.borrow_mut();
                 st.cpu_pct = cpu;
                 st.mem_pct = mem_pct;
                 st.rx_bps = snap.summary.net_rx_bytes_per_sec;
                 st.tx_bps = snap.summary.net_tx_bytes_per_sec;
+                st.cpu_spark = cpu_spark;
                 st.gpu_pct =
                     if !st.settings.floating_pill_show_gpu || snap.summary.gpu_name.is_empty() {
                         None
@@ -4479,6 +4618,9 @@ impl WindowHandler for PulseApp {
             if let Some(ui) = &mut self.ui {
                 ui.floating_pill_enabled = pill_enabled;
                 ui.dock_to_taskbar = dock;
+                if !self.state.paused {
+                    ui.trigger_sampling_pulse();
+                }
             }
             if let Some(ph) = pill_hwnd {
                 if pill_enabled {
@@ -4715,7 +4857,8 @@ impl WindowHandler for PulseApp {
                 } else {
                     ThemeMode::Light
                 };
-                let theme = Theme::with_accent(mode, accent);
+                let custom_hex = self.pill_shared.borrow().settings.custom_accent_hex;
+                let theme = Theme::with_custom_accent(mode, accent, custom_hex);
                 {
                     let mut st = self.pill_shared.borrow_mut();
                     st.theme = theme;

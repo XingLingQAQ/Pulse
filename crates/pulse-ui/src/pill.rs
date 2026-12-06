@@ -145,6 +145,7 @@ pub struct PillMetrics {
     pub rx_bps: u64,
     pub tx_bps: u64,
     pub gpu_pct: Option<f32>,
+    pub cpu_spark: [f32; 16],
 }
 
 pub struct FloatingPillView {
@@ -154,6 +155,10 @@ pub struct FloatingPillView {
     pub height: f32,
     pub hover: Option<(f32, f32)>,
     clean_btn_rect: Option<Rect>,
+    anim_cpu: f32,
+    anim_mem: f32,
+    anim_init: bool,
+    pulse_phase: f32,
 }
 
 impl FloatingPillView {
@@ -165,6 +170,10 @@ impl FloatingPillView {
             height: PILL_COMPACT_H,
             hover: None,
             clean_btn_rect: None,
+            anim_cpu: 0.0,
+            anim_mem: 0.0,
+            anim_init: false,
+            pulse_phase: 0.0,
         })
     }
 
@@ -195,7 +204,19 @@ impl FloatingPillView {
             rx_bps,
             tx_bps,
             gpu_pct,
+            cpu_spark,
         } = metrics;
+        if !self.anim_init {
+            self.anim_cpu = cpu_pct;
+            self.anim_mem = mem_pct;
+            self.anim_init = true;
+        } else {
+            self.anim_cpu += (cpu_pct - self.anim_cpu) * 0.35;
+            self.anim_mem += (mem_pct - self.anim_mem) * 0.35;
+        }
+        self.pulse_phase = (self.pulse_phase + 0.22) % std::f32::consts::TAU;
+        let disp_cpu = self.anim_cpu.clamp(0.0, 100.0);
+        let disp_mem = self.anim_mem.clamp(0.0, 100.0);
         let t = self.theme;
         if self.painter.begin(hwnd, t.surface).is_err() {
             return;
@@ -221,21 +242,23 @@ impl FloatingPillView {
             .stroke_rounded_rect(r, radius, 1.0, t.border_strong);
 
         let dot_color = status_dot_color(&t, cpu_pct, mem_pct);
+        let pulse_wave = 0.5 + 0.5 * self.pulse_phase.sin();
         let dot_halo = D2D1_COLOR_F {
             r: dot_color.r,
             g: dot_color.g,
             b: dot_color.b,
-            a: 0.22,
+            a: 0.16 + 0.18 * pulse_wave,
         };
+        let halo_r = 4.8 + 1.6 * pulse_wave;
         let cpu_col = t.metric_color(MetricKind::Cpu);
         let mem_col = t.metric_color(MetricKind::Memory);
         let gpu_col = t.metric_color(MetricKind::Gpu);
-        let cpu = cpu_pct.round().clamp(0.0, 100.0) as u8;
-        let mem = mem_pct.round().clamp(0.0, 100.0) as u8;
+        let cpu = disp_cpu.round().clamp(0.0, 100.0) as u8;
+        let mem = disp_mem.round().clamp(0.0, 100.0) as u8;
 
         match effective_style {
             PillStyle::Compact => {
-                self.painter.fill_circle(14.0, h * 0.5, 5.5, dot_halo);
+                self.painter.fill_circle(14.0, h * 0.5, halo_r, dot_halo);
                 self.painter.fill_circle(14.0, h * 0.5, 3.0, dot_color);
                 let mut x = 24.0;
                 let mut first = true;
@@ -256,7 +279,7 @@ impl FloatingPillView {
                         t.text_1,
                     );
                     if cfg.show_bars {
-                        self.draw_mini_bar(x, h - 7.5, bw - 4.0, 2.5, cpu_pct, cpu_col);
+                        self.draw_mini_bar(x, h - 7.5, bw - 4.0, 2.5, disp_cpu, cpu_col);
                     }
                     x += bw;
                     first = false;
@@ -278,7 +301,7 @@ impl FloatingPillView {
                         t.text_1,
                     );
                     if cfg.show_bars {
-                        self.draw_mini_bar(x, h - 7.5, bw - 4.0, 2.5, mem_pct, mem_col);
+                        self.draw_mini_bar(x, h - 7.5, bw - 4.0, 2.5, disp_mem, mem_col);
                     }
                     x += bw;
                     first = false;
@@ -334,7 +357,7 @@ impl FloatingPillView {
                         );
                     }
                 }
-                self.painter.fill_circle(25.0, 15.5, 5.0, dot_halo);
+                self.painter.fill_circle(25.0, 15.5, halo_r, dot_halo);
                 self.painter.fill_circle(25.0, 15.5, 2.8, dot_color);
                 self.painter.draw_text(
                     "Pulse",
@@ -383,7 +406,7 @@ impl FloatingPillView {
                     self.painter.stroke_rounded_rect(pod, 8.0, 1.0, t.border);
                 }
 
-                // CPU pod
+                // CPU pod with live sparkline
                 self.painter.draw_text(
                     "CPU",
                     Rect::new(cpu_pod.x + 9.0, cpu_pod.y + 4.0, 44.0, 14.0),
@@ -393,23 +416,23 @@ impl FloatingPillView {
                 );
                 self.painter.draw_text(
                     &format!("{cpu}%"),
-                    Rect::new(cpu_pod.x + 9.0, cpu_pod.y + 16.0, cpu_pod.w - 18.0, 20.0),
+                    Rect::new(cpu_pod.x + 9.0, cpu_pod.y + 15.0, 56.0, 20.0),
                     FontStyle::Mono,
                     TextAlign::Left,
                     t.text_1,
                 );
                 if cfg.show_bars {
-                    self.draw_mini_bar(
+                    let spark_r = Rect::new(
                         cpu_pod.x + 9.0,
-                        cpu_pod.y + pod_h - 8.0,
+                        cpu_pod.y + pod_h - 12.0,
                         cpu_pod.w - 18.0,
-                        3.0,
-                        cpu_pct,
-                        cpu_col,
+                        8.0,
                     );
+                    self.painter
+                        .draw_sparkline(spark_r, &cpu_spark, 100.0, 1.4, cpu_col);
                 }
 
-                // MEM pod with 10-segment precision bar
+                // MEM pod with precision radial ring + 10-segment bar
                 self.painter.draw_text(
                     "MEMORY",
                     Rect::new(mem_pod.x + 9.0, mem_pod.y + 4.0, 64.0, 14.0),
@@ -419,10 +442,19 @@ impl FloatingPillView {
                 );
                 self.painter.draw_text(
                     &format!("{mem}%"),
-                    Rect::new(mem_pod.x + 9.0, mem_pod.y + 16.0, mem_pod.w - 18.0, 20.0),
+                    Rect::new(mem_pod.x + 9.0, mem_pod.y + 15.0, 56.0, 20.0),
                     FontStyle::Mono,
                     TextAlign::Left,
                     t.text_1,
+                );
+                self.painter.draw_ring_progress(
+                    mem_pod.x + mem_pod.w - 18.0,
+                    mem_pod.y + 20.0,
+                    9.5,
+                    2.4,
+                    disp_mem,
+                    t.track,
+                    mem_col,
                 );
                 if cfg.show_bars {
                     let filled = ((mem as f32 / 10.0).round() as usize).clamp(0, 10);
@@ -553,7 +585,7 @@ impl FloatingPillView {
                     );
                 }
                 if cfg.show_bars {
-                    let fill_w = ((w - 8.0) * (cpu_pct.clamp(0.0, 100.0) / 100.0)).max(2.0);
+                    let fill_w = ((w - 8.0) * (disp_cpu / 100.0)).max(2.0);
                     self.painter.fill_rounded_rect(
                         Rect::new(4.0, h - 2.5, fill_w, 2.0),
                         1.0,
