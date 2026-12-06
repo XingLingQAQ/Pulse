@@ -4,7 +4,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
-    ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, FreeLibrary, HANDLE, HMODULE,
+    ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM,
 };
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LookupAccountSidW,
@@ -24,8 +24,8 @@ use windows::Win32::System::SystemInformation::{
 };
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass,
-    GetProcessAffinityMask, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IsWow64Process2,
-    NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS,
+    GetProcessAffinityMask, GetProcessInformation, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+    IsWow64Process2, NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS,
     PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
@@ -34,7 +34,10 @@ use windows::Win32::System::Threading::{
     SetProcessAffinityMask, SetProcessInformation,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible,
+    SW_SHOWNORMAL,
+};
 use windows::core::{BOOL, PCWSTR, PWSTR, s, w};
 
 use crate::{
@@ -730,6 +733,8 @@ fn query_file_description(exe_path: &str) -> String {
     }
     subblocks.push("\\StringFileInfo\\040904b0\\FileDescription".to_owned());
     subblocks.push("\\StringFileInfo\\080404b0\\FileDescription".to_owned());
+    subblocks.push("\\StringFileInfo\\040904e4\\FileDescription".to_owned());
+    subblocks.push("\\StringFileInfo\\080404e4\\FileDescription".to_owned());
 
     for block in subblocks {
         let block_w: Vec<u16> = block.encode_utf16().chain(std::iter::once(0)).collect();
@@ -758,6 +763,74 @@ fn query_file_description(exe_path: &str) -> String {
         }
     }
     String::new()
+}
+
+pub(crate) fn query_efficiency_mode(pid: u32) -> bool {
+    let Ok(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        return false;
+    };
+    let mut state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ..Default::default()
+    };
+    // SAFETY: process is open with PROCESS_QUERY_LIMITED_INFORMATION and state matches the Windows ABI.
+    let ok = unsafe {
+        GetProcessInformation(
+            HANDLE(process.as_raw_handle()),
+            ProcessPowerThrottling,
+            (&mut state as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    }
+    .is_ok();
+    ok && (state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) != 0
+        && (state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) != 0
+}
+
+pub(crate) fn collect_window_titles() -> HashMap<u32, (String, bool)> {
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam is a valid pointer to HashMap<u32, (String, bool)> owned by collect_window_titles.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid <= 4 {
+                return BOOL(1);
+            }
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, &mut buf) as usize;
+            let title = if len > 0 {
+                String::from_utf16_lossy(&buf[..len.min(buf.len())])
+                    .trim()
+                    .to_owned()
+            } else {
+                String::new()
+            };
+            let hung = IsHungAppWindow(hwnd).as_bool();
+            if title.is_empty() && !hung {
+                return BOOL(1);
+            }
+            let map = &mut *(lparam.0 as *mut HashMap<u32, (String, bool)>);
+            map.entry(pid)
+                .and_modify(|entry| {
+                    if entry.0.is_empty() && !title.is_empty() {
+                        entry.0 = title.clone();
+                    }
+                    entry.1 |= hung;
+                })
+                .or_insert((title, hung));
+            BOOL(1)
+        }
+    }
+
+    let mut map: HashMap<u32, (String, bool)> = HashMap::new();
+    // SAFETY: enum_cb only writes to `map` during the synchronous EnumWindows call.
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut map as *mut _ as isize));
+    }
+    map
 }
 
 #[cfg(test)]

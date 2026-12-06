@@ -97,9 +97,12 @@ fn process(pid: u32, ppid: u32) -> ProcessSample {
         create_time: 0,
         exe_path: String::new(),
         file_description: String::new(),
+        window_title: String::new(),
         user: String::new(),
         arch: String::new(),
         integrity: String::new(),
+        is_efficiency_mode: false,
+        is_hung: false,
     }
 }
 

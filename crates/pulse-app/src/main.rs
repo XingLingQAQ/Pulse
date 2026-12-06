@@ -1,17 +1,18 @@
 #![windows_subsystem = "windows"]
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, mpsc};
 
 use pulse_core::{
-    CoreError, PaletteCommand, RuleEvaluator, ServiceOp, TrustReport, WatchdogRule,
+    CoreError, IconPixels, PaletteCommand, RuleEvaluator, ServiceOp, TrustReport, WatchdogRule,
     analyze_process_wait_chain, default_minidump_path, disconnect_session, empty_working_set,
-    find_file_lockers, inspect_process, inspect_process_env, inspect_process_handles,
-    inspect_process_modules, inspect_process_threads, is_elevated, is_taskmgr_replaced,
-    list_services, list_startup_items, list_user_sessions, load_rules, logoff_session,
-    parse_palette_command, restart_service, resume_process, run_new_task, save_rules,
-    set_efficiency_mode, set_process_affinity, set_process_priority, set_startup_enabled,
-    set_taskmgr_replacement, start_service, stop_service, suspend_process, terminate_process,
-    terminate_process_tree, verify_process_trust, write_minidump,
+    extract_exe_icon, find_file_lockers_with_processes, inspect_process, inspect_process_env,
+    inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
+    is_taskmgr_replaced, list_services, list_startup_items, list_user_sessions, load_rules,
+    logoff_session, normalize_lock_path, parse_palette_command, restart_service, resume_process,
+    run_new_task, save_rules, set_efficiency_mode, set_process_affinity, set_process_priority,
+    set_startup_enabled, set_taskmgr_replacement, start_service, stop_service, suspend_process,
+    terminate_process, terminate_process_tree, verify_process_trust, write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::theme::Theme;
@@ -20,9 +21,10 @@ use pulse_ui::{
     extract_exe_from_cmd,
 };
 use pulse_win32::{
-    WindowConfig, WindowHandler, close_window, copy_to_clipboard, hide_to_tray, invalidate,
-    open_file_location, post_snapshot_ready, read_from_clipboard, relaunch_elevated, run_window,
-    set_animation_timer, toggle_maximize_window, update_tray_icon_metrics,
+    CursorKind, WindowConfig, WindowHandler, close_window, copy_to_clipboard, hide_to_tray,
+    invalidate, open_file_location, post_icon_ready, post_snapshot_ready, read_from_clipboard,
+    relaunch_elevated, run_window, set_animation_timer, toggle_maximize_window,
+    update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -30,6 +32,9 @@ struct PulseApp {
     state: AppState,
     shared: SharedSnapshot,
     pending_trust: Arc<Mutex<Option<(u32, TrustReport)>>>,
+    icon_tx: Option<mpsc::Sender<String>>,
+    icon_ready: Arc<Mutex<Vec<(String, Option<IconPixels>)>>>,
+    icon_queued: HashSet<String>,
     rule_evaluator: RuleEvaluator,
     collector: Option<CollectorLoop>,
     ui: Option<PulseUi>,
@@ -44,6 +49,9 @@ impl PulseApp {
             state: AppState::new(),
             shared: SharedSnapshot::new(),
             pending_trust: Arc::new(Mutex::new(None)),
+            icon_tx: None,
+            icon_ready: Arc::new(Mutex::new(Vec::new())),
+            icon_queued: HashSet::new(),
             rule_evaluator: RuleEvaluator::new(),
             collector: None,
             ui: None,
@@ -208,29 +216,31 @@ impl PulseApp {
     }
 
     fn inspect_file_locks(&mut self, path: &str) {
-        let trimmed = path.trim().trim_matches('"');
-        let file_name = std::path::Path::new(trimmed)
+        let trimmed = normalize_lock_path(path);
+        let file_name = std::path::Path::new(&trimmed)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(trimmed);
+            .unwrap_or(&trimmed)
+            .to_owned();
         if let Some(ui) = &mut self.ui {
             ui.active_tab = ActiveTab::Hunter;
             ui.hunter_mode = HunterMode::File;
-            ui.hunter_file_input = trimmed.to_owned();
+            ui.hunter_file_input = trimmed.clone();
             ui.hunter_file_focused = false;
             ui.hunter_port_focused = false;
             ui.search_focused = false;
+            ui.trigger_tab_fade();
             ui.reset_scroll();
         }
-        let res = find_file_lockers(trimmed);
+        let snap_procs = self
+            .state
+            .latest
+            .as_ref()
+            .map(|s| s.processes.as_slice())
+            .unwrap_or(&[]);
+        let res = find_file_lockers_with_processes(&trimmed, snap_procs);
         match res {
             Ok(lockers) => {
-                let snap_procs = self
-                    .state
-                    .latest
-                    .as_ref()
-                    .map(|s| s.processes.as_slice())
-                    .unwrap_or(&[]);
                 let rows: Vec<HunterLockRow> = lockers
                     .into_iter()
                     .map(|info| {
@@ -258,7 +268,7 @@ impl PulseApp {
                     .map(|r| format!("{} (PID {})", r.process_name, r.pid))
                     .unwrap_or_default();
                 if let Some(ui) = &mut self.ui {
-                    ui.hunter_queried_path = Some(trimmed.to_owned());
+                    ui.hunter_queried_path = Some(trimmed);
                     ui.hunter_lockers = rows;
                     ui.hunter_error = None;
                     if cnt == 0 {
@@ -268,12 +278,12 @@ impl PulseApp {
                     }
                 }
             }
-            Err(e) => {
+            Err(err_msg) => {
                 if let Some(ui) = &mut self.ui {
-                    ui.hunter_queried_path = Some(trimmed.to_owned());
+                    ui.hunter_queried_path = Some(trimmed);
                     ui.hunter_lockers.clear();
-                    ui.hunter_error = Some(e.to_string());
-                    ui.show_toast(format!("查占用失败: {e}"));
+                    ui.hunter_error = Some(err_msg.clone());
+                    ui.show_toast(err_msg);
                 }
             }
         }
@@ -392,7 +402,9 @@ impl PulseApp {
                         "users" | "用户" => Some(ActiveTab::Users),
                         "details" | "详细" => Some(ActiveTab::Details),
                         "services" | "服务" => Some(ActiveTab::Services),
-                        "network" | "网络" => Some(ActiveTab::Network),
+                        "network" | "网络" | "hunter" | "占用" | "端口" => {
+                            Some(ActiveTab::Hunter)
+                        }
                         "settings" | "设置" => Some(ActiveTab::Settings),
                         _ => None,
                     };
@@ -436,11 +448,34 @@ impl WindowHandler for PulseApp {
             self.ui = Some(ui);
         }
         self.restart_collector(1000);
+        let (tx, rx) = mpsc::channel::<String>();
+        let ready = self.icon_ready.clone();
+        let raw_hwnd = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            while let Ok(path) = rx.recv() {
+                let pixels = extract_exe_icon(&path);
+                if let Ok(mut guard) = ready.lock() {
+                    guard.push((path, pixels));
+                }
+                post_icon_ready(raw_hwnd);
+            }
+        });
+        self.icon_tx = Some(tx);
     }
 
     fn on_paint(&mut self, hwnd: HWND) {
-        if let Some(ui) = &mut self.ui {
+        let missing = if let Some(ui) = &mut self.ui {
             ui.paint(hwnd, &self.state);
+            ui.take_pending_icons()
+        } else {
+            Vec::new()
+        };
+        if let Some(tx) = &self.icon_tx {
+            for path in missing {
+                if self.icon_queued.insert(path.to_lowercase()) {
+                    let _ = tx.send(path);
+                }
+            }
         }
     }
 
@@ -467,10 +502,12 @@ impl WindowHandler for PulseApp {
         invalidate(hwnd);
     }
 
-    fn on_mouse_up(&mut self, _hwnd: HWND, _x: f32, _y: f32) {
+    fn on_mouse_up(&mut self, hwnd: HWND, _x: f32, _y: f32) {
         if let Some(ui) = &mut self.ui {
+            ui.mouse_down = false;
             ui.stop_scrollbar_drag();
         }
+        invalidate(hwnd);
     }
 
     fn on_mouse_right_up(&mut self, hwnd: HWND, x: f32, y: f32) {
@@ -486,6 +523,7 @@ impl WindowHandler for PulseApp {
 
     fn on_mouse_down(&mut self, hwnd: HWND, x: f32, y: f32) {
         if let Some(ui) = &mut self.ui {
+            ui.mouse_down = true;
             if ui.start_scrollbar_drag(x, y) {
                 invalidate(hwnd);
                 return;
@@ -516,6 +554,9 @@ impl WindowHandler for PulseApp {
             UiAction::None | UiAction::CloseContextMenu => {}
             UiAction::SelectTab(tab) => {
                 if let Some(ui) = &mut self.ui {
+                    if ui.active_tab != tab {
+                        ui.trigger_tab_fade();
+                    }
                     ui.active_tab = tab;
                     ui.reset_scroll();
                     match tab {
@@ -565,12 +606,18 @@ impl WindowHandler for PulseApp {
             }
             UiAction::SetCpuGrid(grid) => {
                 if let Some(ui) = &mut self.ui {
+                    if ui.cpu_grid_mode != grid {
+                        ui.trigger_tab_fade();
+                    }
                     ui.cpu_grid_mode = grid;
                     ui.reset_scroll();
                 }
             }
             UiAction::SetHunterMode(mode) => {
                 if let Some(ui) = &mut self.ui {
+                    if ui.hunter_mode != mode {
+                        ui.trigger_tab_fade();
+                    }
                     ui.hunter_mode = mode;
                     ui.hunter_file_focused = false;
                     ui.hunter_port_focused = false;
@@ -1129,22 +1176,6 @@ impl WindowHandler for PulseApp {
             UiAction::KillPortPid(pid) => {
                 self.terminate_pid_with_toast(pid);
             }
-            UiAction::CopyPortAddress(idx) => {
-                let addr = self
-                    .state
-                    .visible_ports()
-                    .get(idx)
-                    .map(|p| format!("{}:{}", p.local_addr, p.local_port))
-                    .unwrap_or_default();
-                let ok = !addr.is_empty() && copy_to_clipboard(hwnd, &addr);
-                if let Some(ui) = &mut self.ui {
-                    ui.show_toast(if ok {
-                        "已复制本地地址"
-                    } else {
-                        "复制失败"
-                    });
-                }
-            }
             UiAction::SetThemeDark(dark) => {
                 if let Some(ui) = &mut self.ui {
                     ui.theme = if dark { Theme::dark() } else { Theme::light() };
@@ -1358,7 +1389,6 @@ impl WindowHandler for PulseApp {
 
     fn on_mouse_wheel(&mut self, hwnd: HWND, delta: f32) {
         let count = match self.ui.as_ref().map(|u| u.active_tab) {
-            Some(ActiveTab::Network) => self.state.visible_ports().len(),
             Some(ActiveTab::Hunter) | Some(ActiveTab::Performance) => 0,
             Some(ActiveTab::Startup) => self.ui.as_ref().map_or(0, |u| u.startups.len()),
             Some(ActiveTab::Users) => self
@@ -1836,6 +1866,36 @@ impl WindowHandler for PulseApp {
 
     fn is_drag_region(&self, x: f32, y: f32) -> bool {
         self.ui.as_ref().is_some_and(|u| u.is_drag_region(x, y))
+    }
+
+    fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
+        let Some(ui) = &self.ui else {
+            return CursorKind::Arrow;
+        };
+        if ui.is_text_input_at(x, y) {
+            CursorKind::IBeam
+        } else if ui.hit_test(x, y) != UiAction::None {
+            CursorKind::Hand
+        } else {
+            CursorKind::Arrow
+        }
+    }
+
+    fn on_icon_ready(&mut self, hwnd: HWND) {
+        let ready: Vec<(String, Option<IconPixels>)> = self
+            .icon_ready
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        if ready.is_empty() {
+            return;
+        }
+        if let Some(ui) = &mut self.ui {
+            for (path, pixels) in ready {
+                ui.icon_cache.insert(&path, pixels);
+            }
+        }
+        invalidate(hwnd);
     }
 
     fn ime_position(&self) -> Option<(f32, f32)> {

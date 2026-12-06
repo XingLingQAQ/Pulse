@@ -1,6 +1,8 @@
 pub mod painter;
 pub mod theme;
 
+use std::collections::HashSet;
+
 use painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
 use pulse_core::{
     IconCache, ListeningPort, ModuleInfo, PortProtocol, PriorityClass, ProcessDetail,
@@ -25,7 +27,6 @@ pub enum ActiveTab {
     Users,
     Details,
     Services,
-    Network,
     Hunter,
     Settings,
 }
@@ -39,8 +40,7 @@ impl ActiveTab {
             Self::Users => "用户",
             Self::Details => "详细信息",
             Self::Services => "服务",
-            Self::Network => "端口与网络",
-            Self::Hunter => "占用猎手",
+            Self::Hunter => "占用与端口",
             Self::Settings => "设置",
         }
     }
@@ -53,9 +53,8 @@ impl ActiveTab {
             Self::Users => 3,
             Self::Details => 4,
             Self::Services => 5,
-            Self::Network => 6,
-            Self::Hunter => 7,
-            Self::Settings => 8,
+            Self::Hunter => 6,
+            Self::Settings => 7,
         }
     }
 }
@@ -147,7 +146,6 @@ pub enum UiAction {
     CopyServiceName(usize),
     LocatePortPid(u32),
     KillPortPid(u32),
-    CopyPortAddress(usize),
     SetThemeDark(bool),
     SetSampleInterval(u64),
     ToggleMinimizeToTray,
@@ -202,10 +200,6 @@ enum ContextTarget {
     UserSession {
         session_id: u32,
     },
-    Port {
-        index: usize,
-        pid: u32,
-    },
     HunterPort {
         index: usize,
         pid: u32,
@@ -257,6 +251,7 @@ pub struct PulseUi {
     pub scroll_offset: f32,
     pub scroll_target: f32,
     pub hover_pos: (f32, f32),
+    pub mouse_down: bool,
     pub width: f32,
     pub height: f32,
     pub status_toast: Option<String>,
@@ -298,6 +293,15 @@ pub struct PulseUi {
     hit_regions: Vec<HitRegion>,
     dbl_regions: Vec<DoubleClickRegion>,
     rclick_regions: Vec<RClickRegion>,
+    text_input_rects: Vec<Rect>,
+    pending_icons: Vec<String>,
+    pending_icon_set: HashSet<String>,
+    proc_cache_key: Option<(u64, ViewMode, ProcessFilter, SortColumn, bool, String)>,
+    cached_proc_items: Vec<ProcessListItem>,
+    port_cache_key: Option<(u64, String)>,
+    cached_ports: Vec<ListeningPort>,
+    detail_cache_key: Option<(u64, String)>,
+    cached_details: Vec<ProcessRow>,
     header_rect: Rect,
     search_rect: Rect,
     list_viewport: Rect,
@@ -313,6 +317,9 @@ pub struct PulseUi {
     toast_hold_ticks: u16,
     nav_indicator_y: f32,
     dtab_indicator_x: f32,
+    hunter_seg_x: f32,
+    cpu_seg_x: f32,
+    tab_fade: f32,
 }
 
 const SIDEBAR_W: f32 = 194.0;
@@ -337,6 +344,7 @@ impl PulseUi {
             scroll_offset: 0.0,
             scroll_target: 0.0,
             hover_pos: (-1.0, -1.0),
+            mouse_down: false,
             width: 1240.0,
             height: 780.0,
             status_toast: None,
@@ -378,6 +386,15 @@ impl PulseUi {
             hit_regions: Vec::with_capacity(180),
             dbl_regions: Vec::with_capacity(64),
             rclick_regions: Vec::with_capacity(64),
+            text_input_rects: Vec::with_capacity(8),
+            pending_icons: Vec::new(),
+            pending_icon_set: HashSet::new(),
+            proc_cache_key: None,
+            cached_proc_items: Vec::new(),
+            port_cache_key: None,
+            cached_ports: Vec::new(),
+            detail_cache_key: None,
+            cached_details: Vec::new(),
             header_rect: Rect::default(),
             search_rect: Rect::default(),
             list_viewport: Rect::default(),
@@ -393,6 +410,9 @@ impl PulseUi {
             toast_hold_ticks: 0,
             nav_indicator_y: HEADER_H + 50.0 + 7.5,
             dtab_indicator_x: 0.0,
+            hunter_seg_x: 0.0,
+            cpu_seg_x: 0.0,
+            tab_fade: 1.0,
         })
     }
 
@@ -442,6 +462,18 @@ impl PulseUi {
     pub fn reset_scroll(&mut self) {
         self.scroll_offset = 0.0;
         self.scroll_target = 0.0;
+    }
+
+    pub fn trigger_tab_fade(&mut self) {
+        self.tab_fade = 0.25;
+    }
+
+    pub fn is_text_input_at(&self, x: f32, y: f32) -> bool {
+        self.text_input_rects.iter().any(|r| r.contains(x, y))
+    }
+
+    pub fn take_pending_icons(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_icons)
     }
 
     pub fn ime_position(&self) -> Option<(f32, f32)> {
@@ -530,8 +562,20 @@ impl PulseUi {
         };
         active |= step_toward(&mut self.dtab_indicator_x, dtab_target, 0.32);
 
-        if (self.scroll_offset - self.scroll_target).abs() > 0.3 {
-            self.scroll_offset += (self.scroll_target - self.scroll_offset) * 0.35;
+        let hunter_seg_target = if self.hunter_mode == HunterMode::Port {
+            1.0
+        } else {
+            0.0
+        };
+        active |= step_toward(&mut self.hunter_seg_x, hunter_seg_target, 0.34);
+
+        let cpu_seg_target = if self.cpu_grid_mode { 1.0 } else { 0.0 };
+        active |= step_toward(&mut self.cpu_seg_x, cpu_seg_target, 0.34);
+
+        active |= step_toward(&mut self.tab_fade, 1.0, 0.30);
+
+        if (self.scroll_offset - self.scroll_target).abs() > 0.4 {
+            self.scroll_offset += (self.scroll_target - self.scroll_offset) * 0.46;
             active = true;
         } else {
             self.scroll_offset = self.scroll_target;
@@ -557,8 +601,8 @@ impl PulseUi {
         let idx = self.active_tab.nav_index();
         if idx <= 5 {
             50.0 + idx as f32 * 35.0 + 7.5
-        } else if idx <= 7 {
-            50.0 + idx as f32 * 35.0 + 12.0 + 7.5
+        } else if idx == 6 {
+            50.0 + 6.0 * 35.0 + 12.0 + 7.5
         } else {
             (self.height - 53.0) + 10.0 + 7.5
         }
@@ -827,32 +871,6 @@ impl PulseUi {
                     action: UiAction::LogoffSession(session_id),
                 },
             ],
-            ContextTarget::Port { index, pid } => vec![
-                ContextMenuItem {
-                    label: "定位到对应进程",
-                    hint: "",
-                    enabled: pid > 0,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::LocatePortPid(pid),
-                },
-                ContextMenuItem {
-                    label: "复制本地地址",
-                    hint: "",
-                    enabled: true,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::CopyPortAddress(index),
-                },
-                ContextMenuItem {
-                    label: "结束对应进程",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: true,
-                    separator_before: true,
-                    action: UiAction::KillPortPid(pid),
-                },
-            ],
             ContextTarget::HunterPort { index, pid } => vec![
                 ContextMenuItem {
                     label: "查看专业详情",
@@ -1025,14 +1043,29 @@ impl PulseUi {
         self.hit_regions.clear();
         self.dbl_regions.clear();
         self.rclick_regions.clear();
+        self.text_input_rects.clear();
+        self.pending_icons.clear();
+        self.pending_icon_set.clear();
         self.scrollbar_thumb = Rect::default();
         self.list_content_h = 0.0;
 
         let (sidebar_r, header_r, body_r) = self.compute_shell_layout();
         self.header_rect = header_r;
 
-        let proc_items = state.visible_process_items();
-        let proc_badge = state.visible_rows().len();
+        let proc_key = (
+            state.view_rev,
+            state.mode,
+            state.filter,
+            state.sort,
+            state.tree_view,
+            state.search_query.clone(),
+        );
+        if self.proc_cache_key.as_ref() != Some(&proc_key) {
+            self.cached_proc_items = state.visible_process_items();
+            self.proc_cache_key = Some(proc_key);
+        }
+        let proc_items = std::mem::take(&mut self.cached_proc_items);
+        let proc_badge = proc_items.len();
         self.draw_sidebar(sidebar_r, state, proc_badge);
         self.draw_header(header_r, state);
 
@@ -1043,10 +1076,10 @@ impl PulseUi {
             ActiveTab::Users => self.draw_users_tab(body_r, state),
             ActiveTab::Details => self.draw_details_tab(body_r, state),
             ActiveTab::Services => self.draw_services_tab(body_r, state),
-            ActiveTab::Network => self.draw_network_tab(body_r, state),
             ActiveTab::Hunter => self.draw_hunter_tab(body_r, state),
             ActiveTab::Settings => self.draw_settings_tab(body_r, state),
         }
+        self.cached_proc_items = proc_items;
 
         self.draw_scrollbar();
 
@@ -1111,18 +1144,34 @@ impl PulseUi {
     fn draw_process_icon(&mut self, exe_path: &str, rect: Rect) {
         let t = self.theme;
         let pixels = if exe_path.is_empty() {
-            None
+            Some(None)
         } else {
-            self.icon_cache.get_or_extract(exe_path)
+            self.icon_cache.get_cached(exe_path)
         };
-        self.painter.draw_icon(
-            &exe_path.to_lowercase(),
-            pixels.as_deref(),
-            rect,
-            t.subtle,
-            t.border,
-            t.text_2,
-        );
+        match pixels {
+            Some(Some(px)) => {
+                self.painter.draw_icon(
+                    &exe_path.to_lowercase(),
+                    Some(px.as_ref()),
+                    rect,
+                    t.subtle,
+                    t.border,
+                    t.text_2,
+                );
+            }
+            Some(None) => {
+                self.painter
+                    .draw_icon("", None, rect, t.subtle, t.border, t.text_2);
+            }
+            None => {
+                let key = exe_path.to_lowercase();
+                if self.pending_icon_set.insert(key) {
+                    self.pending_icons.push(exe_path.to_owned());
+                }
+                self.painter
+                    .draw_icon("", None, rect, t.subtle, t.border, t.text_2);
+            }
+        }
     }
 
     fn draw_sidebar(&mut self, r: Rect, state: &AppState, proc_count: usize) {
@@ -1176,22 +1225,15 @@ impl PulseUi {
             .draw_line(r.x + 18.0, sep_y, r.x + r.w - 18.0, sep_y, 1.0, t.border);
         y += 12.0;
 
-        self.draw_nav_button(
-            Rect::new(r.x + 10.0, y, r.w - 20.0, 33.0),
-            ActiveTab::Network,
-            "◎",
-            "端口与网络",
-            port_count,
-        );
-        y += 35.0;
-        let hunter_badge = (self.hunter_mode == HunterMode::File
-            && !self.hunter_lockers.is_empty())
-        .then_some(self.hunter_lockers.len());
+        let hunter_badge = match self.hunter_mode {
+            HunterMode::File if !self.hunter_lockers.is_empty() => Some(self.hunter_lockers.len()),
+            _ => port_count,
+        };
         self.draw_nav_button(
             Rect::new(r.x + 10.0, y, r.w - 20.0, 33.0),
             ActiveTab::Hunter,
             "◈",
-            "占用猎手",
+            "占用与端口",
             hunter_badge,
         );
 
@@ -1355,6 +1397,7 @@ impl PulseUi {
             .round();
         let search_r = Rect::new(search_x, r.y + 8.0, search_w, 28.0);
         self.search_rect = search_r;
+        self.text_input_rects.push(search_r);
 
         self.painter.fill_rounded_rect(search_r, 8.0, t.subtle);
         self.painter.stroke_rounded_rect(
@@ -1616,12 +1659,12 @@ impl PulseUi {
         let t = self.theme;
         let hdr_r = Rect::new(r.x + 20.0, r.y + 4.0, r.w - 40.0, COLHDR_H - 4.0);
 
-        let (pid_w, cpu_w, mem_w, last_w) = if is_pro {
-            (64.0, 64.0, 84.0, 62.0)
+        let (pid_w, status_w, cpu_w, mem_w, last_w) = if is_pro {
+            (60.0, 78.0, 62.0, 82.0, 60.0)
         } else {
-            (0.0, 68.0, 88.0, 88.0)
+            (0.0, 78.0, 66.0, 86.0, 84.0)
         };
-        let name_w = (hdr_r.w - pid_w - cpu_w - mem_w - last_w).max(100.0);
+        let name_w = (hdr_r.w - pid_w - status_w - cpu_w - mem_w - last_w).max(100.0);
 
         self.painter.draw_text(
             "名称",
@@ -1641,6 +1684,14 @@ impl PulseUi {
             );
             cx += pid_w;
         }
+        self.painter.draw_text(
+            "状态",
+            Rect::new(cx, hdr_r.y, status_w, hdr_r.h),
+            FontStyle::Small,
+            TextAlign::Center,
+            t.text_3,
+        );
+        cx += status_w;
         self.painter.draw_text(
             "CPU",
             Rect::new(cx, hdr_r.y, cpu_w, hdr_r.h),
@@ -1749,40 +1800,55 @@ impl PulseUi {
             let icon_r = Rect::new(cell_x + 20.0, rr.y + 9.0, 18.0, 18.0);
             self.draw_process_icon(&row.exe_path, icon_r);
 
-            let label = if !is_pro && !item.is_group_child && row.child_count > 1 {
-                let title = if row.desc.is_empty() {
-                    &row.name
-                } else {
-                    &row.desc
-                };
-                format!("{title}  ({})", row.child_count)
-            } else if row.is_suspended {
-                format!("{}  [挂起]", row.name)
+            let (primary_raw, secondary_exe) = row.display_name();
+            let primary = if !is_pro && !item.is_group_child && row.child_count > 1 {
+                format!("{primary_raw}  ({})", row.child_count)
             } else {
-                row.name.clone()
+                primary_raw.to_owned()
             };
 
             let label_x = icon_r.x + icon_r.w + 8.0;
-            let label_w = (rr.x + 10.0 + name_w - label_x - 6.0).max(40.0);
+            let label_w = (rr.x + 10.0 + name_w - label_x - 8.0).max(40.0);
+            let primary_style = if selected {
+                FontStyle::BodyMedium
+            } else if item.is_group_child {
+                FontStyle::Small
+            } else {
+                FontStyle::Body
+            };
+            let primary_color = if row.is_suspended {
+                t.text_3
+            } else if item.is_group_child {
+                t.text_2
+            } else {
+                t.text_1
+            };
+            let primary_measured = self.painter.measure_text_width(&primary, primary_style);
+            let primary_draw_w = if secondary_exe.is_some() {
+                primary_measured.min(label_w * 0.72)
+            } else {
+                label_w
+            };
             self.painter.draw_text(
-                &label,
-                Rect::new(label_x, rr.y, label_w, rr.h),
-                if selected {
-                    FontStyle::BodyMedium
-                } else if item.is_group_child {
-                    FontStyle::Small
-                } else {
-                    FontStyle::Body
-                },
+                &primary,
+                Rect::new(label_x, rr.y, primary_draw_w, rr.h),
+                primary_style,
                 TextAlign::Left,
-                if row.is_suspended {
-                    t.text_3
-                } else if item.is_group_child {
-                    t.text_2
-                } else {
-                    t.text_1
-                },
+                primary_color,
             );
+            if let Some(exe) = secondary_exe {
+                let sec_x = label_x + primary_draw_w + 8.0;
+                let sec_w = (label_x + label_w - sec_x).max(0.0);
+                if sec_w > 34.0 {
+                    self.painter.draw_text(
+                        exe,
+                        Rect::new(sec_x, rr.y, sec_w, rr.h),
+                        FontStyle::Small,
+                        TextAlign::Left,
+                        t.text_3,
+                    );
+                }
+            }
 
             let mut vx = rr.x + 10.0 + name_w;
             if is_pro {
@@ -1795,6 +1861,55 @@ impl PulseUi {
                 );
                 vx += pid_w;
             }
+            if let Some(status_txt) = row.status_label() {
+                let pill_r = Rect::new(
+                    (vx + 6.0).round(),
+                    (rr.y + 8.0).round(),
+                    status_w - 12.0,
+                    20.0,
+                );
+                let (bg, fg) = if row.is_hung {
+                    (
+                        D2D1_COLOR_F {
+                            r: 0.86,
+                            g: 0.15,
+                            b: 0.15,
+                            a: 0.12,
+                        },
+                        t.danger,
+                    )
+                } else if row.is_efficiency_mode {
+                    (
+                        D2D1_COLOR_F {
+                            r: 0.09,
+                            g: 0.64,
+                            b: 0.29,
+                            a: 0.12,
+                        },
+                        if t.mode == ThemeMode::Dark {
+                            D2D1_COLOR_F {
+                                r: 0.29,
+                                g: 0.87,
+                                b: 0.50,
+                                a: 1.0,
+                            }
+                        } else {
+                            D2D1_COLOR_F {
+                                r: 0.08,
+                                g: 0.50,
+                                b: 0.24,
+                                a: 1.0,
+                            }
+                        },
+                    )
+                } else {
+                    (t.subtle, t.text_2)
+                };
+                self.painter.fill_rounded_rect(pill_r, 5.0, bg);
+                self.painter
+                    .draw_text(status_txt, pill_r, FontStyle::Small, TextAlign::Center, fg);
+            }
+            vx += status_w;
             self.painter.draw_text(
                 &format!("{:.1}%", row.cpu_percent),
                 Rect::new(vx, rr.y, cpu_w, rr.h),
@@ -2905,6 +3020,7 @@ impl PulseUi {
                 "总览",
                 &seg2_label,
                 !self.cpu_grid_mode,
+                self.cpu_seg_x,
                 UiAction::SetCpuGrid(false),
                 UiAction::SetCpuGrid(true),
             );
@@ -3387,7 +3503,12 @@ impl PulseUi {
 
     fn draw_details_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
-        let rows = state.visible_detail_rows();
+        let dkey = (state.view_rev, state.search_query.clone());
+        if self.detail_cache_key.as_ref() != Some(&dkey) {
+            self.cached_details = state.visible_detail_rows();
+            self.detail_cache_key = Some(dkey);
+        }
+        let rows = std::mem::take(&mut self.cached_details);
         let body = self.draw_page_header(
             r,
             "详细信息",
@@ -3587,6 +3708,7 @@ impl PulseUi {
                 },
             });
         }
+        self.cached_details = rows;
     }
 
     fn draw_services_tab(&mut self, r: Rect, state: &AppState) {
@@ -3792,157 +3914,6 @@ impl PulseUi {
         }
     }
 
-    fn draw_network_tab(&mut self, r: Rect, state: &AppState) {
-        let t = self.theme;
-        let ports: Vec<&ListeningPort> = state.visible_ports();
-        let body = self.draw_page_header(
-            r,
-            "端口与网络",
-            "所有正在监听的 TCP/UDP 端点，支持一键定位或结束进程",
-            &format!("{} 个监听端点", ports.len()),
-        );
-
-        let hdr = Rect::new(body.x + 20.0, body.y + 4.0, body.w - 40.0, COLHDR_H - 4.0);
-        let (proto_w, port_w, addr_w, pid_w, act_w) = (56.0, 82.0, 136.0, 72.0, 104.0);
-        let proc_w = (hdr.w - proto_w - port_w - addr_w - pid_w - act_w).max(100.0);
-
-        self.painter.draw_text(
-            "协议",
-            Rect::new(hdr.x, hdr.y, proto_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        let mut cx = hdr.x + proto_w;
-        self.painter.draw_text(
-            "端口",
-            Rect::new(cx, hdr.y, port_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        cx += port_w;
-        self.painter.draw_text(
-            "本地地址",
-            Rect::new(cx, hdr.y, addr_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        cx += addr_w;
-        self.painter.draw_text(
-            "进程",
-            Rect::new(cx, hdr.y, proc_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        cx += proc_w;
-        self.painter.draw_text(
-            "PID",
-            Rect::new(cx, hdr.y, pid_w, hdr.h),
-            FontStyle::SmallMono,
-            TextAlign::Right,
-            t.text_3,
-        );
-        cx += pid_w;
-        self.painter.draw_text(
-            "操作",
-            Rect::new(cx, hdr.y, act_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Right,
-            t.text_3,
-        );
-
-        let list_y = body.y + COLHDR_H;
-        self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
-        let stride = ROW_H + 1.0;
-        self.list_content_h = ports.len() as f32 * stride + 8.0;
-        let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
-        let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
-
-        for (idx, p) in ports.iter().enumerate().skip(first_idx).take(visible_cnt) {
-            let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
-            if ry + ROW_H < list_y || ry > body.y + body.h {
-                continue;
-            }
-            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
-            if !self.run_modal_open
-                && !self.context_menu.open
-                && rr.contains(self.hover_pos.0, self.hover_pos.1)
-            {
-                self.painter.fill_rounded_rect(rr, 8.0, t.hover);
-            }
-
-            let mut vx = rr.x + 10.0;
-            let proto_txt = match p.protocol {
-                PortProtocol::Tcp => "TCP",
-                PortProtocol::Udp => "UDP",
-            };
-            self.draw_mini_badge(Rect::new(vx, rr.y + 8.0, 38.0, 20.0), proto_txt);
-            vx += proto_w;
-            self.painter.draw_text(
-                &format!(":{}", p.local_port),
-                Rect::new(vx, rr.y, port_w, rr.h),
-                FontStyle::Mono,
-                TextAlign::Left,
-                t.text_1,
-            );
-            vx += port_w;
-            self.painter.draw_text(
-                &p.local_addr,
-                Rect::new(vx, rr.y, addr_w - 8.0, rr.h),
-                FontStyle::SmallMono,
-                TextAlign::Left,
-                t.text_3,
-            );
-            vx += addr_w;
-            self.painter.draw_text(
-                &p.process_name,
-                Rect::new(vx, rr.y, proc_w - 8.0, rr.h),
-                FontStyle::BodyMedium,
-                TextAlign::Left,
-                t.text_1,
-            );
-            vx += proc_w;
-            self.painter.draw_text(
-                &p.pid.to_string(),
-                Rect::new(vx, rr.y, pid_w, rr.h),
-                FontStyle::Mono,
-                TextAlign::Right,
-                t.text_3,
-            );
-            vx += pid_w;
-
-            let locate_r = Rect::new(vx + act_w - 78.0, rr.y, 34.0, rr.h);
-            let kill_r = Rect::new(vx + act_w - 38.0, rr.y, 34.0, rr.h);
-            self.painter.draw_text(
-                "定位",
-                locate_r,
-                FontStyle::Small,
-                TextAlign::Right,
-                t.text_2,
-            );
-            self.painter
-                .draw_text("结束", kill_r, FontStyle::Small, TextAlign::Right, t.danger);
-            self.hit_regions.push(HitRegion {
-                rect: locate_r,
-                action: UiAction::LocatePortPid(p.pid),
-            });
-            self.hit_regions.push(HitRegion {
-                rect: kill_r,
-                action: UiAction::KillPortPid(p.pid),
-            });
-            self.rclick_regions.push(RClickRegion {
-                rect: rr,
-                target: ContextTarget::Port {
-                    index: idx,
-                    pid: p.pid,
-                },
-            });
-        }
-    }
-
     pub fn hunter_filtered_ports<'a>(&self, state: &'a AppState) -> Vec<&'a ListeningPort> {
         let Some(snap) = &state.latest else {
             return Vec::new();
@@ -3987,7 +3958,16 @@ impl PulseUi {
     fn draw_hunter_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
         let filtered_ports = if self.hunter_mode == HunterMode::Port {
-            self.hunter_filtered_ports(state)
+            let pkey = (state.view_rev, self.hunter_port_input.clone());
+            if self.port_cache_key.as_ref() != Some(&pkey) {
+                self.cached_ports = self
+                    .hunter_filtered_ports(state)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                self.port_cache_key = Some(pkey);
+            }
+            std::mem::take(&mut self.cached_ports)
         } else {
             Vec::new()
         };
@@ -3999,12 +3979,12 @@ impl PulseUi {
                     "Restart Manager API".to_owned()
                 }
             }
-            HunterMode::Port => format!("{} 个匹配端口", filtered_ports.len()),
+            HunterMode::Port => format!("{} 个监听端点", filtered_ports.len()),
         };
         let body = self.draw_page_header(
             r,
-            "占用猎手",
-            "快速排查文件锁定进程与开发端口占用",
+            "占用与端口",
+            "快速排查文件/目录锁定进程，以及本机 TCP/UDP 监听端口",
             &summary,
         );
 
@@ -4015,19 +3995,20 @@ impl PulseUi {
         self.painter
             .stroke_rounded_rect(card_r, 10.0, 1.0, t.border);
 
-        // Top-left segmented switch: 文件占用 | 端口速查
+        // Top-left segmented switch: 文件占用 | 端口与网络
         let seg_r = Rect::new(
             (card_r.x + 14.0).round(),
             (card_r.y + 12.0).round(),
-            168.0,
+            176.0,
             28.0,
         );
         self.draw_segmented_two(
             seg_r,
-            79.0,
+            82.0,
             "文件占用",
-            "端口速查",
+            "端口与网络",
             self.hunter_mode == HunterMode::File,
+            self.hunter_seg_x,
             UiAction::SetHunterMode(HunterMode::File),
             UiAction::SetHunterMode(HunterMode::Port),
         );
@@ -4106,6 +4087,7 @@ impl PulseUi {
                     rect: inp_r,
                     action: UiAction::FocusHunterInput,
                 });
+                self.text_input_rects.push(inp_r);
 
                 self.draw_primary_btn(primary_r, "检查占用", UiAction::RunHunterFileCheck);
                 self.draw_outline_btn(clear_r, "清空", false, false, UiAction::ClearHunterFile);
@@ -4164,6 +4146,7 @@ impl PulseUi {
                     rect: inp_r,
                     action: UiAction::FocusHunterInput,
                 });
+                self.text_input_rects.push(inp_r);
 
                 self.draw_primary_btn(primary_r, "查询端口", UiAction::RunHunterPortQuery);
                 self.draw_outline_btn(clear_r, "清空", false, false, UiAction::ClearHunterPort);
@@ -4616,6 +4599,7 @@ impl PulseUi {
                         },
                     });
                 }
+                self.cached_ports = filtered_ports;
             }
         }
     }
@@ -4625,8 +4609,11 @@ impl PulseUi {
         let body = self.draw_page_header(r, "设置", "外观、系统接管、自动规则与渲染配置", "");
 
         self.list_viewport = body;
-        let px = body.x + 32.0;
-        let pw = (body.w - 64.0).min(660.0);
+        let pw = (body.w - 64.0)
+            .clamp(520.0, 760.0)
+            .min(body.w - 32.0)
+            .max(260.0);
+        let px = (body.x + (body.w - pw) * 0.5).floor();
         let mut y = body.y + 20.0 - self.scroll_offset;
 
         self.painter.draw_text(
@@ -4892,6 +4879,7 @@ impl PulseUi {
             rect: inp_r,
             action: UiAction::FocusRuleInput,
         });
+        self.text_input_rects.push(inp_r);
 
         let act_label = match self.rule_action_idx % 3 {
             0 => "开启 EcoQoS",
@@ -5234,6 +5222,7 @@ impl PulseUi {
             rect: inp,
             action: UiAction::FocusRunInput,
         });
+        self.text_input_rects.push(inp);
 
         let chk_row = Rect::new(px, card.y + 114.0, 200.0, 22.0);
         let chk_box = Rect::new(px, card.y + 117.0, 15.0, 15.0);
@@ -5588,7 +5577,8 @@ impl PulseUi {
         let hovered = !self.run_modal_open
             && !self.context_menu.open
             && rect.contains(self.hover_pos.0, self.hover_pos.1);
-        if active {
+        let pressed = hovered && self.mouse_down;
+        if pressed || active {
             self.painter.fill_rounded_rect(rect, 6.0, t.selected);
         } else if hovered {
             self.painter.fill_rounded_rect(rect, 6.0, t.hover);
@@ -5617,8 +5607,10 @@ impl PulseUi {
             && !self.context_menu.open
             && rect.contains(self.hover_pos.0, self.hover_pos.1);
         let mut bg = t.ink;
-        if hovered {
-            bg.a = 0.86;
+        if hovered && self.mouse_down {
+            bg.a = 0.76;
+        } else if hovered {
+            bg.a = 0.88;
         }
         self.painter.fill_rounded_rect(rect, 6.0, bg);
         self.painter
@@ -5634,6 +5626,7 @@ impl PulseUi {
         first_label: &str,
         second_label: &str,
         first_active: bool,
+        anim_t: f32,
         first_action: UiAction,
         second_action: UiAction,
     ) {
@@ -5659,19 +5652,31 @@ impl PulseUi {
         self.painter
             .stroke_rounded_rect(track_r, 7.0, 1.0, t.border);
 
+        let clamped = anim_t.clamp(0.0, 1.0);
+        let thumb_r = Rect::new(
+            (seg1_r.x + (seg2_r.x - seg1_r.x) * clamped).round(),
+            seg1_r.y,
+            (seg1_r.w + (seg2_r.w - seg1_r.w) * clamped).round(),
+            seg_h,
+        );
+
+        for (seg_r, active) in [(seg1_r, first_active), (seg2_r, !first_active)] {
+            let hovered = !self.run_modal_open
+                && !self.context_menu.open
+                && seg_r.contains(self.hover_pos.0, self.hover_pos.1);
+            if !active && hovered {
+                self.painter.fill_rounded_rect(seg_r, 5.0, t.hover);
+            }
+        }
+
+        self.painter.fill_rounded_rect(thumb_r, 5.0, t.surface);
+        self.painter
+            .stroke_rounded_rect(thumb_r, 5.0, 1.0, t.border);
+
         for (seg_r, label, active, action) in [
             (seg1_r, first_label, first_active, first_action),
             (seg2_r, second_label, !first_active, second_action),
         ] {
-            let hovered = !self.run_modal_open
-                && !self.context_menu.open
-                && seg_r.contains(self.hover_pos.0, self.hover_pos.1);
-            if active {
-                self.painter.fill_rounded_rect(seg_r, 5.0, t.surface);
-                self.painter.stroke_rounded_rect(seg_r, 5.0, 1.0, t.border);
-            } else if hovered {
-                self.painter.fill_rounded_rect(seg_r, 5.0, t.hover);
-            }
             self.painter.draw_text(
                 label,
                 seg_r,

@@ -18,7 +18,10 @@ mod wait_chain;
 
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{is_elevated, is_taskmgr_replaced, set_taskmgr_replacement};
-pub use lock::{FileLockerInfo, find_file_lockers};
+pub use lock::{
+    FileLockerInfo, find_file_lockers, find_file_lockers_with_processes, format_lock_error,
+    normalize_lock_path,
+};
 pub use peb::{ProcessEnvInfo, inspect_process_env};
 pub use ports::{ListeningPort, PortProtocol};
 pub use process::{
@@ -84,9 +87,12 @@ pub struct ProcessSample {
     pub create_time: i64,
     pub exe_path: String,
     pub file_description: String,
+    pub window_title: String,
     pub user: String,
     pub arch: String,
     pub integrity: String,
+    pub is_efficiency_mode: bool,
+    pub is_hung: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -277,6 +283,7 @@ impl SystemCollector {
             ..Default::default()
         };
         self.current.clear();
+        let window_titles = process::collect_window_titles();
         let mut processes = Vec::with_capacity(records.len());
         let mut next_meta_cache = HashMap::with_capacity(records.len());
         for (mut process, counters) in records {
@@ -308,6 +315,11 @@ impl SystemCollector {
                 process.user = meta.user.clone();
                 process.arch = meta.arch.clone();
                 process.integrity = meta.integrity.clone();
+                if let Some((title, hung)) = window_titles.get(&process.pid) {
+                    process.window_title = title.clone();
+                    process.is_hung = *hung;
+                }
+                process.is_efficiency_mode = process::query_efficiency_mode(process.pid);
                 next_meta_cache.insert(key, meta);
             } else {
                 process.user = "SYSTEM".to_owned();

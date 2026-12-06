@@ -379,9 +379,12 @@ mod tests {
             create_time: 12345,
             exe_path: String::new(),
             file_description: String::new(),
+            window_title: String::new(),
             user: String::new(),
             arch: String::new(),
             integrity: String::new(),
+            is_efficiency_mode: false,
+            is_hung: false,
         };
         let first = eval.evaluate(&rules, &[sample.clone()]);
         assert_eq!(first.len(), 1);
