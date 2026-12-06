@@ -4,9 +4,9 @@ pub mod theme;
 use painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
 use pulse_core::{
     IconCache, ListeningPort, ModuleInfo, PortProtocol, PriorityClass, ProcessDetail,
-    ProcessEnvInfo, ProcessHandleItem, ServiceInfo, ServiceStartType, ServiceStatus, SessionState,
-    SignatureStatus, StartupItem, StartupSource, ThreadInfo, ThreadState, TrustReport, UserSession,
-    WaitChainReport,
+    ProcessEnvInfo, ProcessHandleItem, RuleAction, ServiceInfo, ServiceStartType, ServiceStatus,
+    SessionState, SignatureStatus, StartupItem, StartupSource, ThreadInfo, ThreadState,
+    TrustReport, UserSession, WaitChainReport, WatchdogRule,
 };
 use pulse_state::{
     AppState, DrawerTab, LifecycleState, ProcessFilter, ProcessListItem, ProcessRow, SortColumn,
@@ -133,6 +133,14 @@ pub enum UiAction {
     FocusRunInput,
     FocusSearch,
     CloseContextMenu,
+    OpenPalette,
+    ClosePalette,
+    ExecutePaletteIdx(usize),
+    ToggleRule(usize),
+    DeleteRule(usize),
+    AddRule,
+    CycleRuleAction,
+    FocusRuleInput,
     WinMinimize,
     WinMaximize,
     WinClose,
@@ -238,6 +246,13 @@ pub struct PulseUi {
     pub run_input: String,
     pub run_as_admin: bool,
     pub run_input_focused: bool,
+    pub palette_open: bool,
+    pub palette_input: String,
+    pub palette_selected: usize,
+    pub rules: Vec<WatchdogRule>,
+    pub rule_input: String,
+    pub rule_input_focused: bool,
+    pub rule_action_idx: usize,
     pub icon_cache: IconCache,
     painter: Painter,
     hit_regions: Vec<HitRegion>,
@@ -303,6 +318,13 @@ impl PulseUi {
             run_input: String::new(),
             run_as_admin: false,
             run_input_focused: false,
+            palette_open: false,
+            palette_input: String::new(),
+            palette_selected: 0,
+            rules: Vec::new(),
+            rule_input: String::new(),
+            rule_input_focused: false,
+            rule_action_idx: 0,
             icon_cache: IconCache::new(),
             painter: Painter::new(dpi)?,
             hit_regions: Vec::with_capacity(180),
@@ -951,6 +973,10 @@ impl PulseUi {
 
         if self.wait_chain_modal.is_some() {
             self.draw_wait_chain_modal();
+        }
+
+        if self.palette_open {
+            self.draw_command_palette(state);
         }
 
         if self.menu_progress > 0.01 && self.context_menu.open {
@@ -3734,11 +3760,12 @@ impl PulseUi {
 
     fn draw_settings_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
-        let body = self.draw_page_header(r, "设置", "外观、系统接管与渲染配置", "");
+        let body = self.draw_page_header(r, "设置", "外观、系统接管、自动规则与渲染配置", "");
 
+        self.list_viewport = body;
         let px = body.x + 32.0;
         let pw = (body.w - 64.0).min(660.0);
-        let mut y = body.y + 20.0;
+        let mut y = body.y + 20.0 - self.scroll_offset;
 
         self.painter.draw_text(
             "外观与显示",
@@ -3945,6 +3972,315 @@ impl PulseUi {
             TextAlign::Right,
             t.text_3,
         );
+        y += 138.0;
+
+        // Group 4: 自动规则 (Watchdog)
+        self.painter.draw_text(
+            "自动规则 (Watchdog)",
+            Rect::new(px, y, pw, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        y += 22.0;
+
+        let rule_rows_h = (self.rules.len() as f32 * 46.0).max(46.0);
+        let card4_h = 56.0 + rule_rows_h;
+        let card4 = Rect::new(px, y, pw, card4_h);
+        self.painter.fill_rounded_rect(card4, 10.0, t.panel);
+        self.painter.stroke_rounded_rect(card4, 10.0, 1.0, t.border);
+
+        // Add rule bar
+        let add_bar = Rect::new(px, y, pw, 56.0);
+        let inp_r = Rect::new(add_bar.x + 14.0, add_bar.y + 13.0, pw - 270.0, 30.0);
+        self.painter.fill_rounded_rect(inp_r, 7.0, t.subtle);
+        self.painter.stroke_rounded_rect(
+            inp_r,
+            7.0,
+            1.0,
+            if self.rule_input_focused {
+                t.ink
+            } else {
+                t.border
+            },
+        );
+        let inp_txt = if self.rule_input.is_empty() {
+            if self.rule_input_focused {
+                "|".to_owned()
+            } else {
+                "进程名 (如 chrome.exe)".to_owned()
+            }
+        } else if self.rule_input_focused {
+            format!("{}|", self.rule_input)
+        } else {
+            self.rule_input.clone()
+        };
+        self.painter.draw_text(
+            &inp_txt,
+            Rect::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 20.0, inp_r.h),
+            FontStyle::SmallMono,
+            TextAlign::Left,
+            if self.rule_input.is_empty() && !self.rule_input_focused {
+                t.text_3
+            } else {
+                t.text_1
+            },
+        );
+        self.hit_regions.push(HitRegion {
+            rect: inp_r,
+            action: UiAction::FocusRuleInput,
+        });
+
+        let act_label = match self.rule_action_idx % 3 {
+            0 => "开启 EcoQoS",
+            1 => "优先级: 低于正常",
+            _ => "内存 ≥ 1024 MB",
+        };
+        let act_btn = Rect::new(inp_r.x + inp_r.w + 8.0, add_bar.y + 13.0, 152.0, 30.0);
+        self.draw_outline_btn(act_btn, act_label, false, false, UiAction::CycleRuleAction);
+
+        let add_btn = Rect::new(act_btn.x + act_btn.w + 8.0, add_bar.y + 13.0, 74.0, 30.0);
+        self.draw_outline_btn(add_btn, "+ 添加", false, false, UiAction::AddRule);
+
+        self.painter
+            .draw_line(px, y + 56.5, px + pw, y + 56.5, 1.0, t.border);
+
+        let mut ry = y + 56.0;
+        if self.rules.is_empty() {
+            self.painter.draw_text(
+                "暂无自动规则 · 添加后将在每次采样时轻量评估",
+                Rect::new(px, ry, pw, 46.0),
+                FontStyle::Small,
+                TextAlign::Center,
+                t.text_3,
+            );
+            ry += 46.0;
+        } else {
+            let rules = self.rules.clone();
+            for (idx, rule) in rules.iter().enumerate() {
+                if idx > 0 {
+                    self.painter
+                        .draw_line(px, ry + 0.5, px + pw, ry + 0.5, 1.0, t.border);
+                }
+                self.painter.draw_text(
+                    &rule.process_pattern,
+                    Rect::new(px + 16.0, ry, 180.0, 46.0),
+                    FontStyle::Mono,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    &rule.action.label(),
+                    Rect::new(px + 200.0, ry, pw - 310.0, 46.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_2,
+                );
+                self.draw_pill_switch(
+                    Rect::new(px + pw - 92.0, ry + 14.0, 32.0, 18.0),
+                    rule.enabled,
+                    UiAction::ToggleRule(idx),
+                );
+                let del_r = Rect::new(px + pw - 52.0, ry, 36.0, 46.0);
+                self.painter
+                    .draw_text("删除", del_r, FontStyle::Small, TextAlign::Right, t.danger);
+                self.hit_regions.push(HitRegion {
+                    rect: del_r,
+                    action: UiAction::DeleteRule(idx),
+                });
+                ry += 46.0;
+            }
+        }
+        self.list_content_h = (ry + 24.0) - (body.y - self.scroll_offset);
+    }
+
+    pub fn current_rule_action(&self) -> RuleAction {
+        match self.rule_action_idx % 3 {
+            0 => RuleAction::EcoQoS(true),
+            1 => RuleAction::Priority(PriorityClass::BelowNormal),
+            _ => RuleAction::MemoryAlertMb(1024),
+        }
+    }
+
+    pub fn palette_suggestions(&self, state: &AppState) -> Vec<(String, String, String)> {
+        let q = self.palette_input.trim().to_lowercase();
+        let mut items = vec![
+            (
+                "kill :8080".to_owned(),
+                "结束监听指定端口的进程".to_owned(),
+                "kill :8080".to_owned(),
+            ),
+            (
+                "lock <path>".to_owned(),
+                "查文件被哪个进程锁定占用".to_owned(),
+                "lock ".to_owned(),
+            ),
+            (
+                "svc restart <name>".to_owned(),
+                "启动 / 停止 / 重启 Windows 服务".to_owned(),
+                "svc restart ".to_owned(),
+            ),
+            (
+                "eco <pid|name>".to_owned(),
+                "为进程开启效率模式 (EcoQoS)".to_owned(),
+                "eco ".to_owned(),
+            ),
+            (
+                "trim <pid|name>".to_owned(),
+                "清理进程闲置工作集内存".to_owned(),
+                "trim ".to_owned(),
+            ),
+            (
+                "theme dark".to_owned(),
+                "切换到单色深色主题".to_owned(),
+                "theme dark".to_owned(),
+            ),
+            (
+                "theme light".to_owned(),
+                "切换到极简纯白浅色主题".to_owned(),
+                "theme light".to_owned(),
+            ),
+            (
+                "elevate".to_owned(),
+                "以管理员身份重启 Pulse".to_owned(),
+                "elevate".to_owned(),
+            ),
+            (
+                "tab 进程".to_owned(),
+                "跳转到进程列表".to_owned(),
+                "tab processes".to_owned(),
+            ),
+            (
+                "tab 性能".to_owned(),
+                "跳转到性能与 GPU 监控".to_owned(),
+                "tab performance".to_owned(),
+            ),
+            (
+                "tab 服务".to_owned(),
+                "跳转到 Windows 服务".to_owned(),
+                "tab services".to_owned(),
+            ),
+            (
+                "tab 用户".to_owned(),
+                "跳转到用户与会话".to_owned(),
+                "tab users".to_owned(),
+            ),
+            (
+                "tab 设置".to_owned(),
+                "跳转到设置与自动规则".to_owned(),
+                "tab settings".to_owned(),
+            ),
+        ];
+        if let Some(snap) = &state.latest {
+            for p in snap.processes.iter().take(40) {
+                if p.pid > 4 {
+                    items.push((
+                        format!("{} (PID {})", p.name, p.pid),
+                        "定位到进程专业检查器".to_owned(),
+                        format!("pid {}", p.pid),
+                    ));
+                }
+            }
+        }
+        items
+            .into_iter()
+            .filter(|(lbl, desc, cmd)| {
+                q.is_empty()
+                    || lbl.to_lowercase().contains(&q)
+                    || desc.to_lowercase().contains(&q)
+                    || cmd.to_lowercase().contains(&q)
+            })
+            .take(8)
+            .collect()
+    }
+
+    fn draw_command_palette(&mut self, state: &AppState) {
+        let t = self.theme;
+        let overlay = D2D1_COLOR_F {
+            r: 0.06,
+            g: 0.09,
+            b: 0.16,
+            a: 0.28,
+        };
+        self.painter
+            .fill_rect(Rect::new(0.0, 0.0, self.width, self.height), overlay);
+        self.hit_regions.push(HitRegion {
+            rect: Rect::new(0.0, 0.0, self.width, self.height),
+            action: UiAction::ClosePalette,
+        });
+
+        let suggestions = self.palette_suggestions(state);
+        let pw = 480.0;
+        let ph = 68.0 + (suggestions.len().max(1) as f32) * 34.0 + 12.0;
+        let card = Rect::new((self.width - pw) * 0.5, 92.0, pw, ph);
+
+        self.painter.draw_shadow_rounded_rect(card, 12.0, 1.0);
+        self.painter.fill_rounded_rect(card, 12.0, t.surface);
+        self.painter
+            .stroke_rounded_rect(card, 12.0, 1.0, t.border_strong);
+        self.hit_regions.push(HitRegion {
+            rect: card,
+            action: UiAction::None,
+        });
+
+        let inp = Rect::new(card.x + 14.0, card.y + 14.0, pw - 28.0, 36.0);
+        self.painter.fill_rounded_rect(inp, 8.0, t.subtle);
+        self.painter
+            .stroke_rounded_rect(inp, 8.0, 1.0, t.border_strong);
+        let txt = if self.palette_input.is_empty() {
+            "输入指令 (kill :8080 / eco / trim / svc / theme) 或搜索进程...".to_owned()
+        } else {
+            format!("{}|", self.palette_input)
+        };
+        self.painter.draw_text(
+            &txt,
+            Rect::new(inp.x + 12.0, inp.y, inp.w - 60.0, inp.h),
+            FontStyle::SmallMono,
+            TextAlign::Left,
+            if self.palette_input.is_empty() {
+                t.text_3
+            } else {
+                t.text_1
+            },
+        );
+        self.painter.draw_text(
+            "Esc",
+            Rect::new(inp.x + inp.w - 46.0, inp.y, 36.0, inp.h),
+            FontStyle::SmallMono,
+            TextAlign::Right,
+            t.text_3,
+        );
+
+        let mut sy = card.y + 62.0;
+        let sel = self
+            .palette_selected
+            .min(suggestions.len().saturating_sub(1));
+        for (idx, (lbl, desc, _)) in suggestions.iter().enumerate() {
+            let sr = Rect::new(card.x + 10.0, sy, pw - 20.0, 32.0);
+            let active = idx == sel;
+            if active {
+                self.painter.fill_rounded_rect(sr, 7.0, t.selected);
+            }
+            self.painter.draw_text(
+                lbl,
+                Rect::new(sr.x + 10.0, sr.y, pw * 0.48, sr.h),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.painter.draw_text(
+                desc,
+                Rect::new(sr.x + pw * 0.50, sr.y, pw * 0.45 - 16.0, sr.h),
+                FontStyle::Small,
+                TextAlign::Right,
+                t.text_3,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: sr,
+                action: UiAction::ExecutePaletteIdx(idx),
+            });
+            sy += 34.0;
+        }
     }
 
     fn draw_run_modal(&mut self) {

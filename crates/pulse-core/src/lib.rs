@@ -9,6 +9,7 @@ mod peb;
 mod ports;
 mod process;
 mod registry;
+mod rules;
 mod service;
 mod session;
 mod startup;
@@ -26,6 +27,10 @@ pub use process::{
     inspect_process_modules, inspect_process_threads, resume_process, run_new_task,
     set_efficiency_mode, set_process_affinity, set_process_priority, suspend_process,
     terminate_process_tree, write_minidump,
+};
+pub use rules::{
+    PaletteCommand, RuleAction, RuleAlert, RuleEvaluator, ServiceOp, WatchdogRule, load_rules,
+    parse_palette_command, save_rules,
 };
 pub use service::{
     ServiceInfo, ServiceStartType, ServiceStatus, list_services, restart_service, start_service,
