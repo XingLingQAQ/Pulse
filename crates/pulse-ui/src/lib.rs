@@ -171,6 +171,7 @@ pub enum UiAction {
     SelectProcess(u32),
     ToggleExpandPid(u32),
     SetDrawerTab(DrawerTab),
+    CloseDrawer,
     ToggleSuspendSelected,
     OpenSelectedLocation,
     EndTreeSelected,
@@ -535,6 +536,7 @@ pub struct PulseUi {
     pub window_focused: bool,
     active_ime_pos: Cell<Option<(f32, f32)>>,
     pub history_hover_idx: Option<usize>,
+    pub drawer_open: bool,
     drawer_progress: f32,
     modal_progress: f32,
     menu_progress: f32,
@@ -564,28 +566,38 @@ fn safe_clamp(val: f32, lo: f32, hi: f32) -> f32 {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct ColSide {
+    col_idx: usize,
+    default_w: f32,
+    min_w: f32,
+    max_w: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ColSideDrag {
+    col_idx: usize,
+    start_w: f32,
+    min_w: f32,
+    max_w: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct ColDivider {
     x: f32,
     y0: f32,
     y1: f32,
     table_id: u8,
-    col_idx: usize,
-    default_w: f32,
-    min_w: f32,
-    max_w: f32,
-    invert: bool,
+    left: Option<ColSide>,
+    right: Option<ColSide>,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum ResizeDrag {
     Column {
         table_id: u8,
-        col_idx: usize,
         start_x: f32,
-        start_w: f32,
-        min_w: f32,
-        max_w: f32,
-        invert: bool,
+        left: Option<ColSideDrag>,
+        right: Option<ColSideDrag>,
     },
     Drawer {
         start_x: f32,
@@ -822,6 +834,7 @@ impl PulseUi {
             window_focused: true,
             active_ime_pos: Cell::new(None),
             history_hover_idx: None,
+            drawer_open: false,
             drawer_progress: 0.0,
             modal_progress: 0.0,
             menu_progress: 0.0,
@@ -1517,15 +1530,23 @@ impl PulseUi {
             .find(|d| (x - d.x).abs() <= 6.0 && y >= d.y0 && y <= d.y1)
             .copied()
         {
-            let cur = self.col_widths[d.table_id as usize][d.col_idx].unwrap_or(d.default_w);
+            let left = d.left.map(|s| ColSideDrag {
+                col_idx: s.col_idx,
+                start_w: self.col_widths[d.table_id as usize][s.col_idx].unwrap_or(s.default_w),
+                min_w: s.min_w,
+                max_w: s.max_w,
+            });
+            let right = d.right.map(|s| ColSideDrag {
+                col_idx: s.col_idx,
+                start_w: self.col_widths[d.table_id as usize][s.col_idx].unwrap_or(s.default_w),
+                min_w: s.min_w,
+                max_w: s.max_w,
+            });
             self.resize_drag = Some(ResizeDrag::Column {
                 table_id: d.table_id,
-                col_idx: d.col_idx,
                 start_x: x,
-                start_w: cur,
-                min_w: d.min_w,
-                max_w: d.max_w,
-                invert: d.invert,
+                left,
+                right,
             });
             return true;
         }
@@ -1546,19 +1567,45 @@ impl PulseUi {
             }
             ResizeDrag::Column {
                 table_id,
-                col_idx,
                 start_x,
-                start_w,
-                min_w,
-                max_w,
-                invert,
+                left,
+                right,
             } => {
-                let delta = if invert { start_x - x } else { x - start_x };
-                let next = safe_clamp(start_w + delta, min_w, max_w).round();
-                let slot = &mut self.col_widths[table_id as usize][col_idx];
-                if slot.unwrap_or(start_w) != next {
-                    *slot = Some(next);
-                    return true;
+                let dx = x - start_x;
+                match (left, right) {
+                    (Some(l), Some(r)) => {
+                        let min_dx = (l.min_w - l.start_w).max(r.start_w - r.max_w);
+                        let max_dx = (l.max_w - l.start_w).min(r.start_w - r.min_w);
+                        let applied =
+                            safe_clamp(safe_clamp(dx, min_dx, max_dx).round(), min_dx, max_dx);
+                        let next_l = l.start_w + applied;
+                        let next_r = r.start_w - applied;
+                        let row = &mut self.col_widths[table_id as usize];
+                        if row[l.col_idx].unwrap_or(l.start_w) != next_l
+                            || row[r.col_idx].unwrap_or(r.start_w) != next_r
+                        {
+                            row[l.col_idx] = Some(next_l);
+                            row[r.col_idx] = Some(next_r);
+                            return true;
+                        }
+                    }
+                    (Some(l), None) => {
+                        let next_l = safe_clamp(l.start_w + dx, l.min_w, l.max_w).round();
+                        let slot = &mut self.col_widths[table_id as usize][l.col_idx];
+                        if slot.unwrap_or(l.start_w) != next_l {
+                            *slot = Some(next_l);
+                            return true;
+                        }
+                    }
+                    (None, Some(r)) => {
+                        let next_r = safe_clamp(r.start_w - dx, r.min_w, r.max_w).round();
+                        let slot = &mut self.col_widths[table_id as usize][r.col_idx];
+                        if slot.unwrap_or(r.start_w) != next_r {
+                            *slot = Some(next_r);
+                            return true;
+                        }
+                    }
+                    (None, None) => {}
                 }
             }
         }
@@ -1579,7 +1626,12 @@ impl PulseUi {
             .find(|d| (x - d.x).abs() <= 6.0 && y >= d.y0 && y <= d.y1)
             .copied()
         {
-            self.col_widths[d.table_id as usize][d.col_idx] = None;
+            if let Some(l) = d.left {
+                self.col_widths[d.table_id as usize][l.col_idx] = None;
+            }
+            if let Some(r) = d.right {
+                self.col_widths[d.table_id as usize][r.col_idx] = None;
+            }
             return true;
         }
         false
@@ -1613,19 +1665,19 @@ impl PulseUi {
         x: f32,
         hdr: Rect,
         table_id: u8,
-        col_idx: usize,
-        default_w: f32,
-        min_w: f32,
-        max_w: f32,
-        invert: bool,
+        left: Option<ColSide>,
+        right: Option<ColSide>,
     ) {
         let is_dragging = matches!(
             self.resize_drag,
             Some(ResizeDrag::Column {
                 table_id: tid,
-                col_idx: cid,
+                left: dl,
+                right: dr,
                 ..
-            }) if tid == table_id && cid == col_idx
+            }) if tid == table_id
+                && dl.map(|s| s.col_idx) == left.map(|s| s.col_idx)
+                && dr.map(|s| s.col_idx) == right.map(|s| s.col_idx)
         );
         let is_hovered = !self.any_overlay_open()
             && !self.col_menu_open
@@ -1639,11 +1691,8 @@ impl PulseUi {
             y0: hdr.y,
             y1: hdr.y + hdr.h,
             table_id,
-            col_idx,
-            default_w,
-            min_w,
-            max_w,
-            invert,
+            left,
+            right,
         });
     }
 
@@ -1718,12 +1767,11 @@ impl PulseUi {
         let fast_decay = 1.0 - (-26.0 * dt).exp();
         let mut active = false;
 
-        let drawer_target =
-            if self.active_tab == ActiveTab::Processes && state.mode == ViewMode::Pro {
-                1.0
-            } else {
-                0.0
-            };
+        let drawer_target = if self.active_tab == ActiveTab::Processes && self.drawer_open {
+            1.0
+        } else {
+            0.0
+        };
         active |= step_toward(&mut self.drawer_progress, drawer_target, fast_decay);
 
         let modal_target = if self.run_modal_open { 1.0 } else { 0.0 };
@@ -3058,8 +3106,16 @@ impl PulseUi {
             t.text_3,
         );
         let mut cx = hdr_r.x + name_w;
+        let mut prev_col: Option<ColSide> = None;
         if is_pro {
-            self.push_col_divider(cx, hdr_r, 0, 0, 60.0, 56.0, 320.0, true);
+            let cur = ColSide {
+                col_idx: 0,
+                default_w: 60.0,
+                min_w: 56.0,
+                max_w: 320.0,
+            };
+            self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
+            prev_col = Some(cur);
             self.painter.draw_text(
                 "PID",
                 Rect::new(cx, hdr_r.y, pid_w, hdr_r.h),
@@ -3070,7 +3126,14 @@ impl PulseUi {
             cx += pid_w;
         }
         if self.show_col_status {
-            self.push_col_divider(cx, hdr_r, 0, 1, 78.0, 56.0, 320.0, true);
+            let cur = ColSide {
+                col_idx: 1,
+                default_w: 78.0,
+                min_w: 56.0,
+                max_w: 320.0,
+            };
+            self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
+            prev_col = Some(cur);
             self.painter.draw_text(
                 "状态",
                 Rect::new(cx, hdr_r.y, status_w, hdr_r.h),
@@ -3080,7 +3143,14 @@ impl PulseUi {
             );
             cx += status_w;
         }
-        self.push_col_divider(cx, hdr_r, 0, 2, 64.0, 56.0, 320.0, true);
+        let cpu_col = ColSide {
+            col_idx: 2,
+            default_w: 64.0,
+            min_w: 56.0,
+            max_w: 320.0,
+        };
+        self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cpu_col));
+        prev_col = Some(cpu_col);
         self.painter.draw_text(
             "CPU",
             Rect::new(cx, hdr_r.y, cpu_w, hdr_r.h),
@@ -3090,7 +3160,14 @@ impl PulseUi {
         );
         cx += cpu_w;
         if self.show_col_gpu {
-            self.push_col_divider(cx, hdr_r, 0, 3, 56.0, 56.0, 320.0, true);
+            let cur = ColSide {
+                col_idx: 3,
+                default_w: 56.0,
+                min_w: 56.0,
+                max_w: 320.0,
+            };
+            self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
+            prev_col = Some(cur);
             self.painter.draw_text(
                 "GPU",
                 Rect::new(cx, hdr_r.y, gpu_w, hdr_r.h),
@@ -3100,7 +3177,14 @@ impl PulseUi {
             );
             cx += gpu_w;
         }
-        self.push_col_divider(cx, hdr_r, 0, 4, 84.0, 56.0, 320.0, true);
+        let mem_col = ColSide {
+            col_idx: 4,
+            default_w: 84.0,
+            min_w: 56.0,
+            max_w: 320.0,
+        };
+        self.push_col_divider(cx, hdr_r, 0, prev_col, Some(mem_col));
+        prev_col = Some(mem_col);
         self.painter.draw_text(
             "内存",
             Rect::new(cx, hdr_r.y, mem_w, hdr_r.h),
@@ -3110,7 +3194,14 @@ impl PulseUi {
         );
         cx += mem_w;
         if self.show_col_disk {
-            self.push_col_divider(cx, hdr_r, 0, 5, 76.0, 56.0, 320.0, true);
+            let cur = ColSide {
+                col_idx: 5,
+                default_w: 76.0,
+                min_w: 56.0,
+                max_w: 320.0,
+            };
+            self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
+            prev_col = Some(cur);
             self.painter.draw_text(
                 "磁盘",
                 Rect::new(cx, hdr_r.y, disk_w, hdr_r.h),
@@ -3121,7 +3212,14 @@ impl PulseUi {
             cx += disk_w;
         }
         if self.show_col_net {
-            self.push_col_divider(cx, hdr_r, 0, 6, 68.0, 56.0, 320.0, true);
+            let cur = ColSide {
+                col_idx: 6,
+                default_w: 68.0,
+                min_w: 56.0,
+                max_w: 320.0,
+            };
+            self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
+            prev_col = Some(cur);
             self.painter.draw_text(
                 "网络",
                 Rect::new(cx, hdr_r.y, net_w, hdr_r.h),
@@ -3132,7 +3230,13 @@ impl PulseUi {
             cx += net_w;
         }
         if self.show_col_threads {
-            self.push_col_divider(cx, hdr_r, 0, 7, 78.0, 56.0, 320.0, true);
+            let cur = ColSide {
+                col_idx: 7,
+                default_w: 78.0,
+                min_w: 56.0,
+                max_w: 320.0,
+            };
+            self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
             self.painter.draw_text(
                 "线程/句柄",
                 Rect::new(cx, hdr_r.y, thr_w, hdr_r.h),
@@ -3226,6 +3330,7 @@ impl PulseUi {
 
             if item.has_children {
                 let chev_r = Rect::new(cell_x, rr.y + 10.0, 16.0, 16.0);
+                let chev_hit = Rect::new(cell_x - 4.0, rr.y + 2.0, 24.0, (rr.h - 4.0).max(18.0));
                 self.painter.draw_text(
                     if item.is_expanded { "▾" } else { "▸" },
                     chev_r,
@@ -3234,7 +3339,7 @@ impl PulseUi {
                     t.text_3,
                 );
                 self.hit_regions.push(HitRegion {
-                    rect: chev_r,
+                    rect: chev_hit,
                     action: UiAction::ToggleExpandPid(row.pid),
                 });
             } else if item.is_group_child || (state.tree_view && row.depth > 0) {
@@ -3576,6 +3681,29 @@ impl PulseUi {
         self.painter
             .draw_line(div_x, r.y, div_x, r.y + r.h, 1.0, t.border);
 
+        let close_r = Rect::new(r.x + r.w - 14.0 - 24.0, r.y + 12.0, 24.0, 24.0);
+        let close_hovered = !self.any_overlay_open()
+            && !self.col_menu_open
+            && close_r.contains(self.hover_pos.0, self.hover_pos.1);
+        if close_hovered {
+            self.painter.fill_rounded_rect(
+                close_r,
+                6.0,
+                if self.mouse_down { t.selected } else { t.hover },
+            );
+        }
+        self.painter.draw_text(
+            "×",
+            close_r,
+            FontStyle::BodyMedium,
+            TextAlign::Center,
+            if close_hovered { t.text_1 } else { t.text_3 },
+        );
+        self.hit_regions.push(HitRegion {
+            rect: close_r,
+            action: UiAction::CloseDrawer,
+        });
+
         let key = (state.view_rev, state.selected_pid);
         if self.selected_row_key != Some(key) {
             self.selected_row_index = state
@@ -3617,7 +3745,7 @@ impl PulseUi {
             &row.integrity
         };
 
-        let badge2_r = Rect::new(px + pw - 40.0, r.y + 14.0, 40.0, 19.0);
+        let badge2_r = Rect::new(close_r.x - 8.0 - 40.0, r.y + 14.0, 40.0, 19.0);
         let badge1_r = Rect::new(badge2_r.x - 42.0, r.y + 14.0, 38.0, 19.0);
         self.draw_mini_badge(badge1_r, arch);
         self.draw_mini_badge(badge2_r, integrity);
@@ -5645,7 +5773,19 @@ impl PulseUi {
             TextAlign::Left,
             t.text_3,
         );
-        self.push_col_divider(hdr.x + name_w, hdr, 3, 0, 200.0, 120.0, 720.0, false);
+        let c0 = ColSide {
+            col_idx: 0,
+            default_w: 200.0,
+            min_w: 120.0,
+            max_w: 720.0,
+        };
+        let c1 = ColSide {
+            col_idx: 1,
+            default_w: 104.0,
+            min_w: 56.0,
+            max_w: 320.0,
+        };
+        self.push_col_divider(hdr.x + name_w, hdr, 3, Some(c0), None);
         self.painter.draw_text(
             "命令行 / 路径",
             Rect::new(
@@ -5658,7 +5798,7 @@ impl PulseUi {
             TextAlign::Left,
             t.text_3,
         );
-        self.push_col_divider(hdr.x + name_w + cmd_w, hdr, 3, 1, 104.0, 56.0, 320.0, true);
+        self.push_col_divider(hdr.x + name_w + cmd_w, hdr, 3, None, Some(c1));
         self.painter.draw_text(
             "来源",
             Rect::new(hdr.x + name_w + cmd_w, hdr.y, src_w, hdr.h),
@@ -6016,8 +6156,32 @@ impl PulseUi {
             TextAlign::Left,
             t.text_3,
         );
+        let c0 = ColSide {
+            col_idx: 0,
+            default_w: default_name_w,
+            min_w: 120.0,
+            max_w: 720.0,
+        };
+        let c1 = ColSide {
+            col_idx: 1,
+            default_w: 62.0,
+            min_w: 56.0,
+            max_w: 320.0,
+        };
+        let c2 = ColSide {
+            col_idx: 2,
+            default_w: 72.0,
+            min_w: 56.0,
+            max_w: 320.0,
+        };
+        let c3 = ColSide {
+            col_idx: 3,
+            default_w: 115.0,
+            min_w: 80.0,
+            max_w: 320.0,
+        };
         let mut cx = hdr.x + name_w;
-        self.push_col_divider(cx, hdr, 1, 0, default_name_w, 120.0, 720.0, false);
+        self.push_col_divider(cx, hdr, 1, Some(c0), Some(c1));
         self.painter.draw_text(
             "PID",
             Rect::new(cx, hdr.y, pid_w, hdr.h),
@@ -6026,7 +6190,7 @@ impl PulseUi {
             t.text_3,
         );
         cx += pid_w;
-        self.push_col_divider(cx, hdr, 1, 1, 62.0, 56.0, 320.0, false);
+        self.push_col_divider(cx, hdr, 1, Some(c1), Some(c2));
         self.painter.draw_text(
             "状态",
             Rect::new(cx, hdr.y, st_w, hdr.h),
@@ -6035,7 +6199,7 @@ impl PulseUi {
             t.text_3,
         );
         cx += st_w;
-        self.push_col_divider(cx, hdr, 1, 2, 72.0, 56.0, 320.0, false);
+        self.push_col_divider(cx, hdr, 1, Some(c2), Some(c3));
         self.painter.draw_text(
             "用户名",
             Rect::new(cx, hdr.y, user_w, hdr.h),
@@ -6044,7 +6208,7 @@ impl PulseUi {
             t.text_3,
         );
         cx += user_w;
-        self.push_col_divider(cx, hdr, 1, 3, 115.0, 80.0, 320.0, false);
+        self.push_col_divider(cx, hdr, 1, Some(c3), None);
         self.painter.draw_text(
             "CPU",
             Rect::new(cx, hdr.y, cpu_w, hdr.h),
@@ -6284,8 +6448,20 @@ impl PulseUi {
             TextAlign::Left,
             t.text_3,
         );
+        let c0 = ColSide {
+            col_idx: 0,
+            default_w: 170.0,
+            min_w: 120.0,
+            max_w: 720.0,
+        };
+        let c1 = ColSide {
+            col_idx: 1,
+            default_w: 66.0,
+            min_w: 56.0,
+            max_w: 320.0,
+        };
         let mut cx = hdr.x + name_w;
-        self.push_col_divider(cx, hdr, 2, 0, 170.0, 120.0, 720.0, false);
+        self.push_col_divider(cx, hdr, 2, Some(c0), Some(c1));
         self.painter.draw_text(
             "PID",
             Rect::new(cx, hdr.y, pid_w, hdr.h),
@@ -6294,7 +6470,7 @@ impl PulseUi {
             t.text_3,
         );
         cx += pid_w;
-        self.push_col_divider(cx, hdr, 2, 1, 66.0, 56.0, 320.0, false);
+        self.push_col_divider(cx, hdr, 2, Some(c1), None);
         self.painter.draw_text(
             "描述",
             Rect::new(cx + 12.0, hdr.y, (desc_w - 12.0).max(20.0), hdr.h),
@@ -7053,8 +7229,20 @@ impl PulseUi {
                     TextAlign::Center,
                     t.text_3,
                 );
+                let c0 = ColSide {
+                    col_idx: 0,
+                    default_w: 178.0,
+                    min_w: 120.0,
+                    max_w: 720.0,
+                };
+                let c1 = ColSide {
+                    col_idx: 1,
+                    default_w: 86.0,
+                    min_w: 56.0,
+                    max_w: 320.0,
+                };
                 cx += addr_w;
-                self.push_col_divider(cx, hdr, 4, 0, 178.0, 120.0, 720.0, false);
+                self.push_col_divider(cx, hdr, 4, Some(c0), Some(c1));
                 self.painter.draw_text(
                     "状态",
                     Rect::new(cx, hdr.y, state_w, hdr.h),
@@ -7063,7 +7251,7 @@ impl PulseUi {
                     t.text_3,
                 );
                 cx += state_w;
-                self.push_col_divider(cx, hdr, 4, 1, 86.0, 56.0, 320.0, false);
+                self.push_col_divider(cx, hdr, 4, Some(c1), None);
                 self.painter.draw_text(
                     "所属进程",
                     Rect::new(cx + 12.0, hdr.y, (proc_w - 12.0).max(20.0), hdr.h),
@@ -10886,6 +11074,273 @@ mod tests {
                     }
                 }
             }
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn drawer_close_button_and_tree_expand_work_while_inspector_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pulse_core::{ProcessGroup, ProcessSample, SystemSnapshot, SystemSummary};
+        use std::sync::Arc;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+        fn make_proc(pid: u32, ppid: u32, mem_mb: u64) -> ProcessSample {
+            let empty_arc: Arc<str> = Arc::from("");
+            ProcessSample {
+                pid,
+                ppid,
+                name: "worker.exe".to_owned(),
+                group: ProcessGroup::App,
+                cpu_percent: 1.0,
+                private_working_set: mem_mb * 1024 * 1024,
+                disk_bytes_per_sec: 0,
+                net_bps: 0,
+                threads: 4,
+                handles: 32,
+                priority_base: 8,
+                is_suspended: false,
+                session_id: 1,
+                commit_bytes: mem_mb * 1024 * 1024,
+                kernel_percent: 0.2,
+                user_percent: 0.8,
+                read_total_bytes: 0,
+                write_total_bytes: 0,
+                create_time: 100,
+                exe_path: Arc::clone(&empty_arc),
+                file_description: Arc::clone(&empty_arc),
+                window_title: String::new(),
+                subprocess_role: String::new(),
+                user: empty_arc,
+                arch: "x64".to_owned(),
+                integrity: "中".to_owned(),
+                is_efficiency_mode: false,
+                is_hung: false,
+                gpu_percent: 0.0,
+            }
+        }
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("PulseUiDrawerTreeTest"),
+                WS_POPUP,
+                0,
+                0,
+                1200,
+                760,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut state = AppState::new();
+            state.mode = ViewMode::Pro;
+            state.selected_pid = Some(100);
+            state.apply_snapshot(Arc::new(SystemSnapshot {
+                timestamp_ms: 1_000,
+                summary: SystemSummary::default(),
+                processes: vec![
+                    make_proc(100, 4, 200),
+                    make_proc(101, 100, 50),
+                    make_proc(102, 100, 40),
+                ],
+                ports: Vec::new(),
+            }));
+
+            let mut ui = PulseUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize(1200, 760, 96);
+            ui.drawer_open = true;
+            ui.drawer_progress = 1.0;
+
+            ui.paint(hwnd, &state);
+            let close_region = ui
+                .hit_regions
+                .iter()
+                .find(|r| r.action == UiAction::CloseDrawer)
+                .map(|r| r.rect)
+                .expect("CloseDrawer hit region missing");
+            assert!(close_region.x >= ui.drawer_panel_rect.x + ui.drawer_panel_rect.w - 48.0);
+            assert_eq!(
+                ui.hit_test(
+                    close_region.x + close_region.w * 0.5,
+                    close_region.y + close_region.h * 0.5
+                ),
+                UiAction::CloseDrawer
+            );
+
+            // Toggle tree view via its subbar button while inspector drawer is open.
+            let tree_btn = ui
+                .hit_regions
+                .iter()
+                .find(|r| r.action == UiAction::ToggleTreeView)
+                .map(|r| r.rect)
+                .expect("ToggleTreeView hit region missing");
+            assert_eq!(
+                ui.hit_test(tree_btn.x + tree_btn.w * 0.5, tree_btn.y + tree_btn.h * 0.5),
+                UiAction::ToggleTreeView
+            );
+            state.tree_view = true;
+            ui.paint(hwnd, &state);
+            assert_eq!(state.visible_process_items().len(), 3);
+
+            // Click chevron and double-click parent row while inspector drawer is open.
+            let chev = ui
+                .hit_regions
+                .iter()
+                .find(|r| r.action == UiAction::ToggleExpandPid(100))
+                .map(|r| r.rect)
+                .expect("ToggleExpandPid(100) chevron missing in tree view");
+            assert_eq!(
+                ui.hit_test(chev.x + chev.w * 0.5, chev.y + chev.h * 0.5),
+                UiAction::ToggleExpandPid(100)
+            );
+            assert!(
+                ui.dbl_regions
+                    .iter()
+                    .any(|r| r.action == DoubleClickAction::ToggleTreeNode(100))
+            );
+            state.toggle_tree_node(100);
+            assert_eq!(state.visible_process_items().len(), 1);
+            state.toggle_tree_node(100);
+            assert_eq!(state.visible_process_items().len(), 3);
+
+            // Normal-mode group expansion also works while inspector drawer is open.
+            state.mode = ViewMode::Normal;
+            state.tree_view = false;
+            ui.paint(hwnd, &state);
+            assert_eq!(state.visible_process_items().len(), 1);
+            let group_chev = ui
+                .hit_regions
+                .iter()
+                .find(|r| r.action == UiAction::ToggleExpandPid(100))
+                .map(|r| r.rect)
+                .expect("ToggleExpandPid(100) chevron missing in group view");
+            assert_eq!(
+                ui.hit_test(
+                    group_chev.x + group_chev.w * 0.5,
+                    group_chev.y + group_chev.h * 0.5
+                ),
+                UiAction::ToggleExpandPid(100)
+            );
+            assert!(
+                ui.dbl_regions
+                    .iter()
+                    .any(|r| r.action == DoubleClickAction::ToggleExpandGroup(100))
+            );
+            state.toggle_group_expanded("worker.exe");
+            assert_eq!(state.visible_process_items().len(), 4);
+
+            // Closing the drawer drives drawer_progress toward 0.
+            ui.drawer_open = false;
+            let (active, _) = ui.tick_animations(&state);
+            assert!(active);
+            assert!(ui.drawer_progress < 1.0);
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn column_divider_drag_moves_with_mouse_and_complements_neighbors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("PulseUiColDividerTest"),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                760,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut state = AppState::new();
+            state.mode = ViewMode::Pro;
+
+            let mut ui = PulseUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize(1280, 760, 96);
+            ui.paint(hwnd, &state);
+
+            // Divider 0: Name (flex) | PID (col 0, default 60, min 56)
+            let d0 = ui.col_dividers[0];
+            let d1 = ui.col_dividers[1];
+            let orig_d0_x = d0.x;
+            let orig_d1_x = d1.x;
+            let div_y = (d0.y0 + d0.y1) * 0.5;
+
+            // Drag Name | PID left by -30px -> divider moves left -30px, PID widens +30px (60 -> 90).
+            assert!(ui.start_resize_drag(orig_d0_x, div_y));
+            assert!(ui.update_resize_drag(orig_d0_x - 30.0));
+            ui.stop_resize_drag();
+            ui.paint(hwnd, &state);
+            assert!((ui.col_dividers[0].x - (orig_d0_x - 30.0)).abs() < 0.5);
+            assert_eq!(ui.col_w(0, 0, 60.0), 90.0);
+            // Right neighbor divider (PID | Status) stays put!
+            assert!((ui.col_dividers[1].x - orig_d1_x).abs() < 0.5);
+
+            // Drag Name | PID right by +30px from new position -> divider moves right +30px back to orig_d0_x.
+            let cur_d0_x = ui.col_dividers[0].x;
+            assert!(ui.start_resize_drag(cur_d0_x, div_y));
+            assert!(ui.update_resize_drag(cur_d0_x + 30.0));
+            ui.stop_resize_drag();
+            ui.paint(hwnd, &state);
+            assert!((ui.col_dividers[0].x - orig_d0_x).abs() < 0.5);
+            assert_eq!(ui.col_w(0, 0, 60.0), 60.0);
+
+            // Now widen PID via Name | PID (-30 -> PID=90), then drag PID | Status right (+20) and left (-15).
+            assert!(ui.start_resize_drag(orig_d0_x, div_y));
+            assert!(ui.update_resize_drag(orig_d0_x - 30.0));
+            ui.stop_resize_drag();
+            ui.paint(hwnd, &state);
+            let d0_before = ui.col_dividers[0].x;
+            let d1_before = ui.col_dividers[1].x;
+            let d2_before = ui.col_dividers[2].x;
+            let sum_before = ui.col_w(0, 0, 60.0) + ui.col_w(0, 1, 78.0);
+
+            assert!(ui.start_resize_drag(d1_before, div_y));
+            assert!(ui.update_resize_drag(d1_before + 20.0));
+            ui.stop_resize_drag();
+            ui.paint(hwnd, &state);
+            assert!((ui.col_dividers[1].x - (d1_before + 20.0)).abs() < 0.5);
+            assert!((ui.col_dividers[0].x - d0_before).abs() < 0.5);
+            assert!((ui.col_dividers[2].x - d2_before).abs() < 0.5);
+            assert_eq!(ui.col_w(0, 0, 60.0), 110.0);
+            assert_eq!(ui.col_w(0, 1, 78.0), 58.0);
+            assert_eq!(ui.col_w(0, 0, 60.0) + ui.col_w(0, 1, 78.0), sum_before);
+
+            let d1_mid = ui.col_dividers[1].x;
+            assert!(ui.start_resize_drag(d1_mid, div_y));
+            assert!(ui.update_resize_drag(d1_mid - 15.0));
+            ui.stop_resize_drag();
+            ui.paint(hwnd, &state);
+            assert!((ui.col_dividers[1].x - (d1_mid - 15.0)).abs() < 0.5);
+            assert_eq!(ui.col_w(0, 0, 60.0), 95.0);
+            assert_eq!(ui.col_w(0, 1, 78.0), 73.0);
+            assert_eq!(ui.col_w(0, 0, 60.0) + ui.col_w(0, 1, 78.0), sum_before);
+
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.
