@@ -6,43 +6,79 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
 use pulse_core::{
-    CoreError, HistoryPoint, HistoryStore, IconPixels, MemoryCleanMode, MemoryCleanTargets,
-    ONE_DAY_SECS, PaletteCommand, ProcessSample, PulseSettings, RuleEvaluator, SEVEN_DAYS_SECS,
-    ServiceInfo, ServiceOp, TrustReport, WaitChainReport, WatchdogRule, analyze_process_wait_chain,
-    center_process_window, clean_system_memory, clean_system_memory_with_targets,
-    default_minidump_path, disconnect_session, disconnect_tcp_port_connections, empty_working_set,
-    extract_exe_icon, find_lockers_for_paths, flush_dns_cache, inspect_process,
-    inspect_process_env, inspect_process_handles, inspect_process_modules, inspect_process_threads,
-    is_elevated, is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
+    CoreError, HistoryPoint, HistoryStore, IconPixels, MemoryCleanLogEntry, MemoryCleanMode,
+    MemoryCleanReport, MemoryCleanTargets, ONE_DAY_SECS, PaletteCommand, ProcessSample,
+    PulseSettings, RuleEvaluator, SEVEN_DAYS_SECS, ServiceInfo, ServiceOp, TrustReport,
+    WaitChainReport, WatchdogRule, analyze_process_wait_chain, center_process_window,
+    clean_system_memory, clean_system_memory_with_targets, default_minidump_path,
+    disconnect_session, disconnect_tcp_port_connections, empty_working_set, extract_exe_icon,
+    find_lockers_for_paths, flush_dns_cache, inspect_process, inspect_process_env,
+    inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
+    is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
     list_startup_items, list_user_sessions, load_rules, load_settings, logoff_session,
-    normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command, restart_service,
-    resume_process, run_new_task, save_rules, save_settings, set_efficiency_mode,
-    set_process_affinity, set_process_priority, set_run_at_startup, set_startup_enabled,
-    set_taskmgr_replacement, start_service, stop_service, suspend_process, terminate_process,
-    terminate_process_tree, toggle_window_topmost, top5_from_processes, trim_current_working_set,
-    verify_process_trust, write_minidump,
+    normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
+    query_memory_overview, restart_service, resume_process, run_new_task, save_rules,
+    save_settings, set_efficiency_mode, set_process_affinity, set_process_priority,
+    set_run_at_startup, set_startup_enabled, set_taskmgr_replacement, start_service, stop_service,
+    suspend_process, terminate_process, terminate_process_tree, toggle_window_topmost,
+    top5_from_processes, trim_current_working_set, verify_process_trust, write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
-use pulse_ui::pill::{FloatingPillView, PILL_LOGICAL_H, PILL_LOGICAL_W, PILL_LOGICAL_W_GPU};
-use pulse_ui::theme::Theme;
+use pulse_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
+use pulse_ui::painter::RenderPreference;
+use pulse_ui::pill::{FloatingPillView, PillDisplayConfig, PillStyle, pill_dimensions};
+use pulse_ui::theme::{AccentColor, Theme, ThemeMode};
 use pulse_ui::{
     ActiveTab, AffinityPreset, DoubleClickAction, HunterLockRow, HunterMode, PulseUi, UiAction,
     extract_exe_from_cmd,
 };
 use pulse_win32::{
-    CursorKind, PillHandler, PillMenuCmd, SingleInstanceGuard, TrayIconStyle, TrayMenuCmd,
+    CursorKind, PillHandler, PopupMenuHandler, SingleInstanceGuard, TrayIconStyle, TrayMenuCmd,
     TrayMenuState, WindowBounds, WindowConfig, WindowHandler, activate_existing_instance,
     begin_window_spy, close_and_wait_takeover, close_window, copy_to_clipboard, create_pill_window,
     end_window_spy_at_cursor, get_window_bounds, hide_to_tray, invalidate,
     is_foreground_fullscreen, launch_native_taskmgr, open_file_location, pick_files_dialog,
     pick_folder_dialog, post_icon_ready, post_snapshot_ready, read_from_clipboard,
     relaunch_elevated_with_args, release_capture, resize_pill_window, run_window,
-    set_animation_timer, set_capture, set_caret_timer, set_pill_visible, set_window_topmost,
-    show_message_box, toggle_main_window_visibility, toggle_maximize_window,
-    try_acquire_single_instance, update_tray_icon_metrics,
+    set_animation_timer, set_capture, set_caret_timer, set_pill_opacity, set_pill_visible,
+    set_window_topmost, show_message_box, show_popup_menu, toggle_main_window_visibility,
+    toggle_maximize_window, try_acquire_single_instance, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_MINIMIZE, ShowWindow};
+
+struct AppPopupMenuHandler {
+    view: PopupMenuView,
+}
+
+impl PopupMenuHandler for AppPopupMenuHandler {
+    fn on_menu_paint(&mut self, hwnd: HWND, hover: Option<(f32, f32)>, pressed: bool) {
+        self.view.paint(hwnd, hover, pressed);
+    }
+
+    fn on_menu_size(&mut self, _hwnd: HWND, width: u32, height: u32) {
+        self.view.resize(width, height);
+    }
+
+    fn on_menu_dpi_changed(&mut self, _hwnd: HWND, dpi: u32) {
+        self.view.set_dpi(dpi);
+    }
+
+    fn hit_test_command(&self, lx: f32, ly: f32) -> Option<usize> {
+        self.view.hit_test_command(lx, ly)
+    }
+}
+
+fn pill_cfg_from_settings(s: &PulseSettings) -> PillDisplayConfig {
+    PillDisplayConfig {
+        style: PillStyle::from_u8(s.floating_pill_style),
+        show_cpu: s.floating_pill_show_cpu,
+        show_mem: s.floating_pill_show_mem,
+        show_net: s.floating_pill_show_net,
+        show_gpu: s.floating_pill_show_gpu,
+        show_bars: s.floating_pill_show_bars,
+    }
+}
 
 struct PillShared {
     settings: PulseSettings,
@@ -54,38 +90,42 @@ struct PillShared {
     gpu_pct: Option<f32>,
     pill_hwnd: Option<HWND>,
     main_hwnd: Option<HWND>,
+    pending_clean_log: Option<MemoryCleanReport>,
 }
 
 struct AppPillHandler {
     shared: Rc<RefCell<PillShared>>,
     view: Option<FloatingPillView>,
-    last_gpu_shown: bool,
+    last_dims: (i32, i32),
 }
 
 impl PillHandler for AppPillHandler {
     fn on_pill_paint(&mut self, hwnd: HWND) {
-        let has_gpu = self.shared.borrow().gpu_pct.is_some();
-        if has_gpu != self.last_gpu_shown {
-            self.last_gpu_shown = has_gpu;
-            let logical_w = if has_gpu {
-                PILL_LOGICAL_W_GPU
-            } else {
-                PILL_LOGICAL_W
-            };
-            let scale =
-                unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-            resize_pill_window(
-                hwnd,
-                (logical_w * scale).round() as i32,
-                (PILL_LOGICAL_H * scale).round() as i32,
-            );
+        let (cfg, has_gpu, theme, cpu, mem, rx, tx, gpu) = {
+            let st = self.shared.borrow();
+            (
+                pill_cfg_from_settings(&st.settings),
+                st.gpu_pct.is_some(),
+                st.theme,
+                st.cpu_pct,
+                st.mem_pct,
+                st.rx_bps,
+                st.tx_bps,
+                st.gpu_pct,
+            )
+        };
+        let (lw, lh) = pill_dimensions(&cfg, has_gpu);
+        let scale =
+            unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+        let pw = (lw * scale).round() as i32;
+        let ph = (lh * scale).round() as i32;
+        if (pw, ph) != self.last_dims {
+            self.last_dims = (pw, ph);
+            resize_pill_window(hwnd, pw, ph);
         }
-        let st = self.shared.borrow();
         if let Some(view) = &mut self.view {
-            view.theme = st.theme;
-            view.paint(
-                hwnd, st.cpu_pct, st.mem_pct, st.rx_bps, st.tx_bps, st.gpu_pct,
-            );
+            view.theme = theme;
+            view.paint(hwnd, &cfg, cpu, mem, rx, tx, gpu);
         }
     }
 
@@ -113,35 +153,211 @@ impl PillHandler for AppPillHandler {
         let _ = save_settings(&st.settings);
     }
 
-    fn on_pill_menu_cmd(&mut self, cmd: PillMenuCmd) {
-        match cmd {
-            PillMenuCmd::CleanMemory => {
-                let _ = clean_system_memory(MemoryCleanMode::Gentle);
-            }
-            PillMenuCmd::ToggleLock => {
+    fn on_pill_hover(&mut self, hwnd: HWND, lx: f32, ly: f32) {
+        let is_card = self.shared.borrow().settings.floating_pill_style == 1;
+        if let Some(view) = &mut self.view {
+            view.hover = Some((lx, ly));
+        }
+        if is_card {
+            invalidate(hwnd);
+        }
+    }
+
+    fn on_pill_mouse_leave(&mut self, hwnd: HWND) {
+        let is_card = self.shared.borrow().settings.floating_pill_style == 1;
+        if let Some(view) = &mut self.view {
+            view.hover = None;
+        }
+        if is_card {
+            invalidate(hwnd);
+        }
+    }
+
+    fn on_pill_quick_action(&mut self, lx: f32, ly: f32) -> bool {
+        let is_card = self.shared.borrow().settings.floating_pill_style == 1;
+        if is_card
+            && self
+                .view
+                .as_ref()
+                .is_some_and(|v| v.hit_test_clean_btn(lx, ly))
+        {
+            let report = clean_system_memory(MemoryCleanMode::Gentle);
+            let main_hwnd = {
                 let mut st = self.shared.borrow_mut();
-                st.settings.floating_pill_locked = !st.settings.floating_pill_locked;
-                let _ = save_settings(&st.settings);
+                st.pending_clean_log = Some(report);
+                st.main_hwnd
+            };
+            if let Some(mh) = main_hwnd {
+                invalidate(mh);
             }
-            PillMenuCmd::HidePill => {
-                let (pill_hwnd, main_hwnd) = {
+            return true;
+        }
+        false
+    }
+
+    fn on_pill_right_click(&mut self, hwnd: HWND) {
+        let (theme, cpu, mem, style, opacity, locked) = {
+            let st = self.shared.borrow();
+            (
+                st.theme,
+                st.cpu_pct,
+                st.mem_pct,
+                st.settings.floating_pill_style,
+                st.settings.floating_pill_opacity,
+                st.settings.floating_pill_locked,
+            )
+        };
+        let entries = vec![
+            PopupMenuEntry::Header(format!("桌面浮窗 · CPU {cpu:.0}% · MEM {mem:.0}%")),
+            PopupMenuEntry::Action {
+                id: 1,
+                label: "一键清理内存".to_owned(),
+                checked: false,
+                danger: false,
+            },
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Action {
+                id: 2,
+                label: "样式：极简胶囊".to_owned(),
+                checked: style == 0,
+                danger: false,
+            },
+            PopupMenuEntry::Action {
+                id: 3,
+                label: "样式：双行卡片".to_owned(),
+                checked: style == 1,
+                danger: false,
+            },
+            PopupMenuEntry::Action {
+                id: 4,
+                label: "样式：微标条".to_owned(),
+                checked: style == 2,
+                danger: false,
+            },
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Action {
+                id: 5,
+                label: "透明度：100%".to_owned(),
+                checked: opacity == 100,
+                danger: false,
+            },
+            PopupMenuEntry::Action {
+                id: 6,
+                label: "透明度：92%".to_owned(),
+                checked: opacity == 92,
+                danger: false,
+            },
+            PopupMenuEntry::Action {
+                id: 7,
+                label: "透明度：82%".to_owned(),
+                checked: opacity == 82,
+                danger: false,
+            },
+            PopupMenuEntry::Action {
+                id: 8,
+                label: "透明度：72%".to_owned(),
+                checked: opacity == 72,
+                danger: false,
+            },
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Action {
+                id: 9,
+                label: "锁定位置".to_owned(),
+                checked: locked,
+                danger: false,
+            },
+            PopupMenuEntry::Action {
+                id: 10,
+                label: "隐藏浮窗".to_owned(),
+                checked: false,
+                danger: false,
+            },
+        ];
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96);
+        let Ok(view) = PopupMenuView::new(dpi, theme, entries, RenderPreference::Auto) else {
+            return;
+        };
+        let lh = view.layout.height;
+        let handler = AppPopupMenuHandler { view };
+        let Some(cmd) = show_popup_menu(hwnd, POPUP_MENU_WIDTH, lh, false, handler) else {
+            return;
+        };
+        match cmd {
+            1 => {
+                let report = clean_system_memory(MemoryCleanMode::Gentle);
+                let main_hwnd = {
                     let mut st = self.shared.borrow_mut();
-                    st.settings.floating_pill_enabled = false;
-                    let _ = save_settings(&st.settings);
-                    (st.pill_hwnd, st.main_hwnd)
+                    st.pending_clean_log = Some(report);
+                    st.main_hwnd
                 };
-                if let Some(ph) = pill_hwnd {
-                    set_pill_visible(ph, false);
-                }
                 if let Some(mh) = main_hwnd {
                     invalidate(mh);
                 }
             }
+            2 | 3 | 4 => {
+                let next_style = (cmd - 2) as u8;
+                let main_hwnd = {
+                    let mut st = self.shared.borrow_mut();
+                    st.settings.floating_pill_style = next_style;
+                    let _ = save_settings(&st.settings);
+                    st.main_hwnd
+                };
+                invalidate(hwnd);
+                if let Some(mh) = main_hwnd {
+                    invalidate(mh);
+                }
+            }
+            5 | 6 | 7 | 8 => {
+                let next_op = match cmd {
+                    5 => 100,
+                    6 => 92,
+                    7 => 82,
+                    _ => 72,
+                };
+                let main_hwnd = {
+                    let mut st = self.shared.borrow_mut();
+                    st.settings.floating_pill_opacity = next_op;
+                    let _ = save_settings(&st.settings);
+                    st.main_hwnd
+                };
+                set_pill_opacity(hwnd, next_op);
+                if let Some(mh) = main_hwnd {
+                    invalidate(mh);
+                }
+            }
+            9 => {
+                let main_hwnd = {
+                    let mut st = self.shared.borrow_mut();
+                    st.settings.floating_pill_locked = !st.settings.floating_pill_locked;
+                    let _ = save_settings(&st.settings);
+                    st.main_hwnd
+                };
+                if let Some(mh) = main_hwnd {
+                    invalidate(mh);
+                }
+            }
+            10 => {
+                let main_hwnd = {
+                    let mut st = self.shared.borrow_mut();
+                    st.settings.floating_pill_enabled = false;
+                    let _ = save_settings(&st.settings);
+                    st.main_hwnd
+                };
+                set_pill_visible(hwnd, false);
+                if let Some(mh) = main_hwnd {
+                    invalidate(mh);
+                }
+            }
+            _ => {}
         }
     }
 
     fn is_pill_locked(&self) -> bool {
         self.shared.borrow().settings.floating_pill_locked
+    }
+
+    fn pill_snap_edge(&self) -> bool {
+        self.shared.borrow().settings.floating_pill_snap_edge
     }
 }
 
@@ -167,6 +383,7 @@ struct PulseApp {
     history_store: HistoryStore,
     last_history_ts: u64,
     last_auto_clean: Option<std::time::Instant>,
+    last_interval_clean: Option<std::time::Instant>,
     collector: Option<CollectorLoop>,
     ui: Option<PulseUi>,
     hwnd: Option<HWND>,
@@ -207,8 +424,10 @@ impl PulseApp {
                 gpu_pct: None,
                 pill_hwnd: None,
                 main_hwnd: None,
+                pending_clean_log: None,
             })),
             last_auto_clean: None,
+            last_interval_clean: None,
             history_store: HistoryStore::load(),
             last_history_ts: 0,
             collector: None,
@@ -240,29 +459,27 @@ impl PulseApp {
         if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
             return Some(ph);
         }
-        let (pos, theme, has_gpu) = {
+        let (pos, opacity, theme, cfg, has_gpu) = {
             let st = self.pill_shared.borrow();
             (
                 st.settings.floating_pill_pos,
+                st.settings.floating_pill_opacity,
                 st.theme,
+                pill_cfg_from_settings(&st.settings),
                 st.gpu_pct.is_some(),
             )
         };
         let scale = (self.dpi.max(96) as f32) / 96.0;
-        let lw = if has_gpu {
-            PILL_LOGICAL_W_GPU
-        } else {
-            PILL_LOGICAL_W
-        };
+        let (lw, lh) = pill_dimensions(&cfg, has_gpu);
         let w = (lw * scale).round() as i32;
-        let h = (PILL_LOGICAL_H * scale).round() as i32;
+        let h = (lh * scale).round() as i32;
         let view = FloatingPillView::new(self.dpi, theme).ok()?;
         let handler = AppPillHandler {
             shared: self.pill_shared.clone(),
             view: Some(view),
-            last_gpu_shown: has_gpu,
+            last_dims: (w, h),
         };
-        let ph = create_pill_window(w, h, pos, handler).ok()?;
+        let ph = create_pill_window(w, h, pos, opacity, handler).ok()?;
         self.pill_shared.borrow_mut().pill_hwnd = Some(ph);
         Some(ph)
     }
@@ -308,10 +525,36 @@ impl PulseApp {
         }
     }
 
-    fn run_memory_clean(&mut self, mode: MemoryCleanMode) {
-        let report = clean_system_memory(mode);
+    fn record_memory_clean(&mut self, trigger: &'static str, report: &MemoryCleanReport) {
         if let Some(ui) = &mut self.ui {
             ui.last_mem_clean_summary = Some(report.message.clone());
+            ui.mem_last_freed_bytes = Some(report.freed_bytes);
+            ui.mem_session_freed_bytes = ui
+                .mem_session_freed_bytes
+                .saturating_add(report.freed_bytes);
+            ui.memory_overview = query_memory_overview();
+            if !report.elevated_needed {
+                ui.mem_clean_logs.insert(
+                    0,
+                    MemoryCleanLogEntry {
+                        timestamp_unix: now_unix_secs(),
+                        trigger,
+                        before_pct: report.before_pct,
+                        after_pct: report.after_pct,
+                        freed_bytes: report.freed_bytes,
+                    },
+                );
+                if ui.mem_clean_logs.len() > 20 {
+                    ui.mem_clean_logs.truncate(20);
+                }
+            }
+        }
+    }
+
+    fn run_memory_clean_with_trigger(&mut self, mode: MemoryCleanMode, trigger: &'static str) {
+        let report = clean_system_memory(mode);
+        self.record_memory_clean(trigger, &report);
+        if let Some(ui) = &mut self.ui {
             ui.show_toast(report.message);
         }
         if let Some(hwnd) = self.hwnd {
@@ -319,10 +562,14 @@ impl PulseApp {
         }
     }
 
+    fn run_memory_clean(&mut self, mode: MemoryCleanMode) {
+        self.run_memory_clean_with_trigger(mode, "手动");
+    }
+
     fn run_memory_clean_targets(&mut self, targets: MemoryCleanTargets) {
         let report = clean_system_memory_with_targets(MemoryCleanMode::Gentle, targets);
+        self.record_memory_clean("手动", &report);
         if let Some(ui) = &mut self.ui {
-            ui.last_mem_clean_summary = Some(report.message.clone());
             ui.show_toast(report.message);
         }
         if let Some(hwnd) = self.hwnd {
@@ -425,6 +672,9 @@ impl PulseApp {
             ActiveTab::Services => ui.set_services(list_services().unwrap_or_default()),
             ActiveTab::Performance => {
                 ui.history_points = self.history_store.entries().iter().cloned().collect();
+            }
+            ActiveTab::MemoryCleaner => {
+                ui.memory_overview = query_memory_overview();
             }
             _ => {}
         }
@@ -793,8 +1043,19 @@ impl PulseApp {
                 self.run_flush_dns();
             }
             PaletteCommand::SetThemeDark(dark) => {
-                let theme = if dark { Theme::dark() } else { Theme::light() };
-                self.pill_shared.borrow_mut().theme = theme;
+                let accent = AccentColor::from_u8(self.pill_shared.borrow().settings.accent_color);
+                let mode = if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+                let theme = Theme::with_accent(mode, accent);
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.theme = theme;
+                    st.settings.theme_dark = dark;
+                    let _ = save_settings(&st.settings);
+                }
                 if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
                     invalidate(ph);
                 }
@@ -864,82 +1125,72 @@ impl WindowHandler for PulseApp {
         self.hwnd = Some(hwnd);
         self.dpi = dpi;
         self.pill_shared.borrow_mut().main_hwnd = Some(hwnd);
-        let (
-            auto_thresh,
-            pill_enabled,
-            pill_show_gpu,
-            pill_auto_hide,
-            theme_dark,
-            sample_ms,
-            min_to_tray,
-            always_on_top,
-            default_tab,
-            tray_style,
-        ) = {
+        let settings_copy = {
             let mut st = self.pill_shared.borrow_mut();
-            let theme = if st.settings.theme_dark {
-                Theme::dark()
+            let accent = AccentColor::from_u8(st.settings.accent_color);
+            let mode = if st.settings.theme_dark {
+                ThemeMode::Dark
             } else {
-                Theme::light()
+                ThemeMode::Light
             };
-            st.theme = theme;
-            let s = &st.settings;
-            (
-                s.auto_clean_mem_threshold,
-                s.floating_pill_enabled,
-                s.floating_pill_show_gpu,
-                s.floating_pill_auto_hide_fullscreen,
-                s.theme_dark,
-                s.sample_interval_ms,
-                s.minimize_to_tray,
-                s.always_on_top,
-                s.default_tab,
-                s.tray_icon_style,
-            )
+            st.theme = Theme::with_accent(mode, accent);
+            st.settings.clone()
         };
         let startup_on = is_run_at_startup();
         self.pill_shared.borrow_mut().settings.launch_at_startup = startup_on;
-        if always_on_top {
+        if settings_copy.always_on_top {
             set_window_topmost(hwnd, true);
         }
         match PulseUi::new(dpi) {
             Ok(mut ui) => {
-                ui.theme = if theme_dark {
-                    Theme::dark()
+                let accent = AccentColor::from_u8(settings_copy.accent_color);
+                let mode = if settings_copy.theme_dark {
+                    ThemeMode::Dark
                 } else {
-                    Theme::light()
+                    ThemeMode::Light
                 };
-                ui.sample_interval_ms = sample_ms;
-                ui.minimize_to_tray = min_to_tray;
-                ui.always_on_top = always_on_top;
-                ui.default_tab = default_tab;
-                ui.tray_icon_style = tray_style;
+                ui.theme = Theme::with_accent(mode, accent);
+                ui.accent_color = accent;
+                ui.row_density = settings_copy.row_density;
+                ui.set_font_scale_pct(settings_copy.font_scale_pct);
+                ui.sample_interval_ms = settings_copy.sample_interval_ms;
+                ui.minimize_to_tray = settings_copy.minimize_to_tray;
+                ui.always_on_top = settings_copy.always_on_top;
+                ui.default_tab = settings_copy.default_tab;
+                ui.tray_icon_style = settings_copy.tray_icon_style;
                 ui.launch_at_startup = startup_on;
-                ui.floating_pill_show_gpu = pill_show_gpu;
-                ui.floating_pill_auto_hide_fullscreen = pill_auto_hide;
+                ui.floating_pill_enabled = settings_copy.floating_pill_enabled;
+                ui.floating_pill_style = settings_copy.floating_pill_style;
+                ui.floating_pill_opacity = settings_copy.floating_pill_opacity;
+                ui.floating_pill_show_cpu = settings_copy.floating_pill_show_cpu;
+                ui.floating_pill_show_mem = settings_copy.floating_pill_show_mem;
+                ui.floating_pill_show_net = settings_copy.floating_pill_show_net;
+                ui.floating_pill_show_gpu = settings_copy.floating_pill_show_gpu;
+                ui.floating_pill_show_bars = settings_copy.floating_pill_show_bars;
+                ui.floating_pill_locked = settings_copy.floating_pill_locked;
+                ui.floating_pill_snap_edge = settings_copy.floating_pill_snap_edge;
+                ui.floating_pill_auto_hide_fullscreen =
+                    settings_copy.floating_pill_auto_hide_fullscreen;
+                ui.mem_targets = settings_copy.mem_clean_targets;
+                ui.auto_clean_mem_threshold = settings_copy.auto_clean_mem_threshold;
+                ui.auto_clean_interval_mins = settings_copy.auto_clean_interval_mins;
+                ui.memory_overview = query_memory_overview();
                 ui.active_tab = if let Some(tab_idx) = self.initial_tab {
                     ActiveTab::from_nav_index(tab_idx)
                 } else {
-                    match default_tab {
-                        1 => ActiveTab::Performance,
-                        2 => ActiveTab::Startup,
-                        3 => ActiveTab::Users,
-                        4 => ActiveTab::Details,
-                        5 => ActiveTab::Services,
-                        6 => ActiveTab::Hunter,
-                        _ => ActiveTab::Processes,
-                    }
+                    ActiveTab::from_nav_index(settings_copy.default_tab)
                 };
                 ui.ifeo_enabled = is_taskmgr_replaced();
                 ui.is_elevated = is_elevated();
                 ui.rules = load_rules();
-                ui.auto_clean_mem_threshold = auto_thresh;
-                ui.floating_pill_enabled = pill_enabled;
                 self.last_history_ts = self
                     .history_store
                     .entries()
                     .back()
                     .map_or(0, |p| p.timestamp_secs);
+                if settings_copy.auto_clean_interval_mins.is_some() {
+                    self.last_interval_clean = Some(std::time::Instant::now());
+                }
                 self.ui = Some(ui);
             }
             Err(_) => {
@@ -951,13 +1202,14 @@ impl WindowHandler for PulseApp {
                 return;
             }
         }
-        if pill_enabled {
+        if settings_copy.floating_pill_enabled {
             if let Some(ph) = self.ensure_pill_created() {
-                let hide_fs = pill_auto_hide && is_foreground_fullscreen(hwnd, ph);
+                let hide_fs = settings_copy.floating_pill_auto_hide_fullscreen
+                    && is_foreground_fullscreen(hwnd, ph);
                 set_pill_visible(ph, !hide_fs);
             }
         }
-        self.restart_collector(sample_ms);
+        self.restart_collector(settings_copy.sample_interval_ms);
         let (tx, rx) = mpsc::channel::<String>();
         let ready = self.icon_ready.clone();
         let raw_hwnd = hwnd.0 as isize;
@@ -974,6 +1226,22 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_paint(&mut self, hwnd: HWND) {
+        let (pending_report, pill_settings) = {
+            let mut st = self.pill_shared.borrow_mut();
+            (st.pending_clean_log.take(), st.settings.clone())
+        };
+        if let Some(report) = pending_report {
+            self.record_memory_clean("浮窗", &report);
+            if let Some(ui) = &mut self.ui {
+                ui.show_toast(report.message);
+            }
+        }
+        if let Some(ui) = &mut self.ui {
+            ui.floating_pill_enabled = pill_settings.floating_pill_enabled;
+            ui.floating_pill_style = pill_settings.floating_pill_style;
+            ui.floating_pill_opacity = pill_settings.floating_pill_opacity;
+            ui.floating_pill_locked = pill_settings.floating_pill_locked;
+        }
         self.sync_port_collection();
         self.sync_caret_timer(hwnd, false);
         let missing = if let Some(ui) = &mut self.ui {
@@ -1795,7 +2063,13 @@ impl WindowHandler for PulseApp {
                 self.terminate_pid_with_toast(pid);
             }
             UiAction::SetThemeDark(dark) => {
-                let theme = if dark { Theme::dark() } else { Theme::light() };
+                let accent = AccentColor::from_u8(self.pill_shared.borrow().settings.accent_color);
+                let mode = if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+                let theme = Theme::with_accent(mode, accent);
                 {
                     let mut st = self.pill_shared.borrow_mut();
                     st.theme = theme;
@@ -1807,6 +2081,48 @@ impl WindowHandler for PulseApp {
                 }
                 if let Some(ui) = &mut self.ui {
                     ui.theme = theme;
+                }
+            }
+            UiAction::SetAccentColor(v) => {
+                let accent = AccentColor::from_u8(v);
+                let dark = self.pill_shared.borrow().settings.theme_dark;
+                let mode = if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+                let theme = Theme::with_accent(mode, accent);
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.theme = theme;
+                    st.settings.accent_color = v;
+                    let _ = save_settings(&st.settings);
+                }
+                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                    invalidate(ph);
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.set_accent_color(accent);
+                }
+            }
+            UiAction::SetRowDensity(v) => {
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.row_density = v;
+                    let _ = save_settings(&st.settings);
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.row_density = v;
+                }
+            }
+            UiAction::SetFontScalePct(pct) => {
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.font_scale_pct = pct;
+                    let _ = save_settings(&st.settings);
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.set_font_scale_pct(pct);
                 }
             }
             UiAction::SetSampleInterval(ms) => {
@@ -1852,7 +2168,7 @@ impl WindowHandler for PulseApp {
             UiAction::CycleDefaultTab => {
                 let next = {
                     let mut st = self.pill_shared.borrow_mut();
-                    st.settings.default_tab = (st.settings.default_tab + 1) % 7;
+                    st.settings.default_tab = (st.settings.default_tab + 1) % 8;
                     let _ = save_settings(&st.settings);
                     st.settings.default_tab
                 };
@@ -1875,6 +2191,74 @@ impl WindowHandler for PulseApp {
                 };
                 update_tray_icon_metrics(hwnd, cpu, mem, TrayIconStyle::from_u8(style));
             }
+            UiAction::SetFloatingPillStyle(style) => {
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.floating_pill_style = style;
+                    let _ = save_settings(&st.settings);
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.floating_pill_style = style;
+                }
+                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                    invalidate(ph);
+                }
+            }
+            UiAction::SetFloatingPillOpacity(op) => {
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.floating_pill_opacity = op;
+                    let _ = save_settings(&st.settings);
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.floating_pill_opacity = op;
+                }
+                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                    set_pill_opacity(ph, op);
+                }
+            }
+            UiAction::ToggleFloatingPillShowCpu => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.floating_pill_show_cpu = !st.settings.floating_pill_show_cpu;
+                    let _ = save_settings(&st.settings);
+                    st.settings.floating_pill_show_cpu
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.floating_pill_show_cpu = next;
+                }
+                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                    invalidate(ph);
+                }
+            }
+            UiAction::ToggleFloatingPillShowMem => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.floating_pill_show_mem = !st.settings.floating_pill_show_mem;
+                    let _ = save_settings(&st.settings);
+                    st.settings.floating_pill_show_mem
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.floating_pill_show_mem = next;
+                }
+                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                    invalidate(ph);
+                }
+            }
+            UiAction::ToggleFloatingPillShowNet => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.floating_pill_show_net = !st.settings.floating_pill_show_net;
+                    let _ = save_settings(&st.settings);
+                    st.settings.floating_pill_show_net
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.floating_pill_show_net = next;
+                }
+                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                    invalidate(ph);
+                }
+            }
             UiAction::ToggleFloatingPillShowGpu => {
                 let next = {
                     let mut st = self.pill_shared.borrow_mut();
@@ -1887,6 +2271,42 @@ impl WindowHandler for PulseApp {
                 }
                 if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
                     invalidate(ph);
+                }
+            }
+            UiAction::ToggleFloatingPillShowBars => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.floating_pill_show_bars = !st.settings.floating_pill_show_bars;
+                    let _ = save_settings(&st.settings);
+                    st.settings.floating_pill_show_bars
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.floating_pill_show_bars = next;
+                }
+                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                    invalidate(ph);
+                }
+            }
+            UiAction::ToggleFloatingPillLocked => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.floating_pill_locked = !st.settings.floating_pill_locked;
+                    let _ = save_settings(&st.settings);
+                    st.settings.floating_pill_locked
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.floating_pill_locked = next;
+                }
+            }
+            UiAction::ToggleFloatingPillSnapEdge => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.floating_pill_snap_edge = !st.settings.floating_pill_snap_edge;
+                    let _ = save_settings(&st.settings);
+                    st.settings.floating_pill_snap_edge
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.floating_pill_snap_edge = next;
                 }
             }
             UiAction::ToggleFloatingPillAutoHide => {
@@ -1941,7 +2361,35 @@ impl WindowHandler for PulseApp {
                         5 => ui.mem_targets.combine_pages = !ui.mem_targets.combine_pages,
                         _ => {}
                     }
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.mem_clean_targets = ui.mem_targets;
+                    let _ = save_settings(&st.settings);
                 }
+            }
+            UiAction::ApplyMemPreset(preset) => {
+                let targets = match preset {
+                    1 => MemoryCleanTargets::deep(),
+                    2 => MemoryCleanTargets {
+                        working_sets: true,
+                        low_priority_standby: false,
+                        standby_list: false,
+                        system_file_cache: false,
+                        modified_page_list: false,
+                        combine_pages: false,
+                    },
+                    _ => MemoryCleanTargets::gentle(),
+                };
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.mem_clean_targets = targets;
+                    let _ = save_settings(&st.settings);
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.mem_targets = targets;
+                }
+            }
+            UiAction::OpenMemoryCleanerTab => {
+                self.select_tab(ActiveTab::MemoryCleaner);
             }
             UiAction::CleanMemoryCustom => {
                 if let Some(targets) = self.ui.as_ref().map(|u| u.mem_targets) {
@@ -2115,8 +2563,23 @@ impl WindowHandler for PulseApp {
                 if let Some(ui) = &mut self.ui {
                     ui.auto_clean_mem_threshold = val;
                     ui.show_toast(match val {
-                        Some(t) => format!("已开启物理内存 ≥ {t}% 自动温和清理"),
-                        None => "已关闭物理内存自动清理".to_owned(),
+                        Some(t) => format!("已开启物理内存 ≥ {t}% 自动清理"),
+                        None => "已关闭物理内存阈值自动清理".to_owned(),
+                    });
+                }
+            }
+            UiAction::SetAutoCleanInterval(mins) => {
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.auto_clean_interval_mins = mins;
+                    let _ = save_settings(&st.settings);
+                }
+                self.last_interval_clean = mins.map(|_| std::time::Instant::now());
+                if let Some(ui) = &mut self.ui {
+                    ui.auto_clean_interval_mins = mins;
+                    ui.show_toast(match mins {
+                        Some(m) => format!("已开启每 {m} 分钟定时清理内存"),
+                        None => "已关闭定时自动清理".to_owned(),
                     });
                 }
             }
@@ -2309,7 +2772,7 @@ impl WindowHandler for PulseApp {
             }
         }
         let count = match self.ui.as_ref().map(|u| u.active_tab) {
-            Some(ActiveTab::Settings) => 36,
+            Some(ActiveTab::Settings) | Some(ActiveTab::MemoryCleaner) => 36,
             _ => 0,
         };
         let moved = self
@@ -2889,7 +3352,14 @@ impl WindowHandler for PulseApp {
                 ui.show_toast(first_alert.message.clone());
                 self.ensure_animating(hwnd);
             }
-            let auto_thresh = self.pill_shared.borrow().settings.auto_clean_mem_threshold;
+            let (auto_thresh, auto_interval, mem_targets) = {
+                let st = self.pill_shared.borrow();
+                (
+                    st.settings.auto_clean_mem_threshold,
+                    st.settings.auto_clean_interval_mins,
+                    st.settings.mem_clean_targets,
+                )
+            };
             if let Some(thresh) = auto_thresh {
                 if mem_pct >= f32::from(thresh)
                     && self
@@ -2897,13 +3367,37 @@ impl WindowHandler for PulseApp {
                         .is_none_or(|t| t.elapsed().as_secs() >= 300)
                 {
                     self.last_auto_clean = Some(std::time::Instant::now());
-                    let report = clean_system_memory(MemoryCleanMode::Gentle);
+                    let report =
+                        clean_system_memory_with_targets(MemoryCleanMode::Gentle, mem_targets);
+                    self.record_memory_clean("阈值", &report);
                     if !report.elevated_needed && report.freed_bytes > 0 {
                         if let Some(ui) = &mut self.ui {
                             ui.show_toast(format!("自动内存清理: {}", report.message));
                             self.ensure_animating(hwnd);
                         }
                     }
+                }
+            }
+            if let Some(mins) = auto_interval {
+                let due = self
+                    .last_interval_clean
+                    .is_none_or(|t| t.elapsed().as_secs() >= u64::from(mins) * 60);
+                if due {
+                    self.last_interval_clean = Some(std::time::Instant::now());
+                    let report =
+                        clean_system_memory_with_targets(MemoryCleanMode::Gentle, mem_targets);
+                    self.record_memory_clean("定时", &report);
+                    if !report.elevated_needed {
+                        if let Some(ui) = &mut self.ui {
+                            ui.show_toast(format!("定时内存清理: {}", report.message));
+                            self.ensure_animating(hwnd);
+                        }
+                    }
+                }
+            }
+            if let Some(ui) = &mut self.ui {
+                if ui.active_tab == ActiveTab::MemoryCleaner {
+                    ui.memory_overview = query_memory_overview();
                 }
             }
             {
@@ -3045,18 +3539,119 @@ impl WindowHandler for PulseApp {
         }
     }
 
+    fn on_tray_right_click(&mut self, hwnd: HWND) {
+        let (theme, cpu, mem, pill_enabled, always_on_top) = {
+            let st = self.pill_shared.borrow();
+            (
+                st.theme,
+                st.cpu_pct,
+                st.mem_pct,
+                st.settings.floating_pill_enabled,
+                st.settings.always_on_top,
+            )
+        };
+        let entries = vec![
+            PopupMenuEntry::Header(format!("Pulse · CPU {cpu:.0}% · MEM {mem:.0}%")),
+            PopupMenuEntry::Action {
+                id: 1,
+                label: "打开 / 隐藏 Pulse".to_owned(),
+                checked: false,
+                danger: false,
+            },
+            PopupMenuEntry::Action {
+                id: 2,
+                label: "显示 / 隐藏悬浮浮窗".to_owned(),
+                checked: pill_enabled,
+                danger: false,
+            },
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Action {
+                id: 3,
+                label: "温和清理内存".to_owned(),
+                checked: false,
+                danger: false,
+            },
+            PopupMenuEntry::Action {
+                id: 4,
+                label: "深度清理内存".to_owned(),
+                checked: false,
+                danger: false,
+            },
+            PopupMenuEntry::Action {
+                id: 5,
+                label: "刷新 DNS 缓存".to_owned(),
+                checked: false,
+                danger: false,
+            },
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Action {
+                id: 6,
+                label: "切换深/浅色主题".to_owned(),
+                checked: false,
+                danger: false,
+            },
+            PopupMenuEntry::Action {
+                id: 7,
+                label: "主窗口始终置顶".to_owned(),
+                checked: always_on_top,
+                danger: false,
+            },
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Action {
+                id: 8,
+                label: "退出 Pulse".to_owned(),
+                checked: false,
+                danger: true,
+            },
+        ];
+        let Ok(view) = PopupMenuView::new(self.dpi, theme, entries, RenderPreference::Auto) else {
+            return;
+        };
+        let lh = view.layout.height;
+        let handler = AppPopupMenuHandler { view };
+        let Some(cmd) = show_popup_menu(hwnd, POPUP_MENU_WIDTH, lh, true, handler) else {
+            return;
+        };
+        match cmd {
+            1 => toggle_main_window_visibility(hwnd),
+            2 => self.on_tray_menu_cmd(hwnd, TrayMenuCmd::ToggleFloatingPill),
+            3 => self.on_tray_menu_cmd(hwnd, TrayMenuCmd::CleanMemoryGentle),
+            4 => self.on_tray_menu_cmd(hwnd, TrayMenuCmd::CleanMemoryDeep),
+            5 => self.on_tray_menu_cmd(hwnd, TrayMenuCmd::FlushDns),
+            6 => self.on_tray_menu_cmd(hwnd, TrayMenuCmd::ToggleTheme),
+            7 => self.on_tray_menu_cmd(hwnd, TrayMenuCmd::ToggleAlwaysOnTop),
+            8 => close_window(hwnd),
+            _ => {}
+        }
+    }
+
     fn on_tray_menu_cmd(&mut self, hwnd: HWND, cmd: TrayMenuCmd) {
         match cmd {
             TrayMenuCmd::ToggleFloatingPill => {
                 let next = !self.pill_shared.borrow().settings.floating_pill_enabled;
                 self.set_floating_pill_enabled(next);
             }
-            TrayMenuCmd::CleanMemoryGentle => self.run_memory_clean(MemoryCleanMode::Gentle),
-            TrayMenuCmd::CleanMemoryDeep => self.run_memory_clean(MemoryCleanMode::Deep),
+            TrayMenuCmd::CleanMemoryGentle => {
+                self.run_memory_clean_with_trigger(MemoryCleanMode::Gentle, "托盘");
+            }
+            TrayMenuCmd::CleanMemoryDeep => {
+                self.run_memory_clean_with_trigger(MemoryCleanMode::Deep, "托盘");
+            }
             TrayMenuCmd::FlushDns => self.run_flush_dns(),
             TrayMenuCmd::ToggleTheme => {
-                let dark = !self.pill_shared.borrow().settings.theme_dark;
-                let theme = if dark { Theme::dark() } else { Theme::light() };
+                let (dark, accent) = {
+                    let st = self.pill_shared.borrow();
+                    (
+                        !st.settings.theme_dark,
+                        AccentColor::from_u8(st.settings.accent_color),
+                    )
+                };
+                let mode = if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+                let theme = Theme::with_accent(mode, accent);
                 {
                     let mut st = self.pill_shared.borrow_mut();
                     st.theme = theme;

@@ -6,18 +6,27 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::CoreError;
 use crate::registry::{self, RegistryKey, decode_string, io_error};
+use crate::{CoreError, MemoryCleanTargets};
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PulseSettings {
     pub auto_clean_mem_threshold: Option<u8>,
+    pub auto_clean_interval_mins: Option<u16>,
+    pub mem_clean_targets: MemoryCleanTargets,
     pub floating_pill_enabled: bool,
     pub floating_pill_locked: bool,
     pub floating_pill_pos: Option<(i32, i32)>,
+    pub floating_pill_style: u8,
+    pub floating_pill_opacity: u8,
+    pub floating_pill_show_cpu: bool,
+    pub floating_pill_show_mem: bool,
+    pub floating_pill_show_net: bool,
     pub floating_pill_show_gpu: bool,
+    pub floating_pill_show_bars: bool,
+    pub floating_pill_snap_edge: bool,
     pub floating_pill_auto_hide_fullscreen: bool,
     pub launch_at_startup: bool,
     pub minimize_to_tray: bool,
@@ -25,6 +34,9 @@ pub struct PulseSettings {
     pub default_tab: u8,
     pub tray_icon_style: u8,
     pub theme_dark: bool,
+    pub accent_color: u8,
+    pub row_density: u8,
+    pub font_scale_pct: u8,
     pub sample_interval_ms: u64,
 }
 
@@ -32,10 +44,19 @@ impl Default for PulseSettings {
     fn default() -> Self {
         Self {
             auto_clean_mem_threshold: None,
+            auto_clean_interval_mins: None,
+            mem_clean_targets: MemoryCleanTargets::gentle(),
             floating_pill_enabled: false,
             floating_pill_locked: false,
             floating_pill_pos: None,
+            floating_pill_style: 0,
+            floating_pill_opacity: 100,
+            floating_pill_show_cpu: true,
+            floating_pill_show_mem: true,
+            floating_pill_show_net: true,
             floating_pill_show_gpu: true,
+            floating_pill_show_bars: true,
+            floating_pill_snap_edge: true,
             floating_pill_auto_hide_fullscreen: true,
             launch_at_startup: false,
             minimize_to_tray: true,
@@ -43,6 +64,9 @@ impl Default for PulseSettings {
             default_tab: 0,
             tray_icon_style: 1,
             theme_dark: false,
+            accent_color: 0,
+            row_density: 1,
+            font_scale_pct: 100,
             sample_interval_ms: 1000,
         }
     }
@@ -90,18 +114,36 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
     let thresh = s
         .auto_clean_mem_threshold
         .map_or_else(|| "null".to_owned(), |v| v.to_string());
+    let interval_mins = s
+        .auto_clean_interval_mins
+        .map_or_else(|| "null".to_owned(), |v| v.to_string());
     let (px, py) = match s.floating_pill_pos {
         Some((x, y)) => (x.to_string(), y.to_string()),
         None => ("null".to_owned(), "null".to_owned()),
     };
+    let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"launch_at_startup\": {},\n  \"minimize_to_tray\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"sample_interval_ms\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"launch_at_startup\": {},\n  \"minimize_to_tray\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {}\n}}\n",
         thresh,
+        interval_mins,
+        t.working_sets,
+        t.low_priority_standby,
+        t.standby_list,
+        t.combine_pages,
+        t.system_file_cache,
+        t.modified_page_list,
         s.floating_pill_enabled,
         s.floating_pill_locked,
         px,
         py,
+        s.floating_pill_style,
+        s.floating_pill_opacity,
+        s.floating_pill_show_cpu,
+        s.floating_pill_show_mem,
+        s.floating_pill_show_net,
         s.floating_pill_show_gpu,
+        s.floating_pill_show_bars,
+        s.floating_pill_snap_edge,
         s.floating_pill_auto_hide_fullscreen,
         s.launch_at_startup,
         s.minimize_to_tray,
@@ -109,6 +151,9 @@ pub(crate) fn serialize_settings(s: &PulseSettings) -> String {
         s.default_tab,
         s.tray_icon_style,
         s.theme_dark,
+        s.accent_color,
+        s.row_density,
+        s.font_scale_pct,
         s.sample_interval_ms
     )
 }
@@ -125,15 +170,50 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
     let def = PulseSettings::default();
     let auto_clean_mem_threshold = extract_token(content, "auto_clean_mem_threshold")
         .and_then(|v| v.parse::<u8>().ok())
-        .filter(|&v| matches!(v, 80 | 85 | 90));
+        .filter(|&v| matches!(v, 75 | 80 | 85 | 90));
+    let auto_clean_interval_mins = extract_token(content, "auto_clean_interval_mins")
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|&v| matches!(v, 15 | 30 | 60));
+    let mem_clean_targets = MemoryCleanTargets {
+        working_sets: extract_token(content, "mem_target_working_sets")
+            .map_or(def.mem_clean_targets.working_sets, |v| v == "true"),
+        low_priority_standby: extract_token(content, "mem_target_low_standby")
+            .map_or(def.mem_clean_targets.low_priority_standby, |v| v == "true"),
+        standby_list: extract_token(content, "mem_target_full_standby")
+            .map_or(def.mem_clean_targets.standby_list, |v| v == "true"),
+        combine_pages: extract_token(content, "mem_target_combine")
+            .map_or(def.mem_clean_targets.combine_pages, |v| v == "true"),
+        system_file_cache: extract_token(content, "mem_target_file_cache")
+            .map_or(def.mem_clean_targets.system_file_cache, |v| v == "true"),
+        modified_page_list: extract_token(content, "mem_target_modified")
+            .map_or(def.mem_clean_targets.modified_page_list, |v| v == "true"),
+    };
     let floating_pill_enabled = extract_token(content, "floating_pill_enabled")
         .map_or(def.floating_pill_enabled, |v| v == "true");
     let floating_pill_locked = extract_token(content, "floating_pill_locked")
         .map_or(def.floating_pill_locked, |v| v == "true");
     let x = extract_token(content, "floating_pill_x").and_then(|v| v.parse::<i32>().ok());
     let y = extract_token(content, "floating_pill_y").and_then(|v| v.parse::<i32>().ok());
+    let floating_pill_style = extract_token(content, "floating_pill_style")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|&v| v <= 2)
+        .unwrap_or(def.floating_pill_style);
+    let floating_pill_opacity = extract_token(content, "floating_pill_opacity")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|&v| matches!(v, 100 | 92 | 82 | 72))
+        .unwrap_or(def.floating_pill_opacity);
+    let floating_pill_show_cpu = extract_token(content, "floating_pill_show_cpu")
+        .map_or(def.floating_pill_show_cpu, |v| v == "true");
+    let floating_pill_show_mem = extract_token(content, "floating_pill_show_mem")
+        .map_or(def.floating_pill_show_mem, |v| v == "true");
+    let floating_pill_show_net = extract_token(content, "floating_pill_show_net")
+        .map_or(def.floating_pill_show_net, |v| v == "true");
     let floating_pill_show_gpu = extract_token(content, "floating_pill_show_gpu")
         .map_or(def.floating_pill_show_gpu, |v| v == "true");
+    let floating_pill_show_bars = extract_token(content, "floating_pill_show_bars")
+        .map_or(def.floating_pill_show_bars, |v| v == "true");
+    let floating_pill_snap_edge = extract_token(content, "floating_pill_snap_edge")
+        .map_or(def.floating_pill_snap_edge, |v| v == "true");
     let floating_pill_auto_hide_fullscreen =
         extract_token(content, "floating_pill_auto_hide_fullscreen")
             .map_or(def.floating_pill_auto_hide_fullscreen, |v| v == "true");
@@ -145,13 +225,25 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
         extract_token(content, "always_on_top").map_or(def.always_on_top, |v| v == "true");
     let default_tab = extract_token(content, "default_tab")
         .and_then(|v| v.parse::<u8>().ok())
-        .filter(|&v| v <= 7)
+        .filter(|&v| v <= 8)
         .unwrap_or(def.default_tab);
     let tray_icon_style = extract_token(content, "tray_icon_style")
         .and_then(|v| v.parse::<u8>().ok())
         .filter(|&v| v <= 2)
         .unwrap_or(def.tray_icon_style);
     let theme_dark = extract_token(content, "theme_dark").map_or(def.theme_dark, |v| v == "true");
+    let accent_color = extract_token(content, "accent_color")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|&v| v <= 3)
+        .unwrap_or(def.accent_color);
+    let row_density = extract_token(content, "row_density")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|&v| v <= 2)
+        .unwrap_or(def.row_density);
+    let font_scale_pct = extract_token(content, "font_scale_pct")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|&v| matches!(v, 95 | 100 | 110))
+        .unwrap_or(def.font_scale_pct);
     let sample_interval_ms = extract_token(content, "sample_interval_ms")
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| matches!(v, 500 | 1000 | 2000))
@@ -159,10 +251,19 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
 
     PulseSettings {
         auto_clean_mem_threshold,
+        auto_clean_interval_mins,
+        mem_clean_targets,
         floating_pill_enabled,
         floating_pill_locked,
         floating_pill_pos: x.zip(y),
+        floating_pill_style,
+        floating_pill_opacity,
+        floating_pill_show_cpu,
+        floating_pill_show_mem,
+        floating_pill_show_net,
         floating_pill_show_gpu,
+        floating_pill_show_bars,
+        floating_pill_snap_edge,
         floating_pill_auto_hide_fullscreen,
         launch_at_startup,
         minimize_to_tray,
@@ -170,6 +271,9 @@ pub(crate) fn parse_settings(content: &str) -> PulseSettings {
         default_tab,
         tray_icon_style,
         theme_dark,
+        accent_color,
+        row_density,
+        font_scale_pct,
         sample_interval_ms,
     }
 }
@@ -202,18 +306,30 @@ mod tests {
     #[test]
     fn settings_round_trip_serialization_and_parsing() {
         let s = PulseSettings {
-            auto_clean_mem_threshold: Some(85),
+            auto_clean_mem_threshold: Some(75),
+            auto_clean_interval_mins: Some(30),
+            mem_clean_targets: MemoryCleanTargets::deep(),
             floating_pill_enabled: true,
             floating_pill_locked: true,
             floating_pill_pos: Some((1240, 24)),
+            floating_pill_style: 1,
+            floating_pill_opacity: 82,
+            floating_pill_show_cpu: true,
+            floating_pill_show_mem: false,
+            floating_pill_show_net: true,
             floating_pill_show_gpu: false,
+            floating_pill_show_bars: false,
+            floating_pill_snap_edge: false,
             floating_pill_auto_hide_fullscreen: false,
             launch_at_startup: true,
             minimize_to_tray: false,
             always_on_top: true,
-            default_tab: 1,
+            default_tab: 8,
             tray_icon_style: 2,
             theme_dark: true,
+            accent_color: 3,
+            row_density: 0,
+            font_scale_pct: 110,
             sample_interval_ms: 500,
         };
         let raw = serialize_settings(&s);

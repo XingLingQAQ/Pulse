@@ -6,9 +6,38 @@ pub enum ThemeMode {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccentColor {
+    Mono = 0,
+    Cobalt = 1,
+    Emerald = 2,
+    Orange = 3,
+}
+
+impl AccentColor {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Cobalt,
+            2 => Self::Emerald,
+            3 => Self::Orange,
+            _ => Self::Mono,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mono => "纯黑白极简",
+            Self::Cobalt => "电光蓝",
+            Self::Emerald => "翡翠绿",
+            Self::Orange => "博朗朱橙",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub mode: ThemeMode,
+    pub accent_color: AccentColor,
     pub surface: D2D1_COLOR_F,
     pub sidebar: D2D1_COLOR_F,
     pub panel: D2D1_COLOR_F,
@@ -24,6 +53,10 @@ pub struct Theme {
     pub text_3: D2D1_COLOR_F,
     pub ink: D2D1_COLOR_F,
     pub ink_inv: D2D1_COLOR_F,
+    pub accent: D2D1_COLOR_F,
+    pub accent_inv: D2D1_COLOR_F,
+    pub accent_soft: D2D1_COLOR_F,
+    pub amber: D2D1_COLOR_F,
     pub danger: D2D1_COLOR_F,
 }
 
@@ -45,55 +78,136 @@ const fn rgba(hex: u32, a: f32) -> D2D1_COLOR_F {
     }
 }
 
+const fn accent_palette(
+    mode: ThemeMode,
+    accent: AccentColor,
+) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
+    match (mode, accent) {
+        (ThemeMode::Light, AccentColor::Mono) => {
+            (rgb(0x18181b), rgb(0xffffff), rgba(0x18181b, 0.08))
+        }
+        (ThemeMode::Dark, AccentColor::Mono) => {
+            (rgb(0xf4f4f5), rgb(0x111113), rgba(0xf4f4f5, 0.12))
+        }
+        (ThemeMode::Light, AccentColor::Cobalt) => {
+            (rgb(0x2563eb), rgb(0xffffff), rgba(0x2563eb, 0.12))
+        }
+        (ThemeMode::Dark, AccentColor::Cobalt) => {
+            (rgb(0x3b82f6), rgb(0xffffff), rgba(0x3b82f6, 0.18))
+        }
+        (ThemeMode::Light, AccentColor::Emerald) => {
+            (rgb(0x059669), rgb(0xffffff), rgba(0x059669, 0.12))
+        }
+        (ThemeMode::Dark, AccentColor::Emerald) => {
+            (rgb(0x10b981), rgb(0xffffff), rgba(0x10b981, 0.18))
+        }
+        (ThemeMode::Light, AccentColor::Orange) => {
+            (rgb(0xea580c), rgb(0xffffff), rgba(0xea580c, 0.12))
+        }
+        (ThemeMode::Dark, AccentColor::Orange) => {
+            (rgb(0xf97316), rgb(0xffffff), rgba(0xf97316, 0.18))
+        }
+    }
+}
+
 impl Theme {
     pub const fn light() -> Self {
-        Self {
-            mode: ThemeMode::Light,
-            surface: rgb(0xffffff),
-            sidebar: rgb(0xfafafa),
-            panel: rgb(0xfcfcfd),
-            subtle: rgb(0xf4f4f6),
-            track: rgb(0xf1f2f4),
-            hover: rgb(0xf7f7f8),
-            selected: rgb(0xf0f1f4),
-            nav_active: rgb(0xeceef1),
-            border: rgba(0x0f172a, 0.07),
-            border_strong: rgba(0x0f172a, 0.12),
-            text_1: rgb(0x111113),
-            text_2: rgb(0x52525b),
-            text_3: rgb(0x9ca3af),
-            ink: rgb(0x18181b),
-            ink_inv: rgb(0xffffff),
-            danger: rgb(0xdc2626),
-        }
+        Self::with_accent(ThemeMode::Light, AccentColor::Mono)
     }
 
     pub const fn dark() -> Self {
-        Self {
-            mode: ThemeMode::Dark,
-            surface: rgb(0x16171a),
-            sidebar: rgb(0x131416),
-            panel: rgb(0x191a1e),
-            subtle: rgb(0x202126),
-            track: rgb(0x222328),
-            hover: rgb(0x1e1f24),
-            selected: rgb(0x25272d),
-            nav_active: rgb(0x23252b),
-            border: rgba(0xffffff, 0.07),
-            border_strong: rgba(0xffffff, 0.13),
-            text_1: rgb(0xf4f4f5),
-            text_2: rgb(0xa1a1aa),
-            text_3: rgb(0x63636e),
-            ink: rgb(0xf4f4f5),
-            ink_inv: rgb(0x111113),
-            danger: rgb(0xf87171),
+        Self::with_accent(ThemeMode::Dark, AccentColor::Mono)
+    }
+
+    pub const fn with_accent(mode: ThemeMode, accent_color: AccentColor) -> Self {
+        let (accent, accent_inv, accent_soft) = accent_palette(mode, accent_color);
+        match mode {
+            ThemeMode::Light => Self {
+                mode,
+                accent_color,
+                surface: rgb(0xffffff),
+                sidebar: rgb(0xfafafa),
+                panel: rgb(0xfcfcfd),
+                subtle: rgb(0xf4f4f6),
+                track: rgb(0xf1f2f4),
+                hover: rgb(0xf7f7f8),
+                selected: rgb(0xf0f1f4),
+                nav_active: rgb(0xeceef1),
+                border: rgba(0x0f172a, 0.07),
+                border_strong: rgba(0x0f172a, 0.12),
+                text_1: rgb(0x111113),
+                text_2: rgb(0x52525b),
+                text_3: rgb(0x9ca3af),
+                ink: rgb(0x18181b),
+                ink_inv: rgb(0xffffff),
+                accent,
+                accent_inv,
+                accent_soft,
+                amber: rgb(0xd97706),
+                danger: rgb(0xdc2626),
+            },
+            ThemeMode::Dark => Self {
+                mode,
+                accent_color,
+                surface: rgb(0x16171a),
+                sidebar: rgb(0x131416),
+                panel: rgb(0x191a1e),
+                subtle: rgb(0x202126),
+                track: rgb(0x222328),
+                hover: rgb(0x1e1f24),
+                selected: rgb(0x25272d),
+                nav_active: rgb(0x23252b),
+                border: rgba(0xffffff, 0.07),
+                border_strong: rgba(0xffffff, 0.13),
+                text_1: rgb(0xf4f4f5),
+                text_2: rgb(0xa1a1aa),
+                text_3: rgb(0x63636e),
+                ink: rgb(0xf4f4f5),
+                ink_inv: rgb(0x111113),
+                accent,
+                accent_inv,
+                accent_soft,
+                amber: rgb(0xfbbf24),
+                danger: rgb(0xf87171),
+            },
         }
     }
 
+    pub fn set_accent(&mut self, accent: AccentColor) {
+        *self = Self::with_accent(self.mode, accent);
+    }
+
     pub fn toggle(&mut self) {
-        *self = match self.mode {
-            ThemeMode::Light => Self::dark(),
-            ThemeMode::Dark => Self::light(),
+        let next = match self.mode {
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::Light,
         };
+        *self = Self::with_accent(next, self.accent_color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_toggle_preserves_accent_and_updates_mode() {
+        let mut t = Theme::with_accent(ThemeMode::Light, AccentColor::Cobalt);
+        assert_eq!(t.mode, ThemeMode::Light);
+        assert_eq!(t.accent_color, AccentColor::Cobalt);
+        let light_accent = t.accent;
+        t.toggle();
+        assert_eq!(t.mode, ThemeMode::Dark);
+        assert_eq!(t.accent_color, AccentColor::Cobalt);
+        assert_ne!(t.accent.r, light_accent.r);
+    }
+
+    #[test]
+    fn accent_color_from_u8_maps_all_variants() {
+        assert_eq!(AccentColor::from_u8(0), AccentColor::Mono);
+        assert_eq!(AccentColor::from_u8(1), AccentColor::Cobalt);
+        assert_eq!(AccentColor::from_u8(2), AccentColor::Emerald);
+        assert_eq!(AccentColor::from_u8(3), AccentColor::Orange);
+        assert_eq!(AccentColor::from_u8(99), AccentColor::Mono);
     }
 }

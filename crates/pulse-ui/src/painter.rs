@@ -124,6 +124,7 @@ pub struct Painter {
     backend: RenderBackend,
     render_pref: RenderPreference,
     dpi: u32,
+    font_scale_pct: u8,
     fmt_body: IDWriteTextFormat,
     fmt_body_med: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
@@ -170,6 +171,65 @@ fn make_format(
     }
 }
 
+#[allow(clippy::type_complexity)]
+fn build_formats(
+    dwrite: &IDWriteFactory,
+    ui_font: PCWSTR,
+    mono_font: PCWSTR,
+    scale_pct: u8,
+) -> windows_core::Result<(
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+)> {
+    let s = (scale_pct as f32) / 100.0;
+    Ok((
+        make_format(dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 13.0 * s, false)?,
+        make_format(dwrite, ui_font, DWRITE_FONT_WEIGHT_MEDIUM, 13.0 * s, false)?,
+        make_format(dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0 * s, false)?,
+        make_format(
+            dwrite,
+            mono_font,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            11.0 * s,
+            false,
+        )?,
+        make_format(
+            dwrite,
+            mono_font,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            11.0 * s,
+            true,
+        )?,
+        make_format(
+            dwrite,
+            ui_font,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            19.0 * s,
+            false,
+        )?,
+        make_format(
+            dwrite,
+            ui_font,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            14.0 * s,
+            false,
+        )?,
+        make_format(
+            dwrite,
+            mono_font,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            12.0 * s,
+            false,
+        )?,
+    ))
+}
+
 impl Painter {
     pub fn new(dpi: u32) -> windows_core::Result<Self> {
         // SAFETY: Standard D2D1 & DirectWrite factory initialization.
@@ -179,20 +239,16 @@ impl Painter {
 
             let ui_font = w!("Microsoft YaHei UI");
             let mono_font = w!("Cascadia Mono");
-
-            let fmt_body = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 13.0, false)?;
-            let fmt_body_med =
-                make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_MEDIUM, 13.0, false)?;
-            let fmt_small = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0, false)?;
-            let fmt_small_mono =
-                make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0, false)?;
-            let fmt_small_mono_wrap =
-                make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 11.0, true)?;
-            let fmt_kpi = make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 19.0, false)?;
-            let fmt_brand =
-                make_format(&dwrite, ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0, false)?;
-            let fmt_mono =
-                make_format(&dwrite, mono_font, DWRITE_FONT_WEIGHT_REGULAR, 12.0, false)?;
+            let (
+                fmt_body,
+                fmt_body_med,
+                fmt_small,
+                fmt_small_mono,
+                fmt_small_mono_wrap,
+                fmt_kpi,
+                fmt_brand,
+                fmt_mono,
+            ) = build_formats(&dwrite, ui_font, mono_font, 100)?;
 
             let dashed_props = D2D1_STROKE_STYLE_PROPERTIES {
                 dashStyle: D2D1_DASH_STYLE_CUSTOM,
@@ -214,6 +270,7 @@ impl Painter {
                 backend: RenderBackend::Hardware,
                 render_pref: RenderPreference::Auto,
                 dpi: dpi.max(96),
+                font_scale_pct: 100,
                 fmt_body,
                 fmt_body_med,
                 fmt_small,
@@ -223,6 +280,34 @@ impl Painter {
                 fmt_brand,
                 fmt_mono,
             })
+        }
+    }
+
+    pub fn set_font_scale(&mut self, scale_pct: u8) {
+        let clamped = match scale_pct {
+            95 | 100 | 110 => scale_pct,
+            _ => 100,
+        };
+        if self.font_scale_pct == clamped {
+            return;
+        }
+        let ui_font = w!("Microsoft YaHei UI");
+        let mono_font = w!("Cascadia Mono");
+        if let Ok((b, bm, s, sm, smw, kpi, br, m)) =
+            build_formats(&self.dwrite, ui_font, mono_font, clamped)
+        {
+            self.font_scale_pct = clamped;
+            self.fmt_body = b;
+            self.fmt_body_med = bm;
+            self.fmt_small = s;
+            self.fmt_small_mono = sm;
+            self.fmt_small_mono_wrap = smw;
+            self.fmt_kpi = kpi;
+            self.fmt_brand = br;
+            self.fmt_mono = m;
+            for map in self.text_width_cache.borrow_mut().iter_mut() {
+                map.clear();
+            }
         }
     }
 

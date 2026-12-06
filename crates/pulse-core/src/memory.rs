@@ -10,6 +10,7 @@ use windows::Win32::Security::{
     TOKEN_QUERY,
 };
 use windows::Win32::System::Memory::SetSystemFileCacheSize;
+use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PCWSTR;
@@ -92,6 +93,57 @@ impl MemoryCleanTargets {
             MemoryCleanMode::Gentle => Self::gentle(),
             MemoryCleanMode::Deep => Self::deep(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryOverview {
+    pub phys_total_bytes: u64,
+    pub phys_avail_bytes: u64,
+    pub phys_used_bytes: u64,
+    pub commit_total_bytes: u64,
+    pub commit_limit_bytes: u64,
+    pub system_cache_bytes: u64,
+    pub kernel_paged_bytes: u64,
+    pub kernel_nonpaged_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryCleanLogEntry {
+    pub timestamp_unix: u64,
+    pub trigger: &'static str,
+    pub before_pct: u8,
+    pub after_pct: u8,
+    pub freed_bytes: u64,
+}
+
+pub fn query_memory_overview() -> MemoryOverview {
+    let mut pi = PERFORMANCE_INFORMATION {
+        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: pi.cb is initialized to the exact struct size.
+    if unsafe { GetPerformanceInfo(&mut pi, pi.cb) }.is_ok() {
+        let page = pi.PageSize as u64;
+        let phys_total = (pi.PhysicalTotal as u64).saturating_mul(page);
+        let phys_avail = (pi.PhysicalAvailable as u64).saturating_mul(page);
+        return MemoryOverview {
+            phys_total_bytes: phys_total,
+            phys_avail_bytes: phys_avail,
+            phys_used_bytes: phys_total.saturating_sub(phys_avail),
+            commit_total_bytes: (pi.CommitTotal as u64).saturating_mul(page),
+            commit_limit_bytes: (pi.CommitLimit as u64).saturating_mul(page),
+            system_cache_bytes: (pi.SystemCache as u64).saturating_mul(page),
+            kernel_paged_bytes: (pi.KernelPaged as u64).saturating_mul(page),
+            kernel_nonpaged_bytes: (pi.KernelNonpaged as u64).saturating_mul(page),
+        };
+    }
+    let (used, total) = query_memory_usage();
+    MemoryOverview {
+        phys_total_bytes: total,
+        phys_avail_bytes: total.saturating_sub(used),
+        phys_used_bytes: used,
+        ..Default::default()
     }
 }
 
@@ -247,7 +299,7 @@ fn mode_label(mode: MemoryCleanMode) -> &'static str {
     }
 }
 
-pub(crate) fn format_freed_bytes(bytes: u64) -> String {
+pub fn format_freed_bytes(bytes: u64) -> String {
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     const KB: f64 = 1024.0;
