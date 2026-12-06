@@ -69,5 +69,19 @@ fn summarize_interfaces(rows: &[MIB_IF_ROW2]) -> (NetworkCounters, String) {
     (counters, name)
 }
 
+#[link(name = "dnsapi")]
+unsafe extern "system" {
+    fn DnsFlushResolverCache() -> i32;
+}
+
+pub fn flush_dns_cache() -> Result<(), CoreError> {
+    // SAFETY: DnsFlushResolverCache takes no arguments and returns nonzero BOOL on success.
+    if unsafe { DnsFlushResolverCache() } != 0 {
+        Ok(())
+    } else {
+        Err(CoreError::Win32(5))
+    }
+}
+
 #[cfg(test)]
 mod tests;

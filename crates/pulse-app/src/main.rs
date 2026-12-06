@@ -8,15 +8,16 @@ use std::sync::{Arc, Mutex, mpsc};
 use pulse_core::{
     CoreError, IconPixels, MemoryCleanMode, PaletteCommand, PulseSettings, RuleEvaluator,
     ServiceOp, TrustReport, WaitChainReport, WatchdogRule, analyze_process_wait_chain,
-    clean_system_memory, default_minidump_path, disconnect_session, empty_working_set,
-    extract_exe_icon, find_lockers_for_paths, inspect_process, inspect_process_env,
-    inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
-    is_taskmgr_replaced, list_services, list_startup_items, list_user_sessions, load_rules,
-    load_settings, logoff_session, normalize_lock_path, parse_lock_paths, parse_palette_command,
-    restart_service, resume_process, run_new_task, save_rules, save_settings, set_efficiency_mode,
+    center_process_window, clean_system_memory, default_minidump_path, disconnect_session,
+    disconnect_tcp_port_connections, empty_working_set, extract_exe_icon, find_lockers_for_paths,
+    flush_dns_cache, inspect_process, inspect_process_env, inspect_process_handles,
+    inspect_process_modules, inspect_process_threads, is_elevated, is_taskmgr_replaced,
+    list_services, list_startup_items, list_user_sessions, load_rules, load_settings,
+    logoff_session, normalize_lock_path, parse_lock_paths, parse_palette_command, restart_service,
+    resume_process, run_new_task, save_rules, save_settings, set_efficiency_mode,
     set_process_affinity, set_process_priority, set_startup_enabled, set_taskmgr_replacement,
     start_service, stop_service, suspend_process, terminate_process, terminate_process_tree,
-    verify_process_trust, write_minidump,
+    toggle_window_topmost, verify_process_trust, write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use pulse_ui::pill::{FloatingPillView, PILL_LOGICAL_H, PILL_LOGICAL_W, PILL_LOGICAL_W_GPU};
@@ -26,12 +27,13 @@ use pulse_ui::{
     extract_exe_from_cmd,
 };
 use pulse_win32::{
-    CursorKind, PillHandler, PillMenuCmd, WindowConfig, WindowHandler, close_window,
-    copy_to_clipboard, create_pill_window, hide_to_tray, invalidate, is_foreground_fullscreen,
-    open_file_location, pick_files_dialog, pick_folder_dialog, post_icon_ready,
-    post_snapshot_ready, read_from_clipboard, relaunch_elevated, resize_pill_window, run_window,
-    set_animation_timer, set_caret_timer, set_pill_visible, toggle_main_window_visibility,
-    toggle_maximize_window, update_tray_icon_metrics,
+    CursorKind, PillHandler, PillMenuCmd, WindowConfig, WindowHandler, begin_window_spy,
+    close_window, copy_to_clipboard, create_pill_window, end_window_spy_at_cursor, hide_to_tray,
+    invalidate, is_foreground_fullscreen, open_file_location, pick_files_dialog,
+    pick_folder_dialog, post_icon_ready, post_snapshot_ready, read_from_clipboard,
+    relaunch_elevated, resize_pill_window, run_window, set_animation_timer, set_caret_timer,
+    set_pill_visible, toggle_main_window_visibility, toggle_maximize_window,
+    update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -147,6 +149,7 @@ struct PulseApp {
     dpi: u32,
     animating: bool,
     caret_timer_on: bool,
+    window_spy_active: bool,
 }
 
 impl PulseApp {
@@ -178,6 +181,7 @@ impl PulseApp {
             dpi: 96,
             animating: false,
             caret_timer_on: false,
+            window_spy_active: false,
         }
     }
 
@@ -237,6 +241,19 @@ impl PulseApp {
         }
         if let Some(hwnd) = self.hwnd {
             invalidate(hwnd);
+        }
+    }
+
+    fn run_flush_dns(&mut self) {
+        let msg = match flush_dns_cache() {
+            Ok(()) => "已刷新系统 DNS 解析缓存".to_owned(),
+            Err(e) => format!("刷新 DNS 缓存失败: {e}"),
+        };
+        if let Some(ui) = &mut self.ui {
+            ui.show_toast(msg);
+        }
+        if let Some(hwnd) = self.hwnd {
+            self.ensure_animating(hwnd);
         }
     }
 
@@ -634,6 +651,9 @@ impl PulseApp {
                 };
                 self.run_memory_clean(mode);
             }
+            PaletteCommand::FlushDns => {
+                self.run_flush_dns();
+            }
             PaletteCommand::SetThemeDark(dark) => {
                 let theme = if dark { Theme::dark() } else { Theme::light() };
                 self.pill_shared.borrow_mut().theme = theme;
@@ -784,6 +804,33 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_mouse_up(&mut self, hwnd: HWND, _x: f32, _y: f32) {
+        if self.window_spy_active {
+            self.window_spy_active = false;
+            if let Some(ui) = &mut self.ui {
+                ui.mouse_down = false;
+            }
+            if let Some(pid) = end_window_spy_at_cursor(hwnd) {
+                self.state.selected_pid = Some(pid);
+                self.state.mode = ViewMode::Pro;
+                self.state.search_query.clear();
+                if let Some(ui) = &mut self.ui {
+                    ui.active_tab = ActiveTab::Processes;
+                    ui.scroll_to_pid(&self.state, pid);
+                    let name = self
+                        .state
+                        .latest
+                        .as_ref()
+                        .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("进程");
+                    ui.show_toast(format!("已锁定窗口进程: {name} (PID {pid})"));
+                }
+                self.refresh_selected_detail();
+                self.ensure_animating(hwnd);
+            }
+            invalidate(hwnd);
+            return;
+        }
         if let Some(ui) = &mut self.ui {
             ui.mouse_down = false;
             ui.stop_scrollbar_drag();
@@ -821,6 +868,17 @@ impl WindowHandler for PulseApp {
             Some(ui) => ui.hit_test(x, y),
             None => UiAction::None,
         };
+
+        if action == UiAction::StartWindowSpy {
+            self.window_spy_active = true;
+            if let Some(ui) = &mut self.ui {
+                ui.close_context_menu();
+                ui.show_toast("按住准星拖拽到目标桌面窗口后松手...");
+            }
+            begin_window_spy(hwnd);
+            invalidate(hwnd);
+            return;
+        }
 
         if let Some(ui) = &mut self.ui {
             if action != UiAction::None {
@@ -1509,6 +1567,52 @@ impl WindowHandler for PulseApp {
             UiAction::ToggleFloatingPill => {
                 let next = !self.pill_shared.borrow().settings.floating_pill_enabled;
                 self.set_floating_pill_enabled(next);
+            }
+            UiAction::StartWindowSpy => {}
+            UiAction::ToggleWindowTopmostPid(pid) => {
+                let msg = match toggle_window_topmost(pid) {
+                    Ok(true) => "已置顶进程窗口".to_owned(),
+                    Ok(false) => "已取消置顶窗口".to_owned(),
+                    Err(e) => format!("置顶窗口失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(msg);
+                }
+            }
+            UiAction::CenterWindowPid(pid) => {
+                let msg = match center_process_window(pid) {
+                    Ok(()) => "已将窗口拉回屏幕居中".to_owned(),
+                    Err(e) => format!("居中窗口失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(msg);
+                }
+            }
+            UiAction::DisconnectHunterTcp(idx) => {
+                let target = self
+                    .ui
+                    .as_ref()
+                    .and_then(|ui| ui.hunter_filtered_ports(&self.state).get(idx).copied())
+                    .map(|p| (p.local_addr.clone(), p.local_port, p.pid));
+                let msg = match target {
+                    Some((addr, port, pid)) => {
+                        match disconnect_tcp_port_connections(&addr, port, pid) {
+                            Ok(0) => "该端口当前无活动 IPv4 TCP 连接可断开".to_owned(),
+                            Ok(n) => format!("已断开 {n} 条 TCP 连接（进程保留运行）"),
+                            Err(CoreError::AccessDenied) | Err(CoreError::Win32(5)) => {
+                                "需要管理员权限以断开 TCP 连接".to_owned()
+                            }
+                            Err(e) => format!("断开 TCP 连接失败: {e}"),
+                        }
+                    }
+                    None => "未找到目标端口条目".to_owned(),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(msg);
+                }
+            }
+            UiAction::FlushDnsCache => {
+                self.run_flush_dns();
             }
             UiAction::ToggleIfeo => {
                 let target = self.ui.as_ref().is_some_and(|u| !u.ifeo_enabled);
@@ -2296,6 +2400,9 @@ impl WindowHandler for PulseApp {
     }
 
     fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
+        if self.window_spy_active {
+            return CursorKind::Cross;
+        }
         let Some(ui) = &self.ui else {
             return CursorKind::Arrow;
         };
