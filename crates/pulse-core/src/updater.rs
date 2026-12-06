@@ -6,16 +6,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::Win32::Networking::WinHttp::{
-    URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest,
+    URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen,
+    WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+    WinHttpReceiveResponse, WinHttpSendRequest,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/XingLingQAQ/Pulse/releases/latest";
+const GITHUB_LATEST_WEB_URL: &str = "https://github.com/XingLingQAQ/Pulse/releases/latest";
 const GITHUB_TAGS_URL: &str = "https://api.github.com/repos/XingLingQAQ/Pulse/tags?per_page=5";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -98,7 +99,7 @@ struct ParsedUrl {
 }
 
 fn crack_url(url: &str) -> Result<ParsedUrl, String> {
-    let wide = to_wide_null(url);
+    let wide: Vec<u16> = url.encode_utf16().collect();
     let mut host_buf = vec![0u16; 256];
     let mut path_buf = vec![0u16; 2048];
     let mut extra_buf = vec![0u16; 1024];
@@ -138,13 +139,22 @@ fn winhttp_get_bytes(url: &str, accept: Option<&str>) -> Result<(u32, Vec<u8>), 
     let agent = to_wide_null(concat!("Pulse/", env!("CARGO_PKG_VERSION")));
     // SAFETY: Standard WinHTTP synchronous GET sequence with RAII handle cleanup.
     unsafe {
-        let session = WinHttpHandle(WinHttpOpen(
+        let mut session = WinHttpHandle(WinHttpOpen(
             PCWSTR(agent.as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
         ));
+        if session.0.is_null() {
+            session = WinHttpHandle(WinHttpOpen(
+                PCWSTR(agent.as_ptr()),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            ));
+        }
         if session.0.is_null() {
             return Err(last_win32_error());
         }
@@ -179,7 +189,8 @@ fn winhttp_get_bytes(url: &str, accept: Option<&str>) -> Result<(u32, Vec<u8>), 
             return Err(last_win32_error());
         }
 
-        let headers_w = accept.map(|a| to_wide_null(&format!("Accept: {a}\r\n")));
+        let headers_w: Option<Vec<u16>> =
+            accept.map(|a| format!("Accept: {a}\r\n").encode_utf16().collect());
         let headers_slice: Option<&[u16]> = headers_w.as_deref();
         if WinHttpSendRequest(request.0, headers_slice, None, 0, 0, 0).is_err() {
             return Err(last_win32_error());
@@ -362,6 +373,34 @@ pub(crate) fn parse_tags_json(json: &str, current_version: &str) -> Option<Relea
     })
 }
 
+pub(crate) fn parse_latest_release_html(
+    html: &str,
+    current_version: &str,
+    arch_suffix: &str,
+) -> Option<ReleaseInfo> {
+    let needle = "/XingLingQAQ/Pulse/releases/tag/";
+    let pos = html.find(needle)?;
+    let rest = &html[pos + needle.len()..];
+    let end = rest
+        .find(|c: char| matches!(c, '"' | '\'' | '<' | '?' | '#' | '/' | '&') || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let tag_name = rest[..end].trim();
+    if tag_name.is_empty() || parse_semver(tag_name).is_none() {
+        return None;
+    }
+    let tag = tag_name.to_owned();
+    let is_newer = is_newer_version(current_version, &tag);
+    Some(ReleaseInfo {
+        html_url: format!("https://github.com/XingLingQAQ/Pulse/releases/tag/{tag}"),
+        download_url: Some(format!(
+            "https://github.com/XingLingQAQ/Pulse/releases/download/{tag}/pulse-{tag}{arch_suffix}"
+        )),
+        tag_name: tag,
+        body_summary: String::new(),
+        is_newer,
+    })
+}
+
 pub fn check_latest_release(current_version: &str) -> Result<ReleaseInfo, String> {
     let (status, bytes) = winhttp_get_bytes(
         GITHUB_LATEST_RELEASE_URL,
@@ -373,6 +412,17 @@ pub fn check_latest_release(current_version: &str) -> Result<ReleaseInfo, String
         {
             return Ok(info);
         }
+    } else if status == 403 || status == 429 {
+        let (web_status, web_bytes) = winhttp_get_bytes(GITHUB_LATEST_WEB_URL, Some("text/html"))?;
+        if web_status == 200 {
+            let html = String::from_utf8_lossy(&web_bytes);
+            if let Some(info) =
+                parse_latest_release_html(&html, current_version, current_arch_suffix())
+            {
+                return Ok(info);
+            }
+        }
+        return Err(format!("GitHub API 返回 HTTP {status}"));
     } else if status != 404 {
         return Err(format!("GitHub API 返回 HTTP {status}"));
     }
@@ -409,27 +459,44 @@ pub fn download_and_apply_update(download_url: &str) -> Result<PathBuf, String> 
     Ok(new_exe)
 }
 
+fn build_self_replace_script(current_exe: &Path, new_exe: &Path) -> String {
+    let cur = current_exe.display();
+    let new = new_exe.display();
+    let bak = format!("{cur}.bak");
+    format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         for /L %%i in (1,1,20) do (\r\n\
+           if exist \"{cur}\" (\r\n\
+             move /Y \"{cur}\" \"{bak}\" >nul 2>&1\r\n\
+             if not errorlevel 1 goto replace\r\n\
+           ) else (\r\n\
+             goto replace\r\n\
+           )\r\n\
+           ping -n 2 127.0.0.1 >nul\r\n\
+         )\r\n\
+         exit /b 1\r\n\
+         :replace\r\n\
+         move /Y \"{new}\" \"{cur}\" >nul 2>&1\r\n\
+         if errorlevel 1 goto rollback\r\n\
+         del /F /Q \"{bak}\" >nul 2>&1\r\n\
+         start \"\" \"{cur}\"\r\n\
+         del \"%~f0\" >nul 2>&1\r\n\
+         exit /b 0\r\n\
+         :rollback\r\n\
+         if exist \"{bak}\" move /Y \"{bak}\" \"{cur}\" >nul 2>&1\r\n\
+         del \"%~f0\" >nul 2>&1\r\n\
+         exit /b 1\r\n"
+    )
+}
+
 fn schedule_self_replace(
     current_exe: &Path,
     new_exe: &Path,
     update_dir: &Path,
 ) -> Result<(), String> {
     let script_path = update_dir.join("apply-update.cmd");
-    let cur = current_exe.display();
-    let new = new_exe.display();
-    let script = format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         for /L %%i in (1,1,20) do (\r\n\
-           move /Y \"{new}\" \"{cur}\" >nul 2>&1\r\n\
-           if not errorlevel 1 goto launched\r\n\
-           ping -n 2 127.0.0.1 >nul\r\n\
-         )\r\n\
-         exit /b 1\r\n\
-         :launched\r\n\
-         start \"\" \"{cur}\"\r\n\
-         del \"%~f0\" >nul 2>&1\r\n"
-    );
+    let script = build_self_replace_script(current_exe, new_exe);
     fs::write(&script_path, script).map_err(|e| e.to_string())?;
 
     Command::new("cmd.exe")
@@ -513,5 +580,33 @@ mod tests {
             "https://github.com/XingLingQAQ/Pulse/releases/tag/v0.2.1"
         );
         assert!(info.download_url.is_none());
+    }
+
+    #[test]
+    fn self_replace_script_backs_up_and_rolls_back_on_failure() {
+        let script = build_self_replace_script(
+            Path::new(r"C:\Program Files\Pulse\pulse.exe"),
+            Path::new(r"C:\Temp\pulse-new.exe"),
+        );
+        assert!(script.contains(
+            r#"move /Y "C:\Program Files\Pulse\pulse.exe" "C:\Program Files\Pulse\pulse.exe.bak""#
+        ));
+        assert!(
+            script
+                .contains(r#"move /Y "C:\Temp\pulse-new.exe" "C:\Program Files\Pulse\pulse.exe""#)
+        );
+        assert!(script.contains("if errorlevel 1 goto rollback"));
+        assert!(script.contains(
+            r#"if exist "C:\Program Files\Pulse\pulse.exe.bak" move /Y "C:\Program Files\Pulse\pulse.exe.bak" "C:\Program Files\Pulse\pulse.exe""#
+        ));
+        assert!(script.contains(r#"del /F /Q "C:\Program Files\Pulse\pulse.exe.bak""#));
+    }
+
+    #[test]
+    #[ignore = "live GitHub WinHTTP check"]
+    fn live_check_latest_release_succeeds() {
+        let info = check_latest_release("0.1.0").expect("WinHTTP check_latest_release failed");
+        println!("live release info: {info:?}");
+        assert!(info.tag_name.starts_with('v'));
     }
 }

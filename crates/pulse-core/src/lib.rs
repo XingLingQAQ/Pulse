@@ -27,7 +27,9 @@ pub use history::{
     summarize_history, top5_from_processes,
 };
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
-pub use ifeo::{is_elevated, is_taskmgr_replaced, set_taskmgr_replacement};
+pub use ifeo::{
+    is_elevated, is_taskmgr_replaced, set_taskmgr_replacement, sync_taskmgr_replacement_if_needed,
+};
 pub use lock::{
     FileLockerInfo, find_file_lockers, find_file_lockers_with_processes, find_lockers_for_paths,
     format_lock_error, normalize_lock_path, parse_lock_paths,

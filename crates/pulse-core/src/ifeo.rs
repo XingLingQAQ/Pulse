@@ -63,6 +63,43 @@ fn debugger_matches(debugger: &str, exe: &str) -> bool {
     debugger.to_lowercase() == exe.to_lowercase()
 }
 
+pub fn needs_ifeo_sync(debugger: &str, current_exe: &str) -> bool {
+    let trimmed = debugger.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    let is_pulse = std::path::Path::new(unquoted)
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("pulse.exe"));
+    if !is_pulse {
+        return false;
+    }
+    let expected = format!("\"{current_exe}\"");
+    trimmed != expected
+}
+
+pub fn sync_taskmgr_replacement_if_needed() {
+    if !is_elevated() {
+        return;
+    }
+    let Ok(Some(key)) = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, KEY_QUERY_VALUE) else {
+        return;
+    };
+    let Ok(Some((REG_SZ, data))) = key.value("Debugger") else {
+        return;
+    };
+    let Ok(debugger) = decode_string(&data) else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if needs_ifeo_sync(&debugger, &exe.to_string_lossy()) {
+        let _ = set_taskmgr_replacement(true);
+    }
+}
+
 pub fn set_taskmgr_replacement(enable: bool) -> Result<(), CoreError> {
     if enable {
         let exe = std::env::current_exe().map_err(io_error)?;
