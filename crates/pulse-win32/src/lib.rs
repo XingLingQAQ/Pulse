@@ -1,3 +1,9 @@
+mod pill;
+pub use pill::{
+    PillHandler, PillMenuCmd, create_pill_window, destroy_pill_window, is_foreground_fullscreen,
+    resize_pill_window, set_pill_visible, toggle_main_window_visibility,
+};
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -43,16 +49,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, ICONINFO, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IsZoomed, KillTimer,
-    LoadCursorW, LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    LoadCursorW, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage,
+    WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -63,6 +69,7 @@ const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 1;
 const MENU_SHOW: usize = 1001;
+const MENU_TOGGLE_PILL: usize = 1003;
 const MENU_EXIT: usize = 1002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +125,10 @@ pub trait WindowHandler: 'static {
         CursorKind::Arrow
     }
     fn ime_position(&self) -> Option<(f32, f32)>;
+    fn is_floating_pill_enabled(&self) -> bool {
+        false
+    }
+    fn on_tray_toggle_floating_pill(&mut self, _hwnd: HWND) {}
 }
 
 static ANIM_PERIOD_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -500,12 +511,20 @@ pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32) {
     }
 }
 
-fn show_tray_menu(hwnd: HWND) {
+fn show_tray_menu(hwnd: HWND, pill_enabled: bool) -> bool {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
-            return;
+            return false;
         };
         let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("显示 Pulse"));
+        let pill_flags = MF_STRING
+            | if pill_enabled {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        let _ = AppendMenuW(menu, pill_flags, MENU_TOGGLE_PILL, w!("桌面悬浮占用条"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("退出"));
 
         let mut pt = POINT::default();
@@ -525,9 +544,11 @@ fn show_tray_menu(hwnd: HWND) {
 
         match cmd {
             MENU_SHOW => restore_from_tray(hwnd),
+            MENU_TOGGLE_PILL => return true,
             MENU_EXIT => close_window(hwnd),
             _ => {}
         }
+        false
     }
 }
 
@@ -879,7 +900,12 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     restore_from_tray(hwnd);
                     invalidate(hwnd);
                 }
-                WM_RBUTTONUP => show_tray_menu(hwnd),
+                WM_RBUTTONUP => {
+                    let pill_enabled = state.handler.is_floating_pill_enabled();
+                    if show_tray_menu(hwnd, pill_enabled) {
+                        state.handler.on_tray_toggle_floating_pill(hwnd);
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)

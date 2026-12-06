@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
 use pulse_core::{
@@ -17,18 +19,116 @@ use pulse_core::{
     verify_process_trust, write_minidump,
 };
 use pulse_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
+use pulse_ui::pill::{FloatingPillView, PILL_LOGICAL_H, PILL_LOGICAL_W, PILL_LOGICAL_W_GPU};
 use pulse_ui::theme::Theme;
 use pulse_ui::{
     ActiveTab, AffinityPreset, DoubleClickAction, HunterLockRow, HunterMode, PulseUi, UiAction,
     extract_exe_from_cmd,
 };
 use pulse_win32::{
-    CursorKind, WindowConfig, WindowHandler, close_window, copy_to_clipboard, hide_to_tray,
-    invalidate, open_file_location, pick_files_dialog, pick_folder_dialog, post_icon_ready,
-    post_snapshot_ready, read_from_clipboard, relaunch_elevated, run_window, set_animation_timer,
-    set_caret_timer, toggle_maximize_window, update_tray_icon_metrics,
+    CursorKind, PillHandler, PillMenuCmd, WindowConfig, WindowHandler, close_window,
+    copy_to_clipboard, create_pill_window, hide_to_tray, invalidate, is_foreground_fullscreen,
+    open_file_location, pick_files_dialog, pick_folder_dialog, post_icon_ready,
+    post_snapshot_ready, read_from_clipboard, relaunch_elevated, resize_pill_window, run_window,
+    set_animation_timer, set_caret_timer, set_pill_visible, toggle_main_window_visibility,
+    toggle_maximize_window, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
+
+struct PillShared {
+    settings: PulseSettings,
+    theme: Theme,
+    cpu_pct: f32,
+    mem_pct: f32,
+    rx_bps: u64,
+    tx_bps: u64,
+    gpu_pct: Option<f32>,
+    pill_hwnd: Option<HWND>,
+    main_hwnd: Option<HWND>,
+}
+
+struct AppPillHandler {
+    shared: Rc<RefCell<PillShared>>,
+    view: Option<FloatingPillView>,
+    last_gpu_shown: bool,
+}
+
+impl PillHandler for AppPillHandler {
+    fn on_pill_paint(&mut self, hwnd: HWND) {
+        let has_gpu = self.shared.borrow().gpu_pct.is_some();
+        if has_gpu != self.last_gpu_shown {
+            self.last_gpu_shown = has_gpu;
+            let logical_w = if has_gpu {
+                PILL_LOGICAL_W_GPU
+            } else {
+                PILL_LOGICAL_W
+            };
+            let scale =
+                unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+            resize_pill_window(
+                hwnd,
+                (logical_w * scale).round() as i32,
+                (PILL_LOGICAL_H * scale).round() as i32,
+            );
+        }
+        let st = self.shared.borrow();
+        if let Some(view) = &mut self.view {
+            view.theme = st.theme;
+            view.paint(
+                hwnd, st.cpu_pct, st.mem_pct, st.rx_bps, st.tx_bps, st.gpu_pct,
+            );
+        }
+    }
+
+    fn on_pill_dpi_changed(&mut self, _hwnd: HWND, dpi: u32) {
+        if let Some(view) = &mut self.view {
+            view.set_dpi(dpi);
+        }
+    }
+
+    fn on_pill_double_click(&mut self) {
+        if let Some(main_hwnd) = self.shared.borrow().main_hwnd {
+            toggle_main_window_visibility(main_hwnd);
+        }
+    }
+
+    fn on_pill_moved(&mut self, x: i32, y: i32) {
+        let mut st = self.shared.borrow_mut();
+        st.settings.floating_pill_pos = Some((x, y));
+        let _ = save_settings(&st.settings);
+    }
+
+    fn on_pill_menu_cmd(&mut self, cmd: PillMenuCmd) {
+        match cmd {
+            PillMenuCmd::CleanMemory => {
+                let _ = clean_system_memory(MemoryCleanMode::Gentle);
+            }
+            PillMenuCmd::ToggleLock => {
+                let mut st = self.shared.borrow_mut();
+                st.settings.floating_pill_locked = !st.settings.floating_pill_locked;
+                let _ = save_settings(&st.settings);
+            }
+            PillMenuCmd::HidePill => {
+                let (pill_hwnd, main_hwnd) = {
+                    let mut st = self.shared.borrow_mut();
+                    st.settings.floating_pill_enabled = false;
+                    let _ = save_settings(&st.settings);
+                    (st.pill_hwnd, st.main_hwnd)
+                };
+                if let Some(ph) = pill_hwnd {
+                    set_pill_visible(ph, false);
+                }
+                if let Some(mh) = main_hwnd {
+                    invalidate(mh);
+                }
+            }
+        }
+    }
+
+    fn is_pill_locked(&self) -> bool {
+        self.shared.borrow().settings.floating_pill_locked
+    }
+}
 
 struct PulseApp {
     state: AppState,
@@ -39,7 +139,7 @@ struct PulseApp {
     icon_ready: Arc<Mutex<Vec<(String, Option<IconPixels>)>>>,
     icon_queued: HashSet<String>,
     rule_evaluator: RuleEvaluator,
-    settings: PulseSettings,
+    pill_shared: Rc<RefCell<PillShared>>,
     last_auto_clean: Option<std::time::Instant>,
     collector: Option<CollectorLoop>,
     ui: Option<PulseUi>,
@@ -60,7 +160,17 @@ impl PulseApp {
             icon_ready: Arc::new(Mutex::new(Vec::new())),
             icon_queued: HashSet::new(),
             rule_evaluator: RuleEvaluator::new(),
-            settings: load_settings(),
+            pill_shared: Rc::new(RefCell::new(PillShared {
+                settings: load_settings(),
+                theme: Theme::light(),
+                cpu_pct: 0.0,
+                mem_pct: 0.0,
+                rx_bps: 0,
+                tx_bps: 0,
+                gpu_pct: None,
+                pill_hwnd: None,
+                main_hwnd: None,
+            })),
             last_auto_clean: None,
             collector: None,
             ui: None,
@@ -68,6 +178,65 @@ impl PulseApp {
             dpi: 96,
             animating: false,
             caret_timer_on: false,
+        }
+    }
+
+    fn ensure_pill_created(&mut self) -> Option<HWND> {
+        if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+            return Some(ph);
+        }
+        let (pos, theme, has_gpu) = {
+            let st = self.pill_shared.borrow();
+            (
+                st.settings.floating_pill_pos,
+                st.theme,
+                st.gpu_pct.is_some(),
+            )
+        };
+        let scale = (self.dpi.max(96) as f32) / 96.0;
+        let lw = if has_gpu {
+            PILL_LOGICAL_W_GPU
+        } else {
+            PILL_LOGICAL_W
+        };
+        let w = (lw * scale).round() as i32;
+        let h = (PILL_LOGICAL_H * scale).round() as i32;
+        let view = FloatingPillView::new(self.dpi, theme).ok()?;
+        let handler = AppPillHandler {
+            shared: self.pill_shared.clone(),
+            view: Some(view),
+            last_gpu_shown: has_gpu,
+        };
+        let ph = create_pill_window(w, h, pos, handler).ok()?;
+        self.pill_shared.borrow_mut().pill_hwnd = Some(ph);
+        Some(ph)
+    }
+
+    fn set_floating_pill_enabled(&mut self, enabled: bool) {
+        {
+            let mut st = self.pill_shared.borrow_mut();
+            st.settings.floating_pill_enabled = enabled;
+            let _ = save_settings(&st.settings);
+        }
+        if let Some(ui) = &mut self.ui {
+            ui.floating_pill_enabled = enabled;
+            ui.show_toast(if enabled {
+                "已开启桌面悬浮占用条"
+            } else {
+                "已关闭桌面悬浮占用条"
+            });
+        }
+        if enabled {
+            if let Some(ph) = self.ensure_pill_created() {
+                let hide_fs = self.hwnd.is_some_and(|mh| is_foreground_fullscreen(mh, ph));
+                set_pill_visible(ph, !hide_fs);
+                invalidate(ph);
+            }
+        } else if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+            set_pill_visible(ph, false);
+        }
+        if let Some(hwnd) = self.hwnd {
+            invalidate(hwnd);
         }
     }
 
@@ -466,8 +635,13 @@ impl PulseApp {
                 self.run_memory_clean(mode);
             }
             PaletteCommand::SetThemeDark(dark) => {
+                let theme = if dark { Theme::dark() } else { Theme::light() };
+                self.pill_shared.borrow_mut().theme = theme;
+                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                    invalidate(ph);
+                }
                 if let Some(ui) = &mut self.ui {
-                    ui.theme = if dark { Theme::dark() } else { Theme::light() };
+                    ui.theme = theme;
                     ui.show_toast(if dark {
                         "已切换深色主题"
                     } else {
@@ -532,14 +706,28 @@ impl WindowHandler for PulseApp {
     fn on_create(&mut self, hwnd: HWND, dpi: u32) {
         self.hwnd = Some(hwnd);
         self.dpi = dpi;
+        self.pill_shared.borrow_mut().main_hwnd = Some(hwnd);
+        let (auto_thresh, pill_enabled) = {
+            let st = self.pill_shared.borrow();
+            (
+                st.settings.auto_clean_mem_threshold,
+                st.settings.floating_pill_enabled,
+            )
+        };
         if let Ok(mut ui) = PulseUi::new(dpi) {
             ui.ifeo_enabled = is_taskmgr_replaced();
             ui.is_elevated = is_elevated();
             ui.sessions = list_user_sessions().unwrap_or_default();
             ui.services = list_services().unwrap_or_default();
             ui.rules = load_rules();
-            ui.auto_clean_mem_threshold = self.settings.auto_clean_mem_threshold;
+            ui.auto_clean_mem_threshold = auto_thresh;
+            ui.floating_pill_enabled = pill_enabled;
             self.ui = Some(ui);
+        }
+        if pill_enabled {
+            if let Some(ph) = self.ensure_pill_created() {
+                set_pill_visible(ph, !is_foreground_fullscreen(hwnd, ph));
+            }
         }
         self.restart_collector(1000);
         let (tx, rx) = mpsc::channel::<String>();
@@ -1297,8 +1485,13 @@ impl WindowHandler for PulseApp {
                 self.terminate_pid_with_toast(pid);
             }
             UiAction::SetThemeDark(dark) => {
+                let theme = if dark { Theme::dark() } else { Theme::light() };
+                self.pill_shared.borrow_mut().theme = theme;
+                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                    invalidate(ph);
+                }
                 if let Some(ui) = &mut self.ui {
-                    ui.theme = if dark { Theme::dark() } else { Theme::light() };
+                    ui.theme = theme;
                 }
             }
             UiAction::SetSampleInterval(ms) => {
@@ -1312,6 +1505,10 @@ impl WindowHandler for PulseApp {
                 if let Some(ui) = &mut self.ui {
                     ui.minimize_to_tray = !ui.minimize_to_tray;
                 }
+            }
+            UiAction::ToggleFloatingPill => {
+                let next = !self.pill_shared.borrow().settings.floating_pill_enabled;
+                self.set_floating_pill_enabled(next);
             }
             UiAction::ToggleIfeo => {
                 let target = self.ui.as_ref().is_some_and(|u| !u.ifeo_enabled);
@@ -1370,8 +1567,11 @@ impl WindowHandler for PulseApp {
                 self.run_memory_clean(mode);
             }
             UiAction::SetAutoCleanThreshold(val) => {
-                self.settings.auto_clean_mem_threshold = val;
-                let _ = save_settings(&self.settings);
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.auto_clean_mem_threshold = val;
+                    let _ = save_settings(&st.settings);
+                }
                 if let Some(ui) = &mut self.ui {
                     ui.auto_clean_mem_threshold = val;
                     ui.show_toast(match val {
@@ -2017,7 +2217,8 @@ impl WindowHandler for PulseApp {
                 ui.show_toast(first_alert.message.clone());
                 self.ensure_animating(hwnd);
             }
-            if let Some(thresh) = self.settings.auto_clean_mem_threshold {
+            let auto_thresh = self.pill_shared.borrow().settings.auto_clean_mem_threshold;
+            if let Some(thresh) = auto_thresh {
                 if mem_pct >= f32::from(thresh)
                     && self
                         .last_auto_clean
@@ -2031,6 +2232,39 @@ impl WindowHandler for PulseApp {
                             self.ensure_animating(hwnd);
                         }
                     }
+                }
+            }
+            {
+                let mut st = self.pill_shared.borrow_mut();
+                st.cpu_pct = cpu;
+                st.mem_pct = mem_pct;
+                st.rx_bps = snap.summary.net_rx_bytes_per_sec;
+                st.tx_bps = snap.summary.net_tx_bytes_per_sec;
+                st.gpu_pct = if snap.summary.gpu_name.is_empty() {
+                    None
+                } else {
+                    Some(snap.summary.gpu_utilization_percent)
+                };
+                if let Some(ui) = &self.ui {
+                    st.theme = ui.theme;
+                }
+            }
+            let (pill_enabled, pill_hwnd) = {
+                let st = self.pill_shared.borrow();
+                (st.settings.floating_pill_enabled, st.pill_hwnd)
+            };
+            if let Some(ui) = &mut self.ui {
+                ui.floating_pill_enabled = pill_enabled;
+            }
+            if let Some(ph) = pill_hwnd {
+                if pill_enabled {
+                    let hide_fs = is_foreground_fullscreen(hwnd, ph);
+                    set_pill_visible(ph, !hide_fs);
+                    if !hide_fs {
+                        invalidate(ph);
+                    }
+                } else {
+                    set_pill_visible(ph, false);
                 }
             }
             if self.state.mode == ViewMode::Pro
@@ -2093,6 +2327,15 @@ impl WindowHandler for PulseApp {
 
     fn ime_position(&self) -> Option<(f32, f32)> {
         self.ui.as_ref().and_then(|u| u.ime_position())
+    }
+
+    fn is_floating_pill_enabled(&self) -> bool {
+        self.pill_shared.borrow().settings.floating_pill_enabled
+    }
+
+    fn on_tray_toggle_floating_pill(&mut self, _hwnd: HWND) {
+        let next = !self.pill_shared.borrow().settings.floating_pill_enabled;
+        self.set_floating_pill_enabled(next);
     }
 }
 
