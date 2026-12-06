@@ -250,10 +250,24 @@ impl SharedSnapshot {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    pub fn take(&self) -> Option<Arc<SystemSnapshot>> {
+        self.snapshot
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+enum CollectorCommand {
+    Stop,
+    Ports(bool),
+    Refresh,
 }
 
 pub struct CollectorLoop {
-    stop_sender: mpsc::Sender<()>,
+    command_sender: mpsc::Sender<CollectorCommand>,
+    collect_ports: bool,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -263,36 +277,67 @@ impl CollectorLoop {
         interval_ms: u64,
         on_update: Box<dyn Fn() + Send + 'static>,
     ) -> Result<Self, CoreError> {
+        Self::start_with_ports(shared, interval_ms, true, on_update)
+    }
+
+    pub fn start_with_ports(
+        shared: SharedSnapshot,
+        interval_ms: u64,
+        mut collect_ports: bool,
+        on_update: Box<dyn Fn() + Send + 'static>,
+    ) -> Result<Self, CoreError> {
         let mut collector = SystemCollector::new()?;
-        let (stop_sender, stop_receiver) = mpsc::channel();
+        let (command_sender, command_receiver) = mpsc::channel();
         let interval = Duration::from_millis(interval_ms);
         let thread = thread::Builder::new()
             .name("pulse-collector".to_owned())
             .spawn(move || {
                 loop {
-                    if stop_receiver.try_recv() != Err(mpsc::TryRecvError::Empty) {
-                        break;
+                    loop {
+                        match command_receiver.try_recv() {
+                            Ok(CollectorCommand::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
+                                return;
+                            }
+                            Ok(CollectorCommand::Ports(enabled)) => collect_ports = enabled,
+                            Ok(CollectorCommand::Refresh) => {}
+                            Err(mpsc::TryRecvError::Empty) => break,
+                        }
                     }
-                    if let Ok(snapshot) = collector.collect() {
+                    if let Ok(snapshot) = collector.collect_with_ports(collect_ports) {
                         shared.publish(snapshot);
                         on_update();
                     }
-                    match stop_receiver.recv_timeout(interval) {
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        _ => break,
+                    match command_receiver.recv_timeout(interval) {
+                        Ok(CollectorCommand::Ports(enabled)) => collect_ports = enabled,
+                        Ok(CollectorCommand::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Ok(CollectorCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            break;
+                        }
                     }
                 }
             })
             .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(8) as u32))?;
         Ok(Self {
-            stop_sender,
+            command_sender,
+            collect_ports,
             thread: Some(thread),
         })
     }
 
+    pub fn set_collect_ports(&mut self, enabled: bool) {
+        if self.collect_ports != enabled {
+            self.collect_ports = enabled;
+            let _ = self.command_sender.send(CollectorCommand::Ports(enabled));
+        }
+    }
+
+    pub fn refresh(&self) {
+        let _ = self.command_sender.send(CollectorCommand::Refresh);
+    }
+
     pub fn stop(&mut self) {
         if let Some(handle) = self.thread.take() {
-            let _ = self.stop_sender.send(());
+            let _ = self.command_sender.send(CollectorCommand::Stop);
             if handle.thread().id() != thread::current().id() {
                 let _ = handle.join();
             }
@@ -404,6 +449,11 @@ impl AppState {
             .retain(|_, born_at| now.saturating_sub(*born_at) <= 2000);
         self.exited_rows
             .retain(|(_, died_at)| now.saturating_sub(*died_at) <= 2000);
+        if self.exited_rows.capacity() > 64
+            && self.exited_rows.len() < self.exited_rows.capacity() / 2
+        {
+            self.exited_rows.shrink_to(self.exited_rows.len().max(64));
+        }
 
         if self.initialized_lifecycle {
             if let Some(prev) = &self.latest {
@@ -476,6 +526,7 @@ impl AppState {
             };
             matches_filter && matches_query
         });
+        rows.shrink_to_fit();
         match self.sort {
             SortColumn::Memory => rows.sort_unstable_by(|a, b| {
                 b.memory_bytes.cmp(&a.memory_bytes).then(a.pid.cmp(&b.pid))
@@ -502,14 +553,15 @@ impl AppState {
             let rows = self.visible_rows();
             let mut items = Vec::with_capacity(rows.len());
             let mut skip_depth: Option<u16> = None;
-            for (idx, row) in rows.iter().enumerate() {
+            let mut rows = rows.into_iter().peekable();
+            while let Some(row) = rows.next() {
                 if let Some(d) = skip_depth {
                     if row.depth > d {
                         continue;
                     }
                     skip_depth = None;
                 }
-                let has_children = rows.get(idx + 1).is_some_and(|next| next.depth > row.depth);
+                let has_children = rows.peek().is_some_and(|next| next.depth > row.depth);
                 let is_collapsed = has_children && self.collapsed_tree_pids.contains(&row.pid);
                 if is_collapsed {
                     skip_depth = Some(row.depth);
@@ -520,12 +572,13 @@ impl AppState {
                     } else {
                         LifecycleState::Normal
                     },
-                    row: row.clone(),
+                    row,
                     is_group_child: false,
                     has_children,
                     is_expanded: has_children && !is_collapsed,
                 });
             }
+            items.shrink_to_fit();
             return items;
         }
 
@@ -558,6 +611,7 @@ impl AppState {
                     lifecycle: LifecycleState::Exited,
                 });
             }
+            items.shrink_to_fit();
             return items;
         }
 
@@ -622,6 +676,7 @@ impl AppState {
                 lifecycle: LifecycleState::Exited,
             });
         }
+        items.shrink_to_fit();
         items
     }
 
@@ -636,12 +691,37 @@ impl AppState {
                 .and_modify(|current| *current = (*current).min(port.local_port))
                 .or_insert(port.local_port);
         }
+        self.visible_detail_indices()
+            .into_iter()
+            .map(|index| {
+                let p = &snapshot.processes[index];
+                let mut row = ProcessRow::from(p);
+                row.primary_port = primary_ports.get(&p.pid).copied();
+                row
+            })
+            .collect()
+    }
+
+    pub fn visible_detail_indices(&self) -> Vec<usize> {
+        let Some(snapshot) = &self.latest else {
+            return Vec::new();
+        };
         let query = self.search_query.trim().to_lowercase();
         let port_query = query.strip_prefix(':');
-        let mut rows: Vec<ProcessRow> = snapshot
+        let mut primary_ports: HashMap<u32, u16> = HashMap::new();
+        if port_query.is_some() {
+            for port in &snapshot.ports {
+                primary_ports
+                    .entry(port.pid)
+                    .and_modify(|current| *current = (*current).min(port.local_port))
+                    .or_insert(port.local_port);
+            }
+        }
+        let mut indices: Vec<usize> = snapshot
             .processes
             .iter()
-            .filter(|p| {
+            .enumerate()
+            .filter(|(_, p)| {
                 if let Some(pq) = port_query {
                     !pq.is_empty()
                         && primary_ports
@@ -655,14 +735,30 @@ impl AppState {
                         || p.pid.to_string().contains(&query)
                 }
             })
-            .map(|p| {
-                let mut row = ProcessRow::from(p);
-                row.primary_port = primary_ports.get(&p.pid).copied();
-                row
-            })
+            .map(|(index, _)| index)
             .collect();
-        sort_rows(&mut rows, self.sort);
-        rows
+        match self.sort {
+            SortColumn::Memory => indices.sort_unstable_by_key(|&i| {
+                (
+                    std::cmp::Reverse(snapshot.processes[i].private_working_set),
+                    snapshot.processes[i].pid,
+                )
+            }),
+            SortColumn::Cpu => indices.sort_unstable_by(|&a, &b| {
+                snapshot.processes[b]
+                    .cpu_percent
+                    .total_cmp(&snapshot.processes[a].cpu_percent)
+                    .then(snapshot.processes[a].pid.cmp(&snapshot.processes[b].pid))
+            }),
+            SortColumn::Name => indices.sort_by_cached_key(|&i| {
+                (
+                    snapshot.processes[i].name.to_lowercase(),
+                    snapshot.processes[i].pid,
+                )
+            }),
+        }
+        indices.shrink_to_fit();
+        indices
     }
 
     pub fn aggregate_user_sessions(&self, sessions: &[UserSession]) -> Vec<UserSessionRow> {
