@@ -923,7 +923,7 @@ pub(crate) fn collect_window_titles() -> HashMap<u32, (String, bool)> {
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid <= 4 {
+            if pid <= 4 || pid == std::process::id() {
                 return BOOL(1);
             }
             let mut buf = [0u16; 256];

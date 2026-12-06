@@ -5,8 +5,9 @@ pub use pill::{
 };
 
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
@@ -25,7 +26,9 @@ use windows::Win32::System::DataExchange::{
     SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -35,7 +38,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::Ime::{
-    CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
+    CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext,
+    ImmSetCandidateWindow, ImmSetCompositionWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL,
@@ -54,18 +58,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEWE,
     IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR,
-    LR_DEFAULTSIZE, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME, WindowFromPoint,
+    LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SC_MAXIMIZE, SC_RESTORE,
+    SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -162,7 +167,9 @@ pub trait WindowHandler: 'static {
     fn on_mouse_up(&mut self, hwnd: HWND, x: f32, y: f32);
     fn on_mouse_right_up(&mut self, hwnd: HWND, x: f32, y: f32);
     fn on_mouse_double_click(&mut self, hwnd: HWND, x: f32, y: f32);
-    fn on_mouse_wheel(&mut self, hwnd: HWND, delta: f32);
+    fn on_mouse_wheel(&mut self, hwnd: HWND, x: f32, y: f32, delta: f32);
+    fn on_capture_lost(&mut self, _hwnd: HWND) {}
+    fn on_focus_changed(&mut self, _hwnd: HWND, _focused: bool) {}
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool);
     fn on_char(&mut self, hwnd: HWND, ch: char);
     fn on_timer(&mut self, hwnd: HWND);
@@ -317,6 +324,8 @@ struct WindowState<H: WindowHandler> {
     dpi: u32,
     tray_added: bool,
     resources_released: bool,
+    pending_surrogate: Option<u16>,
+    adopted: Arc<AtomicBool>,
 }
 
 pub fn post_snapshot_ready(raw_hwnd: isize) {
@@ -373,7 +382,19 @@ pub fn toggle_maximize_window(hwnd: HWND) {
 
 pub fn close_window(hwnd: HWND) {
     unsafe {
-        let _ = SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_CLOSE as usize)), None);
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn set_capture(hwnd: HWND) {
+    unsafe {
+        SetCapture(hwnd);
+    }
+}
+
+pub fn release_capture() {
+    unsafe {
+        let _ = ReleaseCapture();
     }
 }
 
@@ -393,6 +414,7 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
         };
         let ptr = GlobalLock(hmem) as *mut u16;
         if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
             let _ = CloseClipboard();
             return false;
         }
@@ -403,6 +425,9 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
             Some(windows::Win32::Foundation::HANDLE(hmem.0)),
         )
         .is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(hmem));
+        }
         let _ = CloseClipboard();
         ok
     }
@@ -410,7 +435,7 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
 
 pub fn read_from_clipboard(hwnd: HWND) -> Option<String> {
     const CF_UNICODETEXT: u32 = 13;
-    // SAFETY: Standard Win32 clipboard read for CF_UNICODETEXT.
+    // SAFETY: Standard Win32 clipboard read for CF_UNICODETEXT, bounded by GlobalSize.
     unsafe {
         if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
             return None;
@@ -420,16 +445,17 @@ pub fn read_from_clipboard(hwnd: HWND) -> Option<String> {
         }
         let result = GetClipboardData(CF_UNICODETEXT).ok().and_then(|handle| {
             let hglobal = HGLOBAL(handle.0);
+            let max_units = (GlobalSize(hglobal) / size_of::<u16>()).min(32768);
+            if max_units == 0 {
+                return None;
+            }
             let ptr = GlobalLock(hglobal) as *const u16;
             if ptr.is_null() {
                 return None;
             }
-            let mut len = 0usize;
-            while len < 32768 && *ptr.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(ptr, len);
-            let text = String::from_utf16_lossy(slice);
+            let raw = std::slice::from_raw_parts(ptr, max_units);
+            let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+            let text = String::from_utf16_lossy(&raw[..len]);
             let _ = GlobalUnlock(hglobal);
             Some(text)
         });
@@ -467,9 +493,9 @@ fn load_app_icon(size: i32) -> HICON {
             return LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
         };
         let flags = if size == 0 {
-            LR_DEFAULTSIZE | LR_DEFAULTCOLOR
+            LR_DEFAULTSIZE | LR_DEFAULTCOLOR | LR_SHARED
         } else {
-            LR_DEFAULTCOLOR
+            LR_DEFAULTCOLOR | LR_SHARED
         };
         if let Ok(handle) = LoadImageW(
             Some(hinstance.into()),
@@ -763,7 +789,7 @@ fn show_tray_menu(hwnd: HWND, state: TrayMenuState) -> Option<TrayMenuCmd> {
 }
 
 fn update_ime_candidate_pos(hwnd: HWND, x: i32, y: i32) {
-    // SAFETY: Standard IMM32 composition window positioning on WM_IME_STARTCOMPOSITION.
+    // SAFETY: Standard IMM32 composition and candidate window positioning.
     unsafe {
         let himc = ImmGetContext(hwnd);
         if !himc.is_invalid() {
@@ -773,6 +799,13 @@ fn update_ime_candidate_pos(hwnd: HWND, x: i32, y: i32) {
                 rcArea: RECT::default(),
             };
             let _ = ImmSetCompositionWindow(himc, &form);
+            let cand = CANDIDATEFORM {
+                dwIndex: 0,
+                dwStyle: CFS_CANDIDATEPOS,
+                ptCurrentPos: POINT { x, y },
+                rcArea: RECT::default(),
+            };
+            let _ = ImmSetCandidateWindow(himc, &cand);
             let _ = ImmReleaseContext(hwnd, himc);
         }
     }
@@ -865,6 +898,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
         };
         RegisterClassExW(&wc);
 
+        let adopted = Arc::new(AtomicBool::new(false));
         let state = Box::new(WindowState {
             handler,
             min_width: config.min_width,
@@ -872,6 +906,8 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             dpi: 96,
             tray_added: false,
             resources_released: true,
+            pending_surrogate: None,
+            adopted: Arc::clone(&adopted),
         });
         let state_ptr = Box::into_raw(state);
 
@@ -882,7 +918,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             | WS_SYSMENU
             | WS_CLIPCHILDREN;
 
-        let hwnd = CreateWindowExW(
+        let hwnd = match CreateWindowExW(
             Default::default(),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title_wide.as_ptr()),
@@ -895,7 +931,16 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             None,
             Some(hinstance.into()),
             Some(state_ptr as *const c_void),
-        )?;
+        ) {
+            Ok(hwnd) => hwnd,
+            Err(err) => {
+                if !adopted.load(Ordering::Acquire) {
+                    // SAFETY: WM_CREATE never took ownership of state_ptr.
+                    drop(Box::from_raw(state_ptr));
+                }
+                return Err(err);
+            }
+        };
 
         let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
@@ -944,6 +989,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
             if let Some(state) = state_ptr.as_mut() {
+                state.adopted.store(true, Ordering::Release);
                 let dpi = GetDpiForWindow(hwnd);
                 state.dpi = if dpi == 0 { 96 } else { dpi };
                 state.tray_added = add_tray_icon(hwnd);
@@ -1061,6 +1107,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xFFFF) as u32;
             state.dpi = if dpi == 0 { 96 } else { dpi };
+            state.handler.on_dpi_changed(hwnd, state.dpi);
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
             unsafe {
                 let _ = SetWindowPos(
@@ -1072,8 +1119,15 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     suggested.bottom - suggested.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                let mut rc = RECT::default();
+                if GetClientRect(hwnd, &mut rc).is_ok() {
+                    let cw = (rc.right - rc.left).max(0) as u32;
+                    let ch = (rc.bottom - rc.top).max(0) as u32;
+                    if cw > 0 && ch > 0 {
+                        state.handler.on_resize(hwnd, cw, ch);
+                    }
+                }
             }
-            state.handler.on_dpi_changed(hwnd, state.dpi);
             LRESULT(0)
         }
         WM_IME_STARTCOMPOSITION => {
@@ -1162,7 +1216,31 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
-            state.handler.on_mouse_wheel(hwnd, delta);
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            let scale = state.dpi as f32 / 96.0;
+            state
+                .handler
+                .on_mouse_wheel(hwnd, pt.x as f32 / scale, pt.y as f32 / scale, delta);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            state.handler.on_capture_lost(hwnd);
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            state.pending_surrogate = None;
+            state.handler.on_focus_changed(hwnd, true);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            state.pending_surrogate = None;
+            state.handler.on_focus_changed(hwnd, false);
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -1171,8 +1249,21 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                state.handler.on_char(hwnd, ch);
+            let unit = wparam.0 as u32;
+            if (0xD800..=0xDBFF).contains(&unit) {
+                state.pending_surrogate = Some(unit as u16);
+            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                if let Some(hi) = state.pending_surrogate.take() {
+                    let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (unit - 0xDC00));
+                    if let Some(ch) = char::from_u32(cp) {
+                        state.handler.on_char(hwnd, ch);
+                    }
+                }
+            } else {
+                state.pending_surrogate = None;
+                if let Some(ch) = char::from_u32(unit) {
+                    state.handler.on_char(hwnd, ch);
+                }
             }
             LRESULT(0)
         }

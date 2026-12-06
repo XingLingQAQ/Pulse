@@ -262,6 +262,7 @@ impl SharedSnapshot {
 enum CollectorCommand {
     Stop,
     Ports(bool),
+    SetInterval(u64),
     Refresh,
 }
 
@@ -288,7 +289,7 @@ impl CollectorLoop {
     ) -> Result<Self, CoreError> {
         let mut collector = SystemCollector::new()?;
         let (command_sender, command_receiver) = mpsc::channel();
-        let interval = Duration::from_millis(interval_ms);
+        let mut interval = Duration::from_millis(interval_ms.max(100));
         let thread = thread::Builder::new()
             .name("pulse-collector".to_owned())
             .spawn(move || {
@@ -299,6 +300,9 @@ impl CollectorLoop {
                                 return;
                             }
                             Ok(CollectorCommand::Ports(enabled)) => collect_ports = enabled,
+                            Ok(CollectorCommand::SetInterval(ms)) => {
+                                interval = Duration::from_millis(ms.max(100));
+                            }
                             Ok(CollectorCommand::Refresh) => {}
                             Err(mpsc::TryRecvError::Empty) => break,
                         }
@@ -309,6 +313,9 @@ impl CollectorLoop {
                     }
                     match command_receiver.recv_timeout(interval) {
                         Ok(CollectorCommand::Ports(enabled)) => collect_ports = enabled,
+                        Ok(CollectorCommand::SetInterval(ms)) => {
+                            interval = Duration::from_millis(ms.max(100));
+                        }
                         Ok(CollectorCommand::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Ok(CollectorCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                             break;
@@ -329,6 +336,12 @@ impl CollectorLoop {
             self.collect_ports = enabled;
             let _ = self.command_sender.send(CollectorCommand::Ports(enabled));
         }
+    }
+
+    pub fn set_interval_ms(&self, interval_ms: u64) {
+        let _ = self
+            .command_sender
+            .send(CollectorCommand::SetInterval(interval_ms));
     }
 
     pub fn refresh(&self) {

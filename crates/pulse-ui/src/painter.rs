@@ -89,6 +89,18 @@ impl Rect {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
 
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        if x1 > x0 && y1 > y0 {
+            Some(Self::new(x0, y0, x1 - x0, y1 - y0))
+        } else {
+            None
+        }
+    }
+
     fn to_d2d(self) -> D2D_RECT_F {
         D2D_RECT_F {
             left: self.x.round(),

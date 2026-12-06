@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -7,7 +9,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow, PAINTSTRUCT,
+    MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
@@ -15,15 +17,15 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos,
-    GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsIconic,
-    IsWindowVisible, LoadCursorW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect, IDC_ARROW,
+    IsIconic, IsWindowVisible, LoadCursorW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    RegisterClassW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{PCWSTR, w};
 
@@ -43,6 +45,7 @@ pub enum PillMenuCmd {
 
 pub trait PillHandler: 'static {
     fn on_pill_paint(&mut self, hwnd: HWND);
+    fn on_pill_size(&mut self, _hwnd: HWND, _width: u32, _height: u32) {}
     fn on_pill_dpi_changed(&mut self, hwnd: HWND, dpi: u32);
     fn on_pill_double_click(&mut self);
     fn on_pill_moved(&mut self, x: i32, y: i32);
@@ -55,6 +58,30 @@ struct PillState<P: PillHandler> {
     dragging: bool,
     drag_start_cursor: POINT,
     drag_start_win: POINT,
+    adopted: Arc<AtomicBool>,
+}
+
+fn clamp_pos_to_nearest_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    unsafe {
+        let rc = RECT {
+            left: x,
+            top: y,
+            right: x.saturating_add(w),
+            bottom: y.saturating_add(h),
+        };
+        let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return default_pill_pos(w, h);
+        }
+        let work = mi.rcWork;
+        let max_x = (work.right - w).max(work.left);
+        let max_y = (work.bottom - h).max(work.top);
+        (x.clamp(work.left, max_x), y.clamp(work.top, max_y))
+    }
 }
 
 pub fn create_pill_window<P: PillHandler>(
@@ -76,16 +103,21 @@ pub fn create_pill_window<P: PillHandler>(
         };
         RegisterClassW(&wc);
 
-        let (x, y) = pos.unwrap_or_else(|| default_pill_pos(width, height));
+        let (x, y) = match pos {
+            Some((px, py)) => clamp_pos_to_nearest_monitor(px, py, width, height),
+            None => default_pill_pos(width, height),
+        };
+        let adopted = Arc::new(AtomicBool::new(false));
         let state = Box::new(PillState {
             handler,
             dragging: false,
             drag_start_cursor: POINT::default(),
             drag_start_win: POINT::default(),
+            adopted: Arc::clone(&adopted),
         });
         let state_ptr = Box::into_raw(state);
 
-        let hwnd = CreateWindowExW(
+        let hwnd = match CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             PCWSTR(class_name.as_ptr()),
             w!("Pulse Monitor"),
@@ -98,7 +130,31 @@ pub fn create_pill_window<P: PillHandler>(
             None,
             Some(hinstance.into()),
             Some(state_ptr as *const c_void),
-        )?;
+        ) {
+            Ok(hwnd) => hwnd,
+            Err(err) => {
+                if !adopted.load(Ordering::Acquire) {
+                    // SAFETY: WM_CREATE never took ownership of state_ptr.
+                    drop(Box::from_raw(state_ptr));
+                }
+                return Err(err);
+            }
+        };
+
+        let dpi = GetDpiForWindow(hwnd);
+        if let Some(st) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PillState<P>).as_mut() {
+            if dpi > 0 {
+                st.handler.on_pill_dpi_changed(hwnd, dpi);
+            }
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client).is_ok() {
+                let cw = (client.right - client.left).max(0) as u32;
+                let ch = (client.bottom - client.top).max(0) as u32;
+                if cw > 0 && ch > 0 {
+                    st.handler.on_pill_size(hwnd, cw, ch);
+                }
+            }
+        }
 
         let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
@@ -284,6 +340,9 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
         let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let state_ptr = cs.lpCreateParams as *mut PillState<P>;
         unsafe {
+            if let Some(st) = state_ptr.as_ref() {
+                st.adopted.store(true, Ordering::Release);
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         }
         return LRESULT(0);
@@ -297,6 +356,16 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => {
+            if wparam.0 != SIZE_MINIMIZED as usize {
+                let w = (lparam.0 & 0xFFFF) as u32;
+                let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                if w > 0 && h > 0 {
+                    state.handler.on_pill_size(hwnd, w, h);
+                }
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             unsafe {
@@ -401,6 +470,10 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
                 }
             }
             state.handler.on_pill_double_click();
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            state.dragging = false;
             LRESULT(0)
         }
         WM_RBUTTONUP => {
