@@ -20,8 +20,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateBitmap, DeleteObject, EndPaint, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
-    ScreenToClient,
+    BeginPaint, CreateBitmap, DeleteObject, EndPaint, GetMonitorInfoW, HGDIOBJ, InvalidateRect,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, ScreenToClient,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{
@@ -45,7 +45,8 @@ use windows::Win32::UI::Controls::Dialogs::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow,
+    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext,
@@ -1063,6 +1064,39 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             | WS_SYSMENU
             | WS_CLIPCHILDREN;
 
+        let mut dpi = GetDpiForSystem();
+        let mut work_rect: Option<RECT> = None;
+        let target_pt = POINT {
+            x: config.x.unwrap_or(0),
+            y: config.y.unwrap_or(0),
+        };
+        let hmon = MonitorFromPoint(target_pt, MONITOR_DEFAULTTOPRIMARY);
+        if !hmon.is_invalid() {
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                work_rect = Some(mi.rcWork);
+            }
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && dpi_x >= 96
+            {
+                dpi = dpi_x;
+            }
+        }
+        let dpi = dpi.max(96);
+        let mut init_w = (config.width * dpi as i32 + 48) / 96;
+        let mut init_h = (config.height * dpi as i32 + 48) / 96;
+        if let Some(work) = work_rect {
+            let work_w = (work.right - work.left).max(1);
+            let work_h = (work.bottom - work.top).max(1);
+            init_w = init_w.min(work_w);
+            init_h = init_h.min(work_h);
+        }
+
         let hwnd = match CreateWindowExW(
             Default::default(),
             PCWSTR(class_name.as_ptr()),
@@ -1070,8 +1104,8 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             style,
             config.x.unwrap_or(CW_USEDEFAULT),
             config.y.unwrap_or(CW_USEDEFAULT),
-            config.width,
-            config.height,
+            init_w,
+            init_h,
             None,
             None,
             Some(hinstance.into()),
