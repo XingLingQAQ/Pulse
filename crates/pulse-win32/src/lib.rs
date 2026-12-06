@@ -37,7 +37,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::Ime::{
     CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL,
+};
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
     FileOpenDialog, HDROP, IFileOpenDialog, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
@@ -46,10 +48,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
     CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, ICONINFO, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IsZoomed, KillTimer,
-    LoadCursorW, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
+    DispatchMessageW, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICONINFO,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IsZoomed, KillTimer, LoadCursorW,
+    LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE,
     SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
@@ -58,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
     WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -77,6 +80,7 @@ pub enum CursorKind {
     Arrow,
     Hand,
     IBeam,
+    Cross,
 }
 
 pub struct WindowConfig {
@@ -568,6 +572,37 @@ fn update_ime_candidate_pos(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
+pub fn begin_window_spy(hwnd: HWND) {
+    unsafe {
+        SetCapture(hwnd);
+        if let Ok(cur) = LoadCursorW(None, IDC_CROSS) {
+            SetCursor(Some(cur));
+        }
+    }
+}
+
+pub fn end_window_spy_at_cursor(main_hwnd: HWND) -> Option<u32> {
+    unsafe {
+        let _ = ReleaseCapture();
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        let target = WindowFromPoint(pt);
+        if target.is_invalid() {
+            return None;
+        }
+        let root = GetAncestor(target, GA_ROOT);
+        let picked = if root.is_invalid() { target } else { root };
+        if picked == main_hwnd {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(picked, Some(&mut pid));
+        if pid > 0 { Some(pid) } else { None }
+    }
+}
+
 pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows_core::Result<()> {
     // SAFETY: Standard Win32 process DPI awareness and window class registration.
     unsafe {
@@ -875,6 +910,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     CursorKind::Arrow => IDC_ARROW,
                     CursorKind::Hand => IDC_HAND,
                     CursorKind::IBeam => IDC_IBEAM,
+                    CursorKind::Cross => IDC_CROSS,
                 };
                 unsafe {
                     if let Ok(hcursor) = LoadCursorW(None, cursor_id) {

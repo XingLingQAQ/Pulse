@@ -17,6 +17,7 @@ mod settings;
 mod startup;
 mod trust;
 mod wait_chain;
+mod window_ops;
 
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{is_elevated, is_taskmgr_replaced, set_taskmgr_replacement};
@@ -25,8 +26,9 @@ pub use lock::{
     format_lock_error, normalize_lock_path, parse_lock_paths,
 };
 pub use memory::{MemoryCleanMode, MemoryCleanReport, clean_system_memory};
+pub use net::flush_dns_cache;
 pub use peb::{ProcessEnvInfo, inspect_process_env};
-pub use ports::{ListeningPort, PortProtocol};
+pub use ports::{ListeningPort, PortProtocol, disconnect_tcp_port_connections};
 pub use process::{
     ModuleInfo, PriorityClass, ProcessDetail, ProcessHandleItem, ThreadInfo, ThreadState,
     default_minidump_path, empty_working_set, inspect_process, inspect_process_handles,
@@ -50,6 +52,9 @@ pub use startup::{StartupItem, StartupSource, list_startup_items, set_startup_en
 pub use trust::{SignatureStatus, TrustReport, verify_process_trust};
 pub use wait_chain::{
     WaitChainNode, WaitChainReport, analyze_process_wait_chain, analyze_wait_chain,
+};
+pub use window_ops::{
+    center_process_window, find_main_window_for_pid, is_window_topmost, toggle_window_topmost,
 };
 
 use std::collections::HashMap;

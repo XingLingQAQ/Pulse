@@ -255,6 +255,7 @@ pub enum PaletteCommand {
     EcoMode(String),
     TrimMemory(String),
     CleanMemory { deep: bool },
+    FlushDns,
     SetThemeDark(bool),
     Elevate,
     FuzzyJump(String),
@@ -313,6 +314,7 @@ pub fn parse_palette_command(input: &str) -> PaletteCommand {
             "mem deep" => PaletteCommand::CleanMemory { deep: true },
             _ => PaletteCommand::FuzzyJump(trimmed.to_owned()),
         },
+        "flush" if rest.eq_ignore_ascii_case("dns") => PaletteCommand::FlushDns,
         "theme" => match rest.to_lowercase().as_str() {
             "dark" => PaletteCommand::SetThemeDark(true),
             "light" => PaletteCommand::SetThemeDark(false),
@@ -437,5 +439,6 @@ mod tests {
             parse_palette_command("clean mem deep"),
             PaletteCommand::CleanMemory { deep: true }
         );
+        assert_eq!(parse_palette_command("flush dns"), PaletteCommand::FlushDns);
     }
 }

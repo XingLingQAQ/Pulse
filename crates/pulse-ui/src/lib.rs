@@ -156,6 +156,11 @@ pub enum UiAction {
     ToggleMinimizeToTray,
     ToggleFloatingPill,
     ToggleIfeo,
+    StartWindowSpy,
+    ToggleWindowTopmostPid(u32),
+    CenterWindowPid(u32),
+    DisconnectHunterTcp(usize),
+    FlushDnsCache,
     RequestElevation,
     SetRenderPref(RenderPreference),
     SetMemoryCleanMode(bool),
@@ -196,6 +201,7 @@ enum ContextTarget {
         is_expanded: bool,
         is_suspended: bool,
         has_exe: bool,
+        has_window: bool,
     },
     Service {
         index: usize,
@@ -212,6 +218,7 @@ enum ContextTarget {
     HunterPort {
         index: usize,
         pid: u32,
+        is_tcp: bool,
     },
 }
 
@@ -563,6 +570,17 @@ impl PulseUi {
         self.scroll_target = 0.0;
     }
 
+    pub fn scroll_to_pid(&mut self, state: &AppState, pid: u32) {
+        let items = state.visible_process_items();
+        if let Some(idx) = items.iter().position(|item| item.row.pid == pid) {
+            let stride = ROW_H + 1.0;
+            let view_h = self.list_viewport.h.max(200.0);
+            let y = (idx as f32 * stride - view_h * 0.35).max(0.0);
+            self.scroll_offset = y;
+            self.scroll_target = y;
+        }
+    }
+
     pub fn reset_drawer_scroll(&mut self) {
         self.drawer_scroll_offset = 0.0;
         self.drawer_scroll_target = 0.0;
@@ -898,6 +916,7 @@ impl PulseUi {
                 is_expanded,
                 is_suspended,
                 has_exe,
+                has_window,
             } => {
                 let mut list = Vec::new();
                 if has_children {
@@ -990,6 +1009,29 @@ impl PulseUi {
                     separator_before: false,
                     action: UiAction::AnalyzeWaitChainPid(pid),
                 });
+                if has_window && pid > 4 {
+                    let is_topmost = pulse_core::is_window_topmost(pid);
+                    list.push(ContextMenuItem {
+                        label: if is_topmost {
+                            "取消置顶窗口"
+                        } else {
+                            "置顶窗口"
+                        },
+                        hint: "",
+                        enabled: true,
+                        danger: false,
+                        separator_before: true,
+                        action: UiAction::ToggleWindowTopmostPid(pid),
+                    });
+                    list.push(ContextMenuItem {
+                        label: "拉回屏幕居中",
+                        hint: "",
+                        enabled: true,
+                        danger: false,
+                        separator_before: false,
+                        action: UiAction::CenterWindowPid(pid),
+                    });
+                }
                 list.push(ContextMenuItem {
                     label: "打开文件所在位置",
                     hint: "",
@@ -1118,40 +1160,53 @@ impl PulseUi {
                     action: UiAction::LogoffSession(session_id),
                 },
             ],
-            ContextTarget::HunterPort { index, pid } => vec![
-                ContextMenuItem {
-                    label: "查看专业详情",
-                    hint: "双击",
-                    enabled: pid > 0,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::OpenProInspectorPid(pid),
-                },
-                ContextMenuItem {
-                    label: "定位到对应进程",
-                    hint: "",
-                    enabled: pid > 0,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::LocatePortPid(pid),
-                },
-                ContextMenuItem {
-                    label: "复制本地地址",
-                    hint: "",
-                    enabled: true,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::CopyHunterPortAddress(index),
-                },
-                ContextMenuItem {
+            ContextTarget::HunterPort { index, pid, is_tcp } => {
+                let mut items = vec![
+                    ContextMenuItem {
+                        label: "查看专业详情",
+                        hint: "双击",
+                        enabled: pid > 0,
+                        danger: false,
+                        separator_before: false,
+                        action: UiAction::OpenProInspectorPid(pid),
+                    },
+                    ContextMenuItem {
+                        label: "定位到对应进程",
+                        hint: "",
+                        enabled: pid > 0,
+                        danger: false,
+                        separator_before: false,
+                        action: UiAction::LocatePortPid(pid),
+                    },
+                    ContextMenuItem {
+                        label: "复制本地地址",
+                        hint: "",
+                        enabled: true,
+                        danger: false,
+                        separator_before: false,
+                        action: UiAction::CopyHunterPortAddress(index),
+                    },
+                ];
+                if is_tcp {
+                    items.push(ContextMenuItem {
+                        label: "断开此 TCP 连接",
+                        hint: "",
+                        enabled: pid > 0,
+                        danger: true,
+                        separator_before: true,
+                        action: UiAction::DisconnectHunterTcp(index),
+                    });
+                }
+                items.push(ContextMenuItem {
                     label: "释放端口 (结束进程)",
                     hint: "",
                     enabled: pid > 4,
                     danger: true,
-                    separator_before: true,
+                    separator_before: !is_tcp,
                     action: UiAction::KillPortPid(pid),
-                },
-            ],
+                });
+                items
+            }
         };
 
         self.context_menu = ContextMenuState {
@@ -1622,6 +1677,34 @@ impl PulseUi {
         let sep_x = (r.x + r.w - cap_w - 8.0).round() + 0.5;
         let run_r = Rect::new(sep_x - 8.0 - run_w, r.y + 9.0, run_w, 26.0);
         let palette_r = Rect::new(run_r.x - 8.0 - palette_w, r.y + 9.0, palette_w, 26.0);
+        let spy_r = Rect::new(palette_r.x - 8.0 - 28.0, r.y + 9.0, 28.0, 26.0);
+
+        self.draw_outline_btn_inner(
+            spy_r,
+            "",
+            false,
+            false,
+            UiAction::StartWindowSpy,
+            !self.any_overlay_open(),
+            1.0,
+            FontStyle::Small,
+        );
+        let cx = (spy_r.x + spy_r.w * 0.5).round();
+        let cy = (spy_r.y + spy_r.h * 0.5).round();
+        self.painter.stroke_rounded_rect(
+            Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0),
+            5.0,
+            1.1,
+            t.text_2,
+        );
+        self.painter
+            .draw_line(cx - 7.5, cy, cx - 3.0, cy, 1.1, t.text_2);
+        self.painter
+            .draw_line(cx + 3.0, cy, cx + 7.5, cy, 1.1, t.text_2);
+        self.painter
+            .draw_line(cx, cy - 7.5, cx, cy - 3.0, 1.1, t.text_2);
+        self.painter
+            .draw_line(cx, cy + 3.0, cx, cy + 7.5, 1.1, t.text_2);
 
         self.draw_outline_btn_inner(
             palette_r,
@@ -2244,6 +2327,7 @@ impl PulseUi {
                     is_expanded: item.is_expanded,
                     is_suspended: row.is_suspended,
                     has_exe: !row.exe_path.is_empty(),
+                    has_window: !row.window_title.is_empty(),
                 },
             });
         }
@@ -3449,6 +3533,32 @@ impl PulseUi {
                 false,
                 UiAction::CleanSystemMemory,
             );
+        } else if self.active_metric == PerfMetric::Network {
+            let btn_w = 84.0;
+            let ctrl_y = (right_r.y + 20.0 + (44.0 - 28.0) * 0.5).round();
+            let dns_r = Rect::new((px + pw - btn_w).round(), ctrl_y, btn_w, 28.0);
+            self.painter.draw_text(
+                &title,
+                Rect::new(px, right_r.y + 22.0, (pw - btn_w - 140.0).max(120.0), 22.0),
+                FontStyle::Brand,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.painter.draw_text(
+                "60 秒定长环形缓冲 · 按需局部重绘",
+                Rect::new(px, right_r.y + 44.0, (pw - btn_w - 140.0).max(120.0), 16.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+            self.painter.draw_text(
+                &big_val,
+                Rect::new(dns_r.x - 138.0, right_r.y + 22.0, 128.0, 28.0),
+                FontStyle::KpiValue,
+                TextAlign::Right,
+                t.text_1,
+            );
+            self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
         } else {
             self.painter.draw_text(
                 &title,
@@ -4163,6 +4273,7 @@ impl PulseUi {
                     is_expanded: false,
                     is_suspended: row.is_suspended,
                     has_exe: !row.exe_path.is_empty(),
+                    has_window: !row.window_title.is_empty(),
                 },
             });
         }
@@ -4673,6 +4784,8 @@ impl PulseUi {
                     });
                     qx += 60.0;
                 }
+                let dns_r = Rect::new(card_r.x + card_r.w - 94.0, pill_y - 2.0, 80.0, 28.0);
+                self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
             }
         }
 
@@ -4891,6 +5004,11 @@ impl PulseUi {
                             is_expanded: false,
                             is_suspended: row.is_suspended,
                             has_exe: !row.exe_path.is_empty(),
+                            has_window: state
+                                .latest
+                                .as_ref()
+                                .and_then(|s| s.processes.iter().find(|p| p.pid == row.pid))
+                                .is_some_and(|p| !p.window_title.is_empty()),
                         },
                     });
                 }
@@ -5082,6 +5200,7 @@ impl PulseUi {
                         target: ContextTarget::HunterPort {
                             index: idx,
                             pid: p.pid,
+                            is_tcp: p.protocol == PortProtocol::Tcp,
                         },
                     });
                 }
@@ -5520,6 +5639,11 @@ impl PulseUi {
                 "clean mem deep".to_owned(),
                 "深度清理系统内存（全量备用列表 + 系统缓存 + 落盘）".to_owned(),
                 "clean mem deep".to_owned(),
+            ),
+            (
+                "flush dns".to_owned(),
+                "刷新系统 DNS 解析缓存 (DnsFlushResolverCache)".to_owned(),
+                "flush dns".to_owned(),
             ),
             (
                 "theme dark".to_owned(),
