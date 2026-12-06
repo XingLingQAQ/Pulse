@@ -2,6 +2,7 @@ pub mod painter;
 pub mod pill;
 pub mod theme;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt::{self, Write};
 use std::ops::Range;
@@ -389,6 +390,7 @@ pub struct PulseUi {
     col_widths: [[Option<f32>; 8]; 5],
     col_dividers: Vec<ColDivider>,
     drawer_edge_x: Option<(f32, f32, f32)>,
+    drawer_panel_rect: Rect,
     resize_drag: Option<ResizeDrag>,
     drawer_viewport: Rect,
     drawer_content_h: f32,
@@ -398,6 +400,10 @@ pub struct PulseUi {
     scrollbar_dragging: bool,
     scrollbar_drag_offset: f32,
     context_menu: ContextMenuState,
+    context_menu_scroll: f32,
+    pub window_focused: bool,
+    active_ime_pos: Cell<Option<(f32, f32)>>,
+    pub history_hover_idx: Option<usize>,
     drawer_progress: f32,
     modal_progress: f32,
     menu_progress: f32,
@@ -561,6 +567,7 @@ impl PulseUi {
             col_widths: [[None; 8]; 5],
             col_dividers: Vec::with_capacity(24),
             drawer_edge_x: None,
+            drawer_panel_rect: Rect::default(),
             resize_drag: None,
             drawer_viewport: Rect::default(),
             drawer_content_h: 0.0,
@@ -570,6 +577,10 @@ impl PulseUi {
             scrollbar_dragging: false,
             scrollbar_drag_offset: 0.0,
             context_menu: ContextMenuState::default(),
+            context_menu_scroll: 0.0,
+            window_focused: true,
+            active_ime_pos: Cell::new(None),
+            history_hover_idx: None,
             drawer_progress: 0.0,
             modal_progress: 0.0,
             menu_progress: 0.0,
@@ -596,11 +607,21 @@ impl PulseUi {
             return;
         }
         self.active_tab = tab;
+        self.clear_text_focus();
+        self.col_menu_open = false;
         self.release_inactive_tab_data();
         self.close_context_menu();
         self.hit_regions.clear();
         self.dbl_regions.clear();
         self.rclick_regions.clear();
+    }
+
+    pub fn clear_text_focus(&mut self) {
+        self.search_focused = false;
+        self.run_input_focused = false;
+        self.rule_input_focused = false;
+        self.hunter_file_focused = false;
+        self.hunter_port_focused = false;
     }
 
     fn release_inactive_tab_data(&mut self) {
@@ -738,6 +759,7 @@ impl PulseUi {
     pub fn close_context_menu(&mut self) {
         self.context_menu.open = false;
         self.context_menu.anchor = None;
+        self.context_menu_scroll = 0.0;
     }
 
     pub fn context_process_pid(&self) -> Option<u32> {
@@ -809,12 +831,13 @@ impl PulseUi {
     }
 
     pub fn has_text_focus(&self) -> bool {
-        self.palette_open
-            || (self.run_modal_open && self.run_input_focused)
-            || self.search_focused
-            || self.rule_input_focused
-            || self.hunter_file_focused
-            || self.hunter_port_focused
+        self.window_focused
+            && (self.palette_open
+                || (self.run_modal_open && self.run_input_focused)
+                || self.search_focused
+                || self.rule_input_focused
+                || self.hunter_file_focused
+                || self.hunter_port_focused)
     }
 
     pub fn reset_caret(&mut self) {
@@ -826,7 +849,7 @@ impl PulseUi {
             self.caret_visible = !self.caret_visible;
             true
         } else {
-            self.caret_visible = true;
+            self.caret_visible = false;
             false
         }
     }
@@ -836,6 +859,54 @@ impl PulseUi {
             || self.palette_open
             || self.context_menu.open
             || self.wait_chain_modal.is_some()
+    }
+
+    fn clamp_list_scroll(&mut self, viewport_h: f32, content_h: f32) {
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        self.scroll_offset = self.scroll_offset.clamp(0.0, max_scroll);
+        self.scroll_target = self.scroll_target.clamp(0.0, max_scroll);
+    }
+
+    fn clamp_drawer_scroll(&mut self, viewport_h: f32, content_h: f32) {
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        self.drawer_scroll_offset = self.drawer_scroll_offset.clamp(0.0, max_scroll);
+        self.drawer_scroll_target = self.drawer_scroll_target.clamp(0.0, max_scroll);
+    }
+
+    fn clip_regions_since(
+        &mut self,
+        hit_start: usize,
+        dbl_start: usize,
+        rclick_start: usize,
+        clip: Rect,
+    ) {
+        let mut i = hit_start;
+        while i < self.hit_regions.len() {
+            if let Some(clipped) = self.hit_regions[i].rect.intersect(clip) {
+                self.hit_regions[i].rect = clipped;
+                i += 1;
+            } else {
+                self.hit_regions.remove(i);
+            }
+        }
+        let mut i = dbl_start;
+        while i < self.dbl_regions.len() {
+            if let Some(clipped) = self.dbl_regions[i].rect.intersect(clip) {
+                self.dbl_regions[i].rect = clipped;
+                i += 1;
+            } else {
+                self.dbl_regions.remove(i);
+            }
+        }
+        let mut i = rclick_start;
+        while i < self.rclick_regions.len() {
+            if let Some(clipped) = self.rclick_regions[i].rect.intersect(clip) {
+                self.rclick_regions[i].rect = clipped;
+                i += 1;
+            } else {
+                self.rclick_regions.remove(i);
+            }
+        }
     }
 
     fn draw_text_with_caret(
@@ -871,7 +942,7 @@ impl PulseUi {
                 fade_color(t.text_1, alpha),
             );
         }
-        if focused && self.caret_visible {
+        if focused {
             let text_w = self.painter.measure_text_width(text, style);
             let caret_x = (rect.x + text_w.min((rect.w - 2.5).max(0.0))).round() + 0.25;
             let caret_h = match style {
@@ -879,10 +950,14 @@ impl PulseUi {
                 _ => 16.0,
             };
             let caret_y = (rect.y + (rect.h - caret_h) * 0.5).round();
-            self.painter.fill_rect(
-                Rect::new(caret_x, caret_y, 1.5, caret_h),
-                fade_color(t.ink, alpha),
-            );
+            self.active_ime_pos
+                .set(Some((caret_x, caret_y + caret_h + 2.0)));
+            if self.window_focused && self.caret_visible {
+                self.painter.fill_rect(
+                    Rect::new(caret_x, caret_y, 1.5, caret_h),
+                    fade_color(t.ink, alpha),
+                );
+            }
         }
         self.painter.pop_clip();
     }
@@ -892,6 +967,9 @@ impl PulseUi {
     }
 
     pub fn ime_position(&self) -> Option<(f32, f32)> {
+        if let Some(pos) = self.active_ime_pos.get() {
+            return Some(pos);
+        }
         if self.search_focused && self.search_rect.w > 0.0 {
             Some((
                 self.search_rect.x + 12.0,
@@ -933,14 +1011,48 @@ impl PulseUi {
     }
 
     pub fn scroll_at(&mut self, x: f32, y: f32, wheel_steps: f32, total_rows: usize) -> bool {
-        if self.drawer_viewport.w > 0.0 && self.drawer_viewport.contains(x, y) {
-            let max_scroll = (self.drawer_content_h - self.drawer_viewport.h).max(0.0);
-            let prev = self.drawer_scroll_target;
-            self.drawer_scroll_target =
-                (self.drawer_scroll_target - wheel_steps * 72.0).clamp(0.0, max_scroll);
-            return (self.drawer_scroll_target - prev).abs() > 0.1;
+        if self.context_menu.open {
+            let max_h = (self.height - 16.0).max(120.0);
+            let sep_count = self
+                .context_menu
+                .items
+                .iter()
+                .filter(|i| i.separator_before)
+                .count();
+            let header_h = if !self.context_menu.title.is_empty() {
+                28.0
+            } else {
+                0.0
+            };
+            let full_h = 12.0
+                + header_h
+                + self.context_menu.items.len() as f32 * MENU_ITEM_H
+                + sep_count as f32 * 7.0;
+            if full_h > max_h {
+                let prev = self.context_menu_scroll;
+                self.context_menu_scroll =
+                    (self.context_menu_scroll - wheel_steps * 42.0).clamp(0.0, full_h - max_h);
+                return (self.context_menu_scroll - prev).abs() > 0.1;
+            }
+            return false;
         }
-        self.scroll(wheel_steps, total_rows)
+        if self.any_overlay_open() || self.col_menu_open {
+            return false;
+        }
+        if self.drawer_panel_rect.w > 0.0 && self.drawer_panel_rect.contains(x, y) {
+            if self.drawer_viewport.w > 0.0 {
+                let max_scroll = (self.drawer_content_h - self.drawer_viewport.h).max(0.0);
+                let prev = self.drawer_scroll_target;
+                self.drawer_scroll_target =
+                    (self.drawer_scroll_target - wheel_steps * 72.0).clamp(0.0, max_scroll);
+                return (self.drawer_scroll_target - prev).abs() > 0.1;
+            }
+            return false;
+        }
+        if self.list_viewport.w > 0.0 && self.list_viewport.contains(x, y) {
+            return self.scroll(wheel_steps, total_rows);
+        }
+        false
     }
 
     pub fn scroll_by_page(&mut self, pages: f32, total_rows: usize) -> bool {
@@ -1116,6 +1228,9 @@ impl PulseUi {
     }
 
     pub fn start_scrollbar_drag(&mut self, x: f32, y: f32) -> bool {
+        if self.any_overlay_open() || self.col_menu_open {
+            return false;
+        }
         if self.scrollbar_thumb.w > 0.0 && self.scrollbar_thumb.contains(x, y) {
             self.scrollbar_dragging = true;
             self.scrollbar_drag_offset = y - self.scrollbar_thumb.y;
@@ -1253,7 +1368,7 @@ impl PulseUi {
     }
 
     pub fn double_click_at(&self, x: f32, y: f32) -> Option<DoubleClickAction> {
-        if self.any_overlay_open() {
+        if self.any_overlay_open() || self.col_menu_open {
             return None;
         }
         for region in self.dbl_regions.iter().rev() {
@@ -1265,7 +1380,11 @@ impl PulseUi {
     }
 
     pub fn open_context_menu_at(&mut self, x: f32, y: f32) -> bool {
-        if self.run_modal_open {
+        if self.run_modal_open
+            || self.palette_open
+            || self.wait_chain_modal.is_some()
+            || self.col_menu_open
+        {
             return false;
         }
         let matched = self
@@ -1745,6 +1864,9 @@ impl PulseUi {
         self.context_titles.clear();
         self.col_dividers.clear();
         self.drawer_edge_x = None;
+        self.drawer_panel_rect = Rect::default();
+        self.active_ime_pos.set(None);
+        self.history_hover_idx = None;
         self.text_input_rects.clear();
         self.pending_icons.clear();
         self.pending_icon_set.clear();
@@ -2130,7 +2252,7 @@ impl PulseUi {
         }
 
         let min_left = pill_x + pill_r.w + 14.0;
-        let max_right = spy_r.x - 12.0;
+        let max_right = spy_r.x - 10.0;
         let avail = (max_right - min_left).max(0.0);
         let search_w = avail.min(380.0);
         let search_x =
@@ -2339,6 +2461,10 @@ impl PulseUi {
             UiAction::ToggleColMenu,
         );
         if self.col_menu_open {
+            self.hit_regions.push(HitRegion {
+                rect: Rect::new(0.0, 0.0, self.width, self.height),
+                action: UiAction::ToggleColMenu,
+            });
             let pop_w = 148.0;
             let pop_h = 160.0;
             let pop_r = Rect::new(cols_r.x, cols_r.y + cols_r.h + 4.0, pop_w, pop_h);
@@ -2596,9 +2722,14 @@ impl PulseUi {
         self.list_viewport = Rect::new(r.x, list_y, r.w, list_h);
         let stride = ROW_H + 1.0;
         self.list_content_h = items.len() as f32 * stride + 8.0;
+        self.clamp_list_scroll(list_h, self.list_content_h);
 
         let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
         let visible_cnt = ((list_h / stride).ceil() as usize) + 2;
+        let hit_start = self.hit_regions.len();
+        let dbl_start = self.dbl_regions.len();
+        let rclick_start = self.rclick_regions.len();
+        self.painter.push_clip(self.list_viewport);
 
         for (offset_i, item) in items.iter().enumerate().skip(first_idx).take(visible_cnt) {
             let row = &item.row;
@@ -2607,6 +2738,10 @@ impl PulseUi {
                 continue;
             }
             let rr = Rect::new(r.x + 10.0, ry, r.w - 22.0, ROW_H);
+            self.hit_regions.push(HitRegion {
+                rect: rr,
+                action: UiAction::SelectProcess(row.pid),
+            });
             let ctx_selected = self.is_context_pid(row.pid);
             let selected = state.selected_pid == Some(row.pid) || ctx_selected;
             let hovered = !self.run_modal_open
@@ -2893,11 +3028,6 @@ impl PulseUi {
                 );
             }
 
-            self.hit_regions.push(HitRegion {
-                rect: rr,
-                action: UiAction::SelectProcess(row.pid),
-            });
-
             let dbl_action = if item.has_children {
                 if state.tree_view {
                     DoubleClickAction::ToggleTreeNode(row.pid)
@@ -2926,10 +3056,13 @@ impl PulseUi {
                 },
             });
         }
+        self.painter.pop_clip();
+        self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
     }
 
     fn draw_pro_drawer(&mut self, r: Rect, state: &AppState, items: &[ProcessListItem]) {
         let t = self.theme;
+        self.drawer_panel_rect = r;
         self.painter.fill_rect(r, t.panel);
         let div_x = r.x.round() + 0.5;
         self.painter
@@ -2938,12 +3071,11 @@ impl PulseUi {
         let selected_row = state
             .selected_pid
             .and_then(|pid| items.iter().find(|i| i.row.pid == pid))
-            .or_else(|| items.first())
             .map(|i| &i.row);
 
         let Some(row) = selected_row else {
             self.painter.draw_text(
-                "请选择一个进程",
+                "请在左侧选择一个可见进程",
                 r,
                 FontStyle::Small,
                 TextAlign::Center,
@@ -3210,7 +3342,24 @@ impl PulseUi {
 
     fn draw_drawer_overview(&mut self, r: Rect, row: &ProcessRow) {
         let t = self.theme;
-        let mut y = r.y;
+        let cores = self
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.pid == row.pid)
+            .map(|d| d.system_affinity_mask.count_ones().min(16) as usize)
+            .unwrap_or(8);
+        let core_rows = cores.div_ceil(4);
+        let content_h = 404.0 + core_rows as f32 * 30.0 + 12.0;
+        self.drawer_viewport = r;
+        self.drawer_content_h = content_h;
+        self.clamp_drawer_scroll(r.h, content_h);
+
+        let hit_start = self.hit_regions.len();
+        let dbl_start = self.dbl_regions.len();
+        let rclick_start = self.rclick_regions.len();
+        self.painter.push_clip(r);
+
+        let mut y = r.y - self.drawer_scroll_offset;
 
         let c3_w = r.w / 3.0;
         let user_str = if row.user.is_empty() {
@@ -3480,17 +3629,13 @@ impl PulseUi {
             .unwrap_or(8);
         let cell_w = (r.w - 15.0) / 4.0;
         for c in 0..cores {
-            if y + 25.0 > r.y + r.h {
-                break;
-            }
             let col = c % 4;
             let row_i = c / 4;
-            let cr = Rect::new(
-                r.x + col as f32 * (cell_w + 5.0),
-                y + row_i as f32 * 30.0,
-                cell_w,
-                25.0,
-            );
+            let cy = y + row_i as f32 * 30.0;
+            if cy + 25.0 < r.y || cy > r.y + r.h {
+                continue;
+            }
+            let cr = Rect::new(r.x + col as f32 * (cell_w + 5.0), cy, cell_w, 25.0);
             let on = (mask & (1usize << c)) != 0;
             self.painter
                 .fill_rounded_rect(cr, 5.0, if on { t.ink } else { t.subtle });
@@ -3506,6 +3651,9 @@ impl PulseUi {
                 action: UiAction::ToggleCoreAffinity(c),
             });
         }
+        self.painter.pop_clip();
+        self.clip_regions_since(hit_start, dbl_start, rclick_start, r);
+        self.draw_drawer_scrollbar(r, content_h);
     }
 
     fn draw_drawer_threads(&mut self, r: Rect, row: &ProcessRow) {
@@ -4641,6 +4789,7 @@ impl PulseUi {
             } else {
                 None
             };
+        self.history_hover_idx = hover_idx;
         let active_idx = hover_idx
             .or(self.history_pinned_idx.filter(|&i| i < pts.len()))
             .unwrap_or(pts.len() - 1);
@@ -4832,6 +4981,7 @@ impl PulseUi {
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
         let stride = ROW_H + 1.0;
         self.list_content_h = self.startups.len() as f32 * stride + 8.0;
+        self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
         let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
         let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
 
@@ -4979,6 +5129,7 @@ impl PulseUi {
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
         let stride = ROW_H + 1.0;
         self.list_content_h = rows.len() as f32 * stride + 8.0;
+        self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
         let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
         let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
 
@@ -5191,6 +5342,7 @@ impl PulseUi {
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
         let stride = ROW_H + 1.0;
         self.list_content_h = rows.len() as f32 * stride + 8.0;
+        self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
         let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
         let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
 
@@ -5423,6 +5575,7 @@ impl PulseUi {
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
         let stride = ROW_H + 1.0;
         self.list_content_h = matching_indices.len() as f32 * stride + 8.0;
+        self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
         let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
         let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
 
@@ -5946,6 +6099,7 @@ impl PulseUi {
 
                 let stride = ROW_H + 1.0;
                 self.list_content_h = self.hunter_lockers.len() as f32 * stride + 8.0;
+                self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
                 let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
                 let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
                 let lockers = std::mem::take(&mut self.hunter_lockers);
@@ -6155,6 +6309,7 @@ impl PulseUi {
 
                 let stride = ROW_H + 1.0;
                 self.list_content_h = filtered_ports.len() as f32 * stride + 8.0;
+                self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
                 let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
                 let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
 
@@ -6304,6 +6459,9 @@ impl PulseUi {
         let px = (body.x + (body.w - pw) * 0.5).floor();
         let mut y = body.y + 20.0 - self.scroll_offset;
 
+        let hit_start = self.hit_regions.len();
+        let dbl_start = self.dbl_regions.len();
+        let rclick_start = self.rclick_regions.len();
         self.painter.push_clip(body);
 
         self.painter.draw_text(
@@ -6787,7 +6945,9 @@ impl PulseUi {
             self.rules = rules;
         }
         self.list_content_h = (ry + 24.0) - (body.y - self.scroll_offset);
+        self.clamp_list_scroll(body.h, self.list_content_h);
         self.painter.pop_clip();
+        self.clip_regions_since(hit_start, dbl_start, rclick_start, body);
     }
 
     pub fn current_rule_action(&self) -> RuleAction {
@@ -7029,6 +7189,12 @@ impl PulseUi {
         };
         self.painter
             .fill_rect(Rect::new(0.0, 0.0, self.width, self.height), overlay);
+        if self.run_modal_open {
+            self.hit_regions.push(HitRegion {
+                rect: Rect::new(0.0, 0.0, self.width, self.height),
+                action: UiAction::CloseRunModal,
+            });
+        }
 
         let mw = 400.0;
         let mh = 196.0;
@@ -7044,6 +7210,12 @@ impl PulseUi {
             .fill_rounded_rect(card, 12.0, fade_color(t.surface, alpha));
         self.painter
             .stroke_rounded_rect(card, 12.0, 1.0, fade_color(t.border_strong, alpha));
+        if self.run_modal_open {
+            self.hit_regions.push(HitRegion {
+                rect: card,
+                action: UiAction::None,
+            });
+        }
 
         let px = card.x + 18.0;
         let pw = card.w - 36.0;
@@ -7165,12 +7337,26 @@ impl PulseUi {
             "取消",
             false,
             false,
-            UiAction::CloseRunModal,
-            true,
+            if self.run_modal_open {
+                UiAction::CloseRunModal
+            } else {
+                UiAction::None
+            },
+            self.run_modal_open,
             alpha,
             FontStyle::Small,
         );
-        self.draw_primary_btn_inner(ok_r, "确定", UiAction::SubmitRunModal, true, alpha);
+        self.draw_primary_btn_inner(
+            ok_r,
+            "确定",
+            if self.run_modal_open {
+                UiAction::SubmitRunModal
+            } else {
+                UiAction::None
+            },
+            self.run_modal_open,
+            alpha,
+        );
     }
 
     fn draw_wait_chain_modal(&mut self) {
@@ -7186,6 +7372,10 @@ impl PulseUi {
         };
         self.painter
             .fill_rect(Rect::new(0.0, 0.0, self.width, self.height), overlay);
+        self.hit_regions.push(HitRegion {
+            rect: Rect::new(0.0, 0.0, self.width, self.height),
+            action: UiAction::CloseWaitChainModal,
+        });
 
         let mw = 460.0;
         let mh = 340.0;
@@ -7194,6 +7384,10 @@ impl PulseUi {
         self.painter.fill_rounded_rect(card, 12.0, t.surface);
         self.painter
             .stroke_rounded_rect(card, 12.0, 1.0, t.border_strong);
+        self.hit_regions.push(HitRegion {
+            rect: card,
+            action: UiAction::None,
+        });
 
         let px = card.x + 18.0;
         let pw = card.w - 36.0;
@@ -7284,10 +7478,17 @@ impl PulseUi {
             .count();
         let has_title = !self.context_menu.title.is_empty();
         let header_h = if has_title { 28.0 } else { 0.0 };
-        let menu_h = 12.0
+        let full_h = 12.0
             + header_h
             + self.context_menu.items.len() as f32 * MENU_ITEM_H
             + sep_count as f32 * 7.0;
+        let max_h = (self.height - 16.0).max(120.0);
+        let menu_h = full_h.min(max_h);
+        if full_h <= max_h {
+            self.context_menu_scroll = 0.0;
+        } else {
+            self.context_menu_scroll = self.context_menu_scroll.clamp(0.0, full_h - max_h);
+        }
         let mx = self
             .context_menu
             .x
@@ -7335,6 +7536,10 @@ impl PulseUi {
             );
             iy = my + 32.0;
         }
+        let items_clip = Rect::new(mx, iy, MENU_W, (menu_r.y + menu_r.h - 6.0 - iy).max(1.0));
+        let hit_start = self.hit_regions.len();
+        self.painter.push_clip(items_clip);
+        iy -= self.context_menu_scroll;
         for item in &self.context_menu.items {
             if item.separator_before {
                 let sy = (iy + 3.0).round() + 0.5;
@@ -7349,7 +7554,9 @@ impl PulseUi {
                 iy += 7.0;
             }
             let ir = Rect::new(mx + 5.0, iy, MENU_W - 10.0, MENU_ITEM_H);
-            let hovered = item.enabled && ir.contains(self.hover_pos.0, self.hover_pos.1);
+            let hovered = item.enabled
+                && items_clip.contains(self.hover_pos.0, self.hover_pos.1)
+                && ir.contains(self.hover_pos.0, self.hover_pos.1);
             let pressed = hovered && self.mouse_down;
             if pressed {
                 let bg = if item.danger {
@@ -7407,6 +7614,10 @@ impl PulseUi {
             }
             iy += MENU_ITEM_H;
         }
+        self.painter.pop_clip();
+        let dbl_len = self.dbl_regions.len();
+        let rc_len = self.rclick_regions.len();
+        self.clip_regions_since(hit_start, dbl_len, rc_len, items_clip);
     }
 
     fn draw_setting_row_seg(
@@ -8038,6 +8249,33 @@ mod tests {
             let _ = ui.scroll_to_edge(true, 10);
             let _ = ui.palette_suggestions(&state);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_isolation_and_scroll_clamping_work() -> windows_core::Result<()> {
+        let mut ui = PulseUi::new(96)?;
+        ui.list_viewport = Rect::new(200.0, 100.0, 600.0, 400.0);
+        ui.list_content_h = 1200.0;
+        ui.scroll_offset = 500.0;
+        ui.scroll_target = 500.0;
+        ui.clamp_list_scroll(400.0, 200.0);
+        assert_eq!(ui.scroll_offset, 0.0);
+        assert_eq!(ui.scroll_target, 0.0);
+
+        ui.list_content_h = 1200.0;
+        ui.palette_open = true;
+        assert!(!ui.scroll_at(300.0, 200.0, -1.0, 50));
+        assert!(ui.double_click_at(300.0, 200.0).is_none());
+        assert!(!ui.open_context_menu_at(300.0, 200.0));
+        assert!(!ui.start_scrollbar_drag(300.0, 200.0));
+        ui.palette_open = false;
+
+        ui.search_focused = true;
+        ui.rule_input_focused = true;
+        ui.set_active_tab(ActiveTab::Settings);
+        assert!(!ui.search_focused);
+        assert!(!ui.rule_input_focused);
         Ok(())
     }
 }

@@ -28,6 +28,10 @@ impl FloatingPillView {
         self.painter.set_dpi(dpi);
     }
 
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.painter.resize(width, height);
+    }
+
     pub fn set_render_preference(&mut self, pref: RenderPreference) {
         self.painter.set_render_preference(pref);
     }
