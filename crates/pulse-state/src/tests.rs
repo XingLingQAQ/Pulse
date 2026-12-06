@@ -694,3 +694,19 @@ fn detail_rows_user_session_aggregation_and_service_filtering_work() {
     assert_eq!(app.visible_services(&services).len(), 1);
     assert_eq!(app.aggregate_user_sessions(&sessions).len(), 0);
 }
+
+#[test]
+fn colon_port_search_filters_processes_by_primary_port() {
+    let mut snap = snapshot(vec![
+        process(10, "web.exe", 500, 1.0),
+        process(20, "db.exe", 600, 1.0),
+    ]);
+    snap.ports = vec![port(10, "web.exe", 8080), port(20, "db.exe", 5432)];
+    let mut app = AppState::new();
+    app.apply_snapshot(Arc::new(snap));
+    app.search_query = ":808".to_owned();
+    let rows = app.visible_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].pid, 10);
+    assert_eq!(app.visible_detail_rows().len(), 1);
+}

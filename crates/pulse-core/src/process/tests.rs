@@ -136,6 +136,22 @@ fn inspects_current_process_threads_modules_and_handles() -> Result<(), CoreErro
 }
 
 #[test]
+fn empty_working_set_and_minidump_work_on_current_process() -> Result<(), CoreError> {
+    let pid = std::process::id();
+    empty_working_set(pid)?;
+    assert!(matches!(empty_working_set(0), Err(CoreError::AccessDenied)));
+    assert!(matches!(
+        set_efficiency_mode(pid, true),
+        Err(CoreError::AccessDenied)
+    ));
+    let dump_path = default_minidump_path("pulse-test", pid);
+    write_minidump(pid, &dump_path)?;
+    assert!(dump_path.exists());
+    let _ = std::fs::remove_file(&dump_path);
+    Ok(())
+}
+
+#[test]
 fn controls_refuse_system_and_current_processes_and_zero_affinity() {
     for pid in [0, 4, std::process::id()] {
         for result in [

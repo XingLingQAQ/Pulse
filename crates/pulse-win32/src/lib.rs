@@ -21,8 +21,8 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
-    ShellExecuteW,
+    DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
@@ -34,11 +34,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CHAR, WM_CREATE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
-    WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
+    WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_core::{PCWSTR, w};
 
@@ -83,6 +83,7 @@ pub trait WindowHandler: 'static {
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool);
     fn on_char(&mut self, hwnd: HWND, ch: char);
     fn on_timer(&mut self, hwnd: HWND);
+    fn on_files_dropped(&mut self, hwnd: HWND, paths: Vec<String>);
     fn on_snapshot_ready(&mut self, hwnd: HWND);
     fn on_hidden_to_tray(&mut self);
     fn is_drag_region(&self, x: f32, y: f32) -> bool;
@@ -408,6 +409,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 let dpi = GetDpiForWindow(hwnd);
                 state.dpi = if dpi == 0 { 96 } else { dpi };
                 state.tray_added = add_tray_icon(hwnd);
+                DragAcceptFiles(hwnd, true);
                 state.handler.on_create(hwnd, state.dpi);
             }
         }
@@ -555,6 +557,26 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         WM_TIMER => {
             if wparam.0 == ANIM_TIMER_ID {
                 state.handler.on_timer(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut c_void);
+            // SAFETY: hdrop is a valid HDROP handle from WM_DROPFILES; DragFinish releases it.
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+            let mut paths = Vec::with_capacity(count as usize);
+            let mut buf = vec![0u16; 1024];
+            for i in 0..count {
+                // SAFETY: buf is writable for buf.len() UTF-16 units.
+                let len = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) } as usize;
+                if len > 0 {
+                    paths.push(String::from_utf16_lossy(&buf[..len.min(buf.len())]));
+                }
+            }
+            // SAFETY: hdrop ownership ends here.
+            unsafe { DragFinish(hdrop) };
+            if !paths.is_empty() {
+                state.handler.on_files_dropped(hwnd, paths);
             }
             LRESULT(0)
         }
