@@ -483,9 +483,7 @@ pub fn run_install<F>(opts: &InstallOptions, mut on_progress: F) -> Result<(), S
 where
     F: FnMut(f32, &str),
 {
-    if !payload::HAS_EMBEDDED_PULSE || payload::PULSE_EXE_BYTES.is_empty() {
-        return Err("安装包未内嵌 pulse.exe，请先构建 Release 版主程序".to_string());
-    }
+    let raw_bytes = payload::decompress_pulse_exe()?;
 
     let install_dir = normalize_install_dir(&opts.install_dir);
     let dir_path = Path::new(&install_dir);
@@ -497,8 +495,7 @@ where
 
     on_progress(0.35, "正在创建安装目录并写入程序文件...");
     fs::create_dir_all(dir_path).map_err(|e| format!("创建安装目录失败: {e}"))?;
-    fs::write(&pulse_exe, payload::PULSE_EXE_BYTES)
-        .map_err(|e| format!("写入 pulse.exe 失败: {e}"))?;
+    fs::write(&pulse_exe, &raw_bytes).map_err(|e| format!("写入 pulse.exe 失败: {e}"))?;
 
     let current_exe = std::env::current_exe().map_err(|e| format!("获取安装程序路径失败: {e}"))?;
     if !current_exe
@@ -531,7 +528,7 @@ where
 
     on_progress(0.80, "正在注册 Windows 应用与卸载信息...");
     let uninstaller_size = fs::metadata(&uninstall_exe).map(|m| m.len()).unwrap_or(0);
-    let total_bytes = payload::PULSE_EXE_BYTES.len() as u64 + uninstaller_size;
+    let total_bytes = raw_bytes.len() as u64 + uninstaller_size;
     let entry = build_uninstall_entry(&install_dir, total_bytes);
     write_uninstall_registry(&entry)?;
 
