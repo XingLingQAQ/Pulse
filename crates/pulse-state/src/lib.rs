@@ -53,6 +53,7 @@ pub struct ProcessRow {
     pub name: String,
     pub desc: String,
     pub window_title: String,
+    pub subprocess_role: String,
     pub exe_path: String,
     pub user: String,
     pub session_id: u32,
@@ -81,6 +82,8 @@ impl ProcessRow {
     pub fn display_name(&self) -> (&str, Option<&str>) {
         let primary = if !self.window_title.is_empty() {
             self.window_title.as_str()
+        } else if !self.subprocess_role.is_empty() {
+            self.subprocess_role.as_str()
         } else if !self.desc.is_empty() {
             self.desc.as_str()
         } else {
@@ -132,6 +135,7 @@ impl From<&ProcessSample> for ProcessRow {
             name: process.name.clone(),
             desc: process.file_description.clone(),
             window_title: process.window_title.clone(),
+            subprocess_role: process.subprocess_role.clone(),
             exe_path: process.exe_path.clone(),
             user: process.user.clone(),
             session_id: process.session_id,

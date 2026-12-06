@@ -2,6 +2,7 @@ pub mod painter;
 pub mod theme;
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
 use pulse_core::{
@@ -73,6 +74,7 @@ pub struct HunterLockRow {
     pub app_type: &'static str,
     pub is_suspended: bool,
     pub exe_path: String,
+    pub matched_target: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +107,8 @@ pub enum UiAction {
     FocusHunterInput,
     RunHunterFileCheck,
     ClearHunterFile,
+    PickHunterFiles,
+    PickHunterFolder,
     RunHunterPortQuery,
     SelectQuickPort(u16),
     ClearHunterPort,
@@ -284,6 +288,7 @@ pub struct PulseUi {
     pub hunter_file_input: String,
     pub hunter_file_focused: bool,
     pub hunter_queried_path: Option<String>,
+    pub hunter_selected_summary: Option<String>,
     pub hunter_lockers: Vec<HunterLockRow>,
     pub hunter_error: Option<String>,
     pub hunter_port_input: String,
@@ -320,6 +325,7 @@ pub struct PulseUi {
     hunter_seg_x: f32,
     cpu_seg_x: f32,
     tab_fade: f32,
+    last_tick: Option<Instant>,
 }
 
 const SIDEBAR_W: f32 = 194.0;
@@ -377,6 +383,7 @@ impl PulseUi {
             hunter_file_input: String::new(),
             hunter_file_focused: false,
             hunter_queried_path: None,
+            hunter_selected_summary: None,
             hunter_lockers: Vec::new(),
             hunter_error: None,
             hunter_port_input: String::new(),
@@ -413,6 +420,7 @@ impl PulseUi {
             hunter_seg_x: 0.0,
             cpu_seg_x: 0.0,
             tab_fade: 1.0,
+            last_tick: None,
         })
     }
 
@@ -534,6 +542,15 @@ impl PulseUi {
     }
 
     pub fn tick_animations(&mut self, state: &AppState) -> bool {
+        let now = Instant::now();
+        let dt = self
+            .last_tick
+            .map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f32())
+            .clamp(0.001, 0.05);
+        self.last_tick = Some(now);
+
+        let scroll_decay = 1.0 - (-20.0 * dt).exp();
+        let fast_decay = 1.0 - (-24.0 * dt).exp();
         let mut active = false;
 
         let drawer_target =
@@ -542,16 +559,16 @@ impl PulseUi {
             } else {
                 0.0
             };
-        active |= step_toward(&mut self.drawer_progress, drawer_target, 0.28);
+        active |= step_toward(&mut self.drawer_progress, drawer_target, fast_decay);
 
         let modal_target = if self.run_modal_open { 1.0 } else { 0.0 };
-        active |= step_toward(&mut self.modal_progress, modal_target, 0.32);
+        active |= step_toward(&mut self.modal_progress, modal_target, fast_decay);
 
         let menu_target = if self.context_menu.open { 1.0 } else { 0.0 };
-        active |= step_toward(&mut self.menu_progress, menu_target, 0.38);
+        active |= step_toward(&mut self.menu_progress, menu_target, fast_decay);
 
         let nav_target = self.target_nav_indicator_y();
-        active |= step_toward(&mut self.nav_indicator_y, nav_target, 0.30);
+        active |= step_toward(&mut self.nav_indicator_y, nav_target, fast_decay);
 
         let dtab_target = match state.drawer_tab {
             DrawerTab::Overview => 0.0,
@@ -560,22 +577,22 @@ impl PulseUi {
             DrawerTab::Handles => 3.0,
             DrawerTab::Modules => 4.0,
         };
-        active |= step_toward(&mut self.dtab_indicator_x, dtab_target, 0.32);
+        active |= step_toward(&mut self.dtab_indicator_x, dtab_target, fast_decay);
 
         let hunter_seg_target = if self.hunter_mode == HunterMode::Port {
             1.0
         } else {
             0.0
         };
-        active |= step_toward(&mut self.hunter_seg_x, hunter_seg_target, 0.34);
+        active |= step_toward(&mut self.hunter_seg_x, hunter_seg_target, fast_decay);
 
         let cpu_seg_target = if self.cpu_grid_mode { 1.0 } else { 0.0 };
-        active |= step_toward(&mut self.cpu_seg_x, cpu_seg_target, 0.34);
+        active |= step_toward(&mut self.cpu_seg_x, cpu_seg_target, fast_decay);
 
-        active |= step_toward(&mut self.tab_fade, 1.0, 0.30);
+        active |= step_toward(&mut self.tab_fade, 1.0, fast_decay);
 
-        if (self.scroll_offset - self.scroll_target).abs() > 0.4 {
-            self.scroll_offset += (self.scroll_target - self.scroll_offset) * 0.46;
+        if (self.scroll_offset - self.scroll_target).abs() > 0.35 {
+            self.scroll_offset += (self.scroll_target - self.scroll_offset) * scroll_decay;
             active = true;
         } else {
             self.scroll_offset = self.scroll_target;
@@ -586,12 +603,16 @@ impl PulseUi {
                 self.toast_hold_ticks -= 1;
                 active = true;
             } else if self.toast_alpha > 0.02 {
-                self.toast_alpha = (self.toast_alpha - 0.08).max(0.0);
+                self.toast_alpha = (self.toast_alpha - dt * 4.5).max(0.0);
                 active = true;
             } else {
                 self.status_toast = None;
                 self.toast_alpha = 0.0;
             }
+        }
+
+        if !active {
+            self.last_tick = None;
         }
 
         active
@@ -4013,22 +4034,46 @@ impl PulseUi {
             UiAction::SetHunterMode(HunterMode::Port),
         );
 
-        let hint_txt = match self.hunter_mode {
-            HunterMode::File => "支持 Ctrl+V 粘贴路径 · Enter 立即检查",
-            HunterMode::Port => "支持 :8080 / 8080 / 协议关键字实时过滤",
-        };
-        self.painter.draw_text(
-            hint_txt,
-            Rect::new(
-                seg_r.x + seg_r.w + 12.0,
-                seg_r.y,
-                (pw - 210.0).max(80.0),
-                28.0,
-            ),
-            FontStyle::Small,
-            TextAlign::Right,
-            t.text_3,
-        );
+        if self.hunter_mode == HunterMode::File {
+            let folder_r = Rect::new(
+                (card_r.x + card_r.w - 14.0 - 88.0).round(),
+                (card_r.y + 13.0).round(),
+                88.0,
+                26.0,
+            );
+            let files_r = Rect::new((folder_r.x - 8.0 - 76.0).round(), folder_r.y, 76.0, 26.0);
+            self.draw_outline_btn(files_r, "选择文件", false, false, UiAction::PickHunterFiles);
+            self.draw_outline_btn(
+                folder_r,
+                "选择文件夹",
+                false,
+                false,
+                UiAction::PickHunterFolder,
+            );
+            let hint_w = (files_r.x - (seg_r.x + seg_r.w + 20.0)).max(0.0);
+            if hint_w > 120.0 {
+                self.painter.draw_text(
+                    "支持多文件/目录或拖入",
+                    Rect::new(seg_r.x + seg_r.w + 10.0, seg_r.y, hint_w, 28.0),
+                    FontStyle::Small,
+                    TextAlign::Right,
+                    t.text_3,
+                );
+            }
+        } else {
+            self.painter.draw_text(
+                "支持 :8080 / 8080 / 协议关键字实时过滤",
+                Rect::new(
+                    seg_r.x + seg_r.w + 12.0,
+                    seg_r.y,
+                    (pw - 210.0).max(80.0),
+                    28.0,
+                ),
+                FontStyle::Small,
+                TextAlign::Right,
+                t.text_3,
+            );
+        }
 
         let row_y = (card_r.y + 48.0).round();
         let clear_w = 64.0;
@@ -4100,12 +4145,20 @@ impl PulseUi {
                 );
                 self.painter
                     .draw_dashed_rect(drop_r, 5.0, 4.0, 1.0, t.border_strong);
+                let drop_txt = self
+                    .hunter_selected_summary
+                    .as_deref()
+                    .unwrap_or("支持拖入多个文件或文件夹到窗口任意位置，自动回填并立即检查占用");
                 self.painter.draw_text(
-                    "将任意文件或目录拖入窗口任意位置，自动切至此页并立即查询占用",
+                    drop_txt,
                     drop_r,
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.text_3,
+                    if self.hunter_selected_summary.is_some() {
+                        t.text_2
+                    } else {
+                        t.text_3
+                    },
                 );
             }
             HunterMode::Port => {
@@ -4359,10 +4412,12 @@ impl PulseUi {
                     );
                     rx += type_w;
 
-                    let path_txt = if row.exe_path.is_empty() {
-                        "—"
-                    } else {
+                    let path_txt = if !row.matched_target.is_empty() {
+                        row.matched_target.as_str()
+                    } else if !row.exe_path.is_empty() {
                         row.exe_path.as_str()
+                    } else {
+                        "—"
                     };
                     self.painter.draw_text(
                         path_txt,

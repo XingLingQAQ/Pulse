@@ -98,6 +98,7 @@ fn process(pid: u32, ppid: u32) -> ProcessSample {
         exe_path: String::new(),
         file_description: String::new(),
         window_title: String::new(),
+        subprocess_role: String::new(),
         user: String::new(),
         arch: String::new(),
         integrity: String::new(),
@@ -357,4 +358,58 @@ fn terminates_only_supplied_descendants_and_ignores_missing_children()
     }
     assert!(unrelated.0.try_wait()?.is_none());
     Ok(())
+}
+
+#[test]
+fn classify_subprocess_role_identifies_chromium_and_edge_subprocesses() {
+    assert_eq!(
+        classify_subprocess_role(
+            r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --type=gpu-process --no-sandbox"#
+        ),
+        Some("GPU 进程")
+    );
+    assert_eq!(
+        classify_subprocess_role(
+            r#"msedge.exe --type=utility --utility-sub-type=network.mojom.NetworkService"#
+        ),
+        Some("网络服务")
+    );
+    assert_eq!(
+        classify_subprocess_role(
+            r#"msedge.exe --type=utility --utility-sub-type=audio.mojom.AudioService"#
+        ),
+        Some("音频服务")
+    );
+    assert_eq!(
+        classify_subprocess_role(r#"msedge.exe --type=renderer --lang=zh-CN"#),
+        Some("渲染进程")
+    );
+    assert_eq!(
+        classify_subprocess_role(r#"msedge.exe --type=crashpad-handler"#),
+        Some("崩溃报告")
+    );
+    assert_eq!(classify_subprocess_role(r#"msedge.exe"#), None);
+}
+
+#[test]
+fn select_best_window_title_prefers_unowned_main_window_over_noise() {
+    let candidates = vec![
+        (10, "Default IME".to_owned()),
+        (20, "Chrome Legacy Window".to_owned()),
+        (60, "GitHub - 个人 - Microsoft Edge".to_owned()),
+        (10, "Tool".to_owned()),
+    ];
+    assert_eq!(
+        select_best_window_title(&candidates),
+        "GitHub - 个人 - Microsoft Edge"
+    );
+
+    let multi = vec![
+        (60, "GitHub - 个人 - Microsoft Edge".to_owned()),
+        (60, "设置 - Microsoft Edge".to_owned()),
+    ];
+    assert_eq!(
+        select_best_window_title(&multi),
+        "GitHub - 个人 - Microsoft Edge (+1 窗口)"
+    );
 }

@@ -8,7 +8,7 @@ use windows::Win32::System::RestartManager::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::{CoreError, ProcessSample, decode_utf16_nul};
+use crate::{CoreError, ProcessSample, decode_utf16_nul, peb};
 
 #[derive(Debug, Clone)]
 pub struct FileLockerInfo {
@@ -16,6 +16,7 @@ pub struct FileLockerInfo {
     pub process_name: String,
     pub service_name: String,
     pub app_type: &'static str,
+    pub matched_target: String,
 }
 
 struct RmSession(u32);
@@ -47,6 +48,72 @@ pub fn normalize_lock_path(raw: &str) -> String {
         .to_owned()
 }
 
+pub fn parse_lock_paths(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+        && !trimmed.contains(';')
+        && !trimmed.contains('"')
+        && !trimmed.contains('\'')
+    {
+        return vec![trimmed.to_owned()];
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in trimmed.split(['\n', '\r', ';']) {
+        let segment = line.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        if !segment.contains('"') && !segment.contains('\'') {
+            let norm = normalize_lock_path(segment);
+            if !norm.is_empty() && seen.insert(norm.to_lowercase()) {
+                out.push(norm);
+            }
+            continue;
+        }
+
+        let mut chars = segment.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_whitespace() {
+                chars.next();
+                continue;
+            }
+            let item = if ch == '"' || ch == '\'' {
+                let quote = ch;
+                chars.next();
+                let mut buf = String::new();
+                for c in chars.by_ref() {
+                    if c == quote {
+                        break;
+                    }
+                    buf.push(c);
+                }
+                buf
+            } else {
+                let mut buf = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c.is_whitespace() {
+                        break;
+                    }
+                    buf.push(c);
+                    chars.next();
+                }
+                buf
+            };
+            let norm = normalize_lock_path(&item);
+            if !norm.is_empty() && seen.insert(norm.to_lowercase()) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
 fn collect_dir_files(dir: &Path, max_files: usize, max_depth: usize) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut queue = VecDeque::new();
@@ -76,7 +143,10 @@ fn collect_dir_files(dir: &Path, max_files: usize, max_depth: usize) -> Vec<Path
     files
 }
 
-fn rm_query_files(file_paths: &[String]) -> Result<Vec<FileLockerInfo>, CoreError> {
+fn rm_query_files(
+    file_paths: &[String],
+    target_label: &str,
+) -> Result<Vec<FileLockerInfo>, CoreError> {
     if file_paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -148,6 +218,7 @@ fn rm_query_files(file_paths: &[String]) -> Result<Vec<FileLockerInfo>, CoreErro
                     process_name: decode_utf16_nul(&info.strAppName),
                     service_name: decode_utf16_nul(&info.strServiceShortName),
                     app_type: app_type_label(info.ApplicationType),
+                    matched_target: target_label.to_owned(),
                 })
                 .collect();
             return Ok(result);
@@ -178,9 +249,9 @@ pub fn find_file_lockers(path: &str) -> Result<Vec<FileLockerInfo>, CoreError> {
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        rm_query_files(&file_strings)
+        rm_query_files(&file_strings, &normalized)
     } else {
-        rm_query_files(&[normalized])
+        rm_query_files(&[normalized.clone()], &normalized)
     }
 }
 
@@ -204,79 +275,113 @@ pub fn find_file_lockers_with_processes(
     path: &str,
     processes: &[ProcessSample],
 ) -> Result<Vec<FileLockerInfo>, String> {
-    let normalized = normalize_lock_path(path);
-    if normalized.is_empty() {
+    let paths = parse_lock_paths(path);
+    find_lockers_for_paths(&paths, processes)
+}
+
+pub fn find_lockers_for_paths(
+    paths: &[String],
+    processes: &[ProcessSample],
+) -> Result<Vec<FileLockerInfo>, String> {
+    let normalized_paths: Vec<String> = {
+        let mut seen = HashSet::new();
+        let mut list = Vec::new();
+        for p in paths {
+            let norm = normalize_lock_path(p);
+            if !norm.is_empty() && seen.insert(norm.to_lowercase()) {
+                list.push(norm);
+            }
+        }
+        list
+    };
+    if normalized_paths.is_empty() {
         return Err("路径无效或为空，请输入有效的文件或目录路径".to_owned());
     }
 
-    let target = Path::new(&normalized);
-    let is_dir = target.is_dir();
-    let rm_res = find_file_lockers(&normalized);
-
-    let norm_lower = normalized.to_lowercase();
-    let dir_prefix = if norm_lower.ends_with('\\') || norm_lower.ends_with('/') {
-        norm_lower.clone()
-    } else {
-        format!("{norm_lower}\\")
-    };
-
-    let mut matched: Vec<FileLockerInfo> = Vec::new();
-    let mut seen_pids = HashSet::new();
-
-    match rm_res {
-        Ok(lockers) => {
-            for item in lockers {
-                if seen_pids.insert(item.pid) {
-                    matched.push(item);
+    let has_dir = normalized_paths.iter().any(|p| Path::new(p).is_dir());
+    let mut cwd_cache: Vec<(u32, &str, String)> = Vec::new();
+    if has_dir {
+        for proc_item in processes {
+            if proc_item.pid > 4 {
+                if let Some(cwd) = peb::read_process_cwd(proc_item.pid) {
+                    cwd_cache.push((proc_item.pid, proc_item.name.as_str(), cwd));
                 }
             }
-        }
-        Err(err) => {
-            let is_access_denied = matches!(err, CoreError::AccessDenied | CoreError::Win32(5));
-            if !is_access_denied {
-                return Err(format_lock_error(&err));
-            }
-            // Fallback: match running processes whose executable resides at or inside the target.
-            for proc_item in processes {
-                if proc_item.exe_path.is_empty() {
-                    continue;
-                }
-                let exe_lower = proc_item.exe_path.to_lowercase();
-                let hits = if is_dir {
-                    exe_lower.starts_with(&dir_prefix)
-                } else {
-                    exe_lower == norm_lower
-                };
-                if hits && seen_pids.insert(proc_item.pid) {
-                    matched.push(FileLockerInfo {
-                        pid: proc_item.pid,
-                        process_name: proc_item.name.clone(),
-                        service_name: String::new(),
-                        app_type: "进程映像",
-                    });
-                }
-            }
-            if matched.is_empty() {
-                return Err(format_lock_error(&err));
-            }
-            return Ok(matched);
         }
     }
 
-    if is_dir {
+    let mut matched: Vec<FileLockerInfo> = Vec::new();
+    let mut seen_keys: HashSet<(u32, String)> = HashSet::new();
+    let mut last_err: Option<String> = None;
+    let mut any_succeeded = false;
+
+    for target_path in &normalized_paths {
+        let target = Path::new(target_path);
+        let is_dir = target.is_dir();
+        let norm_lower = target_path
+            .to_lowercase()
+            .trim_end_matches(['\\', '/'])
+            .to_owned();
+        let dir_prefix = format!("{norm_lower}\\");
+
+        match find_file_lockers(target_path) {
+            Ok(lockers) => {
+                any_succeeded = true;
+                for item in lockers {
+                    if seen_keys.insert((item.pid, item.matched_target.to_lowercase())) {
+                        matched.push(item);
+                    }
+                }
+            }
+            Err(err) => {
+                last_err = Some(format_lock_error(&err));
+            }
+        }
+
         for proc_item in processes {
             if proc_item.exe_path.is_empty() {
                 continue;
             }
             let exe_lower = proc_item.exe_path.to_lowercase();
-            if exe_lower.starts_with(&dir_prefix) && seen_pids.insert(proc_item.pid) {
+            let hits = if is_dir {
+                exe_lower.starts_with(&dir_prefix)
+            } else {
+                exe_lower == norm_lower
+            };
+            if hits && seen_keys.insert((proc_item.pid, norm_lower.clone())) {
+                any_succeeded = true;
                 matched.push(FileLockerInfo {
                     pid: proc_item.pid,
                     process_name: proc_item.name.clone(),
                     service_name: String::new(),
                     app_type: "进程映像",
+                    matched_target: target_path.clone(),
                 });
             }
+        }
+
+        if is_dir {
+            for (pid, name, cwd) in &cwd_cache {
+                let cwd_lower = cwd.to_lowercase().trim_end_matches(['\\', '/']).to_owned();
+                if cwd_lower == norm_lower || cwd_lower.starts_with(&dir_prefix) {
+                    if seen_keys.insert((*pid, norm_lower.clone())) {
+                        any_succeeded = true;
+                        matched.push(FileLockerInfo {
+                            pid: *pid,
+                            process_name: (*name).to_owned(),
+                            service_name: String::new(),
+                            app_type: "工作目录占用",
+                            matched_target: target_path.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if !any_succeeded && matched.is_empty() {
+        if let Some(err) = last_err {
+            return Err(err);
         }
     }
 
@@ -328,6 +433,62 @@ mod tests {
             drop(_f);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_lock_paths_handles_multiple_quoted_semicolon_and_spaced_paths() {
+        assert_eq!(
+            parse_lock_paths(r#""C:\Program Files\a.exe" "D:\my dir\sub""#),
+            vec![r"C:\Program Files\a.exe", r"D:\my dir\sub"]
+        );
+        assert_eq!(
+            parse_lock_paths("C:\\a.txt; D:\\b dir\\c.log\nE:\\dir"),
+            vec![r"C:\a.txt", r"D:\b dir\c.log", r"E:\dir"]
+        );
+        assert_eq!(
+            parse_lock_paths(r"C:\Program Files\App\app.exe"),
+            vec![r"C:\Program Files\App\app.exe"]
+        );
+    }
+
+    #[test]
+    fn find_lockers_for_paths_detects_cwd_on_current_dir() {
+        if let Ok(cwd) = std::env::current_dir() {
+            let pid = std::process::id();
+            let proc_list = vec![ProcessSample {
+                pid,
+                ppid: 0,
+                name: "pulse_test.exe".to_owned(),
+                group: crate::ProcessGroup::App,
+                cpu_percent: 0.0,
+                private_working_set: 0,
+                disk_bytes_per_sec: 0,
+                threads: 1,
+                handles: 1,
+                priority_base: 8,
+                is_suspended: false,
+                session_id: 1,
+                commit_bytes: 0,
+                kernel_percent: 0.0,
+                user_percent: 0.0,
+                read_total_bytes: 0,
+                write_total_bytes: 0,
+                create_time: 0,
+                exe_path: String::new(),
+                file_description: String::new(),
+                window_title: String::new(),
+                subprocess_role: String::new(),
+                user: String::new(),
+                arch: String::new(),
+                integrity: String::new(),
+                is_efficiency_mode: false,
+                is_hung: false,
+            }];
+            let res = find_lockers_for_paths(&[cwd.to_string_lossy().into_owned()], &proc_list);
+            assert!(res.is_ok());
+            let lockers = res.unwrap();
+            assert!(lockers.iter().any(|l| l.pid == pid));
+        }
     }
 
     #[test]

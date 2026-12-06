@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -8,12 +9,21 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, DeleteObject, EndPaint, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
     ScreenToClient,
 };
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -23,8 +33,9 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
+    DragAcceptFiles, DragFinish, DragQueryFileW, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+    FileOpenDialog, HDROP, IFileOpenDialog, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
@@ -43,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
     WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
-use windows_core::{PCWSTR, w};
+use windows_core::{PCWSTR, PWSTR, w};
 
 pub const WM_APP_SNAPSHOT: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
@@ -107,14 +118,99 @@ pub trait WindowHandler: 'static {
     fn ime_position(&self) -> Option<(f32, f32)>;
 }
 
+static ANIM_PERIOD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 pub fn set_animation_timer(hwnd: HWND, active: bool) {
-    // SAFETY: SetTimer/KillTimer manage a 60fps UI timer on the window handle only while animating.
+    // SAFETY: SetTimer/KillTimer manage a 10ms UI timer on the window handle only while animating,
+    // paired with timeBeginPeriod(1)/timeEndPeriod(1) to avoid 15.6ms Windows timer jitter.
     unsafe {
         if active {
-            let _ = SetTimer(Some(hwnd), ANIM_TIMER_ID, 16, None);
+            if !ANIM_PERIOD_ACTIVE.swap(true, Ordering::Relaxed) {
+                let _ = timeBeginPeriod(1);
+            }
+            let _ = SetTimer(Some(hwnd), ANIM_TIMER_ID, 10, None);
         } else {
             let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+            if ANIM_PERIOD_ACTIVE.swap(false, Ordering::Relaxed) {
+                let _ = timeEndPeriod(1);
+            }
         }
+    }
+}
+
+pub fn pick_files_dialog(hwnd: HWND) -> Vec<String> {
+    let mut buf = vec![0u16; 32768];
+    let filter = to_wide("所有文件 (*.*)\0*.*\0");
+    let title = to_wide("选择要检查占用的文件（可多选）");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_ALLOWMULTISELECT
+            | OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: ofn points to valid NUL-terminated strings and a writable 32K UTF-16 buffer.
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for (idx, &ch) in buf.iter().enumerate() {
+        if ch == 0 {
+            if idx == start {
+                break;
+            }
+            parts.push(String::from_utf16_lossy(&buf[start..idx]));
+            start = idx + 1;
+        }
+    }
+    match parts.len() {
+        0 => Vec::new(),
+        1 => parts,
+        _ => {
+            let dir = &parts[0];
+            parts[1..]
+                .iter()
+                .map(|name| format!("{}\\{}", dir.trim_end_matches(['\\', '/']), name))
+                .collect()
+        }
+    }
+}
+
+pub fn pick_folder_dialog(hwnd: HWND) -> Option<String> {
+    // SAFETY: Standard STA COM FileOpenDialog with FOS_PICKFOLDERS; paired CoUninitialize on exit.
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr.is_ok();
+        let result = (|| -> Option<String> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)
+                .ok()?;
+            dialog.SetTitle(w!("选择要检查占用的文件夹")).ok()?;
+            if dialog.Show(Some(hwnd)).is_err() {
+                return None;
+            }
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            path
+        })();
+        if need_uninit {
+            CoUninitialize();
+        }
+        result
     }
 }
 
@@ -774,6 +870,11 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if ANIM_PERIOD_ACTIVE.swap(false, Ordering::Relaxed) {
+                unsafe {
+                    let _ = timeEndPeriod(1);
+                }
+            }
             if state.tray_added {
                 remove_tray_icon(hwnd);
             }

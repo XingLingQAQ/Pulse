@@ -19,8 +19,8 @@ mod wait_chain;
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{is_elevated, is_taskmgr_replaced, set_taskmgr_replacement};
 pub use lock::{
-    FileLockerInfo, find_file_lockers, find_file_lockers_with_processes, format_lock_error,
-    normalize_lock_path,
+    FileLockerInfo, find_file_lockers, find_file_lockers_with_processes, find_lockers_for_paths,
+    format_lock_error, normalize_lock_path, parse_lock_paths,
 };
 pub use peb::{ProcessEnvInfo, inspect_process_env};
 pub use ports::{ListeningPort, PortProtocol};
@@ -88,6 +88,7 @@ pub struct ProcessSample {
     pub exe_path: String,
     pub file_description: String,
     pub window_title: String,
+    pub subprocess_role: String,
     pub user: String,
     pub arch: String,
     pub integrity: String,
@@ -312,6 +313,7 @@ impl SystemCollector {
                 };
                 process.exe_path = meta.exe_path.clone();
                 process.file_description = meta.file_description.clone();
+                process.subprocess_role = meta.subprocess_role.clone();
                 process.user = meta.user.clone();
                 process.arch = meta.arch.clone();
                 process.integrity = meta.integrity.clone();

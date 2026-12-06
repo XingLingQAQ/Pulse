@@ -4,7 +4,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
-    ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM,
+    ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM, RECT,
 };
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LookupAccountSidW,
@@ -35,8 +35,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible,
-    SW_SHOWNORMAL,
+    EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible,
+    SW_SHOWNORMAL, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, s, w};
 
@@ -510,6 +511,38 @@ pub(crate) struct ProcessMeta {
     pub user: String,
     pub arch: String,
     pub integrity: String,
+    pub subprocess_role: String,
+}
+
+pub fn classify_subprocess_role(cmd_line: &str) -> Option<&'static str> {
+    let lower = cmd_line.to_lowercase();
+    let idx = lower.find("--type=")?;
+    let rest = &lower[idx + "--type=".len()..];
+    let proc_type = rest
+        .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .next()
+        .unwrap_or("");
+    match proc_type {
+        "gpu-process" => Some("GPU 进程"),
+        "renderer" => Some("渲染进程"),
+        "utility" => {
+            if lower.contains("network.mojom.networkservice") {
+                Some("网络服务")
+            } else if lower.contains("audio.mojom.audioservice") {
+                Some("音频服务")
+            } else if lower.contains("storage.mojom.storageservice") {
+                Some("存储服务")
+            } else {
+                Some("实用工具")
+            }
+        }
+        "crashpad-handler" => Some("崩溃报告"),
+        "ppapi" => Some("插件进程"),
+        "extension" => Some("扩展程序"),
+        "zygote" => Some("Zygote 进程"),
+        "broker" => Some("代理进程"),
+        _ => None,
+    }
 }
 
 pub(crate) fn query_process_meta(
@@ -550,6 +583,11 @@ pub(crate) fn query_process_meta(
 
     let (user, integrity) = query_token_info(handle);
     let arch = query_process_arch(handle);
+    let subprocess_role = nt::command_line(handle)
+        .ok()
+        .and_then(|cmd| classify_subprocess_role(&cmd))
+        .unwrap_or("")
+        .to_owned();
 
     ProcessMeta {
         exe_path,
@@ -557,6 +595,7 @@ pub(crate) fn query_process_meta(
         user,
         arch,
         integrity,
+        subprocess_role,
     }
 }
 
@@ -787,9 +826,81 @@ pub(crate) fn query_efficiency_mode(pid: u32) -> bool {
         && (state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) != 0
 }
 
+pub(crate) fn is_noise_window_title(title: &str) -> bool {
+    matches!(
+        title,
+        "Default IME"
+            | "MSCTFIME UI"
+            | "Chrome Legacy Window"
+            | "GDI+ Window"
+            | "OleMainThreadWndName"
+            | "Program Manager"
+    )
+}
+
+pub(crate) fn select_best_window_title(candidates: &[(i32, String)]) -> String {
+    let mut best_score = i32::MIN;
+    let mut best_title = String::new();
+    let mut distinct_main = 0usize;
+    let mut seen_main: Vec<&str> = Vec::new();
+    for (score, title) in candidates {
+        if title.is_empty() || is_noise_window_title(title) {
+            continue;
+        }
+        if *score >= 30 && !seen_main.iter().any(|t| t.eq_ignore_ascii_case(title)) {
+            seen_main.push(title.as_str());
+            distinct_main += 1;
+        }
+        if *score > best_score {
+            best_score = *score;
+            best_title.clone_from(title);
+        }
+    }
+    if distinct_main > 1 && !best_title.is_empty() {
+        format!("{best_title} (+{} 窗口)", distinct_main - 1)
+    } else {
+        best_title
+    }
+}
+
 pub(crate) fn collect_window_titles() -> HashMap<u32, (String, bool)> {
+    struct EnumState {
+        candidates: HashMap<u32, Vec<(i32, String)>>,
+        hung: HashMap<u32, bool>,
+    }
+
+    struct UwpChildCtx {
+        parent_pid: u32,
+        title: String,
+        score: i32,
+        state: *mut EnumState,
+    }
+
+    unsafe extern "system" fn enum_child_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam is a valid UwpChildCtx owned by enum_cb during synchronous EnumChildWindows.
+        unsafe {
+            let ctx = &*(lparam.0 as *const UwpChildCtx);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid > 4 && pid != ctx.parent_pid {
+                let mut cls = [0u16; 64];
+                let clen = GetClassNameW(hwnd, &mut cls) as usize;
+                let cls_name = String::from_utf16_lossy(&cls[..clen.min(cls.len())]);
+                if cls_name == "Windows.UI.Core.CoreWindow" {
+                    let st = &mut *ctx.state;
+                    st.candidates
+                        .entry(pid)
+                        .or_default()
+                        .push((ctx.score + 5, ctx.title.clone()));
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+    }
+
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: lparam is a valid pointer to HashMap<u32, (String, bool)> owned by collect_window_titles.
+        // SAFETY: lparam is a valid pointer to EnumState owned by collect_window_titles.
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() {
                 return BOOL(1);
@@ -809,28 +920,82 @@ pub(crate) fn collect_window_titles() -> HashMap<u32, (String, bool)> {
                 String::new()
             };
             let hung = IsHungAppWindow(hwnd).as_bool();
-            if title.is_empty() && !hung {
+            let st = &mut *(lparam.0 as *mut EnumState);
+            if hung {
+                *st.hung.entry(pid).or_insert(false) = true;
+            }
+            if title.is_empty() || is_noise_window_title(&title) {
                 return BOOL(1);
             }
-            let map = &mut *(lparam.0 as *mut HashMap<u32, (String, bool)>);
-            map.entry(pid)
-                .and_modify(|entry| {
-                    if entry.0.is_empty() && !title.is_empty() {
-                        entry.0 = title.clone();
-                    }
-                    entry.1 |= hung;
-                })
-                .or_insert((title, hung));
+
+            let owner = GetWindow(hwnd, GW_OWNER).ok();
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let mut rc = RECT::default();
+            let has_area = GetWindowRect(hwnd, &mut rc).is_ok()
+                && (rc.right - rc.left) > 100
+                && (rc.bottom - rc.top) > 100;
+
+            let mut score = 10;
+            if owner.is_none() {
+                score += 20;
+            }
+            if (ex_style & WS_EX_TOOLWINDOW.0) == 0 {
+                score += 20;
+            }
+            if has_area {
+                score += 10;
+            }
+
+            st.candidates
+                .entry(pid)
+                .or_default()
+                .push((score, title.clone()));
+
+            let mut cls = [0u16; 64];
+            let clen = GetClassNameW(hwnd, &mut cls) as usize;
+            if clen > 0 {
+                let cls_name = String::from_utf16_lossy(&cls[..clen.min(cls.len())]);
+                if cls_name == "ApplicationFrameWindow" {
+                    let ctx = UwpChildCtx {
+                        parent_pid: pid,
+                        title,
+                        score,
+                        state: st as *mut EnumState,
+                    };
+                    let _ = EnumChildWindows(
+                        Some(hwnd),
+                        Some(enum_child_cb),
+                        LPARAM(&ctx as *const _ as isize),
+                    );
+                }
+            }
             BOOL(1)
         }
     }
 
-    let mut map: HashMap<u32, (String, bool)> = HashMap::new();
-    // SAFETY: enum_cb only writes to `map` during the synchronous EnumWindows call.
+    let mut state = EnumState {
+        candidates: HashMap::new(),
+        hung: HashMap::new(),
+    };
+    // SAFETY: enum_cb only writes to `state` during the synchronous EnumWindows call.
     unsafe {
-        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut map as *mut _ as isize));
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut state as *mut _ as isize));
     }
-    map
+
+    let mut result = HashMap::new();
+    for (pid, list) in state.candidates {
+        let best = select_best_window_title(&list);
+        let hung = state.hung.remove(&pid).unwrap_or(false);
+        if !best.is_empty() || hung {
+            result.insert(pid, (best, hung));
+        }
+    }
+    for (pid, hung) in state.hung {
+        if hung {
+            result.entry(pid).or_insert((String::new(), true));
+        }
+    }
+    result
 }
 
 #[cfg(test)]
