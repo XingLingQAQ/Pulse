@@ -84,6 +84,7 @@ fn process(pid: u32, ppid: u32) -> ProcessSample {
         cpu_percent: 0.0,
         private_working_set: 0,
         disk_bytes_per_sec: 0,
+        net_bps: 0,
         threads: 1,
         handles: 1,
         priority_base: 8,

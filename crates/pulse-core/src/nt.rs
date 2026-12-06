@@ -262,6 +262,7 @@ pub(super) fn parse_processes(
                 cpu_percent: 0.0,
                 private_working_set: info.working_set_private_size,
                 disk_bytes_per_sec: 0,
+                net_bps: 0,
                 threads: info.number_of_threads,
                 handles: info.handle_count,
                 priority_base: info.base_priority,

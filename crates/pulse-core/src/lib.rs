@@ -98,6 +98,7 @@ pub struct ProcessSample {
     pub cpu_percent: f32,
     pub private_working_set: u64,
     pub disk_bytes_per_sec: u64,
+    pub net_bps: u64,
     pub threads: u32,
     pub handles: u32,
     pub priority_base: i32,
@@ -241,6 +242,7 @@ pub struct SystemCollector {
     previous_cores: Vec<nt::CorePerfCounters>,
     gpu: gpu::GpuCollector,
     previous_network: Option<net::NetworkCounters>,
+    net_tracker: net::ProcessNetTracker,
 }
 
 impl SystemCollector {
@@ -264,6 +266,7 @@ impl SystemCollector {
             previous_cores: Vec::new(),
             gpu: gpu::GpuCollector::new(),
             previous_network: None,
+            net_tracker: net::ProcessNetTracker::default(),
         })
     }
 
@@ -297,6 +300,7 @@ impl SystemCollector {
         let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
         self.previous_cores = curr_cores;
         let (gpu_utilization_percent, gpu_per_pid) = self.gpu.sample_with_processes();
+        let net_per_pid = self.net_tracker.sample(elapsed_secs);
         let mut summary = SystemSummary {
             memory_used_bytes: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
             memory_total_bytes: memory.ullTotalPhys,
@@ -338,6 +342,7 @@ impl SystemCollector {
                 process.user_percent = user_pct;
             }
             process.disk_bytes_per_sec = disk;
+            process.net_bps = net_per_pid.get(&process.pid).copied().unwrap_or(0);
             process.gpu_percent = gpu_per_pid.get(&process.pid).copied().unwrap_or(0.0);
 
             if process.pid > 4 {

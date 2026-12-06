@@ -68,6 +68,7 @@ pub struct ProcessRow {
     pub memory_bytes: u64,
     pub commit_bytes: u64,
     pub disk_bytes_per_sec: u64,
+    pub net_bps: u64,
     pub read_total_bytes: u64,
     pub write_total_bytes: u64,
     pub threads: u32,
@@ -152,6 +153,7 @@ impl From<&ProcessSample> for ProcessRow {
             memory_bytes: process.private_working_set,
             commit_bytes: process.commit_bytes,
             disk_bytes_per_sec: process.disk_bytes_per_sec,
+            net_bps: process.net_bps,
             read_total_bytes: process.read_total_bytes,
             write_total_bytes: process.write_total_bytes,
             threads: process.threads,
@@ -943,6 +945,7 @@ fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> 
                 row.disk_bytes_per_sec = row
                     .disk_bytes_per_sec
                     .saturating_add(process.disk_bytes_per_sec);
+                row.net_bps = row.net_bps.saturating_add(process.net_bps);
                 row.threads = row.threads.saturating_add(process.threads);
                 row.handles = row.handles.saturating_add(process.handles);
                 row.commit_bytes = row.commit_bytes.saturating_add(process.commit_bytes);

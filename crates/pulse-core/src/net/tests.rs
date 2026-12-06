@@ -21,17 +21,17 @@ fn interface(name: &str, hardware: bool, rx: u64, tx: u64) -> MIB_IF_ROW2 {
 }
 
 #[test]
-fn hardware_interfaces_exclude_virtual_duplicates() {
+fn physical_and_virtual_adapters_count_while_filters_are_excluded() {
     let mut filter = interface("filter", false, 1000, 2000);
-    filter.InterfaceAndOperStatusFlags._bitfield = 2;
+    filter.InterfaceAndOperStatusFlags._bitfield = FILTER_INTERFACE;
     let rows = [
-        interface("virtual", false, 1000, 2000),
+        interface("vEthernet (Hyper-V)", false, 500, 700),
         filter,
         interface("以太网 🖧\0ignored", true, 100, 200),
         interface("Wi-Fi", true, 300, 400),
     ];
     let (counters, name) = summarize_interfaces(&rows);
-    assert_eq!((counters.rx_bytes, counters.tx_bytes), (400, 600));
+    assert_eq!((counters.rx_bytes, counters.tx_bytes), (900, 1300));
     assert_eq!(name, "以太网 🖧");
 }
 

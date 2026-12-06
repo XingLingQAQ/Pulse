@@ -196,6 +196,7 @@ pub enum UiAction {
     ToggleFloatingPillLocked,
     ToggleFloatingPillSnapEdge,
     ToggleFloatingPillAutoHide,
+    ToggleDockToTaskbar,
     ToggleIfeo,
     StartWindowSpy,
     ToggleWindowTopmostPid(u32),
@@ -377,6 +378,7 @@ pub struct PulseUi {
     pub floating_pill_locked: bool,
     pub floating_pill_snap_edge: bool,
     pub floating_pill_auto_hide_fullscreen: bool,
+    pub dock_to_taskbar: bool,
     pub launch_at_startup: bool,
     pub always_on_top: bool,
     pub default_tab: u8,
@@ -658,6 +660,7 @@ impl PulseUi {
             floating_pill_locked: false,
             floating_pill_snap_edge: true,
             floating_pill_auto_hide_fullscreen: true,
+            dock_to_taskbar: false,
             launch_at_startup: false,
             always_on_top: false,
             default_tab: 0,
@@ -1338,9 +1341,10 @@ impl PulseUi {
             .list_content_h
             .max((total_rows as f32) * (self.row_height() + 1.0));
         let max_scroll = (content_h - self.list_viewport.h).max(0.0);
-        let prev = self.scroll_target;
-        self.scroll_target = (self.scroll_target - wheel_steps * 84.0).clamp(0.0, max_scroll);
-        (self.scroll_target - prev).abs() > 0.1
+        let prev = self.scroll_offset;
+        self.scroll_offset = (self.scroll_offset - wheel_steps * 84.0).clamp(0.0, max_scroll);
+        self.scroll_target = self.scroll_offset;
+        (self.scroll_offset - prev).abs() > 0.01
     }
 
     pub fn scroll_at(&mut self, x: f32, y: f32, wheel_steps: f32, total_rows: usize) -> bool {
@@ -1375,10 +1379,11 @@ impl PulseUi {
         if self.drawer_panel_rect.w > 0.0 && self.drawer_panel_rect.contains(x, y) {
             if self.drawer_viewport.w > 0.0 {
                 let max_scroll = (self.drawer_content_h - self.drawer_viewport.h).max(0.0);
-                let prev = self.drawer_scroll_target;
-                self.drawer_scroll_target =
-                    (self.drawer_scroll_target - wheel_steps * 72.0).clamp(0.0, max_scroll);
-                return (self.drawer_scroll_target - prev).abs() > 0.1;
+                let prev = self.drawer_scroll_offset;
+                self.drawer_scroll_offset =
+                    (self.drawer_scroll_offset - wheel_steps * 72.0).clamp(0.0, max_scroll);
+                self.drawer_scroll_target = self.drawer_scroll_offset;
+                return (self.drawer_scroll_offset - prev).abs() > 0.01;
             }
             return false;
         }
@@ -1394,9 +1399,10 @@ impl PulseUi {
             .max((total_rows as f32) * (self.row_height() + 1.0));
         let max_scroll = (content_h - self.list_viewport.h).max(0.0);
         let step = (self.list_viewport.h * 0.85).max(self.row_height() * 4.0);
-        let prev = self.scroll_target;
-        self.scroll_target = (self.scroll_target + pages * step).clamp(0.0, max_scroll);
-        (self.scroll_target - prev).abs() > 0.1
+        let prev = self.scroll_offset;
+        self.scroll_offset = (self.scroll_offset + pages * step).clamp(0.0, max_scroll);
+        self.scroll_target = self.scroll_offset;
+        (self.scroll_offset - prev).abs() > 0.01
     }
 
     pub fn scroll_to_edge(&mut self, bottom: bool, total_rows: usize) -> bool {
@@ -1404,9 +1410,10 @@ impl PulseUi {
             .list_content_h
             .max((total_rows as f32) * (self.row_height() + 1.0));
         let max_scroll = (content_h - self.list_viewport.h).max(0.0);
-        let prev = self.scroll_target;
-        self.scroll_target = if bottom { max_scroll } else { 0.0 };
-        (self.scroll_target - prev).abs() > 0.1
+        let prev = self.scroll_offset;
+        self.scroll_offset = if bottom { max_scroll } else { 0.0 };
+        self.scroll_target = self.scroll_offset;
+        (self.scroll_offset - prev).abs() > 0.01
     }
 
     pub fn is_resize_hover(&self, x: f32, y: f32) -> bool {
@@ -2925,7 +2932,7 @@ impl PulseUi {
             "名称",
             Rect::new(hdr_r.x, hdr_r.y, name_w, hdr_r.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         let mut cx = hdr_r.x + name_w;
@@ -2935,7 +2942,7 @@ impl PulseUi {
                 "PID",
                 Rect::new(cx, hdr_r.y, pid_w, hdr_r.h),
                 FontStyle::SmallMono,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_3,
             );
             cx += pid_w;
@@ -2956,7 +2963,7 @@ impl PulseUi {
             "CPU",
             Rect::new(cx, hdr_r.y, cpu_w, hdr_r.h),
             FontStyle::Small,
-            TextAlign::Right,
+            TextAlign::Center,
             t.text_3,
         );
         cx += cpu_w;
@@ -2966,7 +2973,7 @@ impl PulseUi {
                 "GPU",
                 Rect::new(cx, hdr_r.y, gpu_w, hdr_r.h),
                 FontStyle::Small,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_3,
             );
             cx += gpu_w;
@@ -2976,7 +2983,7 @@ impl PulseUi {
             "内存",
             Rect::new(cx, hdr_r.y, mem_w, hdr_r.h),
             FontStyle::Small,
-            TextAlign::Right,
+            TextAlign::Center,
             t.text_3,
         );
         cx += mem_w;
@@ -2986,7 +2993,7 @@ impl PulseUi {
                 "磁盘",
                 Rect::new(cx, hdr_r.y, disk_w, hdr_r.h),
                 FontStyle::Small,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_3,
             );
             cx += disk_w;
@@ -2997,7 +3004,7 @@ impl PulseUi {
                 "网络",
                 Rect::new(cx, hdr_r.y, net_w, hdr_r.h),
                 FontStyle::Small,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_3,
             );
             cx += net_w;
@@ -3008,7 +3015,7 @@ impl PulseUi {
                 "线程/句柄",
                 Rect::new(cx, hdr_r.y, thr_w, hdr_r.h),
                 FontStyle::Small,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_3,
             );
             cx += thr_w;
@@ -3019,7 +3026,7 @@ impl PulseUi {
                 "端口",
                 Rect::new(cx, hdr_r.y, port_w, hdr_r.h),
                 FontStyle::Small,
-                TextAlign::Right,
+                TextAlign::Center,
                 t.text_3,
             );
         }
@@ -3294,12 +3301,27 @@ impl PulseUi {
                 vx += disk_w;
             }
             if self.show_col_net {
+                let net_txt = if row.net_bps >= 1024 * 1024 {
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!("{:.1} MB/s", row.net_bps as f64 / (1024.0 * 1024.0)),
+                    )
+                } else if row.net_bps >= 1024 {
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!("{:.1} KB/s", row.net_bps as f64 / 1024.0),
+                    )
+                } else if row.net_bps > 0 {
+                    format_text(&mut self.fmt_buf, format_args!("{} B/s", row.net_bps))
+                } else {
+                    "—"
+                };
                 self.painter.draw_text(
-                    "—",
+                    net_txt,
                     Rect::new(vx, rr.y, net_w, rr.h),
                     FontStyle::Mono,
                     TextAlign::Right,
-                    t.text_3,
+                    if row.net_bps > 0 { t.text_1 } else { t.text_3 },
                 );
                 vx += net_w;
             }
@@ -5498,7 +5520,7 @@ impl PulseUi {
             "应用",
             Rect::new(hdr.x, hdr.y, name_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         self.push_col_divider(hdr.x + name_w, hdr, 3, 0, 200.0, 120.0, 720.0, false);
@@ -5506,7 +5528,7 @@ impl PulseUi {
             "命令行 / 路径",
             Rect::new(hdr.x + name_w, hdr.y, cmd_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         self.push_col_divider(hdr.x + name_w + cmd_w, hdr, 3, 1, 104.0, 56.0, 320.0, true);
@@ -5514,7 +5536,7 @@ impl PulseUi {
             "来源",
             Rect::new(hdr.x + name_w + cmd_w, hdr.y, src_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         self.draw_static_col_divider(hdr.x + name_w + cmd_w + src_w, hdr);
@@ -5522,7 +5544,7 @@ impl PulseUi {
             "状态",
             Rect::new(hdr.x + name_w + cmd_w + src_w, hdr.y, state_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Right,
+            TextAlign::Center,
             t.text_3,
         );
 
@@ -5638,7 +5660,7 @@ impl PulseUi {
             "用户",
             Rect::new(hdr.x, hdr.y, user_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         let mut cx = hdr.x + user_w;
@@ -5647,7 +5669,7 @@ impl PulseUi {
             "会话",
             Rect::new(cx, hdr.y, sess_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         cx += sess_w;
@@ -5656,7 +5678,7 @@ impl PulseUi {
             "状态",
             Rect::new(cx, hdr.y, st_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         cx += st_w;
@@ -5665,7 +5687,7 @@ impl PulseUi {
             "CPU",
             Rect::new(cx, hdr.y, cpu_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Right,
+            TextAlign::Center,
             t.text_3,
         );
         cx += cpu_w;
@@ -5674,7 +5696,7 @@ impl PulseUi {
             "内存",
             Rect::new(cx, hdr.y, mem_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Right,
+            TextAlign::Center,
             t.text_3,
         );
         cx += mem_w;
@@ -5683,7 +5705,7 @@ impl PulseUi {
             "操作",
             Rect::new(cx, hdr.y, act_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Right,
+            TextAlign::Center,
             t.text_3,
         );
 
@@ -5845,7 +5867,7 @@ impl PulseUi {
             "名称",
             Rect::new(hdr.x, hdr.y, name_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         let mut cx = hdr.x + name_w;
@@ -5854,16 +5876,16 @@ impl PulseUi {
             "PID",
             Rect::new(cx, hdr.y, pid_w, hdr.h),
             FontStyle::SmallMono,
-            TextAlign::Right,
+            TextAlign::Center,
             t.text_3,
         );
         cx += pid_w;
         self.push_col_divider(cx, hdr, 1, 1, 62.0, 56.0, 320.0, false);
         self.painter.draw_text(
             "状态",
-            Rect::new(cx + 10.0, hdr.y, (st_w - 10.0).max(20.0), hdr.h),
+            Rect::new(cx, hdr.y, st_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         cx += st_w;
@@ -5872,7 +5894,7 @@ impl PulseUi {
             "用户名",
             Rect::new(cx, hdr.y, user_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         cx += user_w;
@@ -5881,7 +5903,7 @@ impl PulseUi {
             "CPU",
             Rect::new(cx, hdr.y, cpu_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Right,
+            TextAlign::Center,
             t.text_3,
         );
         cx += cpu_w;
@@ -5890,7 +5912,7 @@ impl PulseUi {
             "工作集",
             Rect::new(cx, hdr.y, mem_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Right,
+            TextAlign::Center,
             t.text_3,
         );
         cx += mem_w;
@@ -5899,16 +5921,16 @@ impl PulseUi {
             "架构",
             Rect::new(cx, hdr.y, arch_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Right,
+            TextAlign::Center,
             t.text_3,
         );
         cx += arch_w;
         self.draw_static_col_divider(cx, hdr);
         self.painter.draw_text(
             "描述",
-            Rect::new(cx + 12.0, hdr.y, desc_w - 12.0, hdr.h),
+            Rect::new(cx, hdr.y, desc_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
 
@@ -6113,7 +6135,7 @@ impl PulseUi {
             "名称",
             Rect::new(hdr.x, hdr.y, name_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         let mut cx = hdr.x + name_w;
@@ -6122,16 +6144,16 @@ impl PulseUi {
             "PID",
             Rect::new(cx, hdr.y, pid_w, hdr.h),
             FontStyle::SmallMono,
-            TextAlign::Right,
+            TextAlign::Center,
             t.text_3,
         );
         cx += pid_w;
         self.push_col_divider(cx, hdr, 2, 1, 66.0, 56.0, 320.0, false);
         self.painter.draw_text(
             "描述",
-            Rect::new(cx + 12.0, hdr.y, (desc_w - 12.0).max(20.0), hdr.h),
+            Rect::new(cx, hdr.y, desc_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         cx += desc_w;
@@ -6140,7 +6162,7 @@ impl PulseUi {
             "状态",
             Rect::new(cx, hdr.y, st_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         cx += st_w;
@@ -6149,7 +6171,7 @@ impl PulseUi {
             "启动类型",
             Rect::new(cx, hdr.y, type_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Left,
+            TextAlign::Center,
             t.text_3,
         );
         cx += type_w;
@@ -6158,7 +6180,7 @@ impl PulseUi {
             "操作",
             Rect::new(cx, hdr.y, act_w, hdr.h),
             FontStyle::Small,
-            TextAlign::Right,
+            TextAlign::Center,
             t.text_3,
         );
 
@@ -6622,7 +6644,7 @@ impl PulseUi {
                     "进程",
                     Rect::new(hdr.x, hdr.y, proc_w, hdr.h),
                     FontStyle::Small,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     t.text_3,
                 );
                 let mut cx = hdr.x + proc_w;
@@ -6631,16 +6653,16 @@ impl PulseUi {
                     "PID",
                     Rect::new(cx, hdr.y, pid_w, hdr.h),
                     FontStyle::SmallMono,
-                    TextAlign::Right,
+                    TextAlign::Center,
                     t.text_3,
                 );
                 cx += pid_w;
                 self.draw_static_col_divider(cx, hdr);
                 self.painter.draw_text(
                     "类型 / 状态",
-                    Rect::new(cx + 12.0, hdr.y, type_w - 12.0, hdr.h),
+                    Rect::new(cx, hdr.y, type_w, hdr.h),
                     FontStyle::Small,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     t.text_3,
                 );
                 cx += type_w;
@@ -6649,7 +6671,7 @@ impl PulseUi {
                     "完整路径",
                     Rect::new(cx, hdr.y, path_w, hdr.h),
                     FontStyle::Small,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     t.text_3,
                 );
                 cx += path_w;
@@ -6658,7 +6680,7 @@ impl PulseUi {
                     "操作",
                     Rect::new(cx, hdr.y, act_w, hdr.h),
                     FontStyle::Small,
-                    TextAlign::Right,
+                    TextAlign::Center,
                     t.text_3,
                 );
 
@@ -6869,7 +6891,7 @@ impl PulseUi {
                     "协议",
                     Rect::new(hdr.x, hdr.y, proto_w, hdr.h),
                     FontStyle::Small,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     t.text_3,
                 );
                 let mut cx = hdr.x + proto_w;
@@ -6878,7 +6900,7 @@ impl PulseUi {
                     "本地地址:端口",
                     Rect::new(cx, hdr.y, addr_w, hdr.h),
                     FontStyle::Small,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     t.text_3,
                 );
                 cx += addr_w;
@@ -6887,7 +6909,7 @@ impl PulseUi {
                     "状态",
                     Rect::new(cx, hdr.y, state_w, hdr.h),
                     FontStyle::Small,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     t.text_3,
                 );
                 cx += state_w;
@@ -6896,7 +6918,7 @@ impl PulseUi {
                     "所属进程",
                     Rect::new(cx, hdr.y, proc_w, hdr.h),
                     FontStyle::Small,
-                    TextAlign::Left,
+                    TextAlign::Center,
                     t.text_3,
                 );
                 cx += proc_w;
@@ -6905,7 +6927,7 @@ impl PulseUi {
                     "PID",
                     Rect::new(cx, hdr.y, pid_w, hdr.h),
                     FontStyle::SmallMono,
-                    TextAlign::Right,
+                    TextAlign::Center,
                     t.text_3,
                 );
                 cx += pid_w;
@@ -6914,7 +6936,7 @@ impl PulseUi {
                     "操作",
                     Rect::new(cx, hdr.y, act_w, hdr.h),
                     FontStyle::Small,
-                    TextAlign::Right,
+                    TextAlign::Center,
                     t.text_3,
                 );
 
@@ -7811,6 +7833,7 @@ impl PulseUi {
             5 => "服务",
             6 => "占用与端口",
             7 => "内存清理",
+            8 => "个性化设置",
             _ => "进程",
         };
         let dt_row = Rect::new(px, y + 348.0, pw, 58.0);
@@ -7865,7 +7888,7 @@ impl PulseUi {
             t.text_3,
         );
         y += 22.0;
-        let pill_card_h = 406.0;
+        let pill_card_h = 464.0;
         let pill_card = Rect::new(px, y, pw, pill_card_h);
         self.painter.fill_rounded_rect(pill_card, 10.0, t.panel);
         self.painter
@@ -8026,6 +8049,16 @@ impl PulseUi {
             "检测到全屏游戏或视频时自动隐藏浮窗，退出全屏后恢复",
             self.floating_pill_auto_hide_fullscreen,
             UiAction::ToggleFloatingPillAutoHide,
+        );
+        self.painter
+            .draw_line(px, y + 406.5, px + pw, y + 406.5, 1.0, t.border);
+
+        self.draw_setting_row_switch(
+            Rect::new(px, y + 406.0, pw, 58.0),
+            "固定到任务栏显示",
+            "停靠在系统托盘区左侧的任务栏内部，关闭后恢复自由悬浮坐标",
+            self.dock_to_taskbar,
+            UiAction::ToggleDockToTaskbar,
         );
         y += pill_card_h + 22.0;
 
@@ -9739,6 +9772,25 @@ mod tests {
             let _ = ui.scroll_to_edge(true, 10);
             let _ = ui.palette_suggestions(&state);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_and_drawer_scroll_apply_immediately_with_fractional_deltas() -> windows_core::Result<()>
+    {
+        let mut ui = PulseUi::new(96)?;
+        ui.list_viewport = Rect::new(200.0, 100.0, 600.0, 400.0);
+        ui.list_content_h = 2000.0;
+        assert!(ui.scroll_at(300.0, 200.0, -0.25, 0));
+        assert!((ui.scroll_offset - 21.0).abs() < 0.01);
+        assert_eq!(ui.scroll_offset, ui.scroll_target);
+
+        ui.drawer_panel_rect = Rect::new(840.0, 50.0, 360.0, 600.0);
+        ui.drawer_viewport = Rect::new(850.0, 120.0, 340.0, 400.0);
+        ui.drawer_content_h = 1200.0;
+        assert!(ui.scroll_at(900.0, 200.0, -0.5, 0));
+        assert!((ui.drawer_scroll_offset - 36.0).abs() < 0.01);
+        assert_eq!(ui.drawer_scroll_offset, ui.drawer_scroll_target);
         Ok(())
     }
 

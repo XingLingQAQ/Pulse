@@ -41,6 +41,7 @@ pub struct PillDisplayConfig {
     pub show_net: bool,
     pub show_gpu: bool,
     pub show_bars: bool,
+    pub dock_to_taskbar: bool,
 }
 
 impl Default for PillDisplayConfig {
@@ -52,13 +53,19 @@ impl Default for PillDisplayConfig {
             show_net: true,
             show_gpu: true,
             show_bars: true,
+            dock_to_taskbar: false,
         }
     }
 }
 
 pub fn pill_dimensions(cfg: &PillDisplayConfig, has_gpu_sample: bool) -> (f32, f32) {
     let show_gpu = cfg.show_gpu && has_gpu_sample;
-    match cfg.style {
+    let style = if cfg.dock_to_taskbar && cfg.style == PillStyle::Card {
+        PillStyle::Compact
+    } else {
+        cfg.style
+    };
+    match style {
         PillStyle::Compact => {
             let mut w = 24.0;
             let mut segs = 0;
@@ -203,7 +210,12 @@ impl FloatingPillView {
         self.height = h;
         self.clean_btn_rect = None;
 
-        let radius = match cfg.style {
+        let effective_style = if cfg.dock_to_taskbar && cfg.style == PillStyle::Card {
+            PillStyle::Compact
+        } else {
+            cfg.style
+        };
+        let radius = match effective_style {
             PillStyle::Compact => 10.0,
             PillStyle::Card => 10.0,
             PillStyle::Micro => 7.0,
@@ -217,7 +229,7 @@ impl FloatingPillView {
         let cpu = cpu_pct.round().clamp(0.0, 100.0) as u8;
         let mem = mem_pct.round().clamp(0.0, 100.0) as u8;
 
-        match cfg.style {
+        match effective_style {
             PillStyle::Compact => {
                 self.painter.fill_circle(12.0, h * 0.5, 3.0, dot_color);
                 let mut x = 21.0;
