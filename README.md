@@ -1,65 +1,60 @@
-<p align="center">
-  <img src="assets/pulse-icon.svg" width="96" height="96" alt="Pulse Icon" />
-</p>
+<div align="center">
+  <img src="assets/pulse-icon.svg" width="84" height="84" alt="Pulse Icon" />
+  <h1>Pulse</h1>
+  <p>不到 1 MB 的原生 Windows 任务管理器，Rust + Direct2D 实现，不套浏览器。</p>
+  <p>
+    <img src="https://img.shields.io/badge/version-v0.1.0-111827?style=flat-square" alt="v0.1.0" />
+    <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%2F%20Server-1d4ed8?style=flat-square" alt="Windows 10/11 / Server" />
+    <img src="https://img.shields.io/badge/lang-Rust-b45309?style=flat-square" alt="Rust" />
+    <img src="https://img.shields.io/badge/binary-%3C%201%20MB-047857?style=flat-square" alt="< 1 MB" />
+  </p>
+</div>
 
-# Pulse
+## 为什么写 Pulse
 
-极简、原生、低占用的 Windows 任务管理器替代工具（Rust + `windows-rs` + `taffy` + Direct2D / DirectWrite）。
+Windows 11 自带的任务管理器越来越重，切个标签页常常要等一下；而用 Electron 或 WebView 套壳做的系统工具，自己先吃掉一两百 MB 内存，实在有点本末倒置。
 
-## 核心特性
+写 Pulse 就是想要一个点开就用、后台挂托盘只占几 MB、顺手把查文件占用、查端口、清内存这些常用排障工具都收在一起的单文件程序。没有安装向导，也不依赖外部运行库。
 
-- **极致轻量**：单文件发布体积 `< 1 MB`（目标 `< 4 MB`）；事件驱动按需重绘，空闲 CPU 接近 `0%`；最小化到系统托盘主动释放 Direct2D 画布以压缩常驻内存。
-- **桌面与服务器通吃**：桌面环境优先 Direct2D 硬件加速，无独显 Windows Server / RDP 自动回退 Direct2D 软件光栅，ClearType 锐利中文显示。
-- **三栏原生 Win11 标题栏与运行新任务**：左侧页标题 + 实时 CPU/内存胶囊、居中 380px 搜索框（支持 `Ctrl+F` 与中文 IME 候选框跟随）、右侧 `+ 运行新任务` 弹窗（`ShellExecuteW` 支持可选管理员提权）与贴边原生控制按钮。
-- **真实应用图标与原生级名称/状态**：基于后台异步线程非阻塞提取 32-bit RGBA 应用图标，优选非工具/非隐藏顶层主窗口及 UWP `ApplicationFrameHost` 真实页面标题，并对 Chromium/Edge/Electron/VS Code 无窗口子进程解析 `--type=` 中文角色（`GPU 进程`、`网络服务`、`音频服务`、`渲染进程`等）；新增独立 `状态` 列（`效率模式` / `已挂起` / `无响应`）；支持双击应用组/父进程展开折叠、双击叶子进程直接打开 360px 专业检查器。
-- **普通 / 专业双模式与 4 标签检查器**：
-  - **普通模式**：自动聚合同名应用子进程 CPU/内存/磁盘占用，支持按应用/后台/高占用筛选、排序与分组展开查看子进程。
-  - **专业模式**：展开 PID 与主监听端口列、PPID 进程树视图与右侧 360px 4 标签检查器（`概览`、`线程`、`句柄/端口`、`模块`），支持命令行复制、打开目录、优先级/CPU 核心亲和性调整、挂起/恢复与结束进程树。
-- **完整系统管理视图**：覆盖 `进程`、`性能`（60 秒环形缓冲折线图与分段胶囊切换逻辑核心网格）、`启动应用`（非破坏性 `StartupApproved` 开关）、`用户`（WTS 会话聚合与断开/注销）、`详细信息`（高密度平铺与架构/描述展示）、`服务`（SCM 服务枚举与启动/停止/重启）、`占用与端口`（`文件占用` + `端口与网络` 双视图一体化工作台）及底部居中排版的 `设置`（浅色/深色主题、采样频率、托盘行为、IFEO 接管 `taskmgr.exe` 与渲染引擎切换）。
-- **极简交互与 60fps 滚动体验**：持久化 Direct2D 笔刷与虚线 `ID2D1StrokeStyle`、DWrite 文本宽度缓存、`D2D1_PRESENT_OPTIONS_IMMEDIATELY` 立即呈现、视图缓存与视口裁剪保证长列表 60fps 丝滑滚动；动画期间按需启用 `timeBeginPeriod(1)` + `10ms` 定时器并基于真实 `dt` 指数衰减插值（收敛即 `KillTimer` + `timeEndPeriod(1)`，静止接近 `0%` CPU）。
-- **v4 高级诊断与系统治理**：
-  - **一体化「占用与端口」页面**：顶部平滑分段滑块切换 `文件占用` 与 `端口与网络`；支持 `选择文件` / `选择文件夹` 原生对话框、多文件与文件夹全量拖放、多路径/引号解析、目录内文件 + 进程映像 + PEB 工作目录（`cwd`）联合检测及权限不足中文提示；端口视图支持 `:80`/`:443`/`:3000`/`:5173`/`:8080`/`:5432`/`:6379` 常用端口一键过滤与释放，并与 `Ctrl+K` 的 `lock <path>`、`kill :port` 联动。
-  - **进程深度取证与治理**：5 标签专业检查器新增 `环境`（PEB 实时读取 CWD 与环境变量）、`WinVerifyTrust` 数字签名与非常规系统目录异常校验、`Wait Chain` 线程等待链/死锁分析、EcoQoS 效率模式、工作集瘦身与 `dbghelp.dll` 内存转储（`.dmp`）。
-  - **性能进阶与动态托盘**：CPU 卡片头部内置 `总览 | 逻辑核心 (N)` 原生分段胶囊控件与自适应多列核心网格（支持滚轮平滑滚动）、DXGI/PDH GPU 与显存监控、进程启动/退出 2 秒生命周期短闪、16×16 实时双柱动态托盘图标。
-  - **`Ctrl+K` 命令面板与自动规则 (Watchdog)**：支持 `kill :port`、`lock <path>`、`svc start|stop|restart`、`eco`、`trim`、`clean mem`、`clean mem deep`、`flush dns`、`theme`、`elevate` 与模糊跳转；支持本地持久化自动优先级/EcoQoS/内存告警规则。
-- **v5 系统治理、悬浮监控与历史回溯**：
-  - **Mem Reduct 级原生内存清理**：动态申请 `SeProfileSingleProcessPrivilege` / `SeIncreaseQuotaPrivilege`，支持「温和」（工作集 + 低优先级备用列表 + 物理页合并去重）与「深度」（含全量备用列表 + 系统文件缓存 + 已修改页落盘）两级清理、Toast 战果播报，以及 Watchdog 物理内存自动温和清理阈值（关闭 / 80% / 85% / 90%，5 分钟冷却）。
-  - **极简桌面悬浮占用条 (Floating Monitor Pill)**：独立无边框置顶 Direct2D 圆角小窗（`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`），单行等宽防抖显示 `CPU · MEM · 网速 (· GPU)`，支持拖拽贴边吸附、双击呼出/隐藏主窗口、右键快捷菜单、前台全屏自动隐藏与设置/托盘一键开关。
-  - **十字准星查窗口、窗口控制与网络治理**：顶部标题栏十字准星按住拖拽到桌面任意窗口松手即锁定对应进程并打开专业检查器；带顶层窗口进程支持右键「置顶 / 取消置顶窗口」与「拉回屏幕居中」；端口列表支持右键「断开此 TCP 连接」（`SetTcpEntry` 不杀进程）与一键 `DnsFlushResolverCache` 刷新 DNS 缓存。
-  - **轻量历史回溯与 TaskMgr 安全恢复**：零重依赖二进制环形记录器（`%APPDATA%\Pulse\history.bin`，最多 7 天 / 10,080 条），性能页提供 `24 小时 | 7 天` 双曲线回溯与悬停/点击查看当时 Top 3 繁忙进程；支持 `pulse.exe --recover-taskmgr` 一键安全恢复原生任务管理器，并在 IFEO 接管初始化异常时自动回退拉起 `taskmgr.exe`。
-- **v6 权限、自定义 Direct2D 菜单、浮窗重塑与独立「内存清理」面板**：
-  - **默认管理员权限清单**：`crates/pulse-app/pulse.manifest` 通过 `RT_MANIFEST` 编译嵌入 `pulse.exe`（`requireAdministrator` + Per-Monitor V2 DPI + Win10/11 兼容），测试集仍可免 UAC 直接跑通；设置页清晰展示「当前权限：管理员（已提权）」状态。
-  - **自定义 Direct2D 托盘/浮窗右键菜单**：彻底替换原生 `TrackPopupMenu`，独立圆角无边框 D2D 悬浮菜单窗口（带实时 `CPU · MEM` 状态头、勾选态、`IDC_HAND` 悬停高亮、失焦/`Esc` 即时关闭、显示器 `rcWork` 边界钳制）。
-  - **桌面浮窗 3 套样式与透明度调节**：支持 `极简胶囊 (Compact)`、`双行卡片 (Card)`（含悬停快捷「清理」微按钮）与 `24px 微标条 (Micro)`，搭配 `100% / 92% / 82% / 72%` 分层透明度、分项指标开关及三段状态色指示点（正常强调色 / `>75%` 琥珀 / `>90%` 珊瑚红）。
-  - **全局视觉自定义**：支持 `极简纯白 / 曜石深黑` 主题、4 套强调色（`纯黑白 / 电光蓝 / 翡翠绿 / 博朗朱橙`）、3 档列表行密度（`28px / 34px / 40px`）与 `95% / 100% / 110%` DirectWrite 实时字号缩放，全部持久化至 `settings.json`。
-  - **独立 Mem Reduct 风格「内存清理」面板**：侧边栏独立入口，基于 `GetPerformanceInfo` 实时展示物理内存、提交内存与系统缓存/内核池三栏全景，配 6 项可勾选清理区域矩阵、快捷预设胶囊、阈值/定时自动清理策略与最近清理日志；清理进程工作集时自动跳过 Pulse 自身与系统 PID 并全入口异步执行，彻底避免界面换出卡顿。
-  - **零延迟滚轮、任务栏停靠浮窗与真实 TCP EStats 进程网速**：`WM_MOUSEWHEEL` 改为与拖动滚动条一致的零延迟即时滚动（支持触控板小刻度）；浮窗支持「固定到任务栏显示」（自动停靠系统托盘左侧并随屏幕/任务栏变化重对齐）；全部表格表头列标题水平居中；系统级网络兼容物理与活动虚拟网卡（仅排除 Loopback、Tunnel 与 Filter 驱动），并通过原生 `GetExtendedTcpTable` + `SetPerTcpConnectionEStats` / `GetPerTcpConnectionEStats` 实时点亮每进程「网络」速率列。
+## 能做什么
 
-## Workspace 结构
+- **进程与详情**：普通模式按应用自动聚合占用，专业模式展开 PID、主监听端口和 PPID 进程树。右侧检查器可看概览、线程、句柄/端口、模块、环境变量，支持识别 Chromium/Edge/VS Code 子进程角色、校验数字签名、分析线程等待链（Wait Chain）、调节优先级与 CPU 亲和性、开启效率模式（EcoQoS）以及导出 `.dmp` 内存转储。
+- **性能与历史回溯**：实时查看 CPU（总览与逻辑核心网格）、内存、磁盘、网络与 GPU/显存曲线。后台以轻量二进制环形文件记录最多 7 天历史，支持在 24 小时和 7 天视图中悬停查看当时最忙的前 3 个进程。
+- **内存清理**：独立面板展示物理内存、提交内存和系统缓存占用。支持温和与深度两级清理（工作集、备用列表、物理页合并、系统缓存、已修改页落盘），可按内存阈值或定时自动清理，清理时跳过自身和系统关键进程。
+- **文件/文件夹占用与端口**：支持选择文件、选择目录或直接拖放进来，一次查清哪个进程锁住了文件或把工作目录停在里面。端口视图支持按 `:80`、`:3000`、`:8080` 等常用端口快速过滤，也支持单独断开某条 TCP 连接而不杀进程，或一键刷新 DNS 缓存。
+- **服务、启动项与用户**：查看和启停 Windows 服务，开关开机启动项，查看当前登录会话并执行断开或注销，查看高密度进程详细信息。
+- **桌面浮窗与任务栏停靠**：独立的置顶监控条，提供极简胶囊、双行卡片（带快捷清理按钮）和 24px 微标条三种样式，可调透明度、自选显示项、全屏自动隐藏，也支持直接停靠到系统托盘左侧。
+- **十字准星与 `Ctrl+K`**：按住标题栏的十字准星拖到任意桌面窗口上松手，就能直接定位对应进程；按 `Ctrl+K` 可直接用命令执行 `kill :port`、`lock <path>`、`svc start|stop|restart`、`clean mem`、`flush dns` 等操作。
+- **关闭询问与默认管理员**：默认以管理员权限启动以便查看和清理系统级资源；点击关闭按钮时默认弹出确认框，可选择最小化到托盘（主动释放画布省内存）或直接退出，也可勾选记住选择或随时在设置页切回三态策略（每次询问 / 最小化到托盘 / 直接退出）。
 
-| Crate | 职责 |
+## 常用快捷键与命令行参数
+
+| 快捷键 / 参数 | 说明 |
 | :--- | :--- |
-| `pulse-core` | Windows 底层采集与控制（`NtQuerySystemInformation`、进程扩展元数据与图标提取、线程/模块/句柄检查、`GetIfTable2`、`GetExtendedTcpTable/UdpTable`、SCM 服务、WTS 会话、启动项、IFEO） |
-| `pulse-state` | 共享快照、60 秒定长环形缓冲、普通模式聚合与分组展开、专业模式 PPID 进程树、4 标签抽屉与用户/服务/详细信息视图模型 |
-| `pulse-win32` | 无边框圆角窗口、Per-Monitor V2 DPI、双击消息分发、中文 IME 候选框跟随、系统托盘、剪贴板与按需 UAC |
-| `pulse-ui` | `taffy` Flexbox 布局、安全 Direct2D/DirectWrite `Painter` 与 D2D 位图图标缓存、纯白/深色极简主题、虚拟滚动列表与折线图 |
-| `pulse-app` | 主程序入口 |
+| `Ctrl+K` | 打开或关闭命令面板 |
+| `Ctrl+F` | 聚焦顶部搜索框（支持进程名、`:端口`、路径查占用） |
+| `Up` / `Down` | 上下切换选中行 |
+| `Enter` | 展开或折叠应用组，或打开右侧检查器 |
+| `Delete` | 结束当前选中的进程 |
+| `F5` | 立即手动刷新当前视图 |
+| `Esc` | 关闭当前弹窗/菜单、清空搜索或收起检查器 |
+| `pulse.exe --recover-taskmgr` | 若曾启用接管系统任务管理器（IFEO），运行此命令可一键恢复原生 `taskmgr.exe` |
 
-## 快捷键
+更细的设置项和排障说明见 [使用说明](docs/user-guide.md)。
 
-- `Ctrl+K`：打开 / 关闭居中悬浮命令面板
-- `Ctrl+F`：聚焦顶部搜索框（支持进程名、服务名、`:端口`、文件路径查占用）
-- `Up` / `Down`：上下切换选中进程行
-- `Enter`：展开/折叠应用组或父进程，或打开右侧专业检查器
-- `Delete`：结束当前选中的进程
-- `F5`：立即手动刷新当前视图
-- `Esc`：依次关闭右键菜单、运行新任务弹窗、清空搜索或收起专业检查器
+## 体积与内存参考（v0.1.0）
 
-## 构建与测试
+- **发布体积**：单文件 `pulse.exe` 约 905 KB（`< 1 MB`），零外置运行库。
+- **内存占用**：最小化到系统托盘并释放 Direct2D 画布后，专用工作集约 5 MB 左右；打开主窗口正常刷新时视列表规模与图标缓存而定。
+- **兼容性**：桌面环境默认使用 Direct2D 硬件加速，在无独立显卡的 Windows Server 或远程桌面（RDP）环境下会自动回退到 Direct2D 软件光栅渲染。
+
+## 自行编译
+
+需要 Windows 10/11（`x86_64-pc-windows-msvc`）、Rust 工具链（Edition 2024）以及 Windows SDK（用于 `rc.exe` 嵌入图标与清单）。
 
 ```bash
 cargo test --workspace
 cargo build --release
 ```
 
-发布产物位于 `target/release/pulse.exe`。
+编译完成后的单文件位于 `target/release/pulse.exe`。
