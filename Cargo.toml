@@ -28,7 +28,7 @@ pulse-ui = { path = "crates/pulse-ui" }
 
 [profile.release]
 opt-level = "z"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
