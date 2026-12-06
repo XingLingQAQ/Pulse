@@ -264,6 +264,7 @@ pub struct PulseUi {
     pub active_metric: PerfMetric,
     pub cpu_grid_mode: bool,
     pub search_focused: bool,
+    pub caret_visible: bool,
     pub scroll_offset: f32,
     pub scroll_target: f32,
     pub hover_pos: (f32, f32),
@@ -457,6 +458,7 @@ impl PulseUi {
             cpu_seg_x: 0.0,
             tab_fade: 1.0,
             last_tick: None,
+            caret_visible: true,
         })
     }
 
@@ -559,6 +561,85 @@ impl PulseUi {
 
     pub fn is_text_input_at(&self, x: f32, y: f32) -> bool {
         self.text_input_rects.iter().any(|r| r.contains(x, y))
+    }
+
+    pub fn has_text_focus(&self) -> bool {
+        self.palette_open
+            || (self.run_modal_open && self.run_input_focused)
+            || self.search_focused
+            || self.rule_input_focused
+            || self.hunter_file_focused
+            || self.hunter_port_focused
+    }
+
+    pub fn reset_caret(&mut self) {
+        self.caret_visible = true;
+    }
+
+    pub fn toggle_caret(&mut self) -> bool {
+        if self.has_text_focus() {
+            self.caret_visible = !self.caret_visible;
+            true
+        } else {
+            self.caret_visible = true;
+            false
+        }
+    }
+
+    fn any_overlay_open(&self) -> bool {
+        self.run_modal_open
+            || self.palette_open
+            || self.context_menu.open
+            || self.wait_chain_modal.is_some()
+    }
+
+    fn draw_text_with_caret(
+        &self,
+        text: &str,
+        placeholder: &str,
+        rect: Rect,
+        style: FontStyle,
+        focused: bool,
+        alpha: f32,
+    ) {
+        let t = self.theme;
+        self.painter.push_clip(rect);
+        if text.is_empty() {
+            if !focused {
+                self.painter.draw_text(
+                    placeholder,
+                    rect,
+                    style,
+                    TextAlign::Left,
+                    fade_color(t.text_3, alpha),
+                );
+            }
+        } else {
+            let text_w = self.painter.measure_text_width(text, style);
+            let overflow = (text_w - (rect.w - 3.0)).max(0.0);
+            let text_rect = Rect::new(rect.x - overflow, rect.y, text_w + 8.0, rect.h);
+            self.painter.draw_text(
+                text,
+                text_rect,
+                style,
+                TextAlign::Left,
+                fade_color(t.text_1, alpha),
+            );
+        }
+        if focused && self.caret_visible {
+            let text_w = self.painter.measure_text_width(text, style);
+            let caret_x = (rect.x + text_w.min((rect.w - 2.5).max(0.0))).round() + 0.25;
+            let caret_h = match style {
+                FontStyle::Small | FontStyle::SmallMono => 14.0,
+                _ => 16.0,
+            };
+            let caret_y = (rect.y + (rect.h - caret_h) * 0.5).round();
+            self.painter.fill_rect(
+                Rect::new(caret_x, caret_y, 1.5, caret_h),
+                fade_color(t.ink, alpha),
+            );
+        }
+        self.painter.pop_clip();
     }
 
     pub fn take_pending_icons(&mut self) -> Vec<String> {
@@ -1516,9 +1597,26 @@ impl PulseUi {
 
         let cap_w = 44.0 * 3.0;
         let run_w = 98.0;
+        let palette_w = (self
+            .painter
+            .measure_text_width("Ctrl+K", FontStyle::SmallMono)
+            + 20.0)
+            .max(66.0)
+            .round();
         let sep_x = (r.x + r.w - cap_w - 8.0).round() + 0.5;
         let run_r = Rect::new(sep_x - 8.0 - run_w, r.y + 9.0, run_w, 26.0);
+        let palette_r = Rect::new(run_r.x - 8.0 - palette_w, r.y + 9.0, palette_w, 26.0);
 
+        self.draw_outline_btn_inner(
+            palette_r,
+            "Ctrl+K",
+            self.palette_open,
+            false,
+            UiAction::OpenPalette,
+            !self.any_overlay_open(),
+            1.0,
+            FontStyle::SmallMono,
+        );
         self.draw_outline_btn(run_r, "+ 运行新任务", false, false, UiAction::OpenRunModal);
         self.painter
             .draw_line(sep_x, r.y + 15.0, sep_x, r.y + 29.0, 1.0, t.border_strong);
@@ -1531,9 +1629,8 @@ impl PulseUi {
         ];
         for (i, (glyph, action, is_close)) in caps.into_iter().enumerate() {
             let cr = Rect::new(cap_x + i as f32 * 44.0, r.y, 44.0, r.h - 1.0);
-            let hovered = !self.run_modal_open
-                && !self.context_menu.open
-                && cr.contains(self.hover_pos.0, self.hover_pos.1);
+            let hovered =
+                !self.any_overlay_open() && cr.contains(self.hover_pos.0, self.hover_pos.1);
             if hovered {
                 self.painter
                     .fill_rect(cr, if is_close { t.danger } else { t.hover });
@@ -1553,7 +1650,7 @@ impl PulseUi {
         }
 
         let min_left = pill_x + pill_r.w + 14.0;
-        let max_right = run_r.x - 14.0;
+        let max_right = palette_r.x - 12.0;
         let avail = (max_right - min_left).max(120.0);
         let search_w = avail.min(380.0);
         let search_x = (r.x + (r.w - search_w) * 0.5)
@@ -1575,31 +1672,17 @@ impl PulseUi {
             },
         );
 
-        let search_display = if state.search_query.is_empty() {
-            if self.search_focused {
-                "|".to_owned()
-            } else {
-                "搜索进程、服务、:端口 或拖入文件查占用".to_owned()
-            }
-        } else if self.search_focused {
-            format!("{}|", state.search_query)
-        } else {
-            state.search_query.clone()
-        };
-        self.painter.draw_text(
-            &search_display,
-            Rect::new(search_r.x + 12.0, search_r.y, search_r.w - 60.0, search_r.h),
+        self.draw_text_with_caret(
+            &state.search_query,
+            "搜索进程、服务、:端口 或拖入文件查占用",
+            Rect::new(search_r.x + 12.0, search_r.y, search_r.w - 62.0, search_r.h),
             FontStyle::Small,
-            TextAlign::Left,
-            if state.search_query.is_empty() && !self.search_focused {
-                t.text_3
-            } else {
-                t.text_1
-            },
+            self.search_focused,
+            1.0,
         );
         self.painter.draw_text(
             "Ctrl+F",
-            Rect::new(search_r.x + search_r.w - 48.0, search_r.y, 38.0, search_r.h),
+            Rect::new(search_r.x + search_r.w - 50.0, search_r.y, 40.0, search_r.h),
             FontStyle::SmallMono,
             TextAlign::Right,
             t.text_3,
@@ -4398,27 +4481,13 @@ impl PulseUi {
                         t.border
                     },
                 );
-                let inp_txt = if self.hunter_file_input.is_empty() {
-                    if self.hunter_file_focused {
-                        "|".to_owned()
-                    } else {
-                        "输入或粘贴文件 / 目录路径，例如 D:\\logs\\app.log".to_owned()
-                    }
-                } else if self.hunter_file_focused {
-                    format!("{}|", self.hunter_file_input)
-                } else {
-                    self.hunter_file_input.clone()
-                };
-                self.painter.draw_text(
-                    &inp_txt,
+                self.draw_text_with_caret(
+                    &self.hunter_file_input,
+                    "输入或粘贴文件 / 目录路径，例如 D:\\logs\\app.log",
                     Rect::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 20.0, inp_r.h),
                     FontStyle::SmallMono,
-                    TextAlign::Left,
-                    if self.hunter_file_input.is_empty() && !self.hunter_file_focused {
-                        t.text_3
-                    } else {
-                        t.text_1
-                    },
+                    self.hunter_file_focused,
+                    1.0,
                 );
                 self.hit_regions.push(HitRegion {
                     rect: inp_r,
@@ -4465,27 +4534,13 @@ impl PulseUi {
                         t.border
                     },
                 );
-                let inp_txt = if self.hunter_port_input.is_empty() {
-                    if self.hunter_port_focused {
-                        "|".to_owned()
-                    } else {
-                        "输入端口号 (如 8080 / :8080) 或协议关键字 (TCP / UDP)".to_owned()
-                    }
-                } else if self.hunter_port_focused {
-                    format!("{}|", self.hunter_port_input)
-                } else {
-                    self.hunter_port_input.clone()
-                };
-                self.painter.draw_text(
-                    &inp_txt,
+                self.draw_text_with_caret(
+                    &self.hunter_port_input,
+                    "输入端口号 (如 8080 / :8080) 或协议关键字 (TCP / UDP)",
                     Rect::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 20.0, inp_r.h),
                     FontStyle::SmallMono,
-                    TextAlign::Left,
-                    if self.hunter_port_input.is_empty() && !self.hunter_port_focused {
-                        t.text_3
-                    } else {
-                        t.text_1
-                    },
+                    self.hunter_port_focused,
+                    1.0,
                 );
                 self.hit_regions.push(HitRegion {
                     rect: inp_r,
@@ -5211,27 +5266,13 @@ impl PulseUi {
                 t.border
             },
         );
-        let inp_txt = if self.rule_input.is_empty() {
-            if self.rule_input_focused {
-                "|".to_owned()
-            } else {
-                "进程名 (如 chrome.exe)".to_owned()
-            }
-        } else if self.rule_input_focused {
-            format!("{}|", self.rule_input)
-        } else {
-            self.rule_input.clone()
-        };
-        self.painter.draw_text(
-            &inp_txt,
+        self.draw_text_with_caret(
+            &self.rule_input,
+            "进程名 (如 chrome.exe)",
             Rect::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 20.0, inp_r.h),
             FontStyle::SmallMono,
-            TextAlign::Left,
-            if self.rule_input.is_empty() && !self.rule_input_focused {
-                t.text_3
-            } else {
-                t.text_1
-            },
+            self.rule_input_focused,
+            1.0,
         );
         self.hit_regions.push(HitRegion {
             rect: inp_r,
@@ -5426,9 +5467,13 @@ impl PulseUi {
         });
 
         let suggestions = self.palette_suggestions(state);
-        let pw = 480.0;
-        let ph = 68.0 + (suggestions.len().max(1) as f32) * 34.0 + 12.0;
-        let card = Rect::new((self.width - pw) * 0.5, 92.0, pw, ph);
+        let pw = (self.width - 80.0)
+            .clamp(560.0, 660.0)
+            .min(self.width - 24.0)
+            .max(320.0);
+        let hint_h = 28.0;
+        let ph = 64.0 + (suggestions.len().max(1) as f32) * 34.0 + 8.0 + hint_h;
+        let card = Rect::new(((self.width - pw) * 0.5).round(), 88.0, pw, ph);
 
         self.painter.draw_shadow_rounded_rect(card, 12.0, 1.0);
         self.painter.fill_rounded_rect(card, 12.0, t.surface);
@@ -5444,21 +5489,13 @@ impl PulseUi {
         self.painter.fill_rounded_rect(inp, 8.0, t.subtle);
         self.painter
             .stroke_rounded_rect(inp, 8.0, 1.0, t.border_strong);
-        let txt = if self.palette_input.is_empty() {
-            "输入指令 (kill :8080 / eco / trim / svc / theme) 或搜索进程...".to_owned()
-        } else {
-            format!("{}|", self.palette_input)
-        };
-        self.painter.draw_text(
-            &txt,
-            Rect::new(inp.x + 12.0, inp.y, inp.w - 60.0, inp.h),
+        self.draw_text_with_caret(
+            &self.palette_input,
+            "输入指令 (kill :8080 / eco / trim / svc / theme) 或搜索进程...",
+            Rect::new(inp.x + 12.0, inp.y, inp.w - 58.0, inp.h),
             FontStyle::SmallMono,
-            TextAlign::Left,
-            if self.palette_input.is_empty() {
-                t.text_3
-            } else {
-                t.text_1
-            },
+            true,
+            1.0,
         );
         self.painter.draw_text(
             "Esc",
@@ -5468,29 +5505,38 @@ impl PulseUi {
             t.text_3,
         );
 
-        let mut sy = card.y + 62.0;
+        let mut sy = card.y + 60.0;
         let sel = self
             .palette_selected
             .min(suggestions.len().saturating_sub(1));
         for (idx, (lbl, desc, _)) in suggestions.iter().enumerate() {
             let sr = Rect::new(card.x + 10.0, sy, pw - 20.0, 32.0);
+            let hovered = sr.contains(self.hover_pos.0, self.hover_pos.1);
+            let pressed = hovered && self.mouse_down;
             let active = idx == sel;
-            if active {
+            if pressed || active {
                 self.painter.fill_rounded_rect(sr, 7.0, t.selected);
+            } else if hovered {
+                self.painter.fill_rounded_rect(sr, 7.0, t.hover);
             }
+            let lbl_w = (sr.w * 0.52).round();
             self.painter.draw_text(
                 lbl,
-                Rect::new(sr.x + 10.0, sr.y, pw * 0.48, sr.h),
+                Rect::new(sr.x + 12.0, sr.y, lbl_w, sr.h),
                 FontStyle::SmallMono,
                 TextAlign::Left,
                 t.text_1,
             );
             self.painter.draw_text(
                 desc,
-                Rect::new(sr.x + pw * 0.50, sr.y, pw * 0.45 - 16.0, sr.h),
+                Rect::new(sr.x + lbl_w + 8.0, sr.y, sr.w - lbl_w - 20.0, sr.h),
                 FontStyle::Small,
                 TextAlign::Right,
-                t.text_3,
+                if hovered || active {
+                    t.text_2
+                } else {
+                    t.text_3
+                },
             );
             self.hit_regions.push(HitRegion {
                 rect: sr,
@@ -5498,6 +5544,24 @@ impl PulseUi {
             });
             sy += 34.0;
         }
+
+        let hint_y = card.y + card.h - hint_h;
+        let div_y = hint_y.round() + 0.5;
+        self.painter.draw_line(
+            card.x + 12.0,
+            div_y,
+            card.x + card.w - 12.0,
+            div_y,
+            1.0,
+            t.border,
+        );
+        self.painter.draw_text(
+            "↑↓ 选择  ·  Enter 执行  ·  Esc 关闭",
+            Rect::new(card.x + 14.0, hint_y, card.w - 28.0, hint_h),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
     }
 
     fn draw_run_modal(&mut self) {
@@ -5560,30 +5624,13 @@ impl PulseUi {
                 alpha,
             ),
         );
-        let inp_txt = if self.run_input.is_empty() {
-            if self.run_input_focused {
-                "|".to_owned()
-            } else {
-                "例如: cmd.exe, wt, powershell".to_owned()
-            }
-        } else if self.run_input_focused {
-            format!("{}|", self.run_input)
-        } else {
-            self.run_input.clone()
-        };
-        self.painter.draw_text(
-            &inp_txt,
+        self.draw_text_with_caret(
+            &self.run_input,
+            "例如: cmd.exe, wt, powershell",
             Rect::new(inp.x + 10.0, inp.y, inp.w - 20.0, inp.h),
             FontStyle::Mono,
-            TextAlign::Left,
-            fade_color(
-                if self.run_input.is_empty() && !self.run_input_focused {
-                    t.text_3
-                } else {
-                    t.text_1
-                },
-                alpha,
-            ),
+            self.run_input_focused,
+            alpha,
         );
         self.hit_regions.push(HitRegion {
             rect: inp,
@@ -5592,14 +5639,50 @@ impl PulseUi {
         self.text_input_rects.push(inp);
 
         let chk_row = Rect::new(px, card.y + 114.0, 200.0, 22.0);
+        let chk_hovered = chk_row.contains(self.hover_pos.0, self.hover_pos.1);
+        let chk_pressed = chk_hovered && self.mouse_down;
+        if chk_pressed {
+            self.painter.fill_rounded_rect(
+                Rect::new(
+                    chk_row.x - 4.0,
+                    chk_row.y - 1.0,
+                    chk_row.w + 8.0,
+                    chk_row.h + 2.0,
+                ),
+                6.0,
+                fade_color(t.selected, alpha),
+            );
+        } else if chk_hovered {
+            self.painter.fill_rounded_rect(
+                Rect::new(
+                    chk_row.x - 4.0,
+                    chk_row.y - 1.0,
+                    chk_row.w + 8.0,
+                    chk_row.h + 2.0,
+                ),
+                6.0,
+                fade_color(t.hover, alpha),
+            );
+        }
         let chk_box = Rect::new(px, card.y + 117.0, 15.0, 15.0);
         self.painter.fill_rounded_rect(
             chk_box,
             4.0,
             fade_color(if self.run_as_admin { t.ink } else { t.subtle }, alpha),
         );
-        self.painter
-            .stroke_rounded_rect(chk_box, 4.0, 1.0, fade_color(t.border_strong, alpha));
+        self.painter.stroke_rounded_rect(
+            chk_box,
+            4.0,
+            1.0,
+            fade_color(
+                if chk_hovered || self.run_as_admin {
+                    t.ink
+                } else {
+                    t.border_strong
+                },
+                alpha,
+            ),
+        );
         if self.run_as_admin {
             self.painter.draw_text(
                 "✓",
@@ -5614,7 +5697,7 @@ impl PulseUi {
             Rect::new(px + 22.0, card.y + 114.0, 178.0, 22.0),
             FontStyle::Small,
             TextAlign::Left,
-            fade_color(t.text_2, alpha),
+            fade_color(if chk_hovered { t.text_1 } else { t.text_2 }, alpha),
         );
         self.hit_regions.push(HitRegion {
             rect: chk_row,
@@ -5623,20 +5706,17 @@ impl PulseUi {
 
         let cancel_r = Rect::new(card.x + card.w - 18.0 - 132.0, card.y + 148.0, 62.0, 30.0);
         let ok_r = Rect::new(card.x + card.w - 18.0 - 62.0, card.y + 148.0, 62.0, 30.0);
-        self.draw_outline_btn(cancel_r, "取消", false, false, UiAction::CloseRunModal);
-        self.painter
-            .fill_rounded_rect(ok_r, 7.0, fade_color(t.ink, alpha));
-        self.painter.draw_text(
-            "确定",
-            ok_r,
+        self.draw_outline_btn_inner(
+            cancel_r,
+            "取消",
+            false,
+            false,
+            UiAction::CloseRunModal,
+            true,
+            alpha,
             FontStyle::Small,
-            TextAlign::Center,
-            fade_color(t.ink_inv, alpha),
         );
-        self.hit_regions.push(HitRegion {
-            rect: ok_r,
-            action: UiAction::SubmitRunModal,
-        });
+        self.draw_primary_btn_inner(ok_r, "确定", UiAction::SubmitRunModal, true, alpha);
     }
 
     fn draw_wait_chain_modal(&mut self) {
@@ -5727,7 +5807,16 @@ impl PulseUi {
             72.0,
             28.0,
         );
-        self.draw_outline_btn(close_r, "关闭", false, false, UiAction::CloseWaitChainModal);
+        self.draw_outline_btn_inner(
+            close_r,
+            "关闭",
+            false,
+            false,
+            UiAction::CloseWaitChainModal,
+            true,
+            1.0,
+            FontStyle::Small,
+        );
     }
 
     fn draw_context_menu(&mut self) {
@@ -5807,17 +5896,34 @@ impl PulseUi {
             }
             let ir = Rect::new(mx + 5.0, iy, MENU_W - 10.0, MENU_ITEM_H);
             let hovered = item.enabled && ir.contains(self.hover_pos.0, self.hover_pos.1);
-            if hovered {
-                self.painter.fill_rounded_rect(
-                    ir,
-                    6.0,
-                    fade_color(if item.danger { t.danger } else { t.hover }, alpha),
-                );
+            let pressed = hovered && self.mouse_down;
+            if pressed {
+                let bg = if item.danger {
+                    D2D1_COLOR_F {
+                        r: 0.86,
+                        g: 0.15,
+                        b: 0.15,
+                        a: 0.22 * alpha,
+                    }
+                } else {
+                    fade_color(t.selected, alpha)
+                };
+                self.painter.fill_rounded_rect(ir, 6.0, bg);
+            } else if hovered {
+                let bg = if item.danger {
+                    D2D1_COLOR_F {
+                        r: 0.86,
+                        g: 0.15,
+                        b: 0.15,
+                        a: 0.12 * alpha,
+                    }
+                } else {
+                    fade_color(t.hover, alpha)
+                };
+                self.painter.fill_rounded_rect(ir, 6.0, bg);
             }
             let fg = if !item.enabled {
                 t.text_3
-            } else if item.danger && hovered {
-                t.ink_inv
             } else if item.danger {
                 t.danger
             } else {
@@ -5836,14 +5942,7 @@ impl PulseUi {
                     Rect::new(ir.x + ir.w - 46.0, ir.y, 36.0, ir.h),
                     FontStyle::SmallMono,
                     TextAlign::Right,
-                    fade_color(
-                        if hovered && item.danger {
-                            t.ink_inv
-                        } else {
-                            t.text_3
-                        },
-                        alpha,
-                    ),
+                    fade_color(t.text_3, alpha),
                 );
             }
             if item.enabled {
@@ -5963,48 +6062,102 @@ impl PulseUi {
         danger: bool,
         action: UiAction,
     ) {
+        self.draw_outline_btn_inner(
+            rect,
+            label,
+            active,
+            danger,
+            action,
+            !self.any_overlay_open(),
+            1.0,
+            FontStyle::Small,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_outline_btn_inner(
+        &mut self,
+        rect: Rect,
+        label: &str,
+        active: bool,
+        danger: bool,
+        action: UiAction,
+        allow_hover: bool,
+        alpha: f32,
+        font: FontStyle,
+    ) {
         let t = self.theme;
-        let hovered = !self.run_modal_open
-            && !self.context_menu.open
-            && rect.contains(self.hover_pos.0, self.hover_pos.1);
+        let hovered = allow_hover && rect.contains(self.hover_pos.0, self.hover_pos.1);
         let pressed = hovered && self.mouse_down;
         if pressed || active {
-            self.painter.fill_rounded_rect(rect, 6.0, t.selected);
+            self.painter
+                .fill_rounded_rect(rect, 6.0, fade_color(t.selected, alpha));
         } else if hovered {
-            self.painter.fill_rounded_rect(rect, 6.0, t.hover);
+            self.painter
+                .fill_rounded_rect(rect, 6.0, fade_color(t.hover, alpha));
         }
-        self.painter
-            .stroke_rounded_rect(rect, 6.0, 1.0, t.border_strong);
+        self.painter.stroke_rounded_rect(
+            rect,
+            6.0,
+            1.0,
+            fade_color(
+                if hovered && !active {
+                    t.ink
+                } else {
+                    t.border_strong
+                },
+                alpha,
+            ),
+        );
         self.painter.draw_text(
             label,
             rect,
-            FontStyle::Small,
+            font,
             TextAlign::Center,
-            if danger && hovered {
-                t.danger
-            } else if active {
-                t.text_1
-            } else {
-                t.text_2
-            },
+            fade_color(
+                if danger && hovered {
+                    t.danger
+                } else if active || hovered {
+                    t.text_1
+                } else {
+                    t.text_2
+                },
+                alpha,
+            ),
         );
         self.hit_regions.push(HitRegion { rect, action });
     }
 
     fn draw_primary_btn(&mut self, rect: Rect, label: &str, action: UiAction) {
+        self.draw_primary_btn_inner(rect, label, action, !self.any_overlay_open(), 1.0);
+    }
+
+    fn draw_primary_btn_inner(
+        &mut self,
+        rect: Rect,
+        label: &str,
+        action: UiAction,
+        allow_hover: bool,
+        alpha: f32,
+    ) {
         let t = self.theme;
-        let hovered = !self.run_modal_open
-            && !self.context_menu.open
-            && rect.contains(self.hover_pos.0, self.hover_pos.1);
+        let hovered = allow_hover && rect.contains(self.hover_pos.0, self.hover_pos.1);
         let mut bg = t.ink;
         if hovered && self.mouse_down {
-            bg.a = 0.76;
+            bg.a = 0.72 * alpha;
         } else if hovered {
-            bg.a = 0.88;
+            bg.a = 0.86 * alpha;
+        } else {
+            bg.a *= alpha;
         }
         self.painter.fill_rounded_rect(rect, 6.0, bg);
-        self.painter
-            .draw_text(label, rect, FontStyle::Small, TextAlign::Center, t.ink_inv);
+        self.painter.draw_text(
+            label,
+            rect,
+            FontStyle::Small,
+            TextAlign::Center,
+            fade_color(t.ink_inv, alpha),
+        );
         self.hit_regions.push(HitRegion { rect, action });
     }
 

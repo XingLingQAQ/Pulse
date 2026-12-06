@@ -25,7 +25,7 @@ use pulse_win32::{
     CursorKind, WindowConfig, WindowHandler, close_window, copy_to_clipboard, hide_to_tray,
     invalidate, open_file_location, pick_files_dialog, pick_folder_dialog, post_icon_ready,
     post_snapshot_ready, read_from_clipboard, relaunch_elevated, run_window, set_animation_timer,
-    toggle_maximize_window, update_tray_icon_metrics,
+    set_caret_timer, toggle_maximize_window, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -43,6 +43,7 @@ struct PulseApp {
     hwnd: Option<HWND>,
     dpi: u32,
     animating: bool,
+    caret_timer_on: bool,
 }
 
 impl PulseApp {
@@ -61,6 +62,27 @@ impl PulseApp {
             hwnd: None,
             dpi: 96,
             animating: false,
+            caret_timer_on: false,
+        }
+    }
+
+    fn sync_caret_timer(&mut self, hwnd: HWND, reset: bool) {
+        let focused = if let Some(ui) = &mut self.ui {
+            if reset {
+                ui.reset_caret();
+            }
+            ui.has_text_focus()
+        } else {
+            false
+        };
+        if focused {
+            if reset || !self.caret_timer_on {
+                self.caret_timer_on = true;
+                set_caret_timer(hwnd, true);
+            }
+        } else if self.caret_timer_on {
+            self.caret_timer_on = false;
+            set_caret_timer(hwnd, false);
         }
     }
 
@@ -1432,6 +1454,17 @@ impl WindowHandler for PulseApp {
             UiAction::WinClose => close_window(hwnd),
         }
 
+        let reset_caret = matches!(
+            action,
+            UiAction::FocusSearch
+                | UiAction::FocusHunterInput
+                | UiAction::FocusRuleInput
+                | UiAction::FocusRunInput
+                | UiAction::OpenPalette
+                | UiAction::OpenRunModal
+        );
+        self.sync_caret_timer(hwnd, reset_caret);
+
         self.ensure_animating(hwnd);
         invalidate(hwnd);
     }
@@ -1484,6 +1517,7 @@ impl WindowHandler for PulseApp {
                     ui.run_modal_open = false;
                     ui.run_input_focused = false;
                 }
+                self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
                 invalidate(hwnd);
             } else if vk == 0x0D {
@@ -1506,6 +1540,7 @@ impl WindowHandler for PulseApp {
                         ui.show_toast(msg);
                     }
                 }
+                self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
                 invalidate(hwnd);
             }
@@ -1522,6 +1557,7 @@ impl WindowHandler for PulseApp {
                     ui.search_focused = false;
                 }
             }
+            self.sync_caret_timer(hwnd, true);
             self.ensure_animating(hwnd);
             invalidate(hwnd);
             return;
@@ -1564,6 +1600,7 @@ impl WindowHandler for PulseApp {
                 }
                 _ => {}
             }
+            self.sync_caret_timer(hwnd, false);
             self.ensure_animating(hwnd);
             invalidate(hwnd);
             return;
@@ -1591,6 +1628,7 @@ impl WindowHandler for PulseApp {
                             ui.reset_scroll();
                         }
                     }
+                    self.sync_caret_timer(hwnd, true);
                     invalidate(hwnd);
                 }
             }
@@ -1602,6 +1640,7 @@ impl WindowHandler for PulseApp {
                 ui.close_context_menu();
                 ui.search_focused = true;
             }
+            self.sync_caret_timer(hwnd, true);
             invalidate(hwnd);
             return;
         }
@@ -1629,6 +1668,7 @@ impl WindowHandler for PulseApp {
             if !handled && self.state.mode == ViewMode::Pro {
                 self.state.mode = ViewMode::Normal;
             }
+            self.sync_caret_timer(hwnd, false);
             self.ensure_animating(hwnd);
             invalidate(hwnd);
             return;
@@ -1681,6 +1721,7 @@ impl WindowHandler for PulseApp {
                 if let Some(ui) = &mut self.ui {
                     ui.hunter_port_focused = false;
                 }
+                self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
                 invalidate(hwnd);
             }
@@ -1706,6 +1747,7 @@ impl WindowHandler for PulseApp {
                 {
                     self.inspect_file_locks(&query);
                 }
+                self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
                 invalidate(hwnd);
             }
@@ -1794,6 +1836,7 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_char(&mut self, hwnd: HWND, ch: char) {
+        let mut handled = false;
         if let Some(ui) = &mut self.ui {
             if ui.palette_open {
                 if ch == '\u{8}' {
@@ -1803,28 +1846,22 @@ impl WindowHandler for PulseApp {
                     ui.palette_input.push(ch);
                     ui.palette_selected = 0;
                 }
-                invalidate(hwnd);
-                return;
-            }
-            if ui.rule_input_focused {
+                handled = true;
+            } else if ui.rule_input_focused {
                 if ch == '\u{8}' {
                     ui.rule_input.pop();
                 } else if !ch.is_control() {
                     ui.rule_input.push(ch);
                 }
-                invalidate(hwnd);
-                return;
-            }
-            if ui.hunter_file_focused {
+                handled = true;
+            } else if ui.hunter_file_focused {
                 if ch == '\u{8}' {
                     ui.hunter_file_input.pop();
                 } else if !ch.is_control() {
                     ui.hunter_file_input.push(ch);
                 }
-                invalidate(hwnd);
-                return;
-            }
-            if ui.hunter_port_focused {
+                handled = true;
+            } else if ui.hunter_port_focused {
                 if ch == '\u{8}' {
                     ui.hunter_port_input.pop();
                     ui.reset_scroll();
@@ -1832,18 +1869,20 @@ impl WindowHandler for PulseApp {
                     ui.hunter_port_input.push(ch);
                     ui.reset_scroll();
                 }
-                invalidate(hwnd);
-                return;
-            }
-            if ui.run_modal_open && ui.run_input_focused {
+                handled = true;
+            } else if ui.run_modal_open && ui.run_input_focused {
                 if ch == '\u{8}' {
                     ui.run_input.pop();
                 } else if !ch.is_control() {
                     ui.run_input.push(ch);
                 }
-                invalidate(hwnd);
-                return;
+                handled = true;
             }
+        }
+        if handled {
+            self.sync_caret_timer(hwnd, true);
+            invalidate(hwnd);
+            return;
         }
 
         let focused = self.ui.as_ref().is_some_and(|u| u.search_focused);
@@ -1858,6 +1897,7 @@ impl WindowHandler for PulseApp {
         if let Some(ui) = &mut self.ui {
             ui.reset_scroll();
         }
+        self.sync_caret_timer(hwnd, true);
         invalidate(hwnd);
     }
 
@@ -1869,6 +1909,15 @@ impl WindowHandler for PulseApp {
         if !keep_going {
             self.animating = false;
             set_animation_timer(hwnd, false);
+        }
+        invalidate(hwnd);
+    }
+
+    fn on_caret_timer(&mut self, hwnd: HWND) {
+        let keep = self.ui.as_mut().is_some_and(|ui| ui.toggle_caret());
+        if !keep {
+            self.caret_timer_on = false;
+            set_caret_timer(hwnd, false);
         }
         invalidate(hwnd);
     }
@@ -1932,8 +1981,10 @@ impl WindowHandler for PulseApp {
 
     fn on_hidden_to_tray(&mut self) {
         self.animating = false;
+        self.caret_timer_on = false;
         if let Some(hwnd) = self.hwnd {
             set_animation_timer(hwnd, false);
+            set_caret_timer(hwnd, false);
         }
         if let Some(ui) = &mut self.ui {
             ui.discard_resources();
