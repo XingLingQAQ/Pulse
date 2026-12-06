@@ -67,10 +67,10 @@ impl IconCache {
 
     fn insert_entry(&mut self, key: String, pixels: Option<Arc<IconPixels>>) {
         if !self.entries.contains_key(&key) {
-            if self.entries.len() == ICON_CACHE_LIMIT {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.entries.remove(&oldest);
-                }
+            if self.entries.len() == ICON_CACHE_LIMIT
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
             }
             self.order.push_back(key.clone());
         }

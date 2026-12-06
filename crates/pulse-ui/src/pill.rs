@@ -1,3 +1,5 @@
+//! Direct2D floating performance pill view (`Compact`, `Card`, `Micro` layouts).
+
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
@@ -150,6 +152,15 @@ pub fn status_dot_color(theme: &Theme, cpu_pct: f32, mem_pct: f32) -> D2D1_COLOR
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct PillMetrics {
+    pub cpu_pct: f32,
+    pub mem_pct: f32,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub gpu_pct: Option<f32>,
+}
+
 pub struct FloatingPillView {
     painter: Painter,
     pub theme: Theme,
@@ -191,16 +202,14 @@ impl FloatingPillView {
         self.clean_btn_rect.is_some_and(|r| r.contains(lx, ly))
     }
 
-    pub fn paint(
-        &mut self,
-        hwnd: HWND,
-        cfg: &PillDisplayConfig,
-        cpu_pct: f32,
-        mem_pct: f32,
-        rx_bps: u64,
-        tx_bps: u64,
-        gpu_pct: Option<f32>,
-    ) {
+    pub fn paint(&mut self, hwnd: HWND, cfg: &PillDisplayConfig, metrics: PillMetrics) {
+        let PillMetrics {
+            cpu_pct,
+            mem_pct,
+            rx_bps,
+            tx_bps,
+            gpu_pct,
+        } = metrics;
         let t = self.theme;
         if self.painter.begin(hwnd, t.surface).is_err() {
             return;
@@ -298,22 +307,22 @@ impl FloatingPillView {
                     x += 108.0;
                     first = false;
                 }
-                if cfg.show_gpu {
-                    if let Some(g) = gpu_pct {
-                        if !first {
-                            draw_sep(&mut self.painter, x);
-                            x += 12.0;
-                        }
-                        let gpu = g.round().clamp(0.0, 100.0) as u8;
-                        let lbl = format!("GPU {gpu:>2}%");
-                        self.painter.draw_text(
-                            &lbl,
-                            Rect::new(x, 0.0, 62.0, h),
-                            FontStyle::SmallMono,
-                            TextAlign::Left,
-                            t.text_2,
-                        );
+                if cfg.show_gpu
+                    && let Some(g) = gpu_pct
+                {
+                    if !first {
+                        draw_sep(&mut self.painter, x);
+                        x += 12.0;
                     }
+                    let gpu = g.round().clamp(0.0, 100.0) as u8;
+                    let lbl = format!("GPU {gpu:>2}%");
+                    self.painter.draw_text(
+                        &lbl,
+                        Rect::new(x, 0.0, 62.0, h),
+                        FontStyle::SmallMono,
+                        TextAlign::Left,
+                        t.text_2,
+                    );
                 }
             }
             PillStyle::Card => {
@@ -368,18 +377,18 @@ impl FloatingPillView {
                     );
                     bx += 114.0;
                 }
-                if cfg.show_gpu {
-                    if let Some(g) = gpu_pct {
-                        let gpu = g.round().clamp(0.0, 100.0) as u8;
-                        let lbl = format!("GPU {gpu:>2}%");
-                        self.painter.draw_text(
-                            &lbl,
-                            Rect::new(bx, 33.0, 56.0, 16.0),
-                            FontStyle::SmallMono,
-                            TextAlign::Left,
-                            t.text_3,
-                        );
-                    }
+                if cfg.show_gpu
+                    && let Some(g) = gpu_pct
+                {
+                    let gpu = g.round().clamp(0.0, 100.0) as u8;
+                    let lbl = format!("GPU {gpu:>2}%");
+                    self.painter.draw_text(
+                        &lbl,
+                        Rect::new(bx, 33.0, 56.0, 16.0),
+                        FontStyle::SmallMono,
+                        TextAlign::Left,
+                        t.text_3,
+                    );
                 }
 
                 let btn_r = Rect::new(w - 48.0, 31.0, 40.0, 19.0);
@@ -459,22 +468,22 @@ impl FloatingPillView {
                     x += 96.0;
                     first = false;
                 }
-                if cfg.show_gpu {
-                    if let Some(g) = gpu_pct {
-                        if !first {
-                            draw_sep(&mut self.painter, x);
-                            x += 10.0;
-                        }
-                        let gpu = g.round().clamp(0.0, 100.0) as u8;
-                        let lbl = format!("G {gpu:>2}%");
-                        self.painter.draw_text(
-                            &lbl,
-                            Rect::new(x, 0.0, 46.0, h),
-                            FontStyle::SmallMono,
-                            TextAlign::Left,
-                            t.text_3,
-                        );
+                if cfg.show_gpu
+                    && let Some(g) = gpu_pct
+                {
+                    if !first {
+                        draw_sep(&mut self.painter, x);
+                        x += 10.0;
                     }
+                    let gpu = g.round().clamp(0.0, 100.0) as u8;
+                    let lbl = format!("G {gpu:>2}%");
+                    self.painter.draw_text(
+                        &lbl,
+                        Rect::new(x, 0.0, 46.0, h),
+                        FontStyle::SmallMono,
+                        TextAlign::Left,
+                        t.text_3,
+                    );
                 }
             }
         }

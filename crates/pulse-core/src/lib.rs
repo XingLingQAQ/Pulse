@@ -1,3 +1,8 @@
+//! Windows system telemetry, process/service/network inspection, and control primitives.
+//!
+//! Pure backend crate with zero UI or Win32 windowing dependencies; all external
+//! kernel/Win32 buffers are bounds-checked and mapped to [`CoreError`].
+
 mod cpu;
 mod gpu;
 mod history;
@@ -228,6 +233,7 @@ impl ProcessCounters {
     }
 }
 
+/// Stateful system telemetry collector that reuses its NT/IP Helper scratch buffers across ticks.
 pub struct SystemCollector {
     buffer: Vec<u8>,
     port_buffer: Vec<u8>,

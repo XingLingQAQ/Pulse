@@ -100,12 +100,12 @@ unsafe impl Send for GpuCollector {}
 
 impl Drop for GpuCollector {
     fn drop(&mut self) {
-        if !self.query.is_null() {
-            if let Some(close) = self.close_fn {
-                // SAFETY: self.query was opened by PdhOpenQueryW.
-                unsafe {
-                    let _ = close(self.query);
-                }
+        if !self.query.is_null()
+            && let Some(close) = self.close_fn
+        {
+            // SAFETY: self.query was opened by PdhOpenQueryW.
+            unsafe {
+                let _ = close(self.query);
             }
         }
         if !self.pdh_lib.is_invalid() {
@@ -224,6 +224,7 @@ impl GpuCollector {
         if let Some(get_arr) = self.get_arr_fn {
             let mut buf_size = self.array_buf.len() as u32;
             let mut item_count = 0u32;
+            // SAFETY: self.counter is a live PDH counter handle; buf_size matches array_buf capacity.
             let mut status = unsafe {
                 get_arr(
                     self.counter,
@@ -239,6 +240,7 @@ impl GpuCollector {
             };
             if status == PDH_MORE_DATA && buf_size as usize > self.array_buf.len() {
                 self.array_buf.resize(buf_size as usize, 0);
+                // SAFETY: array_buf was resized to buf_size bytes as requested by PDH_MORE_DATA.
                 status = unsafe {
                     get_arr(
                         self.counter,
@@ -253,6 +255,7 @@ impl GpuCollector {
                 let items_len = item_count as usize;
                 let needed = items_len.saturating_mul(size_of::<PdhFmtCounterValueItemW>());
                 if needed <= self.array_buf.len() {
+                    // SAFETY: needed <= array_buf.len() and PDH initialized item_count elements.
                     let items = unsafe {
                         std::slice::from_raw_parts(
                             self.array_buf.as_ptr().cast::<PdhFmtCounterValueItemW>(),
@@ -279,13 +282,18 @@ impl GpuCollector {
 }
 
 fn parse_pid_from_instance(name_ptr: *const u16) -> Option<u32> {
+    if name_ptr.is_null() {
+        return None;
+    }
     let mut len = 0usize;
     while len < 256 {
+        // SAFETY: name_ptr is a non-null NUL-terminated UTF-16 string owned by array_buf; bounded at 256 code units.
         if unsafe { *name_ptr.add(len) } == 0 {
             break;
         }
         len += 1;
     }
+    // SAFETY: name_ptr[..len] was verified non-null and within the NUL-terminated PDH instance string.
     let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name_ptr, len) });
     let start = s.find("pid_")? + 4;
     let rest = &s[start..];

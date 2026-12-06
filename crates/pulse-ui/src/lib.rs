@@ -1,3 +1,8 @@
+//! Direct2D/DirectWrite UI and `taffy` Flexbox layout engine for Pulse.
+//!
+//! Renders the main window, virtualized tables, performance charts, and floating pill
+//! with hardware-first Direct2D and automatic software rasterization fallback.
+
 pub mod menu;
 pub mod painter;
 pub mod pill;
@@ -13,7 +18,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
+use painter::{ChartColors, FontStyle, Painter, Rect, RenderPreference, TextAlign};
 use pulse_core::{
     CloseBehavior, HistoryPoint, IconCache, ListeningPort, MemoryCleanLogEntry, MemoryCleanTargets,
     MemoryOverview, ModuleInfo, ONE_DAY_SECS, PortProtocol, PriorityClass, ProcessDetail,
@@ -332,14 +337,25 @@ struct RClickRegion {
 
 type MetricCards = [(PerfMetric, &'static str, String, String); 6];
 type MetricText = (String, String, f32, [(&'static str, String); 4]);
+type PaletteCache = RefCell<(u64, String, Arc<[(String, String, String)]>)>;
 
+struct ColDividerSpec {
+    table_id: u8,
+    col_idx: usize,
+    default_w: f32,
+    min_w: f32,
+    max_w: f32,
+    invert: bool,
+}
+
+/// Top-level Direct2D UI controller managing tabs, hit-testing, scroll state, and overlays.
 pub struct PulseUi {
     perf_text_key: Option<(u64, PerfMetric, bool, usize, u64)>,
     perf_cards: Option<MetricCards>,
     cpu_labels: (String, String),
     process_time_key: Option<(i64, u64)>,
     process_time_text: String,
-    palette_cache: RefCell<(u64, String, Arc<[(String, String, String)]>)>,
+    palette_cache: PaletteCache,
     perf_text: Option<MetricText>,
     kpi_key: Option<u64>,
     kpi_text: [(String, String); 4],
@@ -1454,10 +1470,12 @@ impl PulseUi {
         if self.any_overlay_open() {
             return false;
         }
-        if let Some((ex, y0, y1)) = self.drawer_edge_x {
-            if (x - ex).abs() <= 4.5 && y >= y0 && y <= y1 {
-                return true;
-            }
+        if let Some((ex, y0, y1)) = self.drawer_edge_x
+            && (x - ex).abs() <= 4.5
+            && y >= y0
+            && y <= y1
+        {
+            return true;
         }
         self.col_dividers
             .iter()
@@ -1468,14 +1486,16 @@ impl PulseUi {
         if self.any_overlay_open() {
             return false;
         }
-        if let Some((ex, y0, y1)) = self.drawer_edge_x {
-            if (x - ex).abs() <= 4.5 && y >= y0 && y <= y1 {
-                self.resize_drag = Some(ResizeDrag::Drawer {
-                    start_x: x,
-                    start_w: self.drawer_width,
-                });
-                return true;
-            }
+        if let Some((ex, y0, y1)) = self.drawer_edge_x
+            && (x - ex).abs() <= 4.5
+            && y >= y0
+            && y <= y1
+        {
+            self.resize_drag = Some(ResizeDrag::Drawer {
+                start_x: x,
+                start_w: self.drawer_width,
+            });
+            return true;
         }
         if let Some(d) = self
             .col_dividers
@@ -1574,17 +1594,15 @@ impl PulseUi {
         );
     }
 
-    fn push_col_divider(
-        &mut self,
-        x: f32,
-        hdr: Rect,
-        table_id: u8,
-        col_idx: usize,
-        default_w: f32,
-        min_w: f32,
-        max_w: f32,
-        invert: bool,
-    ) {
+    fn push_col_divider(&mut self, x: f32, hdr: Rect, spec: ColDividerSpec) {
+        let ColDividerSpec {
+            table_id,
+            col_idx,
+            default_w,
+            min_w,
+            max_w,
+            invert,
+        } = spec;
         let is_dragging = matches!(
             self.resize_drag,
             Some(ResizeDrag::Column {
@@ -2188,30 +2206,29 @@ impl PulseUi {
                 },
             )
             .is_ok()
-        {
-            if let (Ok(sb), Ok(mc), Ok(hd), Ok(bd)) = (
+            && let (Ok(sb), Ok(mc), Ok(hd), Ok(bd)) = (
                 self.shell_tree.layout(sidebar),
                 self.shell_tree.layout(main),
                 self.shell_tree.layout(header),
                 self.shell_tree.layout(body),
-            ) {
-                self.cached_shell_layout = (
-                    Rect::new(sb.location.x, sb.location.y, sb.size.width, sb.size.height),
-                    Rect::new(
-                        mc.location.x + hd.location.x,
-                        mc.location.y + hd.location.y,
-                        hd.size.width,
-                        hd.size.height,
-                    ),
-                    Rect::new(
-                        mc.location.x + bd.location.x,
-                        mc.location.y + bd.location.y,
-                        bd.size.width,
-                        bd.size.height,
-                    ),
-                );
-                self.layout_cache_key = Some(key);
-            }
+            )
+        {
+            self.cached_shell_layout = (
+                Rect::new(sb.location.x, sb.location.y, sb.size.width, sb.size.height),
+                Rect::new(
+                    mc.location.x + hd.location.x,
+                    mc.location.y + hd.location.y,
+                    hd.size.width,
+                    hd.size.height,
+                ),
+                Rect::new(
+                    mc.location.x + bd.location.x,
+                    mc.location.y + bd.location.y,
+                    bd.size.width,
+                    bd.size.height,
+                ),
+            );
+            self.layout_cache_key = Some(key);
         }
         self.cached_shell_layout
     }
@@ -2582,7 +2599,7 @@ impl PulseUi {
             self.painter
                 .stroke_rounded_rect(pill_r, 11.0, 1.0, t.border);
             self.painter.draw_text(
-                &pill_text,
+                pill_text,
                 pill_r,
                 FontStyle::SmallMono,
                 TextAlign::Center,
@@ -2806,14 +2823,14 @@ impl PulseUi {
                 t.text_3,
             );
             self.painter.draw_text(
-                &val,
+                val,
                 Rect::new(cx, r.y + 24.0, 96.0, 26.0),
                 FontStyle::KpiValue,
                 TextAlign::Left,
                 t.text_1,
             );
             self.painter.draw_text(
-                &sub,
+                sub,
                 Rect::new(cx + 96.0, r.y + 28.0, col_w - 104.0, 20.0),
                 FontStyle::SmallMono,
                 TextAlign::Left,
@@ -3006,7 +3023,18 @@ impl PulseUi {
         );
         let mut cx = hdr_r.x + name_w;
         if is_pro {
-            self.push_col_divider(cx, hdr_r, 0, 0, 60.0, 56.0, 320.0, true);
+            self.push_col_divider(
+                cx,
+                hdr_r,
+                ColDividerSpec {
+                    table_id: 0,
+                    col_idx: 0,
+                    default_w: 60.0,
+                    min_w: 56.0,
+                    max_w: 320.0,
+                    invert: true,
+                },
+            );
             self.painter.draw_text(
                 "PID",
                 Rect::new(cx, hdr_r.y, pid_w, hdr_r.h),
@@ -3017,7 +3045,18 @@ impl PulseUi {
             cx += pid_w;
         }
         if self.show_col_status {
-            self.push_col_divider(cx, hdr_r, 0, 1, 78.0, 56.0, 320.0, true);
+            self.push_col_divider(
+                cx,
+                hdr_r,
+                ColDividerSpec {
+                    table_id: 0,
+                    col_idx: 1,
+                    default_w: 78.0,
+                    min_w: 56.0,
+                    max_w: 320.0,
+                    invert: true,
+                },
+            );
             self.painter.draw_text(
                 "状态",
                 Rect::new(cx, hdr_r.y, status_w, hdr_r.h),
@@ -3027,7 +3066,18 @@ impl PulseUi {
             );
             cx += status_w;
         }
-        self.push_col_divider(cx, hdr_r, 0, 2, 64.0, 56.0, 320.0, true);
+        self.push_col_divider(
+            cx,
+            hdr_r,
+            ColDividerSpec {
+                table_id: 0,
+                col_idx: 2,
+                default_w: 64.0,
+                min_w: 56.0,
+                max_w: 320.0,
+                invert: true,
+            },
+        );
         self.painter.draw_text(
             "CPU",
             Rect::new(cx, hdr_r.y, cpu_w, hdr_r.h),
@@ -3037,7 +3087,18 @@ impl PulseUi {
         );
         cx += cpu_w;
         if self.show_col_gpu {
-            self.push_col_divider(cx, hdr_r, 0, 3, 56.0, 56.0, 320.0, true);
+            self.push_col_divider(
+                cx,
+                hdr_r,
+                ColDividerSpec {
+                    table_id: 0,
+                    col_idx: 3,
+                    default_w: 56.0,
+                    min_w: 56.0,
+                    max_w: 320.0,
+                    invert: true,
+                },
+            );
             self.painter.draw_text(
                 "GPU",
                 Rect::new(cx, hdr_r.y, gpu_w, hdr_r.h),
@@ -3047,7 +3108,18 @@ impl PulseUi {
             );
             cx += gpu_w;
         }
-        self.push_col_divider(cx, hdr_r, 0, 4, 84.0, 56.0, 320.0, true);
+        self.push_col_divider(
+            cx,
+            hdr_r,
+            ColDividerSpec {
+                table_id: 0,
+                col_idx: 4,
+                default_w: 84.0,
+                min_w: 56.0,
+                max_w: 320.0,
+                invert: true,
+            },
+        );
         self.painter.draw_text(
             "内存",
             Rect::new(cx, hdr_r.y, mem_w, hdr_r.h),
@@ -3057,7 +3129,18 @@ impl PulseUi {
         );
         cx += mem_w;
         if self.show_col_disk {
-            self.push_col_divider(cx, hdr_r, 0, 5, 76.0, 56.0, 320.0, true);
+            self.push_col_divider(
+                cx,
+                hdr_r,
+                ColDividerSpec {
+                    table_id: 0,
+                    col_idx: 5,
+                    default_w: 76.0,
+                    min_w: 56.0,
+                    max_w: 320.0,
+                    invert: true,
+                },
+            );
             self.painter.draw_text(
                 "磁盘",
                 Rect::new(cx, hdr_r.y, disk_w, hdr_r.h),
@@ -3068,7 +3151,18 @@ impl PulseUi {
             cx += disk_w;
         }
         if self.show_col_net {
-            self.push_col_divider(cx, hdr_r, 0, 6, 68.0, 56.0, 320.0, true);
+            self.push_col_divider(
+                cx,
+                hdr_r,
+                ColDividerSpec {
+                    table_id: 0,
+                    col_idx: 6,
+                    default_w: 68.0,
+                    min_w: 56.0,
+                    max_w: 320.0,
+                    invert: true,
+                },
+            );
             self.painter.draw_text(
                 "网络",
                 Rect::new(cx, hdr_r.y, net_w, hdr_r.h),
@@ -3079,7 +3173,18 @@ impl PulseUi {
             cx += net_w;
         }
         if self.show_col_threads {
-            self.push_col_divider(cx, hdr_r, 0, 7, 78.0, 56.0, 320.0, true);
+            self.push_col_divider(
+                cx,
+                hdr_r,
+                ColDividerSpec {
+                    table_id: 0,
+                    col_idx: 7,
+                    default_w: 78.0,
+                    min_w: 56.0,
+                    max_w: 320.0,
+                    invert: true,
+                },
+            );
             self.painter.draw_text(
                 "线程/句柄",
                 Rect::new(cx, hdr_r.y, thr_w, hdr_r.h),
@@ -3223,10 +3328,10 @@ impl PulseUi {
             } else {
                 t.text_1
             };
-            let primary_measured = self.painter.measure_text_width(&primary, primary_style);
+            let primary_measured = self.painter.measure_text_width(primary, primary_style);
             let primary_draw_w = primary_measured.min(label_w);
             self.painter.draw_text(
-                &primary,
+                primary,
                 Rect::new(label_x, rr.y, primary_draw_w, rr.h),
                 primary_style,
                 TextAlign::Left,
@@ -3615,7 +3720,7 @@ impl PulseUi {
             ),
         );
         self.painter.draw_text(
-            &sub_text,
+            sub_text,
             Rect::new(px, r.y + 38.0, pw, 16.0),
             FontStyle::SmallMono,
             TextAlign::Left,
@@ -4523,14 +4628,14 @@ impl PulseUi {
                 if active { t.text_1 } else { t.text_2 },
             );
             self.painter.draw_text(
-                &val,
+                val,
                 Rect::new(cr.x + 70.0, cr.y + 6.0, cr.w - 82.0, 20.0),
                 FontStyle::SmallMono,
                 TextAlign::Right,
                 t.text_1,
             );
             self.painter.draw_text(
-                &sub,
+                sub,
                 Rect::new(cr.x + 12.0, cr.y + 28.0, cr.w - 24.0, 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -5056,11 +5161,13 @@ impl PulseUi {
                     chart_r.w - 24.0,
                     chart_r.h - 20.0,
                 ),
-                &series,
+                series,
                 max_val,
-                t.accent,
-                area_fill,
-                t.border,
+                ChartColors {
+                    stroke: t.accent,
+                    fill: area_fill,
+                    grid: t.border,
+                },
             );
         }
 
@@ -5084,7 +5191,7 @@ impl PulseUi {
                 t.text_3,
             );
             self.painter.draw_text(
-                &v,
+                v,
                 Rect::new(sx, stats_y + 24.0, sw, 20.0),
                 FontStyle::Mono,
                 TextAlign::Left,
@@ -5094,9 +5201,7 @@ impl PulseUi {
 
         if self.active_metric == PerfMetric::Memory {
             let panel_y = stats_y + 52.0;
-            let panel_h = (right_r.y + right_r.h - panel_y - 12.0)
-                .max(112.0)
-                .min(136.0);
+            let panel_h = (right_r.y + right_r.h - panel_y - 12.0).clamp(112.0, 136.0);
             let panel_r = Rect::new(px, panel_y, pw, panel_h);
             self.painter.fill_rounded_rect(panel_r, 10.0, t.panel);
             self.painter
@@ -5359,9 +5464,11 @@ impl PulseUi {
             plot_r,
             &self.history_mem,
             chart_max,
-            t.text_3,
-            mem_fill,
-            t.border,
+            ChartColors {
+                stroke: t.text_3,
+                fill: mem_fill,
+                grid: t.border,
+            },
         );
 
         let mut cpu_fill = t.accent;
@@ -5376,9 +5483,11 @@ impl PulseUi {
             plot_r,
             &self.history_cpu,
             chart_max,
-            t.accent,
-            cpu_fill,
-            t.border,
+            ChartColors {
+                stroke: t.accent,
+                fill: cpu_fill,
+                grid: t.border,
+            },
         );
 
         self.hit_regions.push(HitRegion {
@@ -5484,7 +5593,7 @@ impl PulseUi {
                 t.text_3,
             );
             self.painter.draw_text(
-                &v,
+                v,
                 Rect::new(sx, stats_y + 24.0, sw, 20.0),
                 FontStyle::Mono,
                 TextAlign::Left,
@@ -5507,14 +5616,14 @@ impl PulseUi {
             self.painter.fill_rounded_rect(tr, 8.0, t.panel);
             self.painter.stroke_rounded_rect(tr, 8.0, 1.0, t.border);
             self.painter.draw_text(
-                &title,
+                title,
                 Rect::new(tr.x + 8.0, tr.y + 4.0, (tr.w - 16.0).max(16.0), 18.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 t.text_1,
             );
             self.painter.draw_text(
-                &sub,
+                sub,
                 Rect::new(tr.x + 8.0, tr.y + 22.0, (tr.w - 16.0).max(16.0), 16.0),
                 FontStyle::SmallMono,
                 TextAlign::Left,
@@ -5592,7 +5701,18 @@ impl PulseUi {
             TextAlign::Left,
             t.text_3,
         );
-        self.push_col_divider(hdr.x + name_w, hdr, 3, 0, 200.0, 120.0, 720.0, false);
+        self.push_col_divider(
+            hdr.x + name_w,
+            hdr,
+            ColDividerSpec {
+                table_id: 3,
+                col_idx: 0,
+                default_w: 200.0,
+                min_w: 120.0,
+                max_w: 720.0,
+                invert: false,
+            },
+        );
         self.painter.draw_text(
             "命令行 / 路径",
             Rect::new(
@@ -5605,7 +5725,18 @@ impl PulseUi {
             TextAlign::Left,
             t.text_3,
         );
-        self.push_col_divider(hdr.x + name_w + cmd_w, hdr, 3, 1, 104.0, 56.0, 320.0, true);
+        self.push_col_divider(
+            hdr.x + name_w + cmd_w,
+            hdr,
+            ColDividerSpec {
+                table_id: 3,
+                col_idx: 1,
+                default_w: 104.0,
+                min_w: 56.0,
+                max_w: 320.0,
+                invert: true,
+            },
+        );
         self.painter.draw_text(
             "来源",
             Rect::new(hdr.x + name_w + cmd_w, hdr.y, src_w, hdr.h),
@@ -5634,7 +5765,12 @@ impl PulseUi {
         let rclick_start = self.rclick_regions.len();
         self.painter.push_clip(self.list_viewport);
 
-        for idx in first_idx..(first_idx + visible_cnt).min(startups.len()) {
+        for (idx, item) in startups
+            .iter()
+            .enumerate()
+            .take((first_idx + visible_cnt).min(startups.len()))
+            .skip(first_idx)
+        {
             let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
             if ry + self.row_height() < list_y || ry > body.y + body.h {
                 continue;
@@ -5650,9 +5786,8 @@ impl PulseUi {
             {
                 self.painter.fill_rounded_rect(rr, 8.0, t.hover);
             }
-            let item = &startups[idx];
             let exe = exes.get(idx).map_or("", String::as_str);
-            self.draw_process_icon(&exe, Rect::new(rr.x + 10.0, rr.y + 9.0, 18.0, 18.0));
+            self.draw_process_icon(exe, Rect::new(rr.x + 10.0, rr.y + 9.0, 18.0, 18.0));
             self.painter.draw_text(
                 &item.name,
                 Rect::new(rr.x + 36.0, rr.y, name_w - 40.0, rr.h),
@@ -5835,7 +5970,7 @@ impl PulseUi {
                 )
             };
             self.painter.draw_text(
-                &uname,
+                uname,
                 Rect::new(rr.x + 36.0, rr.y, user_w - 40.0, rr.h),
                 FontStyle::BodyMedium,
                 TextAlign::Left,
@@ -5848,7 +5983,7 @@ impl PulseUi {
                 u.session_name.as_str()
             };
             self.painter.draw_text(
-                &sname,
+                sname,
                 Rect::new(vx, rr.y, sess_w, rr.h),
                 FontStyle::SmallMono,
                 TextAlign::Center,
@@ -5964,7 +6099,18 @@ impl PulseUi {
             t.text_3,
         );
         let mut cx = hdr.x + name_w;
-        self.push_col_divider(cx, hdr, 1, 0, default_name_w, 120.0, 720.0, false);
+        self.push_col_divider(
+            cx,
+            hdr,
+            ColDividerSpec {
+                table_id: 1,
+                col_idx: 0,
+                default_w: default_name_w,
+                min_w: 120.0,
+                max_w: 720.0,
+                invert: false,
+            },
+        );
         self.painter.draw_text(
             "PID",
             Rect::new(cx, hdr.y, pid_w, hdr.h),
@@ -5973,7 +6119,18 @@ impl PulseUi {
             t.text_3,
         );
         cx += pid_w;
-        self.push_col_divider(cx, hdr, 1, 1, 62.0, 56.0, 320.0, false);
+        self.push_col_divider(
+            cx,
+            hdr,
+            ColDividerSpec {
+                table_id: 1,
+                col_idx: 1,
+                default_w: 62.0,
+                min_w: 56.0,
+                max_w: 320.0,
+                invert: false,
+            },
+        );
         self.painter.draw_text(
             "状态",
             Rect::new(cx, hdr.y, st_w, hdr.h),
@@ -5982,7 +6139,18 @@ impl PulseUi {
             t.text_3,
         );
         cx += st_w;
-        self.push_col_divider(cx, hdr, 1, 2, 72.0, 56.0, 320.0, false);
+        self.push_col_divider(
+            cx,
+            hdr,
+            ColDividerSpec {
+                table_id: 1,
+                col_idx: 2,
+                default_w: 72.0,
+                min_w: 56.0,
+                max_w: 320.0,
+                invert: false,
+            },
+        );
         self.painter.draw_text(
             "用户名",
             Rect::new(cx, hdr.y, user_w, hdr.h),
@@ -5991,7 +6159,18 @@ impl PulseUi {
             t.text_3,
         );
         cx += user_w;
-        self.push_col_divider(cx, hdr, 1, 3, 115.0, 80.0, 320.0, false);
+        self.push_col_divider(
+            cx,
+            hdr,
+            ColDividerSpec {
+                table_id: 1,
+                col_idx: 3,
+                default_w: 115.0,
+                min_w: 80.0,
+                max_w: 320.0,
+                invert: false,
+            },
+        );
         self.painter.draw_text(
             "CPU",
             Rect::new(cx, hdr.y, cpu_w, hdr.h),
@@ -6232,7 +6411,18 @@ impl PulseUi {
             t.text_3,
         );
         let mut cx = hdr.x + name_w;
-        self.push_col_divider(cx, hdr, 2, 0, 170.0, 120.0, 720.0, false);
+        self.push_col_divider(
+            cx,
+            hdr,
+            ColDividerSpec {
+                table_id: 2,
+                col_idx: 0,
+                default_w: 170.0,
+                min_w: 120.0,
+                max_w: 720.0,
+                invert: false,
+            },
+        );
         self.painter.draw_text(
             "PID",
             Rect::new(cx, hdr.y, pid_w, hdr.h),
@@ -6241,7 +6431,18 @@ impl PulseUi {
             t.text_3,
         );
         cx += pid_w;
-        self.push_col_divider(cx, hdr, 2, 1, 66.0, 56.0, 320.0, false);
+        self.push_col_divider(
+            cx,
+            hdr,
+            ColDividerSpec {
+                table_id: 2,
+                col_idx: 1,
+                default_w: 66.0,
+                min_w: 56.0,
+                max_w: 320.0,
+                invert: false,
+            },
+        );
         self.painter.draw_text(
             "描述",
             Rect::new(cx + 12.0, hdr.y, (desc_w - 12.0).max(20.0), hdr.h),
@@ -6327,7 +6528,7 @@ impl PulseUi {
                 "—"
             };
             self.painter.draw_text(
-                &pid_str,
+                pid_str,
                 Rect::new(vx, rr.y, pid_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Center,
@@ -6500,7 +6701,7 @@ impl PulseUi {
             r,
             "占用与端口",
             "快速排查文件/目录锁定进程，以及本机 TCP/UDP 监听端口",
-            &summary,
+            summary,
         );
 
         let px = body.x + 20.0;
@@ -6891,7 +7092,7 @@ impl PulseUi {
                         row.app_type
                     };
                     self.painter.draw_text(
-                        &status_txt,
+                        status_txt,
                         Rect::new(rx + 4.0, rr.y, (type_w - 8.0).max(20.0), rr.h),
                         FontStyle::Small,
                         TextAlign::Center,
@@ -7001,7 +7202,18 @@ impl PulseUi {
                     t.text_3,
                 );
                 cx += addr_w;
-                self.push_col_divider(cx, hdr, 4, 0, 178.0, 120.0, 720.0, false);
+                self.push_col_divider(
+                    cx,
+                    hdr,
+                    ColDividerSpec {
+                        table_id: 4,
+                        col_idx: 0,
+                        default_w: 178.0,
+                        min_w: 120.0,
+                        max_w: 720.0,
+                        invert: false,
+                    },
+                );
                 self.painter.draw_text(
                     "状态",
                     Rect::new(cx, hdr.y, state_w, hdr.h),
@@ -7010,7 +7222,18 @@ impl PulseUi {
                     t.text_3,
                 );
                 cx += state_w;
-                self.push_col_divider(cx, hdr, 4, 1, 86.0, 56.0, 320.0, false);
+                self.push_col_divider(
+                    cx,
+                    hdr,
+                    ColDividerSpec {
+                        table_id: 4,
+                        col_idx: 1,
+                        default_w: 86.0,
+                        min_w: 56.0,
+                        max_w: 320.0,
+                        invert: false,
+                    },
+                );
                 self.painter.draw_text(
                     "所属进程",
                     Rect::new(cx + 12.0, hdr.y, (proc_w - 12.0).max(20.0), hdr.h),
@@ -7107,7 +7330,7 @@ impl PulseUi {
                         format_args!("{}:{}", p.local_addr, p.local_port),
                     );
                     self.painter.draw_text(
-                        &addr_port,
+                        addr_port,
                         Rect::new(vx + 4.0, rr.y, (addr_w - 8.0).max(20.0), rr.h),
                         FontStyle::SmallMono,
                         TextAlign::Center,
@@ -7768,7 +7991,7 @@ impl PulseUi {
         let body = self.draw_page_header(r, "设置", "外观、系统接管、自动规则与渲染配置", "");
 
         self.list_viewport = body;
-        let pw = (body.w - 48.0).min(820.0).max(260.0);
+        let pw = (body.w - 48.0).clamp(260.0, 820.0);
         let px = (body.x + (body.w - pw) * 0.5).floor();
         let mut y = body.y + 20.0 - self.scroll_offset;
 
@@ -9861,10 +10084,10 @@ fn format_uptime(secs: u64) -> String {
 
 pub fn extract_exe_from_cmd(cmd: &str) -> String {
     let trimmed = cmd.trim();
-    if let Some(rest) = trimmed.strip_prefix('"') {
-        if let Some(end) = rest.find('"') {
-            return rest[..end].to_owned();
-        }
+    if let Some(rest) = trimmed.strip_prefix('"')
+        && let Some(end) = rest.find('"')
+    {
+        return rest[..end].to_owned();
     }
     trimmed
         .split_whitespace()

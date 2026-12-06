@@ -102,10 +102,10 @@ pub(crate) fn parse_env_block(units: &[u16]) -> Vec<(String, String)> {
                 break;
             }
             let entry = String::from_utf16_lossy(&units[start..idx]);
-            if let Some((k, v)) = entry.split_once('=') {
-                if !k.is_empty() {
-                    vars.push((k.to_owned(), v.to_owned()));
-                }
+            if let Some((k, v)) = entry.split_once('=')
+                && !k.is_empty()
+            {
+                vars.push((k.to_owned(), v.to_owned()));
             }
             start = idx + 1;
         }
@@ -126,6 +126,7 @@ pub(crate) fn read_process_cwd(pid: u32) -> Option<String> {
 
     let mut proc_machine = IMAGE_FILE_MACHINE::default();
     let mut native_machine = IMAGE_FILE_MACHINE::default();
+    // SAFETY: handle is a live process handle and output pointers are valid stack locals.
     if unsafe { IsWow64Process2(handle, &mut proc_machine, Some(&mut native_machine)) }.is_ok()
         && proc_machine != IMAGE_FILE_MACHINE_UNKNOWN
     {
@@ -170,6 +171,7 @@ pub fn inspect_process_env(pid: u32) -> Result<ProcessEnvInfo, CoreError> {
 
     let mut proc_machine = IMAGE_FILE_MACHINE::default();
     let mut native_machine = IMAGE_FILE_MACHINE::default();
+    // SAFETY: handle is a live process handle and output pointers are valid stack locals.
     if unsafe { IsWow64Process2(handle, &mut proc_machine, Some(&mut native_machine)) }.is_ok()
         && proc_machine != IMAGE_FILE_MACHINE_UNKNOWN
     {

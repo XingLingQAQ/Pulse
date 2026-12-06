@@ -358,29 +358,30 @@ fn find_pulse_pids_in_dir(install_dir: &str) -> Vec<u32> {
         };
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
-                if entry.th32ProcessID != 0 && entry.th32ProcessID != current_pid {
-                    if let Ok(proc_handle) = OpenProcess(
+                if entry.th32ProcessID != 0
+                    && entry.th32ProcessID != current_pid
+                    && let Ok(proc_handle) = OpenProcess(
                         PROCESS_QUERY_LIMITED_INFORMATION,
                         false,
                         entry.th32ProcessID,
-                    ) {
-                        let mut buf = [0u16; MAX_PATH as usize * 2];
-                        let mut len = buf.len() as u32;
-                        if QueryFullProcessImageNameW(
-                            proc_handle,
-                            PROCESS_NAME_FORMAT(0),
-                            PWSTR(buf.as_mut_ptr()),
-                            &mut len,
-                        )
-                        .is_ok()
-                        {
-                            let path = String::from_utf16_lossy(&buf[..len as usize]);
-                            if path.to_lowercase() == target_lower {
-                                pids.push(entry.th32ProcessID);
-                            }
+                    )
+                {
+                    let mut buf = [0u16; MAX_PATH as usize * 2];
+                    let mut len = buf.len() as u32;
+                    if QueryFullProcessImageNameW(
+                        proc_handle,
+                        PROCESS_NAME_FORMAT(0),
+                        PWSTR(buf.as_mut_ptr()),
+                        &mut len,
+                    )
+                    .is_ok()
+                    {
+                        let path = String::from_utf16_lossy(&buf[..len as usize]);
+                        if path.to_lowercase() == target_lower {
+                            pids.push(entry.th32ProcessID);
                         }
-                        let _ = CloseHandle(proc_handle);
                     }
+                    let _ = CloseHandle(proc_handle);
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
@@ -498,23 +499,23 @@ where
     }
 
     on_progress(0.60, "正在创建快捷方式...");
-    if opts.desktop_shortcut {
-        if let Some(desktop) = known_folder_path(&FOLDERID_Desktop) {
-            create_shortcut(
-                &desktop.join("Pulse.lnk"),
-                &pulse_exe,
-                "Pulse — 极简高性能任务管理器",
-            )?;
-        }
+    if opts.desktop_shortcut
+        && let Some(desktop) = known_folder_path(&FOLDERID_Desktop)
+    {
+        create_shortcut(
+            &desktop.join("Pulse.lnk"),
+            &pulse_exe,
+            "Pulse — 极简高性能任务管理器",
+        )?;
     }
-    if opts.start_menu_shortcut {
-        if let Some(programs) = known_folder_path(&FOLDERID_Programs) {
-            create_shortcut(
-                &programs.join("Pulse.lnk"),
-                &pulse_exe,
-                "Pulse — 极简高性能任务管理器",
-            )?;
-        }
+    if opts.start_menu_shortcut
+        && let Some(programs) = known_folder_path(&FOLDERID_Programs)
+    {
+        create_shortcut(
+            &programs.join("Pulse.lnk"),
+            &pulse_exe,
+            "Pulse — 极简高性能任务管理器",
+        )?;
     }
 
     on_progress(0.80, "正在注册 Windows 应用与卸载信息...");
@@ -542,10 +543,10 @@ where
     let pulse_exe = dir_path.join("pulse.exe");
 
     on_progress(0.15, "正在恢复默认任务管理器与启动项...");
-    if let Some(debugger) = query_reg_sz(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger") {
-        if is_pulse_ifeo_debugger(&debugger, &install_dir) {
-            delete_reg_value(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger")?;
-        }
+    if let Some(debugger) = query_reg_sz(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger")
+        && is_pulse_ifeo_debugger(&debugger, &install_dir)
+    {
+        delete_reg_value(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger")?;
     }
     delete_reg_value(HKEY_CURRENT_USER, RUN_REG_SUBKEY, APP_NAME)?;
 

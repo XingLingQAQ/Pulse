@@ -407,7 +407,7 @@ mod tests {
             is_hung: false,
             gpu_percent: 0.0,
         };
-        let first = eval.evaluate(&rules, &[sample.clone()]);
+        let first = eval.evaluate(&rules, std::slice::from_ref(&sample));
         assert_eq!(first.len(), 1);
         let second = eval.evaluate(&rules, &[sample]);
         assert!(second.is_empty());
