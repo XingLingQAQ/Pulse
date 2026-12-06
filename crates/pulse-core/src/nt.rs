@@ -503,5 +503,55 @@ pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandle
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct CorePerfCounters {
+    pub idle_time: i64,
+    pub kernel_time: i64,
+    pub user_time: i64,
+    dpc_time: i64,
+    interrupt_time: i64,
+    interrupt_count: u32,
+}
+
+pub(super) fn query_core_counters(logical_cpus: u32) -> Vec<CorePerfCounters> {
+    let count = logical_cpus.max(1) as usize;
+    let mut buf = vec![CorePerfCounters::default(); count];
+    let len = (buf.len() * size_of::<CorePerfCounters>()) as u32;
+    let mut returned = 0u32;
+    // SAFETY: querying SystemProcessorPerformanceInformation (8) into writable buf.
+    let status =
+        unsafe { NtQuerySystemInformation(8, buf.as_mut_ptr().cast(), len, &mut returned) };
+    if status < 0 {
+        return Vec::new();
+    }
+    let got = (returned as usize / size_of::<CorePerfCounters>()).min(buf.len());
+    buf.truncate(got);
+    buf
+}
+
+pub(super) fn compute_per_core_cpu(
+    prev: &[CorePerfCounters],
+    curr: &[CorePerfCounters],
+) -> Vec<f32> {
+    if prev.len() != curr.len() || curr.is_empty() {
+        return vec![0.0; curr.len()];
+    }
+    prev.iter()
+        .zip(curr.iter())
+        .map(|(p, c)| {
+            let idle = (c.idle_time.saturating_sub(p.idle_time)).max(0) as f64;
+            let kernel = (c.kernel_time.saturating_sub(p.kernel_time)).max(0) as f64;
+            let user = (c.user_time.saturating_sub(p.user_time)).max(0) as f64;
+            let total = kernel + user;
+            if total <= 0.0 {
+                0.0
+            } else {
+                (((total - idle) / total) * 100.0).clamp(0.0, 100.0) as f32
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;

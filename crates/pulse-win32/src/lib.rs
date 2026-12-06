@@ -5,7 +5,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+    BeginPaint, CreateBitmap, DeleteObject, EndPaint, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
+    ScreenToClient,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -22,23 +23,23 @@ use windows::Win32::UI::Input::Ime::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDI_APPLICATION, IsZoomed,
-    KillTimer, LoadCursorW, LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SC_CLOSE, SC_MAXIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CHAR, WM_CREATE,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
-    WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, ICONINFO, IDC_ARROW, IDI_APPLICATION, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SC_CLOSE, SC_MAXIMIZE,
+    SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_core::{PCWSTR, w};
 
@@ -259,6 +260,78 @@ fn remove_tray_icon(hwnd: HWND) {
             ..Default::default()
         };
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32) {
+    const W: usize = 16;
+    const H: usize = 16;
+    let mut pixels = [0u32; W * H];
+    let cpu_rows = ((cpu_pct.clamp(0.0, 100.0) / 100.0) * 12.0).round() as usize;
+    let mem_rows = ((mem_pct.clamp(0.0, 100.0) / 100.0) * 12.0).round() as usize;
+
+    for y in 0..H {
+        for x in 0..W {
+            let border = x == 0 || x == W - 1 || y == 0 || y == H - 1;
+            let mut argb: u32 = if border { 0xFF3F3F46 } else { 0xFF18181B };
+            let from_bottom = (H - 2).saturating_sub(y);
+            if (2..=6).contains(&x) && (2..=13).contains(&y) && from_bottom < cpu_rows {
+                argb = 0xFFFAFAFA;
+            } else if (9..=13).contains(&x) && (2..=13).contains(&y) && from_bottom < mem_rows {
+                argb = 0xFFA1A1AA;
+            }
+            pixels[y * W + x] = argb;
+        }
+    }
+
+    let mask = [0u16; H];
+    // SAFETY: pixels is 16x16 32bpp BGRA; mask is 16x16 1bpp; all GDI handles are freed below.
+    unsafe {
+        let hbm_color = CreateBitmap(
+            W as i32,
+            H as i32,
+            1,
+            32,
+            Some(pixels.as_ptr().cast::<c_void>()),
+        );
+        let hbm_mask = CreateBitmap(
+            W as i32,
+            H as i32,
+            1,
+            1,
+            Some(mask.as_ptr().cast::<c_void>()),
+        );
+        if !hbm_color.is_invalid() && !hbm_mask.is_invalid() {
+            let ii = ICONINFO {
+                fIcon: true.into(),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: hbm_mask,
+                hbmColor: hbm_color,
+            };
+            if let Ok(hicon) = CreateIconIndirect(&ii) {
+                let mut nid = NOTIFYICONDATAW {
+                    cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: TRAY_ICON_ID,
+                    uFlags: NIF_ICON | NIF_TIP,
+                    hIcon: hicon,
+                    ..Default::default()
+                };
+                let tip_str = format!("Pulse · CPU {cpu_pct:.0}% · 内存 {mem_pct:.0}%");
+                let tip: Vec<u16> = tip_str.encode_utf16().collect();
+                let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
+                nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                let _ = DestroyIcon(hicon);
+            }
+        }
+        if !hbm_color.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+        }
+        if !hbm_mask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
+        }
     }
 }
 

@@ -39,6 +39,13 @@ pub enum DrawerTab {
     Modules,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleState {
+    Normal,
+    New,
+    Exited,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessRow {
     pub pid: u32,
@@ -73,6 +80,7 @@ pub struct ProcessListItem {
     pub is_group_child: bool,
     pub has_children: bool,
     pub is_expanded: bool,
+    pub lifecycle: LifecycleState,
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +281,10 @@ pub struct AppState {
     pub mem_history: RingBuffer<60>,
     pub disk_history: RingBuffer<60>,
     pub net_history: RingBuffer<60>,
+    pub gpu_history: RingBuffer<60>,
+    pub new_pids: HashMap<u32, u64>,
+    pub exited_rows: Vec<(ProcessRow, u64)>,
+    initialized_lifecycle: bool,
     pub latest: Option<Arc<SystemSnapshot>>,
 }
 
@@ -299,6 +311,10 @@ impl AppState {
             mem_history: RingBuffer::new(),
             disk_history: RingBuffer::new(),
             net_history: RingBuffer::new(),
+            gpu_history: RingBuffer::new(),
+            new_pids: HashMap::new(),
+            exited_rows: Vec::new(),
+            initialized_lifecycle: false,
             latest: None,
         }
     }
@@ -336,6 +352,33 @@ impl AppState {
                 .saturating_add(summary.net_tx_bytes_per_sec) as f32
                 / (1024.0 * 1024.0),
         );
+        self.gpu_history.push(summary.gpu_utilization_percent);
+
+        let now = snapshot.timestamp_ms;
+        self.new_pids
+            .retain(|_, born_at| now.saturating_sub(*born_at) <= 2000);
+        self.exited_rows
+            .retain(|(_, died_at)| now.saturating_sub(*died_at) <= 2000);
+
+        if self.initialized_lifecycle {
+            if let Some(prev) = &self.latest {
+                let prev_pids: HashSet<u32> = prev.processes.iter().map(|p| p.pid).collect();
+                let curr_pids: HashSet<u32> = snapshot.processes.iter().map(|p| p.pid).collect();
+                for p in &snapshot.processes {
+                    if !prev_pids.contains(&p.pid) {
+                        self.new_pids.insert(p.pid, now);
+                    }
+                }
+                for p in &prev.processes {
+                    if !curr_pids.contains(&p.pid) {
+                        self.exited_rows.push((ProcessRow::from(p), now));
+                    }
+                }
+            }
+        } else {
+            self.initialized_lifecycle = true;
+        }
+
         self.latest = Some(snapshot);
     }
 
@@ -427,6 +470,11 @@ impl AppState {
                     skip_depth = Some(row.depth);
                 }
                 items.push(ProcessListItem {
+                    lifecycle: if self.new_pids.contains_key(&row.pid) {
+                        LifecycleState::New
+                    } else {
+                        LifecycleState::Normal
+                    },
                     row: row.clone(),
                     is_group_child: false,
                     has_children,
@@ -438,18 +486,34 @@ impl AppState {
 
         let rows = self.visible_rows();
         if self.mode == ViewMode::Pro || self.expanded_groups.is_empty() {
-            return rows
+            let mut items: Vec<ProcessListItem> = rows
                 .into_iter()
                 .map(|row| {
                     let has_children = self.mode == ViewMode::Normal && row.child_count > 1;
+                    let lifecycle = if self.new_pids.contains_key(&row.pid) {
+                        LifecycleState::New
+                    } else {
+                        LifecycleState::Normal
+                    };
                     ProcessListItem {
                         row,
                         is_group_child: false,
                         has_children,
                         is_expanded: false,
+                        lifecycle,
                     }
                 })
                 .collect();
+            for (exited, _) in &self.exited_rows {
+                items.push(ProcessListItem {
+                    row: exited.clone(),
+                    is_group_child: false,
+                    has_children: false,
+                    is_expanded: false,
+                    lifecycle: LifecycleState::Exited,
+                });
+            }
+            return items;
         }
 
         let mut primary_ports: HashMap<u32, u16> = HashMap::new();
@@ -464,11 +528,17 @@ impl AppState {
             let has_children = row.child_count > 1;
             let key = row.name.to_lowercase();
             let is_expanded = has_children && self.expanded_groups.contains(&key);
+            let lifecycle = if self.new_pids.contains_key(&row.pid) {
+                LifecycleState::New
+            } else {
+                LifecycleState::Normal
+            };
             items.push(ProcessListItem {
                 row,
                 is_group_child: false,
                 has_children,
                 is_expanded,
+                lifecycle,
             });
             if is_expanded {
                 let mut children: Vec<ProcessRow> = snapshot
@@ -483,14 +553,29 @@ impl AppState {
                     .collect();
                 sort_rows(&mut children, self.sort);
                 for child in children {
+                    let child_life = if self.new_pids.contains_key(&child.pid) {
+                        LifecycleState::New
+                    } else {
+                        LifecycleState::Normal
+                    };
                     items.push(ProcessListItem {
                         row: child,
                         is_group_child: true,
                         has_children: false,
                         is_expanded: false,
+                        lifecycle: child_life,
                     });
                 }
             }
+        }
+        for (exited, _) in &self.exited_rows {
+            items.push(ProcessListItem {
+                row: exited.clone(),
+                is_group_child: false,
+                has_children: false,
+                is_expanded: false,
+                lifecycle: LifecycleState::Exited,
+            });
         }
         items
     }

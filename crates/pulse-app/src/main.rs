@@ -20,7 +20,7 @@ use pulse_ui::{
 use pulse_win32::{
     WindowConfig, WindowHandler, close_window, copy_to_clipboard, hide_to_tray, invalidate,
     open_file_location, post_snapshot_ready, relaunch_elevated, run_window, set_animation_timer,
-    toggle_maximize_window,
+    toggle_maximize_window, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -367,6 +367,11 @@ impl WindowHandler for PulseApp {
             }
             UiAction::ToggleTreeView => {
                 self.state.tree_view = !self.state.tree_view;
+            }
+            UiAction::ToggleCpuGrid => {
+                if let Some(ui) = &mut self.ui {
+                    ui.cpu_grid_mode = !ui.cpu_grid_mode;
+                }
             }
             UiAction::CycleSort => {
                 self.state.sort = match self.state.sort {
@@ -1276,7 +1281,15 @@ impl WindowHandler for PulseApp {
             }
         }
         if let Some(snap) = self.shared.load() {
+            let cpu = snap.summary.total_cpu_percent;
+            let mem_pct = if snap.summary.memory_total_bytes == 0 {
+                0.0
+            } else {
+                (snap.summary.memory_used_bytes as f64 / snap.summary.memory_total_bytes as f64
+                    * 100.0) as f32
+            };
             self.state.apply_snapshot(snap);
+            update_tray_icon_metrics(hwnd, cpu, mem_pct);
             if self.state.mode == ViewMode::Pro
                 && self
                     .ui
