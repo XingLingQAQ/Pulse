@@ -343,12 +343,12 @@ pub struct PulseUi {
     proc_cache_key: Option<(u64, ViewMode, ProcessFilter, SortColumn, bool, String)>,
     cached_proc_items: Vec<ProcessListItem>,
     port_cache_key: Option<(u64, String)>,
-    cached_ports: Vec<ListeningPort>,
-    detail_cache_key: Option<(u64, String)>,
-    cached_details: Vec<ProcessRow>,
+    cached_ports: Vec<usize>,
+    detail_cache_key: Option<(u64, SortColumn, String)>,
+    cached_details: Vec<usize>,
     svc_cache_key: Option<(usize, String)>,
     cached_svc_indices: Vec<usize>,
-    user_cache_key: Option<(u64, usize)>,
+    user_cache_key: Option<(u64, usize, String)>,
     cached_users: Vec<UserSessionRow>,
     layout_cache_key: Option<(u32, u32)>,
     cached_shell_layout: (Rect, Rect, Rect),
@@ -502,6 +502,101 @@ impl PulseUi {
 
     pub fn set_dpi(&mut self, dpi: u32) {
         self.painter.set_dpi(dpi);
+    }
+
+    pub fn set_active_tab(&mut self, tab: ActiveTab) {
+        if self.active_tab == tab {
+            return;
+        }
+        self.active_tab = tab;
+        self.release_inactive_tab_data();
+        self.close_context_menu();
+        self.hit_regions.clear();
+        self.dbl_regions.clear();
+        self.rclick_regions.clear();
+    }
+
+    fn release_inactive_tab_data(&mut self) {
+        if self.active_tab != ActiveTab::Processes {
+            self.cached_proc_items = Vec::new();
+            self.proc_cache_key = None;
+            self.selected_detail = None;
+            self.selected_env = None;
+            self.selected_trust = None;
+            self.selected_threads = Vec::new();
+            self.selected_handles = Vec::new();
+            self.selected_modules = Vec::new();
+        }
+        if self.active_tab != ActiveTab::Details {
+            self.cached_details = Vec::new();
+            self.detail_cache_key = None;
+        }
+        if self.active_tab != ActiveTab::Services {
+            self.services = Vec::new();
+            self.cached_svc_indices = Vec::new();
+            self.svc_cache_key = None;
+        }
+        if self.active_tab != ActiveTab::Users {
+            self.sessions = Vec::new();
+            self.cached_users = Vec::new();
+            self.user_cache_key = None;
+        }
+        if self.active_tab != ActiveTab::Startup {
+            self.startups = Vec::new();
+        }
+        if self.active_tab != ActiveTab::Hunter {
+            self.hunter_lockers = Vec::new();
+            self.hunter_queried_path = None;
+            self.hunter_selected_summary = None;
+            self.hunter_error = None;
+        }
+        if self.active_tab != ActiveTab::Hunter || self.hunter_mode != HunterMode::Port {
+            self.cached_ports = Vec::new();
+            self.port_cache_key = None;
+        }
+        if self.active_tab != ActiveTab::Performance {
+            self.history_points = Vec::new();
+            self.history_pinned_idx = None;
+        }
+    }
+
+    pub fn set_services(&mut self, services: Vec<ServiceInfo>) {
+        self.services = services;
+        self.svc_cache_key = None;
+    }
+
+    pub fn set_sessions(&mut self, sessions: Vec<UserSession>) {
+        self.sessions = sessions;
+        self.user_cache_key = None;
+    }
+
+    pub fn needs_ports(&self, state: &AppState) -> bool {
+        match self.active_tab {
+            ActiveTab::Hunter => self.hunter_mode == HunterMode::Port,
+            ActiveTab::Processes => {
+                state.mode == ViewMode::Pro || !state.search_query.trim().is_empty()
+            }
+            ActiveTab::Details => state.search_query.trim().starts_with(':'),
+            _ => false,
+        }
+    }
+
+    fn prepare_process_items(&mut self, state: &AppState) {
+        if self.active_tab != ActiveTab::Processes {
+            return;
+        }
+        let key = (
+            state.view_rev,
+            state.mode,
+            state.filter,
+            state.sort,
+            state.tree_view,
+            state.search_query.clone(),
+        );
+        if self.proc_cache_key.as_ref() != Some(&key) {
+            self.cached_proc_items = state.visible_process_items();
+            self.proc_cache_key = Some(key);
+        }
     }
 
     pub fn resize(&mut self, phys_w: u32, phys_h: u32, dpi: u32) {
@@ -1393,6 +1488,7 @@ impl PulseUi {
     }
 
     pub fn paint(&mut self, hwnd: HWND, state: &AppState) {
+        self.release_inactive_tab_data();
         let t = self.theme;
         if self.painter.begin(hwnd, t.surface).is_err() {
             return;
@@ -1413,20 +1509,13 @@ impl PulseUi {
         let (sidebar_r, header_r, body_r) = self.compute_shell_layout();
         self.header_rect = header_r;
 
-        let proc_key = (
-            state.view_rev,
-            state.mode,
-            state.filter,
-            state.sort,
-            state.tree_view,
-            state.search_query.clone(),
-        );
-        if self.proc_cache_key.as_ref() != Some(&proc_key) {
-            self.cached_proc_items = state.visible_process_items();
-            self.proc_cache_key = Some(proc_key);
-        }
+        self.prepare_process_items(state);
         let proc_items = std::mem::take(&mut self.cached_proc_items);
-        let proc_badge = proc_items.len();
+        let proc_badge = if self.active_tab == ActiveTab::Processes {
+            proc_items.len()
+        } else {
+            state.latest.as_ref().map_or(0, |s| s.processes.len())
+        };
         self.draw_sidebar(sidebar_r, state, proc_badge);
         self.draw_header(header_r, state);
 
@@ -4178,7 +4267,11 @@ impl PulseUi {
 
     fn draw_users_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
-        let ukey = (state.view_rev, self.sessions.len());
+        let ukey = (
+            state.view_rev,
+            self.sessions.len(),
+            state.search_query.clone(),
+        );
         if self.user_cache_key.as_ref() != Some(&ukey) {
             self.cached_users = state.aggregate_user_sessions(&self.sessions);
             self.user_cache_key = Some(ukey);
@@ -4360,9 +4453,9 @@ impl PulseUi {
 
     fn draw_details_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
-        let dkey = (state.view_rev, state.search_query.clone());
+        let dkey = (state.view_rev, state.sort, state.search_query.clone());
         if self.detail_cache_key.as_ref() != Some(&dkey) {
-            self.cached_details = state.visible_detail_rows();
+            self.cached_details = state.visible_detail_indices();
             self.detail_cache_key = Some(dkey);
         }
         let rows = std::mem::take(&mut self.cached_details);
@@ -4449,7 +4542,10 @@ impl PulseUi {
         let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
         let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
 
-        for (idx, row) in rows.iter().enumerate().skip(first_idx).take(visible_cnt) {
+        for (idx, &index) in rows.iter().enumerate().skip(first_idx).take(visible_cnt) {
+            let Some(row) = state.latest.as_ref().and_then(|s| s.processes.get(index)) else {
+                continue;
+            };
             let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
             if ry + ROW_H < list_y || ry > body.y + body.h {
                 continue;
@@ -4523,7 +4619,7 @@ impl PulseUi {
             );
             vx += cpu_w;
             self.painter.draw_text(
-                format_mem_into(&mut self.fmt_buf, row.memory_bytes),
+                format_mem_into(&mut self.fmt_buf, row.private_working_set),
                 Rect::new(vx, rr.y, mem_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Right,
@@ -4543,7 +4639,7 @@ impl PulseUi {
             );
             vx += arch_w;
             self.painter.draw_text(
-                &row.desc,
+                &row.file_description,
                 Rect::new(vx + 12.0, rr.y, desc_w - 18.0, rr.h),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -4800,30 +4896,31 @@ impl PulseUi {
         let Some(snap) = &state.latest else {
             return Vec::new();
         };
+        self.hunter_filtered_port_indices(state)
+            .into_iter()
+            .map(|i| &snap.ports[i])
+            .collect()
+    }
+
+    fn hunter_filtered_port_indices(&self, state: &AppState) -> Vec<usize> {
+        let Some(snap) = &state.latest else {
+            return Vec::new();
+        };
         let raw = self.hunter_port_input.trim().to_lowercase();
-        if raw.is_empty() {
-            return snap.ports.iter().collect();
-        }
-        if let Some(rest) = raw.strip_prefix(':') {
-            if rest.is_empty() {
-                return snap.ports.iter().collect();
-            }
-            if let Ok(exact_port) = rest.parse::<u16>() {
-                return snap
-                    .ports
-                    .iter()
-                    .filter(|p| p.local_port == exact_port)
-                    .collect();
-            }
-            return snap
-                .ports
-                .iter()
-                .filter(|p| p.local_port.to_string().starts_with(rest))
-                .collect();
-        }
         snap.ports
             .iter()
-            .filter(|p| {
+            .enumerate()
+            .filter(|(_, p)| {
+                if raw.is_empty() {
+                    return true;
+                }
+                if let Some(rest) = raw.strip_prefix(':') {
+                    return rest.is_empty()
+                        || match rest.parse::<u16>() {
+                            Ok(port) => p.local_port == port,
+                            Err(_) => p.local_port.to_string().starts_with(rest),
+                        };
+                }
                 let proto = match p.protocol {
                     PortProtocol::Tcp => "tcp",
                     PortProtocol::Udp => "udp",
@@ -4834,6 +4931,7 @@ impl PulseUi {
                     || p.local_addr.to_lowercase().contains(&raw)
                     || p.pid.to_string().contains(&raw)
             })
+            .map(|(i, _)| i)
             .collect()
     }
 
@@ -4842,11 +4940,7 @@ impl PulseUi {
         let filtered_ports = if self.hunter_mode == HunterMode::Port {
             let pkey = (state.view_rev, self.hunter_port_input.clone());
             if self.port_cache_key.as_ref() != Some(&pkey) {
-                self.cached_ports = self
-                    .hunter_filtered_ports(state)
-                    .into_iter()
-                    .cloned()
-                    .collect();
+                self.cached_ports = self.hunter_filtered_port_indices(state);
                 self.port_cache_key = Some(pkey);
             }
             std::mem::take(&mut self.cached_ports)
@@ -5398,12 +5492,15 @@ impl PulseUi {
                 let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
                 let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
 
-                for (idx, p) in filtered_ports
+                for (idx, &index) in filtered_ports
                     .iter()
                     .enumerate()
                     .skip(first_idx)
                     .take(visible_cnt)
                 {
+                    let Some(p) = state.latest.as_ref().and_then(|s| s.ports.get(index)) else {
+                        continue;
+                    };
                     let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
                     if ry + ROW_H < list_y || ry > body.y + body.h {
                         continue;
@@ -6907,6 +7004,190 @@ pub fn extract_exe_from_cmd(cmd: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn switching_tabs_releases_inactive_lists_and_cache_keys() -> windows_core::Result<()> {
+        let mut ui = PulseUi::new(96)?;
+        for tab in [
+            ActiveTab::Processes,
+            ActiveTab::Details,
+            ActiveTab::Services,
+            ActiveTab::Users,
+            ActiveTab::Startup,
+            ActiveTab::Hunter,
+            ActiveTab::Performance,
+        ] {
+            ui.set_active_tab(tab);
+            ui.cached_proc_items = Vec::with_capacity(256);
+            ui.proc_cache_key = Some((
+                1,
+                ViewMode::Normal,
+                ProcessFilter::All,
+                SortColumn::Memory,
+                false,
+                String::new(),
+            ));
+            ui.cached_details = vec![0; 256];
+            ui.detail_cache_key = Some((1, SortColumn::Memory, String::new()));
+            ui.services = Vec::with_capacity(256);
+            ui.cached_svc_indices = vec![0; 256];
+            ui.svc_cache_key = Some((256, String::new()));
+            ui.sessions = Vec::with_capacity(256);
+            ui.cached_users = Vec::with_capacity(256);
+            ui.user_cache_key = Some((1, 256, String::new()));
+            ui.startups = Vec::with_capacity(256);
+            ui.cached_ports = vec![0; 256];
+            ui.port_cache_key = Some((1, String::new()));
+            ui.hunter_lockers = Vec::with_capacity(256);
+            ui.history_points = Vec::with_capacity(256);
+            ui.selected_threads = Vec::with_capacity(256);
+            ui.selected_handles = Vec::with_capacity(256);
+            ui.selected_modules = Vec::with_capacity(256);
+            ui.set_active_tab(ActiveTab::Settings);
+            assert_eq!(ui.cached_proc_items.capacity(), 0);
+            assert_eq!(ui.cached_details.capacity(), 0);
+            assert_eq!(ui.services.capacity(), 0);
+            assert_eq!(ui.cached_svc_indices.capacity(), 0);
+            assert_eq!(ui.sessions.capacity(), 0);
+            assert_eq!(ui.cached_users.capacity(), 0);
+            assert_eq!(ui.startups.capacity(), 0);
+            assert_eq!(ui.cached_ports.capacity(), 0);
+            assert_eq!(ui.hunter_lockers.capacity(), 0);
+            assert_eq!(ui.history_points.capacity(), 0);
+            assert_eq!(ui.selected_threads.capacity(), 0);
+            assert_eq!(ui.selected_handles.capacity(), 0);
+            assert_eq!(ui.selected_modules.capacity(), 0);
+            assert!(
+                ui.proc_cache_key.is_none()
+                    && ui.detail_cache_key.is_none()
+                    && ui.svc_cache_key.is_none()
+                    && ui.user_cache_key.is_none()
+                    && ui.port_cache_key.is_none()
+            );
+        }
+        ui.set_active_tab(ActiveTab::Services);
+        ui.services.reserve(32);
+        let capacity = ui.services.capacity();
+        ui.set_active_tab(ActiveTab::Services);
+        assert_eq!(ui.services.capacity(), capacity);
+        Ok(())
+    }
+
+    #[test]
+    fn port_demand_tracks_visible_consumers() -> windows_core::Result<()> {
+        let mut ui = PulseUi::new(96)?;
+        let mut state = AppState::new();
+        assert!(!ui.needs_ports(&state));
+        state.mode = ViewMode::Pro;
+        assert!(ui.needs_ports(&state));
+        state.mode = ViewMode::Normal;
+        state.search_query = ":8080".to_owned();
+        assert!(ui.needs_ports(&state));
+        ui.set_active_tab(ActiveTab::Details);
+        assert!(ui.needs_ports(&state));
+        ui.set_active_tab(ActiveTab::Services);
+        assert!(!ui.needs_ports(&state));
+        ui.set_active_tab(ActiveTab::Hunter);
+        assert!(!ui.needs_ports(&state));
+        ui.hunter_mode = HunterMode::Port;
+        assert!(ui.needs_ports(&state));
+        ui.cached_ports = vec![0; 256];
+        ui.port_cache_key = Some((1, String::new()));
+        ui.hunter_mode = HunterMode::File;
+        ui.release_inactive_tab_data();
+        assert_eq!(ui.cached_ports.capacity(), 0);
+        assert!(ui.port_cache_key.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn tab_rendering_rebuilds_only_active_data_after_switches_and_refreshes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        // SAFETY: STATIC is built in; the test owns this hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Pulse tab cache test"),
+                WS_POPUP,
+                0,
+                0,
+                1240,
+                780,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut collector = pulse_core::SystemCollector::new()?;
+            let mut state = AppState::new();
+            state.apply_snapshot(Arc::new(collector.collect()?));
+            let mut ui = PulseUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            for _ in 0..2 {
+                for tab in [
+                    ActiveTab::Processes,
+                    ActiveTab::Details,
+                    ActiveTab::Services,
+                    ActiveTab::Users,
+                    ActiveTab::Hunter,
+                    ActiveTab::Performance,
+                    ActiveTab::Startup,
+                    ActiveTab::Settings,
+                ] {
+                    ui.set_active_tab(tab);
+                    if tab == ActiveTab::Services {
+                        ui.set_services(pulse_core::list_services()?);
+                    }
+                    if tab == ActiveTab::Users {
+                        ui.set_sessions(pulse_core::list_user_sessions()?);
+                    }
+                    ui.hunter_mode = HunterMode::Port;
+                    ui.paint(hwnd, &state);
+                    assert!(!ui.hit_regions.is_empty());
+                    assert_eq!(ui.proc_cache_key.is_some(), tab == ActiveTab::Processes);
+                    assert_eq!(ui.detail_cache_key.is_some(), tab == ActiveTab::Details);
+                    assert_eq!(ui.port_cache_key.is_some(), tab == ActiveTab::Hunter);
+                    if tab != ActiveTab::Processes {
+                        assert_eq!(ui.cached_proc_items.capacity(), 0);
+                    }
+                    if tab == ActiveTab::Details {
+                        assert_eq!(ui.cached_details, state.visible_detail_indices());
+                    }
+                    if tab == ActiveTab::Hunter {
+                        assert_eq!(ui.cached_ports, ui.hunter_filtered_port_indices(&state));
+                    }
+                }
+            }
+            ui.set_active_tab(ActiveTab::Users);
+            let session = |username: &str| UserSession {
+                session_id: 1,
+                username: username.to_owned(),
+                domain: String::new(),
+                session_name: "Console".to_owned(),
+                state: SessionState::Active,
+            };
+            ui.set_sessions(vec![session("Alice")]);
+            ui.paint(hwnd, &state);
+            assert_eq!(ui.cached_users[0].username, "Alice");
+            ui.set_sessions(vec![session("Bob")]);
+            ui.paint(hwnd, &state);
+            assert_eq!(ui.cached_users[0].username, "Bob");
+            state.search_query = "Alice".to_owned();
+            ui.paint(hwnd, &state);
+            assert!(ui.cached_users.is_empty());
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        result
+    }
 
     #[test]
     fn row_formatting_reuses_storage_and_preserves_units() {

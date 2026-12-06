@@ -228,3 +228,43 @@ fn query_grows_and_reuses_its_scratch_buffer() {
     assert_eq!(bytes.capacity(), capacity);
     assert!(second_length <= bytes.len());
 }
+
+#[test]
+fn process_buffer_releases_peaks_after_names_have_been_parsed() -> Result<(), CoreError> {
+    let mut bytes = vec![0; 16 * 1024 * 1024];
+    let returned = query_processes(&mut bytes)?;
+    let records = parse_processes(&bytes[..returned])?;
+    let names: Vec<_> = records.iter().map(|(p, _)| p.name.clone()).collect();
+    let old_capacity = bytes.capacity();
+    shrink_process_buffer(&mut bytes, returned);
+    assert!(bytes.capacity() < old_capacity);
+    assert_eq!(bytes.len(), (returned + returned / 4).max(64 * 1024));
+    assert_eq!(
+        names,
+        records
+            .iter()
+            .map(|(p, _)| p.name.clone())
+            .collect::<Vec<_>>()
+    );
+    let returned = query_processes(&mut bytes)?;
+    assert!(!parse_processes(&bytes[..returned])?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn process_buffer_keeps_small_allocations_and_growth_headroom() {
+    for (capacity, returned) in [(512 * 1024, 1024), (1024 * 1024, 600 * 1024)] {
+        let mut bytes = vec![0; capacity];
+        let pointer = bytes.as_ptr();
+        shrink_process_buffer(&mut bytes, returned);
+        assert_eq!(bytes.capacity(), capacity);
+        assert_eq!(bytes.as_ptr(), pointer);
+    }
+    let mut bytes = vec![0; 1024 * 1024];
+    shrink_process_buffer(&mut bytes, 128 * 1024);
+    assert_eq!(bytes.len(), 160 * 1024);
+    assert_eq!(bytes.capacity(), 160 * 1024);
+    let pointer = bytes.as_ptr();
+    shrink_process_buffer(&mut bytes, 128 * 1024);
+    assert_eq!(bytes.as_ptr(), pointer);
+}
