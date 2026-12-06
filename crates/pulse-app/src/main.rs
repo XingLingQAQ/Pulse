@@ -563,6 +563,12 @@ impl WindowHandler for PulseApp {
             .as_mut()
             .is_some_and(|ui| ui.open_context_menu_at(x, y));
         if opened {
+            if let Some(pid) = self.ui.as_ref().and_then(|ui| ui.context_process_pid()) {
+                self.state.selected_pid = Some(pid);
+                if self.state.mode == ViewMode::Pro {
+                    self.refresh_selected_detail();
+                }
+            }
             self.ensure_animating(hwnd);
         }
         invalidate(hwnd);

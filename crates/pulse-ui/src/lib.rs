@@ -220,11 +220,22 @@ struct ContextMenuItem {
     action: UiAction,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ContextAnchor {
+    ProcessPid(u32),
+    ServiceIdx(usize),
+    StartupIdx(usize),
+    UserSession(u32),
+    HunterPortIdx(usize),
+}
+
 #[derive(Debug, Default)]
 struct ContextMenuState {
     open: bool,
     x: f32,
     y: f32,
+    title: String,
+    anchor: Option<ContextAnchor>,
     items: Vec<ContextMenuItem>,
 }
 
@@ -243,6 +254,7 @@ struct DoubleClickRegion {
 #[derive(Debug, Clone)]
 struct RClickRegion {
     rect: Rect,
+    title: String,
     target: ContextTarget,
 }
 
@@ -489,6 +501,46 @@ impl PulseUi {
 
     pub fn close_context_menu(&mut self) {
         self.context_menu.open = false;
+        self.context_menu.anchor = None;
+    }
+
+    pub fn context_process_pid(&self) -> Option<u32> {
+        if !self.context_menu.open {
+            return None;
+        }
+        match self.context_menu.anchor {
+            Some(ContextAnchor::ProcessPid(pid)) => Some(pid),
+            _ => None,
+        }
+    }
+
+    fn is_context_pid(&self, pid: u32) -> bool {
+        self.context_menu.open && self.context_menu.anchor == Some(ContextAnchor::ProcessPid(pid))
+    }
+
+    fn is_context_service(&self, idx: usize) -> bool {
+        self.context_menu.open && self.context_menu.anchor == Some(ContextAnchor::ServiceIdx(idx))
+    }
+
+    fn is_context_startup(&self, idx: usize) -> bool {
+        self.context_menu.open && self.context_menu.anchor == Some(ContextAnchor::StartupIdx(idx))
+    }
+
+    fn is_context_session(&self, sid: u32) -> bool {
+        self.context_menu.open && self.context_menu.anchor == Some(ContextAnchor::UserSession(sid))
+    }
+
+    fn is_context_hunter_port(&self, idx: usize) -> bool {
+        self.context_menu.open
+            && self.context_menu.anchor == Some(ContextAnchor::HunterPortIdx(idx))
+    }
+
+    fn draw_row_accent(&self, rr: Rect) {
+        self.painter.fill_rounded_rect(
+            Rect::new(rr.x + 2.0, rr.y + 6.0, 2.5, rr.h - 12.0),
+            1.25,
+            self.theme.ink,
+        );
     }
 
     pub fn reset_scroll(&mut self) {
@@ -722,15 +774,24 @@ impl PulseUi {
         if self.run_modal_open {
             return false;
         }
-        let target = self
+        let matched = self
             .rclick_regions
             .iter()
             .rev()
             .find(|r| r.rect.contains(x, y))
-            .map(|r| r.target.clone());
-        let Some(target) = target else {
+            .map(|r| (r.title.clone(), r.target.clone()));
+        let Some((title, target)) = matched else {
             self.context_menu.open = false;
+            self.context_menu.anchor = None;
             return false;
+        };
+
+        let anchor = match &target {
+            ContextTarget::Process { pid, .. } => ContextAnchor::ProcessPid(*pid),
+            ContextTarget::Service { index, .. } => ContextAnchor::ServiceIdx(*index),
+            ContextTarget::Startup { index, .. } => ContextAnchor::StartupIdx(*index),
+            ContextTarget::UserSession { session_id } => ContextAnchor::UserSession(*session_id),
+            ContextTarget::HunterPort { index, .. } => ContextAnchor::HunterPortIdx(*index),
         };
 
         let items = match target {
@@ -1000,6 +1061,8 @@ impl PulseUi {
             open: true,
             x,
             y,
+            title,
+            anchor: Some(anchor),
             items,
         };
         self.menu_progress = 0.05;
@@ -1833,13 +1896,17 @@ impl PulseUi {
                 continue;
             }
             let rr = Rect::new(r.x + 10.0, ry, r.w - 22.0, ROW_H);
-            let selected = state.selected_pid == Some(row.pid);
+            let ctx_selected = self.is_context_pid(row.pid);
+            let selected = state.selected_pid == Some(row.pid) || ctx_selected;
             let hovered = !self.run_modal_open
                 && !self.context_menu.open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1);
 
             if selected {
                 self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+                if ctx_selected {
+                    self.draw_row_accent(rr);
+                }
             } else if item.lifecycle == LifecycleState::New {
                 self.painter.fill_rounded_rect(
                     rr,
@@ -2071,6 +2138,7 @@ impl PulseUi {
             });
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
+                title: format!("{} · PID {}", row.name, row.pid),
                 target: ContextTarget::Process {
                     pid: row.pid,
                     has_children: item.has_children,
@@ -3495,7 +3563,11 @@ impl PulseUi {
                 continue;
             }
             let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
-            if !self.run_modal_open
+            let ctx_selected = self.is_context_startup(idx);
+            if ctx_selected {
+                self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+                self.draw_row_accent(rr);
+            } else if !self.run_modal_open
                 && !self.context_menu.open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1)
             {
@@ -3542,6 +3614,7 @@ impl PulseUi {
             self.draw_pill_switch(sw_r, enabled, UiAction::ToggleStartup(idx));
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
+                title: name,
                 target: ContextTarget::Startup {
                     index: idx,
                     enabled,
@@ -3631,7 +3704,11 @@ impl PulseUi {
                 continue;
             }
             let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
-            if !self.run_modal_open
+            let ctx_selected = self.is_context_session(u.session_id);
+            if ctx_selected {
+                self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+                self.draw_row_accent(rr);
+            } else if !self.run_modal_open
                 && !self.context_menu.open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1)
             {
@@ -3712,6 +3789,7 @@ impl PulseUi {
             });
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
+                title: format!("{} · S{}", u.username, u.session_id),
                 target: ContextTarget::UserSession {
                     session_id: u.session_id,
                 },
@@ -3817,12 +3895,16 @@ impl PulseUi {
                 continue;
             }
             let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
-            let selected = state.selected_pid == Some(row.pid);
+            let ctx_selected = self.is_context_pid(row.pid);
+            let selected = state.selected_pid == Some(row.pid) || ctx_selected;
             let hovered = !self.run_modal_open
                 && !self.context_menu.open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1);
             if selected {
                 self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+                if ctx_selected {
+                    self.draw_row_accent(rr);
+                }
             } else if hovered {
                 self.painter.fill_rounded_rect(rr, 8.0, t.hover);
             }
@@ -3918,6 +4000,7 @@ impl PulseUi {
             });
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
+                title: format!("{} · PID {}", row.name, row.pid),
                 target: ContextTarget::Process {
                     pid: row.pid,
                     has_children: false,
@@ -4035,7 +4118,11 @@ impl PulseUi {
                 continue;
             }
             let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
-            if !self.run_modal_open
+            let ctx_selected = self.is_context_service(svc_idx);
+            if ctx_selected {
+                self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+                self.draw_row_accent(rr);
+            } else if !self.run_modal_open
                 && !self.context_menu.open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1)
             {
@@ -4130,6 +4217,7 @@ impl PulseUi {
             });
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
+                title: s.name.clone(),
                 target: ContextTarget::Service {
                     index: svc_idx,
                     running: is_running,
@@ -4570,7 +4658,11 @@ impl PulseUi {
                         continue;
                     }
                     let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
-                    if !self.run_modal_open
+                    let ctx_selected = self.is_context_pid(row.pid);
+                    if ctx_selected {
+                        self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+                        self.draw_row_accent(rr);
+                    } else if !self.run_modal_open
                         && !self.context_menu.open
                         && rr.contains(self.hover_pos.0, self.hover_pos.1)
                     {
@@ -4664,6 +4756,7 @@ impl PulseUi {
                     });
                     self.rclick_regions.push(RClickRegion {
                         rect: rr,
+                        title: format!("{} · PID {}", row.process_name, row.pid),
                         target: ContextTarget::Process {
                             pid: row.pid,
                             has_children: false,
@@ -4759,7 +4852,11 @@ impl PulseUi {
                         continue;
                     }
                     let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, ROW_H);
-                    if !self.run_modal_open
+                    let ctx_selected = self.is_context_hunter_port(idx);
+                    if ctx_selected {
+                        self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+                        self.draw_row_accent(rr);
+                    } else if !self.run_modal_open
                         && !self.context_menu.open
                         && rr.contains(self.hover_pos.0, self.hover_pos.1)
                     {
@@ -4853,6 +4950,7 @@ impl PulseUi {
                     });
                     self.rclick_regions.push(RClickRegion {
                         rect: rr,
+                        title: format!(":{} · {}", p.local_port, p.process_name),
                         target: ContextTarget::HunterPort {
                             index: idx,
                             pid: p.pid,
@@ -5641,8 +5739,12 @@ impl PulseUi {
             .iter()
             .filter(|i| i.separator_before)
             .count();
-        let menu_h =
-            12.0 + self.context_menu.items.len() as f32 * MENU_ITEM_H + sep_count as f32 * 7.0;
+        let has_title = !self.context_menu.title.is_empty();
+        let header_h = if has_title { 28.0 } else { 0.0 };
+        let menu_h = 12.0
+            + header_h
+            + self.context_menu.items.len() as f32 * MENU_ITEM_H
+            + sep_count as f32 * 7.0;
         let mx = self
             .context_menu
             .x
@@ -5671,6 +5773,25 @@ impl PulseUi {
         });
 
         let mut iy = my + 6.0;
+        if has_title {
+            self.painter.draw_text(
+                &self.context_menu.title,
+                Rect::new(mx + 14.0, my + 4.0, MENU_W - 28.0, 22.0),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                fade_color(t.text_3, alpha),
+            );
+            let div_y = (my + 28.0).round() + 0.5;
+            self.painter.draw_line(
+                mx + 8.0,
+                div_y,
+                mx + MENU_W - 8.0,
+                div_y,
+                1.0,
+                fade_color(t.border, alpha),
+            );
+            iy = my + 32.0;
+        }
         for item in &self.context_menu.items {
             if item.separator_before {
                 let sy = (iy + 3.0).round() + 0.5;
