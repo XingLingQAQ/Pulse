@@ -41,12 +41,12 @@ type PdhGetFormattedCounterArrayWFn = unsafe extern "system" fn(
 ) -> u32;
 type PdhCloseQueryFn = unsafe extern "system" fn(query: *mut c_void) -> u32;
 
-/// Queries physical disk active time (`max(100.0 - % Idle Time)` across disks, excluding
-/// `_Total`) via English PDH counters.
+/// Queries physical disk active time (`max(100.0 - % Idle Time)`) and read/write throughput
+/// across physical disks (excluding `_Total`) via English PDH counters.
 pub(crate) struct DiskCollector {
     pdh_lib: HMODULE,
     query: *mut c_void,
-    counter: *mut c_void,
+    idle_counter: *mut c_void,
     read_counter: *mut c_void,
     write_counter: *mut c_void,
     collect_fn: Option<PdhCollectQueryDataFn>,
@@ -64,7 +64,7 @@ impl DiskCollector {
         let mut collector = Self {
             pdh_lib: HMODULE::default(),
             query: std::ptr::null_mut(),
-            counter: std::ptr::null_mut(),
+            idle_counter: std::ptr::null_mut(),
             read_counter: std::ptr::null_mut(),
             write_counter: std::ptr::null_mut(),
             collect_fn: None,
@@ -78,7 +78,7 @@ impl DiskCollector {
     }
 
     fn init_pdh(&mut self) {
-        // SAFETY: dynamically loading pdh.dll for physical disk active time telemetry.
+        // SAFETY: dynamically loading pdh.dll for physical disk active time and throughput telemetry.
         let Ok(lib) = (unsafe { LoadLibraryW(w!("pdh.dll")) }) else {
             return;
         };
@@ -104,9 +104,14 @@ impl DiskCollector {
             if open_fn(PCWSTR::null(), 0, &mut query) != 0 || query.is_null() {
                 return;
             }
-            let mut counter: *mut c_void = std::ptr::null_mut();
-            if add_fn(query, w!("\\PhysicalDisk(*)\\% Idle Time"), 0, &mut counter) != 0
-                || counter.is_null()
+            let mut idle_counter: *mut c_void = std::ptr::null_mut();
+            if add_fn(
+                query,
+                w!("\\PhysicalDisk(*)\\% Idle Time"),
+                0,
+                &mut idle_counter,
+            ) != 0
+                || idle_counter.is_null()
             {
                 let _ = close_fn(query);
                 return;
@@ -118,6 +123,7 @@ impl DiskCollector {
                 0,
                 &mut read_counter,
             ) != 0
+                || read_counter.is_null()
             {
                 read_counter = std::ptr::null_mut();
             }
@@ -128,11 +134,12 @@ impl DiskCollector {
                 0,
                 &mut write_counter,
             ) != 0
+                || write_counter.is_null()
             {
                 write_counter = std::ptr::null_mut();
             }
             self.query = query;
-            self.counter = counter;
+            self.idle_counter = idle_counter;
             self.read_counter = read_counter;
             self.write_counter = write_counter;
             self.collect_fn = Some(collect_fn);
@@ -219,7 +226,7 @@ impl DiskCollector {
         let Some(collect) = self.collect_fn else {
             return (0.0, Vec::new());
         };
-        if self.query.is_null() || self.counter.is_null() {
+        if self.query.is_null() || self.idle_counter.is_null() {
             return (0.0, Vec::new());
         }
         // SAFETY: query and counter are open PDH handles.
@@ -231,7 +238,7 @@ impl DiskCollector {
             return (0.0, Vec::new());
         }
 
-        let idle_vals = self.read_counter_values(self.counter);
+        let idle_vals = self.read_counter_values(self.idle_counter);
         let read_vals = self.read_counter_values(self.read_counter);
         let write_vals = self.read_counter_values(self.write_counter);
         merge_disk_samples(&idle_vals, &read_vals, &write_vals)
@@ -332,6 +339,20 @@ pub(crate) const fn is_valid_pdh_status(status: u32) -> bool {
     status == 0 || status == 1
 }
 
+#[cfg(test)]
+fn accumulate_disk_active(max_active: &mut f32, name: &str, idle_percent: f64) {
+    if !name.eq_ignore_ascii_case("_Total") {
+        *max_active = (*max_active).max(active_percent_from_idle(idle_percent));
+    }
+}
+
+#[cfg(test)]
+fn accumulate_disk_bytes(total: &mut f64, name: &str, bytes_per_sec: f64) {
+    if !name.eq_ignore_ascii_case("_Total") && bytes_per_sec.is_finite() && bytes_per_sec > 0.0 {
+        *total += bytes_per_sec;
+    }
+}
+
 /// Aggregates physical disk active time across instances, excluding `_Total`.
 #[cfg(test)]
 pub(crate) fn aggregate_physical_disk_active_percent<S: AsRef<str>>(
@@ -339,12 +360,21 @@ pub(crate) fn aggregate_physical_disk_active_percent<S: AsRef<str>>(
 ) -> f32 {
     let mut max_active = 0.0_f32;
     for (name, idle_percent) in instances {
-        if name.as_ref().eq_ignore_ascii_case("_Total") {
-            continue;
-        }
-        max_active = max_active.max(active_percent_from_idle(idle_percent));
+        accumulate_disk_active(&mut max_active, name.as_ref(), idle_percent);
     }
     max_active
+}
+
+/// Aggregates physical disk read or write throughput (bytes/sec) across instances, excluding `_Total`.
+#[cfg(test)]
+pub(crate) fn aggregate_physical_disk_bytes_per_sec<S: AsRef<str>>(
+    instances: impl IntoIterator<Item = (S, f64)>,
+) -> u64 {
+    let mut total = 0.0_f64;
+    for (name, bytes_per_sec) in instances {
+        accumulate_disk_bytes(&mut total, name.as_ref(), bytes_per_sec);
+    }
+    total.round().clamp(0.0, u64::MAX as f64) as u64
 }
 
 /// Converts `% Idle Time` to Task Manager-equivalent active time (`0.0..=100.0`).

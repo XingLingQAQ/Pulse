@@ -12,6 +12,29 @@ use crate::{CoreError, MemoryCleanTargets};
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskbarDockSide {
+    #[default]
+    Left,
+    Right,
+}
+
+impl TaskbarDockSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "right" => Self::Right,
+            _ => Self::Left,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CloseBehavior {
     #[default]
     Ask,
@@ -56,6 +79,7 @@ pub struct VeltSettings {
     pub floating_pill_snap_edge: bool,
     pub floating_pill_auto_hide_fullscreen: bool,
     pub dock_to_taskbar: bool,
+    pub pill_taskbar_side: TaskbarDockSide,
     pub launch_at_startup: bool,
     pub close_behavior: CloseBehavior,
     pub always_on_top: bool,
@@ -70,6 +94,7 @@ pub struct VeltSettings {
     pub auto_check_update: bool,
     pub auto_update: bool,
     pub selected_net_adapter_luid: Option<u64>,
+    pub cpu_use_utility: bool,
 }
 
 impl Default for VeltSettings {
@@ -91,6 +116,7 @@ impl Default for VeltSettings {
             floating_pill_snap_edge: true,
             floating_pill_auto_hide_fullscreen: true,
             dock_to_taskbar: false,
+            pill_taskbar_side: TaskbarDockSide::Left,
             launch_at_startup: false,
             close_behavior: CloseBehavior::Ask,
             always_on_top: false,
@@ -105,6 +131,7 @@ impl Default for VeltSettings {
             auto_check_update: true,
             auto_update: false,
             selected_net_adapter_luid: None,
+            cpu_use_utility: false,
         }
     }
 }
@@ -204,7 +231,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         .map_or_else(|| "null".to_owned(), |v| v.to_string());
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -227,6 +254,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         s.floating_pill_snap_edge,
         s.floating_pill_auto_hide_fullscreen,
         s.dock_to_taskbar,
+        s.pill_taskbar_side.as_str(),
         s.launch_at_startup,
         s.close_behavior.as_str(),
         s.always_on_top,
@@ -240,7 +268,8 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         s.sample_interval_ms,
         s.auto_check_update,
         s.auto_update,
-        net_luid
+        net_luid,
+        s.cpu_use_utility
     )
 }
 
@@ -305,6 +334,8 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
             .map_or(def.floating_pill_auto_hide_fullscreen, |v| v == "true");
     let dock_to_taskbar =
         extract_token(content, "dock_to_taskbar").map_or(def.dock_to_taskbar, |v| v == "true");
+    let pill_taskbar_side = extract_token(content, "pill_taskbar_side")
+        .map_or(def.pill_taskbar_side, TaskbarDockSide::parse);
     let launch_at_startup =
         extract_token(content, "launch_at_startup").map_or(def.launch_at_startup, |v| v == "true");
     let close_behavior = extract_token(content, "close_behavior")
@@ -346,6 +377,8 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         extract_token(content, "auto_update").map_or(def.auto_update, |v| v == "true");
     let selected_net_adapter_luid =
         extract_token(content, "selected_net_adapter_luid").and_then(|v| v.parse::<u64>().ok());
+    let cpu_use_utility =
+        extract_token(content, "cpu_use_utility").map_or(def.cpu_use_utility, |v| v == "true");
 
     VeltSettings {
         auto_clean_mem_threshold,
@@ -364,6 +397,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         floating_pill_snap_edge,
         floating_pill_auto_hide_fullscreen,
         dock_to_taskbar,
+        pill_taskbar_side,
         launch_at_startup,
         close_behavior,
         always_on_top,
@@ -378,6 +412,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         auto_check_update,
         auto_update,
         selected_net_adapter_luid,
+        cpu_use_utility,
     }
 }
 
@@ -436,6 +471,7 @@ mod tests {
             floating_pill_snap_edge: false,
             floating_pill_auto_hide_fullscreen: false,
             dock_to_taskbar: true,
+            pill_taskbar_side: TaskbarDockSide::Right,
             launch_at_startup: true,
             close_behavior: CloseBehavior::Exit,
             always_on_top: true,
@@ -450,6 +486,7 @@ mod tests {
             auto_check_update: false,
             auto_update: true,
             selected_net_adapter_luid: Some(0x0006_0000_0001_0000),
+            cpu_use_utility: true,
         };
         let raw = serialize_settings(&s);
         assert_eq!(parse_settings(&raw), s);
@@ -489,6 +526,7 @@ mod tests {
             floating_pill_snap_edge: false,
             floating_pill_auto_hide_fullscreen: false,
             dock_to_taskbar: true,
+            pill_taskbar_side: TaskbarDockSide::Right,
             launch_at_startup: true,
             close_behavior: CloseBehavior::MinimizeToTray,
             always_on_top: true,
@@ -503,6 +541,7 @@ mod tests {
             auto_check_update: false,
             auto_update: true,
             selected_net_adapter_luid: Some(123456789),
+            cpu_use_utility: true,
         };
 
         save_settings_to(&path, &custom).expect("save settings");

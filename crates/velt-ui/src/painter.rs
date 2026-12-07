@@ -52,8 +52,8 @@ pub enum RenderBackend {
 impl RenderBackend {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Hardware => "Direct2D",
-            Self::Software => "D2D 软光栅",
+            Self::Hardware => "硬件加速",
+            Self::Software => "软件渲染",
         }
     }
 }

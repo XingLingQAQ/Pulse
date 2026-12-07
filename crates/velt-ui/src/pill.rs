@@ -28,7 +28,7 @@ impl PillStyle {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Compact => "极简胶囊",
+            Self::Compact => "紧凑胶囊",
             Self::Card => "双行卡片",
             Self::Micro => "微标条",
         }

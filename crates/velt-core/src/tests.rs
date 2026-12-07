@@ -218,12 +218,6 @@ fn collects_real_windows_snapshots() -> Result<(), Box<dyn std::error::Error>> {
         assert!(second.summary.cpu_mhz > 0);
     }
     assert_eq!(
-        second.summary.disk_total_bytes_per_sec,
-        second.processes.iter().fold(0u64, |total, process| {
-            total.saturating_add(process.disk_bytes_per_sec)
-        })
-    );
-    assert_eq!(
         second.summary.process_count as usize,
         second.processes.len()
     );
@@ -441,4 +435,78 @@ fn merges_multi_disk_active_and_throughput_samples() {
     assert!((disks[1].active_percent - 60.0).abs() < 1e-4);
     assert_eq!(disks[1].read_bytes_per_sec, 200);
     assert_eq!(disks[1].write_bytes_per_sec, 50);
+}
+
+#[test]
+fn cpu_select_switches_between_processor_time_and_utility() {
+    assert_eq!(
+        cpu::select_cpu_percent(false, Some(24.5), Some(38.0), 10.0),
+        24.5
+    );
+    assert_eq!(
+        cpu::select_cpu_percent(true, Some(24.5), Some(38.0), 10.0),
+        38.0
+    );
+    assert_eq!(cpu::select_cpu_percent(false, None, Some(38.0), 10.0), 10.0);
+    assert_eq!(cpu::select_cpu_percent(true, Some(24.5), None, 10.0), 10.0);
+}
+
+#[test]
+fn select_network_summary_excludes_virtual_adapters_by_default_and_falls_back() {
+    let mixed = vec![
+        NetworkAdapterSample {
+            luid: 100,
+            name: "WLAN".to_owned(),
+            description: "Intel Wi-Fi 6".to_owned(),
+            is_hardware: true,
+            rx_bytes_per_sec: 1_500,
+            tx_bytes_per_sec: 500,
+            link_speed_bps: 1_200_000_000,
+        },
+        NetworkAdapterSample {
+            luid: 200,
+            name: "Mihomo".to_owned(),
+            description: "Wintun Userspace Tunnel".to_owned(),
+            is_hardware: false,
+            rx_bytes_per_sec: 1_450,
+            tx_bytes_per_sec: 480,
+            link_speed_bps: 10_000_000_000,
+        },
+    ];
+    // Default sums only physical adapters, eliminating TUN double-counting.
+    assert_eq!(
+        select_network_summary(&mixed, None),
+        (1_500, 500, "WLAN".to_owned(), 1_200_000_000)
+    );
+    // Manual selection of the virtual adapter still works.
+    assert_eq!(
+        select_network_summary(&mixed, Some(200)),
+        (1_450, 480, "Mihomo".to_owned(), 10_000_000_000)
+    );
+    // When no physical adapters exist, falls back to all active adapters.
+    let virtual_only = &mixed[1..];
+    assert_eq!(
+        select_network_summary(virtual_only, None),
+        (1_450, 480, "Mihomo".to_owned(), 10_000_000_000)
+    );
+}
+
+#[test]
+fn disk_throughput_aggregation_excludes_total_and_invalid_values() {
+    let instances = [
+        ("0 C:", 12_345.6),
+        ("1 D:", 54_321.4),
+        ("_Total", 66_667.0),
+        ("2 E:", -10.0),
+        ("3 F:", f64::NAN),
+        ("4 G:", f64::INFINITY),
+    ];
+    assert_eq!(
+        disk::aggregate_physical_disk_bytes_per_sec(instances),
+        66_667
+    );
+    assert_eq!(
+        disk::aggregate_physical_disk_bytes_per_sec([("_Total", 9999.0)]),
+        0
+    );
 }

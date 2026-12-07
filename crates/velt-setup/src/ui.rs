@@ -474,7 +474,7 @@ impl SetupUi {
         self.draw_brand_header(
             ctx,
             &format!("Velt v{APP_VERSION}"),
-            "极简高性能 Windows 任务管理器 · 纯净无捆绑",
+            "轻量级 Windows 任务管理器",
         );
 
         ctx.draw_text(
@@ -571,7 +571,7 @@ impl SetupUi {
         self.draw_brand_header(
             ctx,
             &format!("Velt v{APP_VERSION}"),
-            "极简高性能 Windows 任务管理器",
+            "轻量级 Windows 任务管理器",
         );
 
         let card_r = Rect::new(28.0, 134.0, 504.0, 152.0);

@@ -37,13 +37,16 @@ type PdhGetFormattedCounterValueFn = unsafe extern "system" fn(
 ) -> u32;
 type PdhCloseQueryFn = unsafe extern "system" fn(query: *mut c_void) -> u32;
 
-/// Queries Task Manager-aligned CPU utility (`% Processor Utility`) and live frequency
-/// (`% Processor Performance * base MHz`), with `GetSystemTimes` fallback.
+/// Queries CPU utilization (`% Processor Time` by default, or `% Processor Utility` when
+/// `use_utility` is enabled) and live frequency (`% Processor Performance * base MHz`), with
+/// `GetSystemTimes` fallback.
 pub(crate) struct CpuCollector {
     pdh_lib: HMODULE,
     query: *mut c_void,
+    time_counter: *mut c_void,
     utility_counter: *mut c_void,
     perf_counter: *mut c_void,
+    use_utility: bool,
     collect_fn: Option<PdhCollectQueryDataFn>,
     get_val_fn: Option<PdhGetFormattedCounterValueFn>,
     close_fn: Option<PdhCloseQueryFn>,
@@ -59,8 +62,10 @@ impl CpuCollector {
         let mut collector = Self {
             pdh_lib: HMODULE::default(),
             query: std::ptr::null_mut(),
+            time_counter: std::ptr::null_mut(),
             utility_counter: std::ptr::null_mut(),
             perf_counter: std::ptr::null_mut(),
+            use_utility: false,
             collect_fn: None,
             get_val_fn: None,
             close_fn: None,
@@ -71,8 +76,12 @@ impl CpuCollector {
         collector
     }
 
+    pub fn set_use_utility(&mut self, use_utility: bool) {
+        self.use_utility = use_utility;
+    }
+
     fn init_pdh(&mut self) {
-        // SAFETY: dynamically loading pdh.dll for CPU utility and frequency telemetry.
+        // SAFETY: dynamically loading pdh.dll for CPU time/utility and frequency telemetry.
         let Ok(lib) = (unsafe { LoadLibraryW(w!("pdh.dll")) }) else {
             return;
         };
@@ -98,6 +107,17 @@ impl CpuCollector {
             if open_fn(PCWSTR::null(), 0, &mut query) != 0 || query.is_null() {
                 return;
             }
+            let mut time_counter: *mut c_void = std::ptr::null_mut();
+            if add_fn(
+                query,
+                w!("\\Processor Information(_Total)\\% Processor Time"),
+                0,
+                &mut time_counter,
+            ) != 0
+                || time_counter.is_null()
+            {
+                time_counter = std::ptr::null_mut();
+            }
             let mut utility_counter: *mut c_void = std::ptr::null_mut();
             if add_fn(
                 query,
@@ -107,6 +127,9 @@ impl CpuCollector {
             ) != 0
                 || utility_counter.is_null()
             {
+                utility_counter = std::ptr::null_mut();
+            }
+            if time_counter.is_null() && utility_counter.is_null() {
                 let _ = close_fn(query);
                 return;
             }
@@ -122,6 +145,7 @@ impl CpuCollector {
                 perf_counter = std::ptr::null_mut();
             }
             self.query = query;
+            self.time_counter = time_counter;
             self.utility_counter = utility_counter;
             self.perf_counter = perf_counter;
             self.collect_fn = Some(collect_fn);
@@ -146,7 +170,7 @@ impl CpuCollector {
         let (Some(collect), Some(get_val)) = (self.collect_fn, self.get_val_fn) else {
             return (fallback_pct, base_mhz);
         };
-        if self.query.is_null() || self.utility_counter.is_null() {
+        if self.query.is_null() || (self.time_counter.is_null() && self.utility_counter.is_null()) {
             return (fallback_pct, base_mhz);
         }
         // SAFETY: query and counters are open PDH handles owned by CpuCollector.
@@ -159,22 +183,25 @@ impl CpuCollector {
         }
 
         const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
-        let mut util_val = PdhFmtCounterValue::default();
-        // SAFETY: util_val is writable PdhFmtCounterValue.
-        let util_ok = unsafe {
-            get_val(
-                self.utility_counter,
-                PDH_FMT_DOUBLE,
-                std::ptr::null_mut(),
-                &mut util_val,
-            )
-        } == 0
-            && is_valid_pdh_status(util_val.status);
-        let cpu_pct = if util_ok {
-            clamp_cpu_utility(util_val.double_value).unwrap_or(fallback_pct)
-        } else {
-            fallback_pct
+        let read_counter = |counter: *mut c_void| -> Option<f32> {
+            if counter.is_null() {
+                return None;
+            }
+            let mut val = PdhFmtCounterValue::default();
+            // SAFETY: val is writable PdhFmtCounterValue and counter is an open PDH handle.
+            let ok = unsafe { get_val(counter, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut val) }
+                == 0
+                && is_valid_pdh_status(val.status);
+            if ok {
+                clamp_cpu_utility(val.double_value)
+            } else {
+                None
+            }
         };
+
+        let time_pct = read_counter(self.time_counter);
+        let utility_pct = read_counter(self.utility_counter);
+        let cpu_pct = select_cpu_percent(self.use_utility, time_pct, utility_pct, fallback_pct);
 
         let live_mhz = if !self.perf_counter.is_null() {
             let mut perf_val = PdhFmtCounterValue::default();
@@ -218,6 +245,19 @@ impl Drop for CpuCollector {
 
 pub(crate) const fn is_valid_pdh_status(status: u32) -> bool {
     status == 0 || status == 1
+}
+
+pub(crate) fn select_cpu_percent(
+    use_utility: bool,
+    time_pct: Option<f32>,
+    utility_pct: Option<f32>,
+    fallback_pct: f32,
+) -> f32 {
+    if use_utility {
+        utility_pct.unwrap_or(fallback_pct)
+    } else {
+        time_pct.unwrap_or(fallback_pct)
+    }
 }
 
 pub(crate) fn clamp_cpu_utility(utility_percent: f64) -> Option<f32> {
