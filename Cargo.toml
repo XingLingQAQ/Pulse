@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.30"
+version = "0.1.40"
 edition = "2024"
 license = "MIT"
 authors = ["Pulse Contributors"]
