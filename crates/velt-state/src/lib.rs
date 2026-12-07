@@ -28,9 +28,37 @@ pub enum ProcessFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortColumn {
-    Memory,
-    Cpu,
     Name,
+    Pid,
+    Status,
+    Cpu,
+    Gpu,
+    Memory,
+    Disk,
+    Net,
+    Threads,
+    Port,
+    User,
+    Arch,
+    Description,
+}
+
+impl SortColumn {
+    /// Default sort direction on first click, matching Windows Task Manager
+    /// (ascending for text columns, descending for numeric/metric columns).
+    pub const fn default_asc(self) -> bool {
+        match self {
+            Self::Name | Self::Status | Self::User | Self::Arch | Self::Description => true,
+            Self::Pid
+            | Self::Cpu
+            | Self::Gpu
+            | Self::Memory
+            | Self::Disk
+            | Self::Net
+            | Self::Threads
+            | Self::Port => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,6 +430,7 @@ pub struct AppState {
     pub tree_view: bool,
     pub filter: ProcessFilter,
     pub sort: SortColumn,
+    pub sort_asc: bool,
     pub search_query: String,
     pub paused: bool,
     pub selected_pid: Option<u32>,
@@ -433,6 +462,7 @@ impl AppState {
             tree_view: false,
             filter: ProcessFilter::All,
             sort: SortColumn::Memory,
+            sort_asc: SortColumn::Memory.default_asc(),
             search_query: String::new(),
             paused: false,
             selected_pid: None,
@@ -456,6 +486,18 @@ impl AppState {
         let key = name.to_lowercase();
         if !self.expanded_groups.remove(&key) {
             self.expanded_groups.insert(key);
+        }
+        self.view_rev = self.view_rev.wrapping_add(1);
+    }
+
+    /// Selects `col` as the active sort column, toggling direction if already active
+    /// or resetting to `col.default_asc()` otherwise.
+    pub fn toggle_sort(&mut self, col: SortColumn) {
+        if self.sort == col {
+            self.sort_asc = !self.sort_asc;
+        } else {
+            self.sort = col;
+            self.sort_asc = col.default_asc();
         }
         self.view_rev = self.view_rev.wrapping_add(1);
     }
@@ -577,17 +619,7 @@ impl AppState {
             };
             matches_filter && matches_query
         });
-        match self.sort {
-            SortColumn::Memory => rows.sort_unstable_by(|a, b| {
-                b.memory_bytes.cmp(&a.memory_bytes).then(a.pid.cmp(&b.pid))
-            }),
-            SortColumn::Cpu => rows.sort_unstable_by(|a, b| {
-                b.cpu_percent
-                    .total_cmp(&a.cpu_percent)
-                    .then(a.pid.cmp(&b.pid))
-            }),
-            SortColumn::Name => rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.pid)),
-        }
+        sort_rows(&mut rows, self.sort, self.sort_asc);
         if self.mode == ViewMode::Pro && self.tree_view {
             tree_rows(rows)
         } else {
@@ -705,7 +737,7 @@ impl AppState {
                         child
                     })
                     .collect();
-                sort_rows(&mut children, self.sort);
+                sort_rows(&mut children, self.sort, self.sort_asc);
                 for child in children {
                     let child_life = if self.new_pids.contains_key(&child.pid) {
                         LifecycleState::New
@@ -791,25 +823,146 @@ impl AppState {
             })
             .map(|(index, _)| index)
             .collect();
+        let asc = self.sort_asc;
         match self.sort {
-            SortColumn::Memory => indices.sort_unstable_by_key(|&i| {
-                (
-                    std::cmp::Reverse(snapshot.processes[i].private_working_set),
-                    snapshot.processes[i].pid,
-                )
-            }),
-            SortColumn::Cpu => indices.sort_unstable_by(|&a, &b| {
-                snapshot.processes[b]
-                    .cpu_percent
-                    .total_cmp(&snapshot.processes[a].cpu_percent)
+            SortColumn::Memory => indices.sort_unstable_by(|&a, &b| {
+                let cmp = snapshot.processes[a]
+                    .private_working_set
+                    .cmp(&snapshot.processes[b].private_working_set);
+                (if asc { cmp } else { cmp.reverse() })
                     .then(snapshot.processes[a].pid.cmp(&snapshot.processes[b].pid))
             }),
-            SortColumn::Name => indices.sort_by_cached_key(|&i| {
-                (
-                    snapshot.processes[i].name.to_lowercase(),
-                    snapshot.processes[i].pid,
-                )
+            SortColumn::Cpu => indices.sort_unstable_by(|&a, &b| {
+                let cmp = snapshot.processes[a]
+                    .cpu_percent
+                    .total_cmp(&snapshot.processes[b].cpu_percent);
+                (if asc { cmp } else { cmp.reverse() })
+                    .then(snapshot.processes[a].pid.cmp(&snapshot.processes[b].pid))
             }),
+            SortColumn::Gpu => indices.sort_unstable_by(|&a, &b| {
+                let cmp = snapshot.processes[a]
+                    .gpu_percent
+                    .total_cmp(&snapshot.processes[b].gpu_percent);
+                (if asc { cmp } else { cmp.reverse() })
+                    .then(snapshot.processes[a].pid.cmp(&snapshot.processes[b].pid))
+            }),
+            SortColumn::Disk => indices.sort_unstable_by(|&a, &b| {
+                let cmp = snapshot.processes[a]
+                    .disk_bytes_per_sec
+                    .cmp(&snapshot.processes[b].disk_bytes_per_sec);
+                (if asc { cmp } else { cmp.reverse() })
+                    .then(snapshot.processes[a].pid.cmp(&snapshot.processes[b].pid))
+            }),
+            SortColumn::Net => indices.sort_unstable_by(|&a, &b| {
+                let cmp = snapshot.processes[a]
+                    .net_bps
+                    .cmp(&snapshot.processes[b].net_bps);
+                (if asc { cmp } else { cmp.reverse() })
+                    .then(snapshot.processes[a].pid.cmp(&snapshot.processes[b].pid))
+            }),
+            SortColumn::Threads => indices.sort_unstable_by(|&a, &b| {
+                let cmp = snapshot.processes[a]
+                    .threads
+                    .cmp(&snapshot.processes[b].threads)
+                    .then(
+                        snapshot.processes[a]
+                            .handles
+                            .cmp(&snapshot.processes[b].handles),
+                    );
+                (if asc { cmp } else { cmp.reverse() })
+                    .then(snapshot.processes[a].pid.cmp(&snapshot.processes[b].pid))
+            }),
+            SortColumn::Pid => indices.sort_unstable_by(|&a, &b| {
+                let cmp = snapshot.processes[a].pid.cmp(&snapshot.processes[b].pid);
+                if asc { cmp } else { cmp.reverse() }
+            }),
+            SortColumn::Status => indices.sort_unstable_by(|&a, &b| {
+                let sa = if snapshot.processes[a].is_suspended {
+                    "已挂起"
+                } else {
+                    "正在运行"
+                };
+                let sb = if snapshot.processes[b].is_suspended {
+                    "已挂起"
+                } else {
+                    "正在运行"
+                };
+                let cmp = sa.cmp(sb);
+                (if asc { cmp } else { cmp.reverse() })
+                    .then(snapshot.processes[a].pid.cmp(&snapshot.processes[b].pid))
+            }),
+            SortColumn::Port => indices.sort_unstable_by(|&a, &b| {
+                let pa = primary_ports.get(&snapshot.processes[a].pid).copied();
+                let pb = primary_ports.get(&snapshot.processes[b].pid).copied();
+                let ord = match (pa, pb) {
+                    (Some(x), Some(y)) => {
+                        let cmp = x.cmp(&y);
+                        if asc { cmp } else { cmp.reverse() }
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                ord.then(snapshot.processes[a].pid.cmp(&snapshot.processes[b].pid))
+            }),
+            SortColumn::Name => {
+                if asc {
+                    indices.sort_by_cached_key(|&i| {
+                        (
+                            snapshot.processes[i].name.to_lowercase(),
+                            snapshot.processes[i].pid,
+                        )
+                    });
+                } else {
+                    indices.sort_by_cached_key(|&i| {
+                        (
+                            std::cmp::Reverse(snapshot.processes[i].name.to_lowercase()),
+                            snapshot.processes[i].pid,
+                        )
+                    });
+                }
+            }
+            SortColumn::User => {
+                if asc {
+                    indices.sort_by_cached_key(|&i| {
+                        (
+                            snapshot.processes[i].user.to_lowercase(),
+                            snapshot.processes[i].pid,
+                        )
+                    });
+                } else {
+                    indices.sort_by_cached_key(|&i| {
+                        (
+                            std::cmp::Reverse(snapshot.processes[i].user.to_lowercase()),
+                            snapshot.processes[i].pid,
+                        )
+                    });
+                }
+            }
+            SortColumn::Arch => indices.sort_unstable_by(|&a, &b| {
+                let cmp = snapshot.processes[a].arch.cmp(&snapshot.processes[b].arch);
+                (if asc { cmp } else { cmp.reverse() })
+                    .then(snapshot.processes[a].pid.cmp(&snapshot.processes[b].pid))
+            }),
+            SortColumn::Description => {
+                if asc {
+                    indices.sort_by_cached_key(|&i| {
+                        (
+                            snapshot.processes[i].file_description.to_lowercase(),
+                            snapshot.processes[i].pid,
+                        )
+                    });
+                } else {
+                    indices.sort_by_cached_key(|&i| {
+                        (
+                            std::cmp::Reverse(
+                                snapshot.processes[i].file_description.to_lowercase(),
+                            ),
+                            snapshot.processes[i].pid,
+                        )
+                    });
+                }
+            }
         }
         indices
     }
@@ -884,16 +1037,86 @@ impl AppState {
     }
 }
 
-fn sort_rows(rows: &mut [ProcessRow], sort: SortColumn) {
+fn sort_rows(rows: &mut [ProcessRow], sort: SortColumn, asc: bool) {
     match sort {
-        SortColumn::Memory => rows
-            .sort_unstable_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes).then(a.pid.cmp(&b.pid))),
-        SortColumn::Cpu => rows.sort_unstable_by(|a, b| {
-            b.cpu_percent
-                .total_cmp(&a.cpu_percent)
-                .then(a.pid.cmp(&b.pid))
+        SortColumn::Memory => rows.sort_unstable_by(|a, b| {
+            let cmp = a.memory_bytes.cmp(&b.memory_bytes);
+            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
         }),
-        SortColumn::Name => rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.pid)),
+        SortColumn::Cpu => rows.sort_unstable_by(|a, b| {
+            let cmp = a.cpu_percent.total_cmp(&b.cpu_percent);
+            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
+        }),
+        SortColumn::Gpu => rows.sort_unstable_by(|a, b| {
+            let cmp = a.gpu_percent.total_cmp(&b.gpu_percent);
+            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
+        }),
+        SortColumn::Disk => rows.sort_unstable_by(|a, b| {
+            let cmp = a.disk_bytes_per_sec.cmp(&b.disk_bytes_per_sec);
+            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
+        }),
+        SortColumn::Net => rows.sort_unstable_by(|a, b| {
+            let cmp = a.net_bps.cmp(&b.net_bps);
+            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
+        }),
+        SortColumn::Threads => rows.sort_unstable_by(|a, b| {
+            let cmp = a.threads.cmp(&b.threads).then(a.handles.cmp(&b.handles));
+            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
+        }),
+        SortColumn::Pid => rows.sort_unstable_by(|a, b| {
+            let cmp = a.pid.cmp(&b.pid);
+            if asc { cmp } else { cmp.reverse() }
+        }),
+        SortColumn::Status => rows.sort_unstable_by(|a, b| {
+            let cmp = a
+                .status_label()
+                .unwrap_or("")
+                .cmp(b.status_label().unwrap_or(""));
+            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
+        }),
+        SortColumn::Port => rows.sort_unstable_by(|a, b| {
+            let ord = match (a.primary_port, b.primary_port) {
+                (Some(pa), Some(pb)) => {
+                    let cmp = pa.cmp(&pb);
+                    if asc { cmp } else { cmp.reverse() }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            ord.then(a.pid.cmp(&b.pid))
+        }),
+        SortColumn::Name => {
+            if asc {
+                rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.pid));
+            } else {
+                rows.sort_by_cached_key(|row| {
+                    (std::cmp::Reverse(row.name.to_lowercase()), row.pid)
+                });
+            }
+        }
+        SortColumn::User => {
+            if asc {
+                rows.sort_by_cached_key(|row| (row.user.to_lowercase(), row.pid));
+            } else {
+                rows.sort_by_cached_key(|row| {
+                    (std::cmp::Reverse(row.user.to_lowercase()), row.pid)
+                });
+            }
+        }
+        SortColumn::Arch => rows.sort_unstable_by(|a, b| {
+            let cmp = a.arch.cmp(&b.arch);
+            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
+        }),
+        SortColumn::Description => {
+            if asc {
+                rows.sort_by_cached_key(|row| (row.desc.to_lowercase(), row.pid));
+            } else {
+                rows.sort_by_cached_key(|row| {
+                    (std::cmp::Reverse(row.desc.to_lowercase()), row.pid)
+                });
+            }
+        }
     }
 }
 

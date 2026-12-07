@@ -172,6 +172,7 @@ pub enum UiAction {
     ClearHunterPort,
     CopyHunterPortAddress(usize),
     CycleSort,
+    SortBy(SortColumn),
     TogglePause,
     EndSelected,
     SelectProcess(u32),
@@ -514,11 +515,11 @@ pub struct VeltUi {
     pending_icons: Vec<String>,
     pending_icon_set: HashSet<String>,
     icon_key: String,
-    proc_cache_key: Option<(u64, ViewMode, ProcessFilter, SortColumn, bool, String)>,
+    proc_cache_key: Option<(u64, ViewMode, ProcessFilter, SortColumn, bool, bool, String)>,
     cached_proc_items: Vec<ProcessListItem>,
     port_cache_key: Option<(u64, String)>,
     cached_ports: Vec<usize>,
-    detail_cache_key: Option<(u64, SortColumn, String)>,
+    detail_cache_key: Option<(u64, SortColumn, bool, String)>,
     cached_details: Vec<usize>,
     svc_cache_key: Option<(usize, String)>,
     cached_svc_indices: Vec<usize>,
@@ -1019,12 +1020,21 @@ impl VeltUi {
     pub fn adjacent_process(&mut self, state: &AppState, previous: bool) -> Option<(usize, u32)> {
         if self.active_tab == ActiveTab::Details {
             if !self.detail_cache_key.as_ref().is_some_and(|k| {
-                (k.0, k.1, k.2.as_str())
-                    == (state.view_rev, state.sort, state.search_query.as_str())
+                (k.0, k.1, k.2, k.3.as_str())
+                    == (
+                        state.view_rev,
+                        state.sort,
+                        state.sort_asc,
+                        state.search_query.as_str(),
+                    )
             }) {
                 self.cached_details = state.visible_detail_indices();
-                self.detail_cache_key =
-                    Some((state.view_rev, state.sort, state.search_query.clone()));
+                self.detail_cache_key = Some((
+                    state.view_rev,
+                    state.sort,
+                    state.sort_asc,
+                    state.search_query.clone(),
+                ));
             }
             let snapshot = state.latest.as_ref()?;
             let position = self
@@ -1101,12 +1111,13 @@ impl VeltUi {
             return;
         }
         if !self.proc_cache_key.as_ref().is_some_and(|k| {
-            (k.0, k.1, k.2, k.3, k.4, k.5.as_str())
+            (k.0, k.1, k.2, k.3, k.4, k.5, k.6.as_str())
                 == (
                     state.view_rev,
                     state.mode,
                     state.filter,
                     state.sort,
+                    state.sort_asc,
                     state.tree_view,
                     state.search_query.as_str(),
                 )
@@ -1116,6 +1127,7 @@ impl VeltUi {
                 state.mode,
                 state.filter,
                 state.sort,
+                state.sort_asc,
                 state.tree_view,
                 state.search_query.clone(),
             );
@@ -1905,6 +1917,81 @@ impl VeltUi {
 
     fn draw_static_col_divider(&self, x: f32, hdr: Rect) {
         self.draw_col_divider_line(x, hdr, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sortable_col_header(
+        &mut self,
+        state: &AppState,
+        col: SortColumn,
+        label: &str,
+        rect: Rect,
+        style: FontStyle,
+        align: TextAlign,
+        inset_left: bool,
+        inset_right: bool,
+    ) {
+        let t = self.theme;
+        let active = state.sort == col;
+        let hit_x = rect.x + if inset_left { 6.0 } else { 0.0 };
+        let hit_r_edge = rect.x + rect.w - if inset_right { 6.0 } else { 0.0 };
+        let hit_rect = Rect::new(hit_x, rect.y, (hit_r_edge - hit_x).max(4.0), rect.h);
+        let hovered = !self.any_overlay_open()
+            && !self.col_menu_open
+            && !self.is_resize_hover(self.hover_pos.0, self.hover_pos.1)
+            && hit_rect.contains(self.hover_pos.0, self.hover_pos.1);
+
+        if hovered && !active {
+            self.painter.fill_rounded_rect(
+                Rect::new(
+                    hit_rect.x + 2.0,
+                    rect.y + 2.0,
+                    (hit_rect.w - 4.0).max(4.0),
+                    (rect.h - 4.0).max(4.0),
+                ),
+                5.0,
+                t.hover,
+            );
+        }
+
+        let text_color = if active {
+            t.text_1
+        } else if hovered {
+            t.text_2
+        } else {
+            t.text_3
+        };
+        let text_rect = if align == TextAlign::Left {
+            Rect::new(rect.x + 12.0, rect.y, (rect.w - 12.0).max(20.0), rect.h)
+        } else {
+            rect
+        };
+
+        if active {
+            let arrow = if state.sort_asc { "▴" } else { "▾" };
+            let mut fmt_buf = std::mem::take(&mut self.fmt_buf);
+            let text = format_text(&mut fmt_buf, format_args!("{label} {arrow}"));
+            self.painter
+                .draw_text(text, text_rect, style, align, text_color);
+            self.fmt_buf = fmt_buf;
+            let bar_w = (hit_rect.w - 12.0).clamp(14.0, 28.0);
+            let bar_x = match align {
+                TextAlign::Left => rect.x + 12.0,
+                _ => (rect.x + (rect.w - bar_w) * 0.5).round(),
+            };
+            self.painter.fill_rect(
+                Rect::new(bar_x, rect.y + rect.h - 2.0, bar_w, 1.5),
+                t.accent,
+            );
+        } else {
+            self.painter
+                .draw_text(label, text_rect, style, align, text_color);
+        }
+
+        self.hit_regions.push(HitRegion {
+            rect: hit_rect,
+            action: UiAction::SortBy(col),
+        });
     }
 
     fn draw_col_divider_line(&self, x: f32, hdr: Rect, highlight: bool) {
@@ -3839,12 +3926,15 @@ impl VeltUi {
         let fixed_w = pid_w + status_w + cpu_w + gpu_w + mem_w + disk_w + net_w + thr_w + port_w;
         let name_w = (hdr_r.w - fixed_w).max(90.0);
 
-        self.painter.draw_text(
+        self.draw_sortable_col_header(
+            state,
+            SortColumn::Name,
             "名称",
-            Rect::new(hdr_r.x + 12.0, hdr_r.y, (name_w - 12.0).max(20.0), hdr_r.h),
+            Rect::new(hdr_r.x, hdr_r.y, name_w, hdr_r.h),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            false,
+            true,
         );
         let mut cx = hdr_r.x + name_w;
         let mut prev_col: Option<ColSide> = None;
@@ -3857,12 +3947,15 @@ impl VeltUi {
             };
             self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
             prev_col = Some(cur);
-            self.painter.draw_text(
+            self.draw_sortable_col_header(
+                state,
+                SortColumn::Pid,
                 "PID",
                 Rect::new(cx, hdr_r.y, pid_w, hdr_r.h),
                 FontStyle::SmallMono,
                 TextAlign::Center,
-                t.text_3,
+                true,
+                true,
             );
             cx += pid_w;
         }
@@ -3875,12 +3968,15 @@ impl VeltUi {
             };
             self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
             prev_col = Some(cur);
-            self.painter.draw_text(
+            self.draw_sortable_col_header(
+                state,
+                SortColumn::Status,
                 "状态",
                 Rect::new(cx, hdr_r.y, status_w, hdr_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_3,
+                true,
+                true,
             );
             cx += status_w;
         }
@@ -3892,12 +3988,15 @@ impl VeltUi {
         };
         self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cpu_col));
         prev_col = Some(cpu_col);
-        self.painter.draw_text(
+        self.draw_sortable_col_header(
+            state,
+            SortColumn::Cpu,
             "CPU",
             Rect::new(cx, hdr_r.y, cpu_w, hdr_r.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            true,
+            true,
         );
         cx += cpu_w;
         if self.show_col_gpu {
@@ -3909,12 +4008,15 @@ impl VeltUi {
             };
             self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
             prev_col = Some(cur);
-            self.painter.draw_text(
+            self.draw_sortable_col_header(
+                state,
+                SortColumn::Gpu,
                 "GPU",
                 Rect::new(cx, hdr_r.y, gpu_w, hdr_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_3,
+                true,
+                true,
             );
             cx += gpu_w;
         }
@@ -3926,12 +4028,17 @@ impl VeltUi {
         };
         self.push_col_divider(cx, hdr_r, 0, prev_col, Some(mem_col));
         prev_col = Some(mem_col);
-        self.painter.draw_text(
+        let mem_has_right =
+            self.show_col_disk || self.show_col_net || self.show_col_threads || is_pro;
+        self.draw_sortable_col_header(
+            state,
+            SortColumn::Memory,
             "内存",
             Rect::new(cx, hdr_r.y, mem_w, hdr_r.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            true,
+            mem_has_right,
         );
         cx += mem_w;
         if self.show_col_disk {
@@ -3943,12 +4050,16 @@ impl VeltUi {
             };
             self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
             prev_col = Some(cur);
-            self.painter.draw_text(
+            let disk_has_right = self.show_col_net || self.show_col_threads || is_pro;
+            self.draw_sortable_col_header(
+                state,
+                SortColumn::Disk,
                 "磁盘",
                 Rect::new(cx, hdr_r.y, disk_w, hdr_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_3,
+                true,
+                disk_has_right,
             );
             cx += disk_w;
         }
@@ -3961,12 +4072,16 @@ impl VeltUi {
             };
             self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
             prev_col = Some(cur);
-            self.painter.draw_text(
+            let net_has_right = self.show_col_threads || is_pro;
+            self.draw_sortable_col_header(
+                state,
+                SortColumn::Net,
                 "网络",
                 Rect::new(cx, hdr_r.y, net_w, hdr_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_3,
+                true,
+                net_has_right,
             );
             cx += net_w;
         }
@@ -3978,23 +4093,29 @@ impl VeltUi {
                 max_w: 320.0,
             };
             self.push_col_divider(cx, hdr_r, 0, prev_col, Some(cur));
-            self.painter.draw_text(
+            self.draw_sortable_col_header(
+                state,
+                SortColumn::Threads,
                 "线程/句柄",
                 Rect::new(cx, hdr_r.y, thr_w, hdr_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_3,
+                true,
+                is_pro,
             );
             cx += thr_w;
         }
         if is_pro {
             self.draw_static_col_divider(cx, hdr_r);
-            self.painter.draw_text(
+            self.draw_sortable_col_header(
+                state,
+                SortColumn::Port,
                 "端口",
                 Rect::new(cx, hdr_r.y, port_w, hdr_r.h),
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_3,
+                true,
+                false,
             );
         }
 
@@ -7213,9 +7334,20 @@ impl VeltUi {
         let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
         if !self.detail_cache_key.as_ref().is_some_and(|k| {
-            (k.0, k.1, k.2.as_str()) == (state.view_rev, state.sort, state.search_query.as_str())
+            (k.0, k.1, k.2, k.3.as_str())
+                == (
+                    state.view_rev,
+                    state.sort,
+                    state.sort_asc,
+                    state.search_query.as_str(),
+                )
         }) {
-            let dkey = (state.view_rev, state.sort, state.search_query.clone());
+            let dkey = (
+                state.view_rev,
+                state.sort,
+                state.sort_asc,
+                state.search_query.clone(),
+            );
             self.cached_details = state.visible_detail_indices();
             self.detail_cache_key = Some(dkey);
         }
@@ -7241,12 +7373,15 @@ impl VeltUi {
         let (cpu_w, mem_w, arch_w) = (62.0, 86.0, 52.0);
         let desc_w = (hdr.w - name_w - pid_w - st_w - user_w - cpu_w - mem_w - arch_w).max(60.0);
 
-        self.painter.draw_text(
+        self.draw_sortable_col_header(
+            state,
+            SortColumn::Name,
             "名称",
-            Rect::new(hdr.x + 12.0, hdr.y, (name_w - 12.0).max(20.0), hdr.h),
+            Rect::new(hdr.x, hdr.y, name_w, hdr.h),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            false,
+            true,
         );
         let c0 = ColSide {
             col_idx: 0,
@@ -7274,66 +7409,87 @@ impl VeltUi {
         };
         let mut cx = hdr.x + name_w;
         self.push_col_divider(cx, hdr, 1, Some(c0), Some(c1));
-        self.painter.draw_text(
+        self.draw_sortable_col_header(
+            state,
+            SortColumn::Pid,
             "PID",
             Rect::new(cx, hdr.y, pid_w, hdr.h),
             FontStyle::SmallMono,
             TextAlign::Center,
-            t.text_3,
+            true,
+            true,
         );
         cx += pid_w;
         self.push_col_divider(cx, hdr, 1, Some(c1), Some(c2));
-        self.painter.draw_text(
+        self.draw_sortable_col_header(
+            state,
+            SortColumn::Status,
             "状态",
             Rect::new(cx, hdr.y, st_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            true,
+            true,
         );
         cx += st_w;
         self.push_col_divider(cx, hdr, 1, Some(c2), Some(c3));
-        self.painter.draw_text(
+        self.draw_sortable_col_header(
+            state,
+            SortColumn::User,
             "用户名",
             Rect::new(cx, hdr.y, user_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            true,
+            true,
         );
         cx += user_w;
         self.push_col_divider(cx, hdr, 1, Some(c3), None);
-        self.painter.draw_text(
+        self.draw_sortable_col_header(
+            state,
+            SortColumn::Cpu,
             "CPU",
             Rect::new(cx, hdr.y, cpu_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            true,
+            true,
         );
         cx += cpu_w;
         self.draw_static_col_divider(cx, hdr);
-        self.painter.draw_text(
+        self.draw_sortable_col_header(
+            state,
+            SortColumn::Memory,
             "工作集",
             Rect::new(cx, hdr.y, mem_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            true,
+            true,
         );
         cx += mem_w;
         self.draw_static_col_divider(cx, hdr);
-        self.painter.draw_text(
+        self.draw_sortable_col_header(
+            state,
+            SortColumn::Arch,
             "架构",
             Rect::new(cx, hdr.y, arch_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            true,
+            true,
         );
         cx += arch_w;
         self.draw_static_col_divider(cx, hdr);
-        self.painter.draw_text(
+        self.draw_sortable_col_header(
+            state,
+            SortColumn::Description,
             "描述",
-            Rect::new(cx + 12.0, hdr.y, (desc_w - 12.0).max(20.0), hdr.h),
+            Rect::new(cx, hdr.y, desc_w, hdr.h),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            true,
+            false,
         );
 
         let list_y = body.y + COLHDR_H;
@@ -12006,10 +12162,11 @@ mod tests {
                 ProcessFilter::All,
                 SortColumn::Memory,
                 false,
+                false,
                 String::new(),
             ));
             ui.cached_details = vec![0; 256];
-            ui.detail_cache_key = Some((1, SortColumn::Memory, String::new()));
+            ui.detail_cache_key = Some((1, SortColumn::Memory, false, String::new()));
             ui.services = Vec::with_capacity(256);
             ui.cached_svc_indices = vec![0; 256];
             ui.svc_cache_key = Some((256, String::new()));
@@ -13092,6 +13249,134 @@ mod tests {
 
             ui.selected_net_adapter = Some(101);
             ui.paint(hwnd, &state);
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn process_and_detail_column_headers_hit_test_and_toggle_sort_without_divider_conflict()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+        // SAFETY: CreateWindowExW creates a temporary hidden STATIC popup window for offscreen UI testing.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("VeltUiColumnSortTest"),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                760,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut state = AppState::new();
+            state.mode = ViewMode::Pro;
+
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.show_col_status = true;
+            ui.show_col_gpu = true;
+            ui.show_col_disk = true;
+            ui.show_col_net = true;
+            ui.show_col_threads = true;
+            ui.resize(1280, 760, 96);
+            ui.paint(hwnd, &state);
+
+            for expected_col in [
+                SortColumn::Name,
+                SortColumn::Pid,
+                SortColumn::Status,
+                SortColumn::Cpu,
+                SortColumn::Gpu,
+                SortColumn::Memory,
+                SortColumn::Disk,
+                SortColumn::Net,
+                SortColumn::Threads,
+                SortColumn::Port,
+            ] {
+                let rect = ui
+                    .hit_regions
+                    .iter()
+                    .find(|r| r.action == UiAction::SortBy(expected_col))
+                    .map(|r| r.rect)
+                    .unwrap_or_else(|| {
+                        panic!("missing process header hit region for {expected_col:?}")
+                    });
+                let action = ui.hit_test(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+                assert_eq!(action, UiAction::SortBy(expected_col));
+            }
+
+            // Clicking Disk header sorts desc on first click, asc on second click.
+            let disk_rect = ui
+                .hit_regions
+                .iter()
+                .find(|r| r.action == UiAction::SortBy(SortColumn::Disk))
+                .map(|r| r.rect)
+                .unwrap();
+            if let UiAction::SortBy(col) = ui.hit_test(
+                disk_rect.x + disk_rect.w * 0.5,
+                disk_rect.y + disk_rect.h * 0.5,
+            ) {
+                state.toggle_sort(col);
+            }
+            assert_eq!(state.sort, SortColumn::Disk);
+            assert!(!state.sort_asc);
+
+            ui.paint(hwnd, &state);
+            if let UiAction::SortBy(col) = ui.hit_test(
+                disk_rect.x + disk_rect.w * 0.5,
+                disk_rect.y + disk_rect.h * 0.5,
+            ) {
+                state.toggle_sort(col);
+            }
+            assert_eq!(state.sort, SortColumn::Disk);
+            assert!(state.sort_asc);
+
+            // Divider drag zone must not trigger header sort.
+            let d0 = ui.col_dividers[0];
+            let div_y = (d0.y0 + d0.y1) * 0.5;
+            assert!(ui.is_resize_hover(d0.x, div_y));
+            assert_eq!(ui.hit_test(d0.x, div_y), UiAction::None);
+
+            // Details tab exposes all 8 sortable column headers.
+            ui.set_active_tab(ActiveTab::Details);
+            ui.paint(hwnd, &state);
+            for expected_col in [
+                SortColumn::Name,
+                SortColumn::Pid,
+                SortColumn::Status,
+                SortColumn::User,
+                SortColumn::Cpu,
+                SortColumn::Memory,
+                SortColumn::Arch,
+                SortColumn::Description,
+            ] {
+                let rect = ui
+                    .hit_regions
+                    .iter()
+                    .find(|r| r.action == UiAction::SortBy(expected_col))
+                    .map(|r| r.rect)
+                    .unwrap_or_else(|| {
+                        panic!("missing details header hit region for {expected_col:?}")
+                    });
+                assert_eq!(
+                    ui.hit_test(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
+                    UiAction::SortBy(expected_col)
+                );
+            }
+
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.

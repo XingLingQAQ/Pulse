@@ -2329,11 +2329,17 @@ impl WindowHandler for VeltApp {
                 }
             }
             UiAction::CycleSort => {
-                self.state.sort = match self.state.sort {
+                let next = match self.state.sort {
                     SortColumn::Memory => SortColumn::Cpu,
                     SortColumn::Cpu => SortColumn::Name,
-                    SortColumn::Name => SortColumn::Memory,
+                    _ => SortColumn::Memory,
                 };
+                self.state.sort = next;
+                self.state.sort_asc = next.default_asc();
+                self.state.view_rev = self.state.view_rev.wrapping_add(1);
+            }
+            UiAction::SortBy(col) => {
+                self.state.toggle_sort(col);
             }
             UiAction::TogglePause => {
                 self.state.paused = !self.state.paused;

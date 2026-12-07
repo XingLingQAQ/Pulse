@@ -82,6 +82,7 @@ fn detail_indices_preserve_sorting_filtering_and_shared_row_strings() {
         (SortColumn::Name, vec![2, 1, 0]),
     ] {
         app.sort = sort;
+        app.sort_asc = sort.default_asc();
         assert_eq!(app.visible_detail_indices(), expected);
         let rows = app.visible_detail_rows();
         let snap = app.latest.as_ref().unwrap();
@@ -321,6 +322,7 @@ fn pro_tree_sorts_roots_and_siblings_for_every_sort_column() {
         ]
     );
     state.sort = SortColumn::Name;
+    state.sort_asc = SortColumn::Name.default_asc();
     assert_eq!(
         tree_positions(&state),
         vec![
@@ -662,6 +664,7 @@ fn sorts_by_memory_cpu_and_case_insensitive_name() {
     state.sort = SortColumn::Cpu;
     assert_eq!(pids(&state), vec![2, 3, 1]);
     state.sort = SortColumn::Name;
+    state.sort_asc = SortColumn::Name.default_asc();
     assert_eq!(pids(&state), vec![3, 2, 1]);
     assert!(AppState::new().visible_rows().is_empty());
 }
@@ -895,4 +898,174 @@ fn view_rev_increments_on_snapshot_and_expand_toggle() {
     let after_snap = state.view_rev;
     state.toggle_group_expanded("a.exe");
     assert_ne!(state.view_rev, after_snap);
+}
+
+#[test]
+fn toggle_sort_uses_task_manager_default_directions_and_flips_on_second_click() {
+    let mut state = AppState::new();
+    assert_eq!(state.sort, SortColumn::Memory);
+    assert!(!state.sort_asc);
+
+    for numeric in [
+        SortColumn::Disk,
+        SortColumn::Cpu,
+        SortColumn::Net,
+        SortColumn::Pid,
+        SortColumn::Port,
+        SortColumn::Gpu,
+        SortColumn::Threads,
+        SortColumn::Memory,
+    ] {
+        // Ensure we switch from a different column first so first click sets default.
+        state.sort = SortColumn::Name;
+        state.sort_asc = true;
+        state.toggle_sort(numeric);
+        assert_eq!(state.sort, numeric);
+        assert!(!state.sort_asc, "{numeric:?} should default to descending");
+        state.toggle_sort(numeric);
+        assert!(state.sort_asc, "{numeric:?} should flip to ascending");
+    }
+
+    for text_col in [
+        SortColumn::Name,
+        SortColumn::Status,
+        SortColumn::User,
+        SortColumn::Arch,
+        SortColumn::Description,
+    ] {
+        state.sort = SortColumn::Memory;
+        state.sort_asc = false;
+        state.toggle_sort(text_col);
+        assert_eq!(state.sort, text_col);
+        assert!(state.sort_asc, "{text_col:?} should default to ascending");
+        state.toggle_sort(text_col);
+        assert!(!state.sort_asc, "{text_col:?} should flip to descending");
+    }
+}
+
+#[test]
+fn all_process_and_detail_columns_sort_accurately_in_both_directions() {
+    let mut p1 = process(100, "beta.exe", 300, 10.0);
+    p1.disk_bytes_per_sec = 500;
+    p1.net_bps = 100;
+    p1.gpu_percent = 2.0;
+    p1.threads = 8;
+    p1.handles = 100;
+    p1.user = "SYSTEM".into();
+    p1.arch = "x64".to_owned();
+    p1.file_description = "Zeta Service".into();
+
+    let mut p2 = process(300, "alpha.exe", 100, 30.0);
+    p2.disk_bytes_per_sec = 1500;
+    p2.net_bps = 900;
+    p2.gpu_percent = 12.0;
+    p2.threads = 24;
+    p2.handles = 300;
+    p2.is_suspended = true;
+    p2.user = "Alice".into();
+    p2.arch = "ARM64".to_owned();
+    p2.file_description = "Alpha App".into();
+
+    let mut p3 = process(200, "gamma.exe", 200, 20.0);
+    p3.disk_bytes_per_sec = 1000;
+    p3.net_bps = 400;
+    p3.gpu_percent = 5.0;
+    p3.threads = 16;
+    p3.handles = 200;
+    p3.is_hung = true;
+    p3.user = "Bob".into();
+    p3.arch = "x86".to_owned();
+    p3.file_description = "Mid Tool".into();
+
+    let mut app = AppState::new();
+    app.mode = ViewMode::Pro;
+    app.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 1000,
+        summary: SystemSummary::default(),
+        processes: vec![p1, p2, p3],
+        ports: vec![port(100, "beta.exe", 443), port(200, "gamma.exe", 8080)],
+    }));
+
+    let pids = |s: &AppState| -> Vec<u32> { s.visible_rows().iter().map(|r| r.pid).collect() };
+
+    app.toggle_sort(SortColumn::Disk);
+    assert_eq!(pids(&app), vec![300, 200, 100]);
+    app.toggle_sort(SortColumn::Disk);
+    assert_eq!(pids(&app), vec![100, 200, 300]);
+
+    app.toggle_sort(SortColumn::Cpu);
+    assert_eq!(pids(&app), vec![300, 200, 100]);
+    app.toggle_sort(SortColumn::Cpu);
+    assert_eq!(pids(&app), vec![100, 200, 300]);
+
+    app.toggle_sort(SortColumn::Net);
+    assert_eq!(pids(&app), vec![300, 200, 100]);
+    app.toggle_sort(SortColumn::Net);
+    assert_eq!(pids(&app), vec![100, 200, 300]);
+
+    app.toggle_sort(SortColumn::Memory);
+    assert_eq!(pids(&app), vec![100, 200, 300]);
+    app.toggle_sort(SortColumn::Memory);
+    assert_eq!(pids(&app), vec![300, 200, 100]);
+
+    app.toggle_sort(SortColumn::Pid);
+    assert_eq!(pids(&app), vec![300, 200, 100]);
+    app.toggle_sort(SortColumn::Pid);
+    assert_eq!(pids(&app), vec![100, 200, 300]);
+
+    app.toggle_sort(SortColumn::Name);
+    assert_eq!(pids(&app), vec![300, 100, 200]);
+    app.toggle_sort(SortColumn::Name);
+    assert_eq!(pids(&app), vec![200, 100, 300]);
+
+    // Port keeps bound processes first in both directions, with None (300) at the end.
+    app.toggle_sort(SortColumn::Port);
+    assert_eq!(pids(&app), vec![200, 100, 300]);
+    app.toggle_sort(SortColumn::Port);
+    assert_eq!(pids(&app), vec![100, 200, 300]);
+
+    // Details tab index sorting.
+    let detail_pids = |s: &AppState| -> Vec<u32> {
+        let snap = s.latest.as_ref().unwrap();
+        s.visible_detail_indices()
+            .into_iter()
+            .map(|i| snap.processes[i].pid)
+            .collect()
+    };
+    app.toggle_sort(SortColumn::User);
+    assert_eq!(detail_pids(&app), vec![300, 200, 100]); // Alice, Bob, SYSTEM
+    app.toggle_sort(SortColumn::User);
+    assert_eq!(detail_pids(&app), vec![100, 200, 300]);
+
+    app.toggle_sort(SortColumn::Arch);
+    assert_eq!(detail_pids(&app), vec![300, 100, 200]); // ARM64, x64, x86
+    app.toggle_sort(SortColumn::Description);
+    assert_eq!(detail_pids(&app), vec![300, 200, 100]); // Alpha, Mid, Zeta
+}
+
+#[test]
+fn pro_tree_sorts_roots_and_siblings_in_both_directions() {
+    let mut r1 = tree_process(10, 0, "B root", 80, 1.0);
+    r1.disk_bytes_per_sec = 200;
+    let mut c1 = tree_process(11, 10, "Z child", 40, 5.0);
+    c1.disk_bytes_per_sec = 900;
+    let mut c2 = tree_process(12, 10, "A child", 50, 4.0);
+    c2.disk_bytes_per_sec = 300;
+    let mut r2 = tree_process(20, 0, "A root", 60, 2.0);
+    r2.disk_bytes_per_sec = 800;
+
+    let mut app = state(vec![r1, c1, c2, r2]);
+    app.mode = ViewMode::Pro;
+    app.tree_view = true;
+
+    app.toggle_sort(SortColumn::Disk);
+    assert_eq!(
+        tree_positions(&app),
+        vec![(20, 0), (10, 0), (11, 1), (12, 1)]
+    );
+    app.toggle_sort(SortColumn::Disk);
+    assert_eq!(
+        tree_positions(&app),
+        vec![(10, 0), (12, 1), (11, 1), (20, 0)]
+    );
 }
