@@ -33,25 +33,28 @@ use velt_core::{
 use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use velt_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
 use velt_ui::painter::RenderPreference;
-use velt_ui::pill::{FloatingPillView, PillDisplayConfig, PillStyle, pill_dimensions};
+use velt_ui::pill::{
+    FloatingPillView, PillDisplayConfig, PillStyle, pill_dimensions, split_pill_configs,
+};
 use velt_ui::theme::{AccentColor, Theme, ThemeMode};
 use velt_ui::{
     ActiveTab, AffinityPreset, DoubleClickAction, HunterLockRow, HunterMode, UiAction,
     UpdateStatus, VeltUi, extract_exe_from_cmd,
 };
 use velt_win32::{
-    CursorKind, PillHandler, PopupMenuHandler, SingleInstanceGuard, TrayIconStyle, TrayMenuCmd,
-    TrayMenuState, WindowBounds, WindowConfig, WindowHandler, activate_existing_instance,
-    apply_pill_region, begin_window_spy, close_and_wait_takeover, close_window, copy_to_clipboard,
-    create_pill_window, end_window_spy_at_cursor, force_close_window, get_window_bounds,
-    hide_to_tray, invalidate, is_foreground_fullscreen, is_shift_down, launch_native_taskmgr,
-    open_file_location, pick_files_dialog, pick_folder_dialog, pick_startup_file_dialog,
-    post_icon_ready, post_snapshot_ready, read_from_clipboard, relaunch_elevated,
-    relaunch_elevated_with_args, release_capture, resize_pill_window, restore_and_focus_window,
-    run_window, set_animation_timer, set_capture, set_caret_timer, set_pill_opacity,
-    set_pill_visible, set_window_topmost, show_message_box, show_popup_menu,
-    sync_pill_dock_position, toggle_main_window_visibility, toggle_maximize_window,
-    try_acquire_single_instance, update_tray_icon_metrics,
+    CursorKind, PillHandler, PopupMenuHandler, SingleInstanceGuard, TaskbarDockLayout,
+    TrayIconStyle, TrayMenuCmd, TrayMenuState, WindowBounds, WindowConfig, WindowHandler,
+    activate_existing_instance, apply_pill_region, begin_window_spy, close_and_wait_takeover,
+    close_window, compute_taskbar_dock_plan, copy_to_clipboard, create_pill_window,
+    end_window_spy_at_cursor, force_close_window, get_window_bounds, hide_to_tray, invalidate,
+    is_foreground_fullscreen, is_shift_down, launch_native_taskmgr, open_file_location,
+    pick_files_dialog, pick_folder_dialog, pick_startup_file_dialog, post_icon_ready,
+    post_snapshot_ready, read_from_clipboard, relaunch_elevated, relaunch_elevated_with_args,
+    release_capture, resize_pill_window, restore_and_focus_window, run_window, set_animation_timer,
+    set_capture, set_caret_timer, set_pill_opacity, set_pill_visible, set_window_topmost,
+    show_message_box, show_popup_menu, sync_pill_dock_position, sync_pill_exact_rect,
+    toggle_main_window_visibility, toggle_maximize_window, try_acquire_single_instance,
+    update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_MINIMIZE, ShowWindow};
@@ -110,8 +113,151 @@ struct PillShared {
     gpu_pct: Option<f32>,
     cpu_spark: [f32; 16],
     pill_hwnd: Option<HWND>,
+    pill_hwnd_secondary: Option<HWND>,
+    pill_split_active: bool,
     main_hwnd: Option<HWND>,
     pending_clean: Arc<Mutex<Option<(&'static str, MemoryCleanReport)>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PillRole {
+    Primary,
+    Secondary,
+}
+
+fn ensure_secondary_pill(shared: &Rc<RefCell<PillShared>>, scale_hint: f32) -> Option<HWND> {
+    if let Some(sh) = shared.borrow().pill_hwnd_secondary {
+        return Some(sh);
+    }
+    let (opacity, theme, cfg, has_gpu) = {
+        let st = shared.borrow();
+        (
+            st.settings.floating_pill_opacity,
+            st.theme,
+            pill_cfg_from_settings(&st.settings),
+            st.gpu_pct.is_some(),
+        )
+    };
+    let dpi = (scale_hint * 96.0).round().max(96.0) as u32;
+    let right_cfg = split_pill_configs(&cfg, has_gpu).map_or(cfg, |(_, r)| r);
+    let (lw, lh) = pill_dimensions(&right_cfg, has_gpu);
+    let w = (lw * scale_hint).round() as i32;
+    let h = (lh * scale_hint).round() as i32;
+    let radius_px = pill_radius_px(&right_cfg, h, scale_hint);
+    let view = FloatingPillView::new(dpi, theme).ok()?;
+    let handler = AppPillHandler {
+        shared: shared.clone(),
+        view: Some(view),
+        last_dims: (w, h, radius_px),
+        role: PillRole::Secondary,
+    };
+    let sh = create_pill_window(w, h, None, opacity, handler).ok()?;
+    apply_pill_region(sh, w, h, radius_px);
+    shared.borrow_mut().pill_hwnd_secondary = Some(sh);
+    Some(sh)
+}
+
+fn sync_pills_layout(shared: &Rc<RefCell<PillShared>>) {
+    let (
+        enabled,
+        auto_hide,
+        dock,
+        saved_pos,
+        cfg,
+        has_gpu,
+        main_hwnd,
+        primary_hwnd,
+        secondary_hwnd,
+    ) = {
+        let st = shared.borrow();
+        (
+            st.settings.floating_pill_enabled,
+            st.settings.floating_pill_auto_hide_fullscreen,
+            st.settings.dock_to_taskbar,
+            st.settings.floating_pill_pos,
+            pill_cfg_from_settings(&st.settings),
+            st.gpu_pct.is_some(),
+            st.main_hwnd,
+            st.pill_hwnd,
+            st.pill_hwnd_secondary,
+        )
+    };
+    let Some(ph) = primary_hwnd else {
+        return;
+    };
+    if !enabled {
+        shared.borrow_mut().pill_split_active = false;
+        set_pill_visible(ph, false);
+        if let Some(sh) = secondary_hwnd {
+            set_pill_visible(sh, false);
+        }
+        return;
+    }
+    let hide_fs = auto_hide && main_hwnd.is_some_and(|mh| is_foreground_fullscreen(mh, ph));
+    let scale = window_scale(ph);
+    let (fw_f, fh_f) = pill_dimensions(&cfg, has_gpu);
+    let fw = (fw_f * scale).round() as i32;
+    let fh = (fh_f * scale).round() as i32;
+
+    if dock {
+        let split_cfgs = split_pill_configs(&cfg, has_gpu);
+        let split_sizes = split_cfgs.map(|(lc, rc)| {
+            let (lw_f, lh_f) = pill_dimensions(&lc, has_gpu);
+            let (rw_f, rh_f) = pill_dimensions(&rc, has_gpu);
+            (
+                ((lw_f * scale).round() as i32, (lh_f * scale).round() as i32),
+                ((rw_f * scale).round() as i32, (rh_f * scale).round() as i32),
+            )
+        });
+        match compute_taskbar_dock_plan(fw, fh, split_sizes) {
+            Some(TaskbarDockLayout::Split {
+                left: (lx, ly, lw, lh),
+                right: (rx, ry, rw, rh),
+            }) => {
+                shared.borrow_mut().pill_split_active = true;
+                sync_pill_exact_rect(ph, lx, ly, lw, lh, true);
+                apply_pill_region(ph, lw, lh, pill_radius_px(&cfg, lh, scale));
+                set_pill_visible(ph, !hide_fs);
+                if !hide_fs {
+                    invalidate(ph);
+                }
+                if let Some(sh) = secondary_hwnd.or_else(|| ensure_secondary_pill(shared, scale)) {
+                    sync_pill_exact_rect(sh, rx, ry, rw, rh, true);
+                    apply_pill_region(sh, rw, rh, pill_radius_px(&cfg, rh, scale));
+                    set_pill_visible(sh, !hide_fs);
+                    if !hide_fs {
+                        invalidate(sh);
+                    }
+                }
+                return;
+            }
+            Some(TaskbarDockLayout::Single { rect: (x, y, w, h) }) => {
+                shared.borrow_mut().pill_split_active = false;
+                if let Some(sh) = secondary_hwnd {
+                    set_pill_visible(sh, false);
+                }
+                sync_pill_exact_rect(ph, x, y, w, h, true);
+                apply_pill_region(ph, w, h, pill_radius_px(&cfg, h, scale));
+                set_pill_visible(ph, !hide_fs);
+                if !hide_fs {
+                    invalidate(ph);
+                }
+                return;
+            }
+            None => {}
+        }
+    }
+
+    shared.borrow_mut().pill_split_active = false;
+    if let Some(sh) = secondary_hwnd {
+        set_pill_visible(sh, false);
+    }
+    sync_pill_dock_position(ph, fw, fh, dock, saved_pos);
+    apply_pill_region(ph, fw, fh, pill_radius_px(&cfg, fh, scale));
+    set_pill_visible(ph, !hide_fs);
+    if !hide_fs {
+        invalidate(ph);
+    }
 }
 
 fn pill_radius_px(cfg: &PillDisplayConfig, ph: i32, scale: f32) -> i32 {
@@ -131,11 +277,12 @@ struct AppPillHandler {
     shared: Rc<RefCell<PillShared>>,
     view: Option<FloatingPillView>,
     last_dims: (i32, i32, i32),
+    role: PillRole,
 }
 
 impl PillHandler for AppPillHandler {
     fn on_pill_paint(&mut self, hwnd: HWND) {
-        let (cfg, has_gpu, theme, cpu, mem, rx, tx, gpu, cpu_spark, dock, saved_pos) = {
+        let (cfg, has_gpu, theme, cpu, mem, rx, tx, gpu, cpu_spark, dock, split_active, saved_pos) = {
             let st = self.shared.borrow();
             (
                 pill_cfg_from_settings(&st.settings),
@@ -148,28 +295,39 @@ impl PillHandler for AppPillHandler {
                 st.gpu_pct,
                 st.cpu_spark,
                 st.settings.dock_to_taskbar,
+                st.pill_split_active,
                 st.settings.floating_pill_pos,
             )
         };
-        let (lw, lh) = pill_dimensions(&cfg, has_gpu);
+        let effective_cfg = if dock && split_active {
+            match (self.role, split_pill_configs(&cfg, has_gpu)) {
+                (PillRole::Primary, Some((left_cfg, _))) => left_cfg,
+                (PillRole::Secondary, Some((_, right_cfg))) => right_cfg,
+                _ => return,
+            }
+        } else if self.role == PillRole::Secondary {
+            return;
+        } else {
+            cfg
+        };
+        let (lw, lh) = pill_dimensions(&effective_cfg, has_gpu);
         let scale = window_scale(hwnd);
         let pw = (lw * scale).round() as i32;
         let ph = (lh * scale).round() as i32;
-        let radius_px = pill_radius_px(&cfg, ph, scale);
+        let radius_px = pill_radius_px(&effective_cfg, ph, scale);
         if (pw, ph, radius_px) != self.last_dims {
             self.last_dims = (pw, ph, radius_px);
-            if dock {
-                sync_pill_dock_position(hwnd, pw, ph, true, saved_pos);
-            } else {
+            if !dock {
                 resize_pill_window(hwnd, pw, ph);
+                let _ = saved_pos;
+                apply_pill_region(hwnd, pw, ph, radius_px);
             }
-            apply_pill_region(hwnd, pw, ph, radius_px);
         }
         if let Some(view) = &mut self.view {
             view.theme = theme;
             view.paint(
                 hwnd,
-                &cfg,
+                &effective_cfg,
                 velt_ui::pill::PillMetrics {
                     cpu_pct: cpu,
                     mem_pct: mem,
@@ -209,26 +367,9 @@ impl PillHandler for AppPillHandler {
         let _ = save_settings(&st.settings);
     }
 
-    fn on_pill_workarea_changed(&mut self, hwnd: HWND) {
-        let (dock, cfg, has_gpu, saved_pos) = {
-            let st = self.shared.borrow();
-            (
-                st.settings.dock_to_taskbar,
-                pill_cfg_from_settings(&st.settings),
-                st.gpu_pct.is_some(),
-                st.settings.floating_pill_pos,
-            )
-        };
-        if dock {
-            let (lw, lh) = pill_dimensions(&cfg, has_gpu);
-            let scale = window_scale(hwnd);
-            let pw = (lw * scale).round() as i32;
-            let ph = (lh * scale).round() as i32;
-            let radius_px = pill_radius_px(&cfg, ph, scale);
-            self.last_dims = (pw, ph, radius_px);
-            sync_pill_dock_position(hwnd, pw, ph, true, saved_pos);
-            apply_pill_region(hwnd, pw, ph, radius_px);
-            invalidate(hwnd);
+    fn on_pill_workarea_changed(&mut self, _hwnd: HWND) {
+        if self.role == PillRole::Primary && self.shared.borrow().settings.dock_to_taskbar {
+            sync_pills_layout(&self.shared);
         }
     }
 
@@ -396,13 +537,22 @@ impl PillHandler for AppPillHandler {
             }
             2..=4 => {
                 let next_style = (cmd - 2) as u8;
-                let main_hwnd = {
+                let (main_hwnd, ph, sh) = {
                     let mut st = self.shared.borrow_mut();
                     st.settings.floating_pill_style = next_style;
                     let _ = save_settings(&st.settings);
-                    st.main_hwnd
+                    (st.main_hwnd, st.pill_hwnd, st.pill_hwnd_secondary)
                 };
-                invalidate(hwnd);
+                if self.shared.borrow().settings.dock_to_taskbar {
+                    sync_pills_layout(&self.shared);
+                } else {
+                    if let Some(p) = ph {
+                        invalidate(p);
+                    }
+                    if let Some(s) = sh {
+                        invalidate(s);
+                    }
+                }
                 if let Some(mh) = main_hwnd {
                     invalidate(mh);
                 }
@@ -414,13 +564,18 @@ impl PillHandler for AppPillHandler {
                     7 => 82,
                     _ => 72,
                 };
-                let main_hwnd = {
+                let (main_hwnd, ph, sh) = {
                     let mut st = self.shared.borrow_mut();
                     st.settings.floating_pill_opacity = next_op;
                     let _ = save_settings(&st.settings);
-                    st.main_hwnd
+                    (st.main_hwnd, st.pill_hwnd, st.pill_hwnd_secondary)
                 };
-                set_pill_opacity(hwnd, next_op);
+                if let Some(p) = ph {
+                    set_pill_opacity(p, next_op);
+                }
+                if let Some(s) = sh {
+                    set_pill_opacity(s, next_op);
+                }
                 if let Some(mh) = main_hwnd {
                     invalidate(mh);
                 }
@@ -437,39 +592,31 @@ impl PillHandler for AppPillHandler {
                 }
             }
             10 => {
-                let main_hwnd = {
+                let (main_hwnd, ph, sh) = {
                     let mut st = self.shared.borrow_mut();
                     st.settings.floating_pill_enabled = false;
+                    st.pill_split_active = false;
                     let _ = save_settings(&st.settings);
-                    st.main_hwnd
+                    (st.main_hwnd, st.pill_hwnd, st.pill_hwnd_secondary)
                 };
-                set_pill_visible(hwnd, false);
+                if let Some(p) = ph {
+                    set_pill_visible(p, false);
+                }
+                if let Some(s) = sh {
+                    set_pill_visible(s, false);
+                }
                 if let Some(mh) = main_hwnd {
                     invalidate(mh);
                 }
             }
             11 => {
-                let (next_dock, cfg, has_gpu, saved_pos, main_hwnd) = {
+                let main_hwnd = {
                     let mut st = self.shared.borrow_mut();
                     st.settings.dock_to_taskbar = !st.settings.dock_to_taskbar;
                     let _ = save_settings(&st.settings);
-                    (
-                        st.settings.dock_to_taskbar,
-                        pill_cfg_from_settings(&st.settings),
-                        st.gpu_pct.is_some(),
-                        st.settings.floating_pill_pos,
-                        st.main_hwnd,
-                    )
+                    st.main_hwnd
                 };
-                let (lw, lh) = pill_dimensions(&cfg, has_gpu);
-                let scale = window_scale(hwnd);
-                let pw = (lw * scale).round() as i32;
-                let ph = (lh * scale).round() as i32;
-                let radius_px = pill_radius_px(&cfg, ph, scale);
-                self.last_dims = (pw, ph, radius_px);
-                sync_pill_dock_position(hwnd, pw, ph, next_dock, saved_pos);
-                apply_pill_region(hwnd, pw, ph, radius_px);
-                invalidate(hwnd);
+                sync_pills_layout(&self.shared);
                 if let Some(mh) = main_hwnd {
                     invalidate(mh);
                 }
@@ -848,6 +995,8 @@ impl VeltApp {
                 gpu_pct: None,
                 cpu_spark: [0.0; 16],
                 pill_hwnd: None,
+                pill_hwnd_secondary: None,
+                pill_split_active: false,
                 main_hwnd: None,
                 pending_clean,
             })),
@@ -930,7 +1079,7 @@ impl VeltApp {
         if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
             return Some(ph);
         }
-        let (pos, opacity, theme, cfg, has_gpu, dock) = {
+        let (pos, opacity, theme, cfg, has_gpu) = {
             let st = self.pill_shared.borrow();
             (
                 st.settings.floating_pill_pos,
@@ -938,7 +1087,6 @@ impl VeltApp {
                 st.theme,
                 pill_cfg_from_settings(&st.settings),
                 st.gpu_pct.is_some(),
-                st.settings.dock_to_taskbar,
             )
         };
         let scale = (self.dpi.max(96) as f32) / 96.0;
@@ -951,13 +1099,11 @@ impl VeltApp {
             shared: self.pill_shared.clone(),
             view: Some(view),
             last_dims: (w, h, radius_px),
+            role: PillRole::Primary,
         };
         let ph = create_pill_window(w, h, pos, opacity, handler).ok()?;
-        if dock {
-            sync_pill_dock_position(ph, w, h, true, pos);
-        }
-        apply_pill_region(ph, w, h, radius_px);
         self.pill_shared.borrow_mut().pill_hwnd = Some(ph);
+        sync_pills_layout(&self.pill_shared);
         Some(ph)
     }
 
@@ -976,14 +1122,9 @@ impl VeltApp {
             });
         }
         if enabled {
-            if let Some(ph) = self.ensure_pill_created() {
-                let hide_fs = self.hwnd.is_some_and(|mh| is_foreground_fullscreen(mh, ph));
-                set_pill_visible(ph, !hide_fs);
-                invalidate(ph);
-            }
-        } else if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
-            set_pill_visible(ph, false);
+            let _ = self.ensure_pill_created();
         }
+        sync_pills_layout(&self.pill_shared);
         if let Some(hwnd) = self.hwnd {
             invalidate(hwnd);
         }
@@ -2428,6 +2569,9 @@ impl WindowHandler for VeltApp {
                     if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
                         invalidate(ph);
                     }
+                    if let Some(sh) = self.pill_shared.borrow().pill_hwnd_secondary {
+                        invalidate(sh);
+                    }
                     if let Some(ui) = &mut self.ui {
                         ui.set_custom_accent(AccentColor::Custom, Some(hex));
                         ui.custom_accent_focused = false;
@@ -2977,6 +3121,9 @@ impl WindowHandler for VeltApp {
                 if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
                     invalidate(ph);
                 }
+                if let Some(sh) = self.pill_shared.borrow().pill_hwnd_secondary {
+                    invalidate(sh);
+                }
                 if let Some(ui) = &mut self.ui {
                     ui.set_accent_color(accent);
                 }
@@ -3194,7 +3341,9 @@ impl WindowHandler for VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.floating_pill_style = style;
                 }
-                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
+                if self.pill_shared.borrow().settings.dock_to_taskbar {
+                    sync_pills_layout(&self.pill_shared);
+                } else if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
                     invalidate(ph);
                 }
             }
@@ -3207,8 +3356,15 @@ impl WindowHandler for VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.floating_pill_opacity = op;
                 }
-                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
-                    set_pill_opacity(ph, op);
+                let (ph, sh) = {
+                    let st = self.pill_shared.borrow();
+                    (st.pill_hwnd, st.pill_hwnd_secondary)
+                };
+                if let Some(p) = ph {
+                    set_pill_opacity(p, op);
+                }
+                if let Some(s) = sh {
+                    set_pill_opacity(s, op);
                 }
             }
             UiAction::ToggleFloatingPillShowCpu => {
@@ -3221,9 +3377,7 @@ impl WindowHandler for VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.floating_pill_show_cpu = next;
                 }
-                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
-                    invalidate(ph);
-                }
+                sync_pills_layout(&self.pill_shared);
             }
             UiAction::ToggleFloatingPillShowMem => {
                 let next = {
@@ -3235,9 +3389,7 @@ impl WindowHandler for VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.floating_pill_show_mem = next;
                 }
-                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
-                    invalidate(ph);
-                }
+                sync_pills_layout(&self.pill_shared);
             }
             UiAction::ToggleFloatingPillShowNet => {
                 let next = {
@@ -3249,9 +3401,7 @@ impl WindowHandler for VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.floating_pill_show_net = next;
                 }
-                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
-                    invalidate(ph);
-                }
+                sync_pills_layout(&self.pill_shared);
             }
             UiAction::ToggleFloatingPillShowGpu => {
                 let next = {
@@ -3263,9 +3413,7 @@ impl WindowHandler for VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.floating_pill_show_gpu = next;
                 }
-                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
-                    invalidate(ph);
-                }
+                sync_pills_layout(&self.pill_shared);
             }
             UiAction::ToggleFloatingPillShowBars => {
                 let next = {
@@ -3277,8 +3425,15 @@ impl WindowHandler for VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.floating_pill_show_bars = next;
                 }
-                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
-                    invalidate(ph);
+                let (ph, sh) = {
+                    let st = self.pill_shared.borrow();
+                    (st.pill_hwnd, st.pill_hwnd_secondary)
+                };
+                if let Some(p) = ph {
+                    invalidate(p);
+                }
+                if let Some(s) = sh {
+                    invalidate(s);
                 }
             }
             UiAction::ToggleFloatingPillLocked => {
@@ -3316,7 +3471,7 @@ impl WindowHandler for VeltApp {
                 }
             }
             UiAction::ToggleDockToTaskbar => {
-                let (next_dock, enabled, cfg, has_gpu, saved_pos) = {
+                let (next_dock, enabled) = {
                     let mut st = self.pill_shared.borrow_mut();
                     st.settings.dock_to_taskbar = !st.settings.dock_to_taskbar;
                     if st.settings.dock_to_taskbar && !st.settings.floating_pill_enabled {
@@ -3326,24 +3481,12 @@ impl WindowHandler for VeltApp {
                     (
                         st.settings.dock_to_taskbar,
                         st.settings.floating_pill_enabled,
-                        pill_cfg_from_settings(&st.settings),
-                        st.gpu_pct.is_some(),
-                        st.settings.floating_pill_pos,
                     )
                 };
-                if enabled && let Some(ph) = self.ensure_pill_created() {
-                    let (lw, lh) = pill_dimensions(&cfg, has_gpu);
-                    let scale = window_scale(ph);
-                    sync_pill_dock_position(
-                        ph,
-                        (lw * scale).round() as i32,
-                        (lh * scale).round() as i32,
-                        next_dock,
-                        saved_pos,
-                    );
-                    set_pill_visible(ph, true);
-                    invalidate(ph);
+                if enabled {
+                    let _ = self.ensure_pill_created();
                 }
+                sync_pills_layout(&self.pill_shared);
                 if let Some(ui) = &mut self.ui {
                     ui.dock_to_taskbar = next_dock;
                     ui.floating_pill_enabled = enabled;
@@ -4464,16 +4607,19 @@ impl WindowHandler for VeltApp {
         }
         if dirty {
             invalidate(hwnd);
-            let pill_hwnd = {
+            let (ph, sh) = {
                 let st = self.pill_shared.borrow();
                 if st.settings.floating_pill_enabled {
-                    st.pill_hwnd
+                    (st.pill_hwnd, st.pill_hwnd_secondary)
                 } else {
-                    None
+                    (None, None)
                 }
             };
-            if let Some(ph) = pill_hwnd {
-                invalidate(ph);
+            if let Some(p) = ph {
+                invalidate(p);
+            }
+            if let Some(s) = sh {
+                invalidate(s);
             }
         }
     }
@@ -4808,15 +4954,11 @@ impl WindowHandler for VeltApp {
                     st.theme = ui.theme;
                 }
             }
-            let (pill_enabled, pill_auto_hide, dock, saved_pos, cfg, has_gpu, pill_hwnd) = {
+            let (pill_enabled, dock, pill_hwnd) = {
                 let st = self.pill_shared.borrow();
                 (
                     st.settings.floating_pill_enabled,
-                    st.settings.floating_pill_auto_hide_fullscreen,
                     st.settings.dock_to_taskbar,
-                    st.settings.floating_pill_pos,
-                    pill_cfg_from_settings(&st.settings),
-                    st.gpu_pct.is_some(),
                     st.pill_hwnd,
                 )
             };
@@ -4827,27 +4969,8 @@ impl WindowHandler for VeltApp {
                     ui.trigger_sampling_pulse();
                 }
             }
-            if let Some(ph) = pill_hwnd {
-                if pill_enabled {
-                    let hide_fs = pill_auto_hide && is_foreground_fullscreen(hwnd, ph);
-                    if !hide_fs && dock {
-                        let (lw, lh) = pill_dimensions(&cfg, has_gpu);
-                        let scale = window_scale(ph);
-                        sync_pill_dock_position(
-                            ph,
-                            (lw * scale).round() as i32,
-                            (lh * scale).round() as i32,
-                            true,
-                            saved_pos,
-                        );
-                    }
-                    set_pill_visible(ph, !hide_fs);
-                    if !hide_fs {
-                        invalidate(ph);
-                    }
-                } else {
-                    set_pill_visible(ph, false);
-                }
+            if pill_hwnd.is_some() {
+                sync_pills_layout(&self.pill_shared);
             }
             if self.state.mode == ViewMode::Pro {
                 self.refresh_selected_detail();
@@ -5072,6 +5195,9 @@ impl WindowHandler for VeltApp {
                 }
                 if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
                     invalidate(ph);
+                }
+                if let Some(sh) = self.pill_shared.borrow().pill_hwnd_secondary {
+                    invalidate(sh);
                 }
                 if let Some(ui) = &mut self.ui {
                     ui.theme = theme;

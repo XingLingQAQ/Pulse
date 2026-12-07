@@ -3132,7 +3132,6 @@ impl VeltUi {
         let sep_x = (r.x + r.w - cap_w - 8.0).round() + 0.5;
         let run_r = Rect::new(sep_x - 8.0 - run_w, ctrl_y, run_w, ctrl_h);
         let spy_r = Rect::new(run_r.x - 8.0 - ctrl_h, ctrl_y, ctrl_h, ctrl_h);
-        let right_edge = spy_r.x - 12.0;
 
         let crumb = self.active_tab.title();
         let crumb_w = 64.0;
@@ -3148,6 +3147,15 @@ impl VeltUi {
         self.header_control_rects.push(crumb_r);
 
         let mut left_content_end = crumb_r.x + crumb_r.w;
+        let show_run = run_r.x >= left_content_end + 8.0;
+        let show_spy = show_run && spy_r.x >= left_content_end + 8.0;
+        let right_edge = if show_spy {
+            spy_r.x - 12.0
+        } else if show_run {
+            run_r.x - 12.0
+        } else {
+            sep_x - 12.0
+        };
 
         let stat_w = 112.0;
         let div_x = (left_content_end + 4.0).round() + 0.5;
@@ -3199,38 +3207,42 @@ impl VeltUi {
             self.header_control_rects.push(stat_r);
         }
 
-        self.draw_outline_btn_inner(
-            spy_r,
-            "",
-            false,
-            false,
-            UiAction::StartWindowSpy,
-            !self.any_overlay_open(),
-            1.0,
-            FontStyle::Small,
-        );
-        #[cfg(test)]
-        self.header_control_rects.push(spy_r);
-        let cx = (spy_r.x + spy_r.w * 0.5).round();
-        let cy = (spy_r.y + spy_r.h * 0.5).round();
-        self.painter.stroke_rounded_rect(
-            Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0),
-            5.0,
-            1.1,
-            t.text_2,
-        );
-        self.painter
-            .draw_line(cx - 7.5, cy, cx - 3.0, cy, 1.1, t.text_2);
-        self.painter
-            .draw_line(cx + 3.0, cy, cx + 7.5, cy, 1.1, t.text_2);
-        self.painter
-            .draw_line(cx, cy - 7.5, cx, cy - 3.0, 1.1, t.text_2);
-        self.painter
-            .draw_line(cx, cy + 3.0, cx, cy + 7.5, 1.1, t.text_2);
+        if show_spy {
+            self.draw_outline_btn_inner(
+                spy_r,
+                "",
+                false,
+                false,
+                UiAction::StartWindowSpy,
+                !self.any_overlay_open(),
+                1.0,
+                FontStyle::Small,
+            );
+            #[cfg(test)]
+            self.header_control_rects.push(spy_r);
+            let cx = (spy_r.x + spy_r.w * 0.5).round();
+            let cy = (spy_r.y + spy_r.h * 0.5).round();
+            self.painter.stroke_rounded_rect(
+                Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0),
+                5.0,
+                1.1,
+                t.text_2,
+            );
+            self.painter
+                .draw_line(cx - 7.5, cy, cx - 3.0, cy, 1.1, t.text_2);
+            self.painter
+                .draw_line(cx + 3.0, cy, cx + 7.5, cy, 1.1, t.text_2);
+            self.painter
+                .draw_line(cx, cy - 7.5, cx, cy - 3.0, 1.1, t.text_2);
+            self.painter
+                .draw_line(cx, cy + 3.0, cx, cy + 7.5, 1.1, t.text_2);
+        }
 
-        self.draw_outline_btn(run_r, "+ 运行新任务", false, false, UiAction::OpenRunModal);
-        #[cfg(test)]
-        self.header_control_rects.push(run_r);
+        if show_run {
+            self.draw_outline_btn(run_r, "+ 运行新任务", false, false, UiAction::OpenRunModal);
+            #[cfg(test)]
+            self.header_control_rects.push(run_r);
+        }
         self.painter
             .draw_line(sep_x, r.y + 15.0, sep_x, r.y + 29.0, 1.0, t.border_strong);
 
@@ -12760,7 +12772,7 @@ mod tests {
             let mut ui = VeltUi::new(96)?;
             ui.set_render_preference(RenderPreference::Software);
 
-            for (w, h) in [(720, 480), (826, 520), (1240, 780)] {
+            for (w, h) in [(480, 480), (600, 480), (720, 480), (826, 520), (1240, 780)] {
                 // SAFETY: hwnd is valid and owned by this test.
                 unsafe {
                     SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER)?;

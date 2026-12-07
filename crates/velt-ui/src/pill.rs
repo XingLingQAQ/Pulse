@@ -127,6 +127,43 @@ pub fn pill_dimensions(cfg: &PillDisplayConfig, has_gpu_sample: bool) -> (f32, f
     }
 }
 
+/// Splits a docked pill configuration into left (CPU/MEM) and right (NET/GPU) compact configs
+/// when both sides have at least one enabled metric.
+pub fn split_pill_configs(
+    cfg: &PillDisplayConfig,
+    has_gpu_sample: bool,
+) -> Option<(PillDisplayConfig, PillDisplayConfig)> {
+    let has_left = cfg.show_cpu || cfg.show_mem;
+    let has_right = cfg.show_net || (cfg.show_gpu && has_gpu_sample);
+    if !has_left || !has_right {
+        return None;
+    }
+    let style = if cfg.style == PillStyle::Card {
+        PillStyle::Compact
+    } else {
+        cfg.style
+    };
+    let left = PillDisplayConfig {
+        style,
+        show_cpu: cfg.show_cpu,
+        show_mem: cfg.show_mem,
+        show_net: false,
+        show_gpu: false,
+        show_bars: cfg.show_bars,
+        dock_to_taskbar: true,
+    };
+    let right = PillDisplayConfig {
+        style,
+        show_cpu: false,
+        show_mem: false,
+        show_net: cfg.show_net,
+        show_gpu: cfg.show_gpu,
+        show_bars: cfg.show_bars,
+        dock_to_taskbar: true,
+    };
+    Some((left, right))
+}
+
 pub fn status_dot_color(theme: &Theme, cpu_pct: f32, mem_pct: f32) -> D2D1_COLOR_F {
     let peak = cpu_pct.max(mem_pct);
     if peak > 90.0 {
@@ -660,5 +697,29 @@ mod tests {
         assert_eq!(warn.r, t.amber.r);
         let crit = status_dot_color(&t, 40.0, 91.0);
         assert_eq!(crit.r, t.danger.r);
+    }
+
+    #[test]
+    fn split_pill_configs_partitions_metrics_when_both_sides_active() {
+        let cfg = PillDisplayConfig {
+            dock_to_taskbar: true,
+            style: PillStyle::Card,
+            ..PillDisplayConfig::default()
+        };
+        let (left, right) = split_pill_configs(&cfg, true).expect("should split");
+        assert_eq!(left.style, PillStyle::Compact);
+        assert!(left.show_cpu && left.show_mem && !left.show_net && !left.show_gpu);
+        assert!(!right.show_cpu && !right.show_mem && right.show_net && right.show_gpu);
+        let (lw, _) = pill_dimensions(&left, true);
+        let (rw, _) = pill_dimensions(&right, true);
+        let (fw, _) = pill_dimensions(&cfg, true);
+        assert!(lw < fw && rw < fw);
+
+        let only_left = PillDisplayConfig {
+            show_net: false,
+            show_gpu: false,
+            ..cfg
+        };
+        assert!(split_pill_configs(&only_left, true).is_none());
     }
 }
