@@ -528,20 +528,12 @@ where
         if opts.desktop_shortcut
             && let Some(desktop) = known_folder_path(&FOLDERID_Desktop)
         {
-            create_shortcut(
-                &desktop.join("Velt.lnk"),
-                &velt_exe,
-                "Velt — 极简高性能任务管理器",
-            )?;
+            create_shortcut(&desktop.join("Velt.lnk"), &velt_exe, "Velt 任务管理器")?;
         }
         if opts.start_menu_shortcut
             && let Some(programs) = known_folder_path(&FOLDERID_Programs)
         {
-            create_shortcut(
-                &programs.join("Velt.lnk"),
-                &velt_exe,
-                "Velt — 极简高性能任务管理器",
-            )?;
+            create_shortcut(&programs.join("Velt.lnk"), &velt_exe, "Velt 任务管理器")?;
         }
 
         on_progress(0.80, "正在注册 Windows 应用与卸载信息...");

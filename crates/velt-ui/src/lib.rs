@@ -121,6 +121,14 @@ pub enum PerfMetric {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryMetric {
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AffinityPreset {
     All,
     PCores,
@@ -238,7 +246,9 @@ pub enum UiAction {
     ToggleFloatingPillSnapEdge,
     ToggleFloatingPillAutoHide,
     ToggleDockToTaskbar,
+    SetPillTaskbarSide(u8),
     ToggleIfeo,
+    ToggleCpuUseUtility,
     StartWindowSpy,
     ToggleWindowTopmostPid(u32),
     CenterWindowPid(u32),
@@ -246,7 +256,7 @@ pub enum UiAction {
     FlushDnsCache,
     SetHistoryWindow7d(bool),
     TogglePinHistoryPoint,
-    SetHistoryChartIo(bool),
+    SetHistoryMetric(HistoryMetric),
     ToggleLaunchAtStartup,
     ToggleAlwaysOnTop,
     CycleDefaultTab,
@@ -437,6 +447,7 @@ pub struct VeltUi {
     pub floating_pill_snap_edge: bool,
     pub floating_pill_auto_hide_fullscreen: bool,
     pub dock_to_taskbar: bool,
+    pub pill_taskbar_side: u8,
     pub launch_at_startup: bool,
     pub always_on_top: bool,
     pub default_tab: u8,
@@ -449,6 +460,7 @@ pub struct VeltUi {
     pub row_density: u8,
     pub font_scale_pct: u8,
     pub sample_interval_ms: u64,
+    pub cpu_use_utility: bool,
     pub selected_net_adapter: Option<u64>,
     pub mem_clean_deep: bool,
     pub mem_targets: MemoryCleanTargets,
@@ -460,20 +472,28 @@ pub struct VeltUi {
     pub auto_clean_mem_threshold: Option<u8>,
     pub auto_clean_interval_mins: Option<u16>,
     pub history_points: Arc<[HistoryPoint]>,
-    history_cache_key: Option<(usize, u64, bool, bool)>,
+    history_cache_key: Option<(usize, u64, bool, HistoryMetric)>,
     history_revision: u64,
     history_start: usize,
     history_summary: velt_core::HistorySummary,
     history_cpu: Vec<f32>,
     history_mem: Vec<f32>,
     history_max: f32,
-    history_summary_text: [String; 5],
+    history_summary_text: [String; 4],
+    history_top_header: String,
+    #[cfg(test)]
+    history_chart_bottom_y: f32,
+    #[cfg(test)]
+    history_stats_top_y: f32,
+    #[cfg(test)]
+    history_stats_bottom_y: f32,
+    #[cfg(test)]
+    history_top_row_y: f32,
     history_point_key: Option<(u64, usize)>,
-    history_point_text: [String; 4],
     history_top_text: [(String, String); 5],
     history_plot: Rect,
     pub history_window_7d: bool,
-    pub history_chart_io: bool,
+    pub history_metric: HistoryMetric,
     pub history_pinned_idx: Option<usize>,
     pub auto_check_update: bool,
     pub auto_update: bool,
@@ -549,6 +569,10 @@ pub struct VeltUi {
     header_control_rects: Vec<Rect>,
     #[cfg(test)]
     sidebar_nav_rects: Vec<(ActiveTab, Rect, Rect)>,
+    #[cfg(test)]
+    net_stats_bottom_y: f32,
+    #[cfg(test)]
+    net_adapter_panel_y: f32,
     list_viewport: Rect,
     list_content_h: f32,
     col_widths: [[Option<f32>; 8]; 5],
@@ -766,6 +790,7 @@ impl VeltUi {
             floating_pill_snap_edge: true,
             floating_pill_auto_hide_fullscreen: true,
             dock_to_taskbar: false,
+            pill_taskbar_side: 0,
             launch_at_startup: false,
             always_on_top: false,
             default_tab: 0,
@@ -778,6 +803,7 @@ impl VeltUi {
             row_density: 1,
             font_scale_pct: 100,
             sample_interval_ms: 1000,
+            cpu_use_utility: false,
             selected_net_adapter: None,
             mem_clean_deep: false,
             mem_targets: MemoryCleanTargets::gentle(),
@@ -797,12 +823,20 @@ impl VeltUi {
             history_mem: Vec::new(),
             history_max: 100.0,
             history_summary_text: std::array::from_fn(|_| String::new()),
+            history_top_header: String::with_capacity(48),
+            #[cfg(test)]
+            history_chart_bottom_y: 0.0,
+            #[cfg(test)]
+            history_stats_top_y: 0.0,
+            #[cfg(test)]
+            history_stats_bottom_y: 0.0,
+            #[cfg(test)]
+            history_top_row_y: 0.0,
             history_point_key: None,
-            history_point_text: std::array::from_fn(|_| String::new()),
             history_top_text: std::array::from_fn(|_| (String::new(), String::new())),
             history_plot: Rect::default(),
             history_window_7d: false,
-            history_chart_io: false,
+            history_metric: HistoryMetric::Cpu,
             history_pinned_idx: None,
             col_menu_open: false,
             col_menu_anchor: Rect::default(),
@@ -876,6 +910,10 @@ impl VeltUi {
             header_control_rects: Vec::new(),
             #[cfg(test)]
             sidebar_nav_rects: Vec::with_capacity(9),
+            #[cfg(test)]
+            net_stats_bottom_y: 0.0,
+            #[cfg(test)]
+            net_adapter_panel_y: 0.0,
             list_viewport: Rect::default(),
             list_content_h: 0.0,
             col_widths: [[None; 8]; 5],
@@ -5650,7 +5688,7 @@ impl VeltUi {
                 (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
                 (
                     PerfMetric::History,
-                    "历史回溯",
+                    "历史记录",
                     if self.history_window_7d {
                         "7 天".to_owned()
                     } else {
@@ -5665,7 +5703,7 @@ impl VeltUi {
         };
         let mut spark_buf = [0.0f32; 60];
         self.painter.draw_text(
-            "实时遥测",
+            "硬件资源",
             Rect::new(left_r.x + 16.0, left_r.y + 10.0, left_w - 32.0, 14.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -6115,7 +6153,7 @@ impl VeltUi {
                 t.text_1,
             );
             self.painter.draw_text(
-                "60 秒定长环形缓冲 · 温和模式仅释放工作集与低优先级备用页",
+                "最近 60 秒 · 温和模式仅释放工作集与低优先级备用页",
                 Rect::new(
                     px,
                     right_r.y + 48.0,
@@ -6150,26 +6188,26 @@ impl VeltUi {
             let dns_r = Rect::new((px + pw - btn_w).round(), ctrl_y, btn_w, 28.0);
             self.painter.draw_text(
                 &title,
-                Rect::new(px, right_r.y + 22.0, (pw - btn_w - 140.0).max(120.0), 22.0),
+                Rect::new(px, right_r.y + 22.0, (pw - btn_w - 154.0).max(120.0), 22.0),
                 FontStyle::Brand,
                 TextAlign::Left,
                 t.text_1,
             );
             let net_sub = if self.selected_net_adapter.is_some() {
-                "60 秒定长环形缓冲 · 单网卡监控"
+                "最近 60 秒 · 单网卡视图"
             } else {
-                "60 秒定长环形缓冲 · 全部活动网卡聚合"
+                "最近 60 秒 · 全部活动网卡"
             };
             self.painter.draw_text(
                 net_sub,
-                Rect::new(px, right_r.y + 44.0, (pw - btn_w - 140.0).max(120.0), 16.0),
+                Rect::new(px, right_r.y + 44.0, (pw - btn_w - 154.0).max(120.0), 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 t.text_3,
             );
             self.painter.draw_text(
                 &big_val,
-                Rect::new(dns_r.x - 138.0, right_r.y + 22.0, 128.0, 28.0),
+                Rect::new(dns_r.x - 142.0, ctrl_y, 128.0, 28.0),
                 FontStyle::KpiValue,
                 TextAlign::Right,
                 t.text_1,
@@ -6184,7 +6222,7 @@ impl VeltUi {
                 t.text_1,
             );
             self.painter.draw_text(
-                "60 秒定长环形缓冲 · 按需局部重绘",
+                "最近 60 秒 · 每秒刷新",
                 Rect::new(px, right_r.y + 44.0, pw - 150.0, 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
@@ -6304,7 +6342,7 @@ impl VeltUi {
         let chart_h = if self.active_metric == PerfMetric::Memory {
             (right_r.h - 124.0 - 98.0).clamp(160.0, 320.0)
         } else if self.active_metric == PerfMetric::Network {
-            (right_r.h - 78.0 - 208.0).clamp(150.0, 240.0)
+            (right_r.h - 78.0 - 210.0).clamp(110.0, 240.0)
         } else {
             (right_r.h - 78.0 - 96.0).clamp(180.0, 340.0)
         };
@@ -6485,8 +6523,13 @@ impl VeltUi {
         }
 
         if self.active_metric == PerfMetric::Network {
-            let panel_y = stats_y + 52.0;
-            let panel_h = (right_r.y + right_r.h - panel_y - 12.0).max(112.0);
+            let panel_y = stats_y + stat_h + 14.0;
+            let panel_h = (right_r.y + right_r.h - panel_y - 12.0).max(96.0);
+            #[cfg(test)]
+            {
+                self.net_stats_bottom_y = stats_y + stat_h;
+                self.net_adapter_panel_y = panel_y;
+            }
             let panel_r = Rect::new(px, panel_y, pw, panel_h);
             self.painter.fill_rounded_rect(panel_r, 10.0, t.panel);
             self.painter
@@ -6500,7 +6543,7 @@ impl VeltUi {
                 t.text_1,
             );
             self.painter.draw_text(
-                "点击切换单卡或全部活动网卡聚合",
+                "点击切换单张网卡或查看全部",
                 Rect::new(
                     panel_r.x + 104.0,
                     panel_r.y + 10.0,
@@ -6661,56 +6704,22 @@ impl VeltUi {
         let track_w = seg1_w + seg2_w + 8.0;
         let seg_y = (right_r.y + 20.0 + (44.0 - 28.0) * 0.5).round();
         let track_r = Rect::new((px + pw - track_w).round(), seg_y, track_w, 28.0);
-        let io_btn_r = Rect::new(track_r.x - 102.0, seg_y, 94.0, 28.0);
 
-        self.painter.draw_text(
-            "历史回溯",
-            Rect::new(
-                px,
-                right_r.y + 20.0,
-                (io_btn_r.x - px - 12.0).max(90.0),
-                26.0,
-            ),
-            FontStyle::Brand,
-            TextAlign::Left,
-            t.text_1,
-        );
-        self.painter.draw_text(
-            if self.history_chart_io {
-                "磁盘(深) · 网络(灰) 吞吐趋势 · 悬停或点击查看 Top 5 繁忙进程"
-            } else {
-                "CPU%(实线) · 内存%(灰线) · 悬停或点击查看 Top 5 繁忙进程"
-            },
-            Rect::new(
-                px,
-                right_r.y + 48.0,
-                (io_btn_r.x - px - 12.0).max(90.0),
-                16.0,
-            ),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        self.draw_outline_btn(
-            io_btn_r,
-            if self.history_chart_io {
-                "磁盘 / 网络"
-            } else {
-                "CPU / 内存"
-            },
-            self.history_chart_io,
-            false,
-            UiAction::SetHistoryChartIo(!self.history_chart_io),
-        );
-        self.draw_segmented_two(
-            track_r,
-            seg1_w,
-            "24 小时",
-            "7 天",
-            !self.history_window_7d,
-            self.history_seg_x,
-            UiAction::SetHistoryWindow7d(false),
-            UiAction::SetHistoryWindow7d(true),
+        let metric_items = [
+            ("CPU", HistoryMetric::Cpu),
+            ("内存", HistoryMetric::Memory),
+            ("磁盘", HistoryMetric::Disk),
+            ("网络", HistoryMetric::Network),
+        ];
+        let seg_pad = 3.0;
+        let seg_gap = 2.0;
+        let m_seg_w = 48.0;
+        let metric_track_w = m_seg_w * 4.0 + seg_gap * 3.0 + seg_pad * 2.0;
+        let metric_track_r = Rect::new(
+            (track_r.x - metric_track_w - 10.0).round(),
+            seg_y,
+            metric_track_w,
+            28.0,
         );
 
         let now = now_unix_secs();
@@ -6724,7 +6733,7 @@ impl VeltUi {
             self.history_points.len(),
             now / 60,
             self.history_window_7d,
-            self.history_chart_io,
+            self.history_metric,
         );
         let history_changed = self.history_cache_key != Some(key);
         if history_changed {
@@ -6734,76 +6743,107 @@ impl VeltUi {
             let points = &self.history_points[self.history_start..];
             self.history_summary = summarize_history(&points.iter().collect::<Vec<_>>());
             self.history_cpu.clear();
-            self.history_mem.clear();
             for point in points {
-                self.history_cpu.push(if self.history_chart_io {
-                    point.disk_kbps as f32 / 1024.0
-                } else {
-                    point.cpu_percent
-                });
-                self.history_mem.push(if self.history_chart_io {
-                    point.net_kbps as f32 / 1024.0
-                } else {
-                    point.memory_percent
-                });
+                let val = match self.history_metric {
+                    HistoryMetric::Cpu => point.cpu_percent,
+                    HistoryMetric::Memory => point.memory_percent,
+                    HistoryMetric::Disk => point.disk_kbps as f32 / 1024.0,
+                    HistoryMetric::Network => point.net_kbps as f32 / 1024.0,
+                };
+                self.history_cpu.push(val);
             }
-            self.history_max = if self.history_chart_io {
-                (self
-                    .history_cpu
-                    .iter()
-                    .chain(&self.history_mem)
-                    .copied()
-                    .fold(1.0_f32, f32::max)
-                    * 1.15)
-                    .max(2.0)
-            } else {
-                100.0
+            self.history_max = match self.history_metric {
+                HistoryMetric::Cpu | HistoryMetric::Memory => 100.0,
+                HistoryMetric::Disk | HistoryMetric::Network => {
+                    (self.history_cpu.iter().copied().fold(0.0_f32, f32::max) * 1.15).max(2.0)
+                }
             };
             self.history_revision = self.history_revision.wrapping_add(1);
             self.history_cache_key = Some(key);
         }
-        let points = self.history_points.clone();
-        let pts = &points[self.history_start..];
-        let sum = self.history_summary;
-        if history_changed {
-            let span_label = if sum.span_secs >= 3600 {
-                format!("{:.1}h", sum.span_secs as f64 / 3600.0)
-            } else {
-                format!("{}m", sum.span_secs / 60)
-            };
-            let sum_items = [
-                ("峰值 CPU", format!("{:.1}%", sum.peak_cpu)),
-                ("平均 CPU", format!("{:.1}%", sum.avg_cpu)),
-                ("峰值内存", format!("{:.1}%", sum.peak_mem)),
-                ("平均内存", format!("{:.1}%", sum.avg_mem)),
-                ("样本 / 覆盖", format!("{} · {}", sum.count, span_label)),
-            ];
-            for (out, (label, value)) in self.history_summary_text.iter_mut().zip(sum_items) {
-                format_text(out, format_args!("{label}  {value}"));
-            }
-        }
-        let summary_r = Rect::new(px, right_r.y + 74.0, pw, 32.0);
-        self.painter.fill_rounded_rect(summary_r, 8.0, t.subtle);
-        let sum_w = (pw - 24.0) / 5.0;
-        for (i, text) in self.history_summary_text.iter().enumerate() {
-            let sx = summary_r.x + 12.0 + i as f32 * sum_w;
-            self.painter.draw_text(
-                text,
-                Rect::new(sx, summary_r.y, (sum_w - 6.0).max(30.0), summary_r.h),
-                FontStyle::SmallMono,
-                TextAlign::Left,
-                t.text_2,
+
+        let pts_len = self.history_points.len().saturating_sub(self.history_start);
+        let title_w = (metric_track_r.x - px - 12.0).max(90.0);
+        self.painter.draw_text(
+            "历史记录",
+            Rect::new(px, right_r.y + 20.0, title_w, 24.0),
+            FontStyle::Brand,
+            TextAlign::Left,
+            t.text_1,
+        );
+        let mut sub_buf = std::mem::take(&mut self.label_buf);
+        let win_label = if self.history_window_7d {
+            "7 天"
+        } else {
+            "24 小时"
+        };
+        let sub_text = format_text(
+            &mut sub_buf,
+            format_args!("最近 {win_label} · {pts_len} 条记录"),
+        );
+        self.painter.draw_text(
+            sub_text,
+            Rect::new(px, right_r.y + 46.0, title_w, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        self.label_buf = sub_buf;
+
+        self.painter.fill_rounded_rect(metric_track_r, 7.0, t.track);
+        self.painter
+            .stroke_rounded_rect(metric_track_r, 7.0, 1.0, t.border);
+        let overlay_open = self.any_overlay_open();
+        let seg_h = (metric_track_r.h - seg_pad * 2.0).round();
+        for (i, &(label, metric)) in metric_items.iter().enumerate() {
+            let sr = Rect::new(
+                (metric_track_r.x + seg_pad + i as f32 * (m_seg_w + seg_gap)).round(),
+                (metric_track_r.y + seg_pad).round(),
+                m_seg_w,
+                seg_h,
             );
+            let active = self.history_metric == metric;
+            let hovered = !overlay_open && sr.contains(self.hover_pos.0, self.hover_pos.1);
+            if active {
+                self.painter.fill_rounded_rect(sr, 5.0, t.panel);
+                self.painter
+                    .stroke_rounded_rect(sr, 5.0, 1.0, t.border_strong);
+            } else if hovered {
+                self.painter.fill_rounded_rect(sr, 5.0, t.hover);
+            }
+            self.painter.draw_text(
+                label,
+                sr,
+                FontStyle::Small,
+                TextAlign::Center,
+                if active { t.text_1 } else { t.text_3 },
+            );
+            self.hit_regions.push(HitRegion {
+                rect: sr,
+                action: UiAction::SetHistoryMetric(metric),
+            });
         }
 
-        let chart_h = (right_r.h - 114.0 - 156.0).clamp(140.0, 260.0);
-        let chart_r = Rect::new(px, right_r.y + 114.0, pw, chart_h);
+        self.draw_segmented_two(
+            track_r,
+            seg1_w,
+            "24 小时",
+            "7 天",
+            !self.history_window_7d,
+            self.history_seg_x,
+            UiAction::SetHistoryWindow7d(false),
+            UiAction::SetHistoryWindow7d(true),
+        );
+
+        let chart_y = right_r.y + 78.0;
+        let chart_h = (right_r.h - 78.0 - 160.0).clamp(150.0, 320.0);
+        let chart_r = Rect::new(px, chart_y, pw, chart_h);
         self.list_viewport = chart_r;
         self.painter.fill_rounded_rect(chart_r, 12.0, t.panel);
         self.painter
             .stroke_rounded_rect(chart_r, 12.0, 1.0, t.border);
 
-        if pts.is_empty() {
+        if pts_len == 0 {
             self.painter.draw_text(
                 "每 60 秒自动记录一条资源快照（持久化至 %APPDATA%\\Velt\\history.bin）",
                 chart_r,
@@ -6814,101 +6854,137 @@ impl VeltUi {
             return;
         }
 
+        let axis_w = 48.0;
         let plot_r = Rect::new(
-            chart_r.x + 12.0,
-            chart_r.y + 10.0,
-            (chart_r.w - 24.0).max(20.0),
-            (chart_r.h - 20.0).max(20.0),
+            chart_r.x + 12.0 + axis_w,
+            chart_r.y + 12.0,
+            (chart_r.w - 24.0 - axis_w).max(40.0),
+            (chart_r.h - 24.0).max(20.0),
         );
         self.history_plot = plot_r;
         let chart_max = self.history_max;
-        let mut mem_fill = t.text_3;
-        mem_fill.a = 0.0;
-        self.painter.draw_area_chart(
-            1,
-            self.history_revision,
-            plot_r,
-            &self.history_mem,
-            chart_max,
-            ChartColors {
-                stroke: t.text_3,
-                fill: mem_fill,
-                grid: t.border,
-            },
-        );
-
-        let mut cpu_fill = t.accent;
-        cpu_fill.a = if t.mode == ThemeMode::Dark {
-            0.14
+        let mkind = match self.history_metric {
+            HistoryMetric::Cpu => MetricKind::Cpu,
+            HistoryMetric::Memory => MetricKind::Memory,
+            HistoryMetric::Disk => MetricKind::Disk,
+            HistoryMetric::Network => MetricKind::Network,
+        };
+        let stroke_col = t.metric_color(mkind);
+        let mut area_fill = stroke_col;
+        area_fill.a = if t.mode == ThemeMode::Dark {
+            0.16
         } else {
-            0.07
+            0.10
         };
         self.painter.draw_area_chart(
-            2,
+            1,
             self.history_revision,
             plot_r,
             &self.history_cpu,
             chart_max,
             ChartColors {
-                stroke: t.accent,
-                fill: cpu_fill,
+                stroke: stroke_col,
+                fill: area_fill,
                 grid: t.border,
             },
         );
+
+        let is_pct = matches!(
+            self.history_metric,
+            HistoryMetric::Cpu | HistoryMetric::Memory
+        );
+        let mut axis_buf = std::mem::take(&mut self.label_buf);
+        for (frac, y_off) in [
+            (1.0_f32, plot_r.y - 2.0),
+            (0.5, plot_r.y + plot_r.h * 0.5 - 7.0),
+            (0.0, plot_r.y + plot_r.h - 12.0),
+        ] {
+            let v = chart_max * frac;
+            let lbl = if is_pct {
+                format_text(&mut axis_buf, format_args!("{v:.0}%"))
+            } else {
+                format_text(&mut axis_buf, format_args!("{v:.1}M"))
+            };
+            self.painter.draw_text(
+                lbl,
+                Rect::new(chart_r.x + 8.0, y_off, axis_w - 4.0, 14.0),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                t.text_3,
+            );
+        }
+        self.label_buf = axis_buf;
 
         self.hit_regions.push(HitRegion {
             rect: chart_r,
             action: UiAction::TogglePinHistoryPoint,
         });
 
-        let hover_idx =
-            if !self.any_overlay_open() && plot_r.contains(self.hover_pos.0, self.hover_pos.1) {
-                if pts.len() <= 1 {
-                    Some(0)
-                } else {
-                    let norm = ((self.hover_pos.0 - plot_r.x) / plot_r.w.max(1.0)).clamp(0.0, 1.0);
-                    Some((norm * (pts.len() - 1) as f32).round() as usize)
-                }
+        let hover_idx = if !overlay_open && plot_r.contains(self.hover_pos.0, self.hover_pos.1) {
+            if pts_len <= 1 {
+                Some(0)
             } else {
-                None
-            };
+                let norm = ((self.hover_pos.0 - plot_r.x) / plot_r.w.max(1.0)).clamp(0.0, 1.0);
+                Some((norm * (pts_len - 1) as f32).round() as usize)
+            }
+        } else {
+            None
+        };
         self.history_hover_idx = hover_idx;
         let active_idx = hover_idx
-            .or(self.history_pinned_idx.filter(|&i| i < pts.len()))
-            .unwrap_or(pts.len() - 1);
-        let active_pt = &pts[active_idx];
+            .or(self.history_pinned_idx.filter(|&i| i < pts_len))
+            .unwrap_or(pts_len - 1);
 
-        if pts.len() >= 2 {
-            let step_x = plot_r.w / (pts.len() - 1).max(1) as f32;
+        if pts_len >= 2 {
+            let step_x = plot_r.w / (pts_len - 1).max(1) as f32;
             let cx = (plot_r.x + active_idx as f32 * step_x).round() + 0.5;
             self.painter
                 .draw_line(cx, plot_r.y, cx, plot_r.y + plot_r.h, 1.0, t.border_strong);
             let pad_y = 10.0;
             let usable_h = (plot_r.h - pad_y * 2.0).max(1.0);
-            let cpu_y = plot_r.y + plot_r.h
+            let val_y = plot_r.y + plot_r.h
                 - pad_y
                 - (self.history_cpu[active_idx] / chart_max).clamp(0.0, 1.0) * usable_h;
-            let mem_y = plot_r.y + plot_r.h
-                - pad_y
-                - (self.history_mem[active_idx] / chart_max).clamp(0.0, 1.0) * usable_h;
-            self.painter.fill_circle(cx, mem_y, 3.5, t.text_3);
-            self.painter.fill_circle(cx, cpu_y, 4.0, t.ink);
+            self.painter.fill_circle(cx, val_y, 4.0, stroke_col);
         }
 
-        let stats_y = chart_r.y + chart_r.h + 18.0;
+        let stats_y = chart_r.y + chart_r.h + 14.0;
+        let stat_h = 58.0;
+        let (mut min_v, mut max_v, mut sum_v) = (f32::MAX, 0.0_f32, 0.0_f64);
+        for &v in &self.history_cpu {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+            sum_v += v as f64;
+        }
+        if self.history_cpu.is_empty() {
+            min_v = 0.0;
+        }
+        let avg_v = if self.history_cpu.is_empty() {
+            0.0
+        } else {
+            (sum_v / self.history_cpu.len() as f64) as f32
+        };
+        let cur_v = self.history_cpu.get(active_idx).copied().unwrap_or(0.0);
+
         if self.history_point_key != Some((self.history_revision, active_idx)) {
-            let stats = [
-                ("记录时刻", format_unix_local(active_pt.timestamp_secs)),
-                ("CPU 占用", format!("{:.1}%", active_pt.cpu_percent)),
-                ("内存占用", format!("{:.1}%", active_pt.memory_percent)),
-                (
-                    "磁盘 / 网络",
-                    format!("{} / {} KB/s", active_pt.disk_kbps, active_pt.net_kbps),
-                ),
-            ];
-            for (out, (_, value)) in self.history_point_text.iter_mut().zip(stats) {
-                *out = value;
-            }
+            let fmt_val = |v: f32| {
+                if is_pct {
+                    format!("{v:.1}%")
+                } else {
+                    format!("{v:.2} MB/s")
+                }
+            };
+            self.history_summary_text[0] = fmt_val(cur_v);
+            self.history_summary_text[1] = fmt_val(avg_v);
+            self.history_summary_text[2] = fmt_val(max_v);
+            self.history_summary_text[3] = fmt_val(min_v);
+
+            let active_pt = &self.history_points[self.history_start + active_idx];
+            let ts_str = format_unix_local(active_pt.timestamp_secs);
+            format_text(
+                &mut self.history_top_header,
+                format_args!("当时 Top 5 繁忙进程 · {ts_str}"),
+            );
             for (i, (out, tp)) in self
                 .history_top_text
                 .iter_mut()
@@ -6935,46 +7011,54 @@ impl VeltUi {
             }
             self.history_point_key = Some((self.history_revision, active_idx));
         }
-        let sw = (pw - 48.0) / 4.0;
-        for (i, (v, k)) in self
-            .history_point_text
-            .iter()
-            .zip(["记录时刻", "CPU 占用", "内存占用", "磁盘 / 网络"])
+
+        let sw = ((pw - 30.0) / 4.0).max(40.0);
+        let cur_label = if hover_idx.is_some() || self.history_pinned_idx.is_some() {
+            "选中时刻"
+        } else {
+            "当前值"
+        };
+        for (i, (k, v)) in [cur_label, "平均值", "峰值", "最低值"]
+            .into_iter()
+            .zip(self.history_summary_text.iter())
             .enumerate()
         {
-            let sx = px + i as f32 * (sw + 16.0);
-            self.painter.draw_line(
-                sx,
-                stats_y.round() + 0.5,
-                sx + sw,
-                stats_y.round() + 0.5,
-                1.0,
-                t.border,
-            );
+            let sx = px + i as f32 * (sw + 10.0);
+            let tile = Rect::new(sx, stats_y, sw, stat_h);
+            self.painter.fill_rounded_rect(tile, 9.0, t.panel);
+            self.painter.stroke_rounded_rect(tile, 9.0, 1.0, t.border);
             self.painter.draw_text(
                 k,
-                Rect::new(sx, stats_y + 8.0, sw, 14.0),
+                Rect::new(sx + 12.0, stats_y + 10.0, sw - 24.0, 14.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 t.text_3,
             );
             self.painter.draw_text(
                 v,
-                Rect::new(sx, stats_y + 24.0, sw, 20.0),
+                Rect::new(sx + 12.0, stats_y + 28.0, sw - 24.0, 20.0),
                 FontStyle::Mono,
                 TextAlign::Left,
                 t.text_1,
             );
         }
 
-        let top_y = stats_y + 52.0;
+        let top_y = stats_y + stat_h + 14.0;
+        #[cfg(test)]
+        {
+            self.history_chart_bottom_y = chart_r.y + chart_r.h;
+            self.history_stats_top_y = stats_y;
+            self.history_stats_bottom_y = stats_y + stat_h;
+            self.history_top_row_y = top_y;
+        }
         self.painter.draw_text(
-            "当时 Top 5 繁忙进程",
+            &self.history_top_header,
             Rect::new(px, top_y, pw, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
         );
+
         let pill_y = top_y + 20.0;
         let card_w = ((pw - 32.0) / 5.0).max(70.0);
         for (i, (title, sub)) in self.history_top_text.iter().enumerate() {
@@ -8309,10 +8393,11 @@ impl VeltUi {
                     .trim_start_matches(':')
                     .parse::<u16>()
                     .ok();
+                let dns_r = Rect::new(card_r.x + card_r.w - 98.0, pill_y - 2.0, 84.0, 28.0);
                 let mut qx = (card_r.x + 74.0).round();
                 for port in quick_ports {
                     let pr = Rect::new(qx, pill_y, 54.0, 24.0);
-                    if pr.x + pr.w > card_r.x + card_r.w - 14.0 {
+                    if pr.x + pr.w > dns_r.x - 10.0 {
                         break;
                     }
                     let active = active_port_num == Some(port);
@@ -8342,7 +8427,6 @@ impl VeltUi {
                     });
                     qx += 60.0;
                 }
-                let dns_r = Rect::new(card_r.x + card_r.w - 94.0, pill_y - 2.0, 80.0, 28.0);
                 self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
             }
         }
@@ -8856,7 +8940,7 @@ impl VeltUi {
         let body = self.draw_page_header(
             r,
             "内存清理",
-            "Mem Reduct 风格系统内存全景、精细清理区域与自动清理策略",
+            "查看内存分布、选择清理项目并设置自动清理",
             "",
         );
         self.list_viewport = body;
@@ -9213,7 +9297,7 @@ impl VeltUi {
 
         // Auto-Clean Policy Card
         self.painter.draw_text(
-            "自动清理策略",
+            "自动清理",
             Rect::new(px, y, pw, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -9513,15 +9597,15 @@ impl VeltUi {
                 self.draw_setting_row_seg(
                     Rect::new(px, cy, pw, c1_r0_h),
                     "主题模式",
-                    "极简纯白 (Light) 或曜石深黑 (Dark) 主题",
+                    "浅色或深色外观主题",
                     &[
                         (
-                            "极简纯白",
+                            "浅色",
                             t.mode == ThemeMode::Light,
                             UiAction::SetThemeDark(false),
                         ),
                         (
-                            "曜石深黑",
+                            "深色",
                             t.mode == ThemeMode::Dark,
                             UiAction::SetThemeDark(true),
                         ),
@@ -9642,7 +9726,7 @@ impl VeltUi {
                 self.draw_setting_row_seg(
                     Rect::new(px, cy, pw, c1_r3_h),
                     "界面字号缩放",
-                    "即时重建 DirectWrite 文本格式，清晰无模糊",
+                    "按比例缩放界面文字大小，即时生效",
                     &[
                         (
                             "95%",
@@ -9696,7 +9780,7 @@ impl VeltUi {
                 self.draw_setting_row_seg(
                     Rect::new(px, cy, pw, c1_r5_h),
                     "托盘图标样式",
-                    "纯白瑞士极简托盘图标风格",
+                    "选择系统托盘图标显示样式",
                     &[
                         (
                             "应用图标",
@@ -9704,12 +9788,12 @@ impl VeltUi {
                             UiAction::SetTrayIconStyle(0),
                         ),
                         (
-                            "极简实时柱",
+                            "实时柱状",
                             self.tray_icon_style == 1,
                             UiAction::SetTrayIconStyle(1),
                         ),
                         (
-                            "极简数字",
+                            "占用数字",
                             self.tray_icon_style == 2,
                             UiAction::SetTrayIconStyle(2),
                         ),
@@ -9854,8 +9938,9 @@ impl VeltUi {
                 let p_r5_h = 58.0;
                 let p_r6_h = 58.0;
                 let p_r7_h = 58.0;
+                let p_r8_h = Self::setting_seg_row_h(pw, 176.0, 220.0);
                 let pill_card_h =
-                    p_r0_h + p_r1_h + p_r2_h + p_r3_h + p_r4_h + p_r5_h + p_r6_h + p_r7_h;
+                    p_r0_h + p_r1_h + p_r2_h + p_r3_h + p_r4_h + p_r5_h + p_r6_h + p_r7_h + p_r8_h;
                 let pill_card = Rect::new(px, y, pw, pill_card_h);
                 self.painter.fill_rounded_rect(pill_card, 10.0, t.panel);
                 self.painter
@@ -9876,10 +9961,10 @@ impl VeltUi {
                 self.draw_setting_row_seg(
                     Rect::new(px, py, pw, p_r1_h),
                     "浮窗样式",
-                    "极简胶囊 / 双行卡片（含快捷清理）/ 24px 微标条",
+                    "紧凑胶囊 / 双行卡片（含快捷清理）/ 24px 窄条",
                     &[
                         (
-                            "极简胶囊",
+                            "紧凑胶囊",
                             self.floating_pill_style == 0,
                             UiAction::SetFloatingPillStyle(0),
                         ),
@@ -10006,9 +10091,31 @@ impl VeltUi {
                 self.draw_setting_row_switch(
                     Rect::new(px, py, pw, p_r7_h),
                     "固定到任务栏显示",
-                    "停靠在系统托盘区左侧的任务栏内部，关闭后恢复自由悬浮坐标",
+                    "将浮窗停靠在任务栏空闲区域，关闭后恢复桌面自由悬浮",
                     self.dock_to_taskbar,
                     UiAction::ToggleDockToTaskbar,
+                );
+                py += p_r7_h;
+                self.painter
+                    .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_seg(
+                    Rect::new(px, py, pw, p_r8_h),
+                    "任务栏停靠位置",
+                    "默认优先停靠在任务栏左侧，自动避让任务栏图标与托盘",
+                    &[
+                        (
+                            "任务栏左侧",
+                            self.pill_taskbar_side == 0,
+                            UiAction::SetPillTaskbarSide(0),
+                        ),
+                        (
+                            "任务栏右侧",
+                            self.pill_taskbar_side == 1,
+                            UiAction::SetPillTaskbarSide(1),
+                        ),
+                    ],
+                    176.0,
                 );
                 y += pill_card_h;
             }
@@ -10023,12 +10130,23 @@ impl VeltUi {
                 y += 22.0;
                 let uac_ctrl_w = if self.is_elevated { 174.0 } else { 118.0 };
                 let uac_h = Self::setting_seg_row_h(pw, uac_ctrl_w, 280.0);
-                let card2_h = 58.0 + 58.0 + uac_h;
+                let card2_h = 58.0 + 58.0 + 58.0 + uac_h;
                 let card2 = Rect::new(px, y, pw, card2_h);
                 self.painter.fill_rounded_rect(card2, 10.0, t.panel);
                 self.painter.stroke_rounded_rect(card2, 10.0, 1.0, t.border);
 
                 let mut c2y = y;
+                self.draw_setting_row_switch(
+                    Rect::new(px, c2y, pw, 58.0),
+                    "按处理器效用计算 CPU 占用",
+                    "开启后按性能比例折算睿频与能效，关闭时与常规系统监控一致",
+                    self.cpu_use_utility,
+                    UiAction::ToggleCpuUseUtility,
+                );
+                c2y += 58.0;
+                self.painter
+                    .draw_line(px, c2y + 0.5, px + pw, c2y + 0.5, 1.0, t.border);
+
                 self.draw_setting_row_switch(
                     Rect::new(px, c2y, pw, 58.0),
                     "开机自启动",
@@ -10042,8 +10160,8 @@ impl VeltUi {
 
                 self.draw_setting_row_switch(
                     Rect::new(px, c2y, pw, 58.0),
-                    "接管 Windows 任务管理器 (IFEO)",
-                    "按 Ctrl+Shift+Esc 时启动 Velt；支持命令行 velt.exe --recover-taskmgr 安全恢复",
+                    "设为默认任务管理器",
+                    "按 Ctrl+Shift+Esc 时启动 Velt；可用 velt.exe --recover-taskmgr 恢复",
                     self.ifeo_enabled,
                     UiAction::ToggleIfeo,
                 );
@@ -10121,11 +10239,11 @@ impl VeltUi {
                 let pref = self.painter.render_preference();
                 self.draw_setting_row_seg(
                     Rect::new(px, y, pw, c3_r0_h),
-                    "渲染引擎",
+                    "图形渲染",
                     format_text(
                         &mut label_buf,
                         format_args!(
-                            "当前: {} · 无独显 Server/RDP 自动回退软件光栅",
+                            "当前: {} · 无独立显卡或远程桌面时自动切换软件渲染",
                             self.painter.backend().label()
                         ),
                     ),
@@ -10136,12 +10254,12 @@ impl VeltUi {
                             UiAction::SetRenderPref(RenderPreference::Auto),
                         ),
                         (
-                            "Direct2D",
+                            "硬件加速",
                             pref == RenderPreference::Hardware,
                             UiAction::SetRenderPref(RenderPreference::Hardware),
                         ),
                         (
-                            "D2D 软光栅",
+                            "软件渲染",
                             pref == RenderPreference::Software,
                             UiAction::SetRenderPref(RenderPreference::Software),
                         ),
@@ -10178,10 +10296,7 @@ impl VeltUi {
                 self.painter.draw_text(
                     format_text(
                         &mut label_buf,
-                        format_args!(
-                            "v{} · 自身专用工作集 {self_mem} · 原生 Direct2D / DirectWrite",
-                            env!("CARGO_PKG_VERSION")
-                        ),
+                        format_args!("v{} · 自身内存占用 {self_mem}", env!("CARGO_PKG_VERSION")),
                     ),
                     Rect::new(
                         about_row.x + 16.0,
@@ -10425,7 +10540,7 @@ impl VeltUi {
                 self.draw_setting_row_switch(
                     Rect::new(px, uy, pw, 58.0),
                     "发现新版本时自动更新",
-                    "开启后检测到对应架构新版本时自动下载并重启更新",
+                    "开启后检测到新版本时自动下载并更新",
                     self.auto_update,
                     UiAction::ToggleAutoUpdate,
                 );
@@ -10693,12 +10808,12 @@ impl VeltUi {
             ),
             (
                 "theme dark".to_owned(),
-                "切换到单色深色主题".to_owned(),
+                "切换到深色主题".to_owned(),
                 "theme dark".to_owned(),
             ),
             (
                 "theme light".to_owned(),
-                "切换到极简纯白浅色主题".to_owned(),
+                "切换到浅色主题".to_owned(),
                 "theme light".to_owned(),
             ),
             (
@@ -11539,7 +11654,7 @@ impl VeltUi {
             t.text_1,
         );
         self.painter.draw_text(
-            "默认极简黑白，可选瑞士多色、单色或自定义强调色",
+            "选择预设强调色或自定义颜色",
             Rect::new(row.x + 16.0, row.y + 30.0, row.w - 32.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -12251,10 +12366,42 @@ mod tests {
         ui.draw_history_panel(rect, 426.0, 748.0);
         assert_ne!(ui.history_revision, revision);
         assert_eq!(ui.history_cpu, [30.0, 40.0]);
-        ui.history_chart_io = true;
+        ui.history_metric = HistoryMetric::Disk;
         ui.draw_history_panel(rect, 426.0, 748.0);
         assert_eq!(ui.history_cpu, [2.0, 2.0]);
-        assert_eq!(ui.history_mem, [1.0, 1.0]);
+        ui.history_metric = HistoryMetric::Network;
+        ui.draw_history_panel(rect, 426.0, 748.0);
+        assert_eq!(ui.history_cpu, [1.0, 1.0]);
+
+        for metric in [
+            HistoryMetric::Cpu,
+            HistoryMetric::Memory,
+            HistoryMetric::Disk,
+            HistoryMetric::Network,
+        ] {
+            let r = ui
+                .hit_regions
+                .iter()
+                .find(|h| h.action == UiAction::SetHistoryMetric(metric))
+                .map(|h| h.rect)
+                .expect("history metric segment hit region missing");
+            assert_eq!(
+                ui.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5),
+                UiAction::SetHistoryMetric(metric)
+            );
+        }
+        assert!(
+            ui.history_stats_top_y >= ui.history_chart_bottom_y + 12.0,
+            "history stats top ({}) must be >= 12px below chart bottom ({})",
+            ui.history_stats_top_y,
+            ui.history_chart_bottom_y
+        );
+        assert!(
+            ui.history_top_row_y >= ui.history_stats_bottom_y + 12.0,
+            "history top processes row ({}) must be >= 12px below stats bottom ({})",
+            ui.history_top_row_y,
+            ui.history_stats_bottom_y
+        );
         Ok(())
     }
 
@@ -13590,6 +13737,23 @@ mod tests {
                     expected
                 );
             }
+
+            let dns_rect = ui
+                .hit_regions
+                .iter()
+                .find(|r| r.action == UiAction::FlushDnsCache)
+                .map(|r| r.rect)
+                .expect("FlushDnsCache hit region missing");
+            assert_eq!(
+                ui.hit_test(dns_rect.x + dns_rect.w * 0.5, dns_rect.y + dns_rect.h * 0.5),
+                UiAction::FlushDnsCache
+            );
+            assert!(
+                ui.net_adapter_panel_y >= ui.net_stats_bottom_y + 12.0,
+                "adapter panel top ({}) must be >= 12px below stat cards bottom ({})",
+                ui.net_adapter_panel_y,
+                ui.net_stats_bottom_y
+            );
 
             ui.selected_net_adapter = Some(101);
             ui.paint(hwnd, &state);

@@ -8,10 +8,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::UI::Shell::{
-    ExtractIconExW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW,
+    ExtractIconExW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
+    SHGetFileInfoW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IconPixels {
@@ -114,32 +115,50 @@ impl Drop for OwnedDc {
     }
 }
 
+fn extract_default_exe_hicon() -> Option<OwnedIcon> {
+    let mut shfi = SHFILEINFOW::default();
+    // SAFETY: "a.exe" is a static NUL-terminated wide string; shfi is writable with exact struct size.
+    let ok = unsafe {
+        SHGetFileInfoW(
+            w!("a.exe"),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut shfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+        )
+    };
+    (ok != 0 && !shfi.hIcon.is_invalid()).then_some(OwnedIcon(shfi.hIcon))
+}
+
 pub fn extract_exe_icon(exe_path: &str) -> Option<IconPixels> {
     if exe_path.is_empty() {
         return None;
     }
     let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut shfi = SHFILEINFOW::default();
-    // SAFETY: wide is NUL-terminated; shfi is writable with exact struct size.
-    let ok = unsafe {
-        SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
-            FILE_ATTRIBUTE_NORMAL,
-            Some(&mut shfi),
-            size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_SMALLICON,
-        )
-    };
-    let hicon = if ok != 0 && !shfi.hIcon.is_invalid() {
-        OwnedIcon(shfi.hIcon)
+    let mut small = HICON::default();
+    // SAFETY: wide is NUL-terminated; small receives 1 small icon handle if available.
+    let count = unsafe { ExtractIconExW(PCWSTR(wide.as_ptr()), 0, None, Some(&mut small), 1) };
+    let hicon = if count > 0 && !small.is_invalid() {
+        OwnedIcon(small)
     } else {
-        let mut small = HICON::default();
-        // SAFETY: wide is NUL-terminated; small receives 1 small icon handle if available.
-        let count = unsafe { ExtractIconExW(PCWSTR(wide.as_ptr()), 0, None, Some(&mut small), 1) };
-        if count == 0 || small.is_invalid() {
+        let mut shfi = SHFILEINFOW::default();
+        // SAFETY: wide is NUL-terminated; shfi is writable with exact struct size.
+        let ok = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut shfi),
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_SMALLICON,
+            )
+        };
+        if ok != 0 && !shfi.hIcon.is_invalid() {
+            OwnedIcon(shfi.hIcon)
+        } else if std::path::Path::new(exe_path).is_file() {
+            extract_default_exe_hicon()?
+        } else {
             return None;
         }
-        OwnedIcon(small)
     };
 
     let mut info = ICONINFO::default();
@@ -293,10 +312,11 @@ mod tests {
             let first = cache.get_or_extract(&path);
             let second = cache.get_or_extract(&path.to_uppercase());
             assert_eq!(first.is_some(), second.is_some());
-            if let Some(icon) = first {
-                assert!(icon.width > 0 && icon.height > 0);
-                assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
-            }
+            let icon = first.expect(
+                "existing executable without embedded icon should fall back to default exe icon",
+            );
+            assert!(icon.width > 0 && icon.height > 0);
+            assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
         }
     }
 }

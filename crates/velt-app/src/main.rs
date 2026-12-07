@@ -14,7 +14,7 @@ use velt_core::{
     CloseBehavior, CoreError, HistoryPoint, HistoryStore, IconPixels, MAX_CLEAN_LOG_ENTRIES,
     MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets, ONE_DAY_SECS,
     PaletteCommand, ReleaseInfo, RuleEvaluator, SEVEN_DAYS_SECS, ServiceInfo, ServiceOp,
-    TrustReport, VeltSettings, WaitChainReport, WatchdogRule, add_startup_item,
+    TaskbarDockSide, TrustReport, VeltSettings, WaitChainReport, WatchdogRule, add_startup_item,
     analyze_process_wait_chain, center_process_window, check_latest_release, clean_system_memory,
     clean_system_memory_with_targets, default_minidump_path, disconnect_session,
     disconnect_tcp_port_connections, download_and_apply_update, empty_working_set,
@@ -43,18 +43,18 @@ use velt_ui::{
 };
 use velt_win32::{
     CursorKind, PillHandler, PopupMenuHandler, SingleInstanceGuard, TaskbarDockLayout,
-    TrayIconStyle, TrayMenuCmd, TrayMenuState, WindowBounds, WindowConfig, WindowHandler,
-    activate_existing_instance, apply_pill_region, begin_window_spy, close_and_wait_takeover,
-    close_window, compute_taskbar_dock_plan, copy_to_clipboard, create_pill_window,
-    end_window_spy_at_cursor, force_close_window, get_window_bounds, hide_to_tray, invalidate,
-    is_foreground_fullscreen, is_shift_down, launch_native_taskmgr, open_file_location,
-    pick_files_dialog, pick_folder_dialog, pick_startup_file_dialog, post_icon_ready,
-    post_snapshot_ready, read_from_clipboard, relaunch_elevated, relaunch_elevated_with_args,
-    release_capture, resize_pill_window, restore_and_focus_window, run_window, set_animation_timer,
-    set_capture, set_caret_timer, set_pill_opacity, set_pill_visible, set_window_topmost,
-    show_message_box, show_popup_menu, sync_pill_dock_position, sync_pill_exact_rect,
-    toggle_main_window_visibility, toggle_maximize_window, try_acquire_single_instance,
-    update_tray_icon_metrics,
+    TaskbarDockSide as Win32DockSide, TrayIconStyle, TrayMenuCmd, TrayMenuState, WindowBounds,
+    WindowConfig, WindowHandler, activate_existing_instance, apply_pill_region, begin_window_spy,
+    close_and_wait_takeover, close_window, compute_taskbar_dock_plan, copy_to_clipboard,
+    create_pill_window, end_window_spy_at_cursor, force_close_window, get_window_bounds,
+    hide_to_tray, invalidate, is_foreground_fullscreen, is_shift_down, launch_native_taskmgr,
+    open_file_location, pick_files_dialog, pick_folder_dialog, pick_startup_file_dialog,
+    post_icon_ready, post_snapshot_ready, read_from_clipboard, relaunch_elevated,
+    relaunch_elevated_with_args, release_capture, resize_pill_window, restore_and_focus_window,
+    run_window, set_animation_timer, set_capture, set_caret_timer, set_pill_opacity,
+    set_pill_visible, set_window_topmost, show_message_box, show_popup_menu,
+    sync_pill_dock_position, sync_pill_exact_rect, toggle_main_window_visibility,
+    toggle_maximize_window, try_acquire_single_instance, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_MINIMIZE, ShowWindow};
@@ -162,6 +162,7 @@ fn sync_pills_layout(shared: &Rc<RefCell<PillShared>>) {
         enabled,
         auto_hide,
         dock,
+        dock_side,
         saved_pos,
         cfg,
         has_gpu,
@@ -174,6 +175,7 @@ fn sync_pills_layout(shared: &Rc<RefCell<PillShared>>) {
             st.settings.floating_pill_enabled,
             st.settings.floating_pill_auto_hide_fullscreen,
             st.settings.dock_to_taskbar,
+            st.settings.pill_taskbar_side,
             st.settings.floating_pill_pos,
             pill_cfg_from_settings(&st.settings),
             st.gpu_pct.is_some(),
@@ -209,7 +211,11 @@ fn sync_pills_layout(shared: &Rc<RefCell<PillShared>>) {
                 ((rw_f * scale).round() as i32, (rh_f * scale).round() as i32),
             )
         });
-        match compute_taskbar_dock_plan(fw, fh, split_sizes) {
+        let win32_side = match dock_side {
+            TaskbarDockSide::Left => Win32DockSide::Left,
+            TaskbarDockSide::Right => Win32DockSide::Right,
+        };
+        match compute_taskbar_dock_plan(fw, fh, split_sizes, win32_side) {
             Some(TaskbarDockLayout::Split {
                 left: (lx, ly, lw, lh),
                 right: (rx, ry, rw, rh),
@@ -423,7 +429,7 @@ impl PillHandler for AppPillHandler {
     }
 
     fn on_pill_right_click(&mut self, hwnd: HWND) {
-        let (theme, cpu, mem, style, opacity, locked, dock_to_taskbar) = {
+        let (theme, cpu, mem, style, opacity, locked, dock_to_taskbar, dock_side) = {
             let st = self.shared.borrow();
             (
                 st.theme,
@@ -433,6 +439,7 @@ impl PillHandler for AppPillHandler {
                 st.settings.floating_pill_opacity,
                 st.settings.floating_pill_locked,
                 st.settings.dock_to_taskbar,
+                st.settings.pill_taskbar_side,
             )
         };
         let entries = vec![
@@ -446,7 +453,7 @@ impl PillHandler for AppPillHandler {
             PopupMenuEntry::Separator,
             PopupMenuEntry::Action {
                 id: 2,
-                label: "样式：极简胶囊".to_owned(),
+                label: "样式：紧凑胶囊".to_owned(),
                 checked: style == 0,
                 danger: false,
             },
@@ -498,6 +505,16 @@ impl PillHandler for AppPillHandler {
                 id: 11,
                 label: "固定到任务栏".to_owned(),
                 checked: dock_to_taskbar,
+                danger: false,
+            },
+            PopupMenuEntry::Action {
+                id: 12,
+                label: if dock_side == TaskbarDockSide::Left {
+                    "停靠：任务栏左侧（点击切换右侧）".to_owned()
+                } else {
+                    "停靠：任务栏右侧（点击切换左侧）".to_owned()
+                },
+                checked: false,
                 danger: false,
             },
             PopupMenuEntry::Action {
@@ -620,6 +637,23 @@ impl PillHandler for AppPillHandler {
                 if let Some(mh) = main_hwnd {
                     invalidate(mh);
                 }
+            }
+            12 => {
+                let (main_hwnd, new_side) = {
+                    let mut st = self.shared.borrow_mut();
+                    let next = match st.settings.pill_taskbar_side {
+                        TaskbarDockSide::Left => TaskbarDockSide::Right,
+                        TaskbarDockSide::Right => TaskbarDockSide::Left,
+                    };
+                    st.settings.pill_taskbar_side = next;
+                    let _ = save_settings(&st.settings);
+                    (st.main_hwnd, next)
+                };
+                sync_pills_layout(&self.shared);
+                if let Some(mh) = main_hwnd {
+                    invalidate(mh);
+                }
+                let _ = new_side;
             }
             _ => {}
         }
@@ -1145,6 +1179,9 @@ impl VeltApp {
     fn run_flush_dns(&mut self) {
         self.run_task(|| match flush_dns_cache() {
             Ok(()) => "已刷新系统 DNS 解析缓存".to_owned(),
+            Err(CoreError::AccessDenied) | Err(CoreError::Win32(5)) => {
+                "刷新 DNS 缓存需要管理员权限".to_owned()
+            }
             Err(e) => format!("刷新 DNS 缓存失败: {e}"),
         });
     }
@@ -1263,6 +1300,10 @@ impl VeltApp {
             let net_luid = self.pill_shared.borrow().settings.selected_net_adapter_luid;
             if net_luid.is_some() {
                 loop_handle.set_net_adapter(net_luid);
+            }
+            let cpu_use_utility = self.pill_shared.borrow().settings.cpu_use_utility;
+            if cpu_use_utility {
+                loop_handle.set_cpu_use_utility(true);
             }
             self.collector = Some(loop_handle);
         }
@@ -2008,6 +2049,7 @@ impl WindowHandler for VeltApp {
                 ui.row_density = settings_copy.row_density;
                 ui.set_font_scale_pct(settings_copy.font_scale_pct);
                 ui.sample_interval_ms = settings_copy.sample_interval_ms;
+                ui.cpu_use_utility = settings_copy.cpu_use_utility;
                 ui.selected_net_adapter = settings_copy.selected_net_adapter_luid;
                 ui.close_behavior = settings_copy.close_behavior;
                 ui.always_on_top = settings_copy.always_on_top;
@@ -2029,6 +2071,8 @@ impl WindowHandler for VeltApp {
                 ui.floating_pill_auto_hide_fullscreen =
                     settings_copy.floating_pill_auto_hide_fullscreen;
                 ui.dock_to_taskbar = settings_copy.dock_to_taskbar;
+                ui.pill_taskbar_side =
+                    u8::from(settings_copy.pill_taskbar_side == TaskbarDockSide::Right);
                 ui.mem_targets = settings_copy.mem_clean_targets;
                 ui.auto_clean_mem_threshold = settings_copy.auto_clean_mem_threshold;
                 ui.auto_clean_interval_mins = settings_copy.auto_clean_interval_mins;
@@ -2102,6 +2146,8 @@ impl WindowHandler for VeltApp {
             ui.floating_pill_opacity = pill_settings.floating_pill_opacity;
             ui.floating_pill_locked = pill_settings.floating_pill_locked;
             ui.dock_to_taskbar = pill_settings.dock_to_taskbar;
+            ui.pill_taskbar_side =
+                u8::from(pill_settings.pill_taskbar_side == TaskbarDockSide::Right);
         }
         self.sync_port_collection();
         self.sync_caret_timer(hwnd, false);
@@ -3470,6 +3516,30 @@ impl WindowHandler for VeltApp {
                     ui.floating_pill_auto_hide_fullscreen = next;
                 }
             }
+            UiAction::SetPillTaskbarSide(side) => {
+                let next_side = if side == 1 {
+                    TaskbarDockSide::Right
+                } else {
+                    TaskbarDockSide::Left
+                };
+                {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.pill_taskbar_side = next_side;
+                    let _ = save_settings(&st.settings);
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.pill_taskbar_side = u8::from(next_side == TaskbarDockSide::Right);
+                }
+                sync_pills_layout(&self.pill_shared);
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(if next_side == TaskbarDockSide::Left {
+                        "任务栏浮窗已切换至左侧"
+                    } else {
+                        "任务栏浮窗已切换至右侧"
+                    });
+                }
+                self.ensure_animating(hwnd);
+            }
             UiAction::ToggleDockToTaskbar => {
                 let (next_dock, enabled) = {
                     let mut st = self.pill_shared.borrow_mut();
@@ -3572,10 +3642,12 @@ impl WindowHandler for VeltApp {
                     self.run_memory_clean_targets(targets);
                 }
             }
-            UiAction::SetHistoryChartIo(io) => {
+            UiAction::SetHistoryMetric(metric) => {
                 if let Some(ui) = &mut self.ui {
-                    ui.history_chart_io = io;
+                    ui.history_metric = metric;
+                    ui.history_pinned_idx = None;
                 }
+                self.ensure_animating(hwnd);
             }
             UiAction::ToggleColMenu => {
                 if let Some(ui) = &mut self.ui {
@@ -3665,6 +3737,25 @@ impl WindowHandler for VeltApp {
                     }
                 }
             }
+            UiAction::ToggleCpuUseUtility => {
+                let next = {
+                    let mut st = self.pill_shared.borrow_mut();
+                    st.settings.cpu_use_utility = !st.settings.cpu_use_utility;
+                    let _ = save_settings(&st.settings);
+                    st.settings.cpu_use_utility
+                };
+                if let Some(collector) = &self.collector {
+                    collector.set_cpu_use_utility(next);
+                }
+                if let Some(ui) = &mut self.ui {
+                    ui.cpu_use_utility = next;
+                    ui.show_toast(if next {
+                        "已切换为按处理器效用计算 CPU 占用"
+                    } else {
+                        "已切换为标准 CPU 占用计算"
+                    });
+                }
+            }
             UiAction::ToggleIfeo => {
                 let target = self.ui.as_ref().is_some_and(|u| !u.ifeo_enabled);
                 let msg = match set_taskmgr_replacement(target) {
@@ -3673,19 +3764,19 @@ impl WindowHandler for VeltApp {
                             ui.ifeo_enabled = is_taskmgr_replaced();
                         }
                         if target {
-                            "已接管系统任务管理器 (IFEO)".to_string()
+                            "已设为系统默认任务管理器".to_string()
                         } else {
-                            "已还原 Windows 原生任务管理器".to_string()
+                            "已恢复系统默认任务管理器".to_string()
                         }
                     }
                     Err(CoreError::AccessDenied) => {
                         if self.request_elevated_takeover(Some(hwnd)) {
                             "需要管理员权限，已请求 UAC 提权".to_string()
                         } else {
-                            "需要管理员权限才能修改 IFEO".to_string()
+                            "需要管理员权限才能更改默认任务管理器".to_string()
                         }
                     }
-                    Err(e) => format!("IFEO 操作失败: {e}"),
+                    Err(e) => format!("更改默认任务管理器失败: {e}"),
                 };
                 if let Some(ui) = &mut self.ui {
                     ui.show_toast(msg);
@@ -5425,18 +5516,12 @@ fn main() {
     if launch.recover_taskmgr {
         match set_taskmgr_replacement(false) {
             Ok(()) => {
-                show_message_box(
-                    "Velt 安全恢复",
-                    "已清理 TaskMgr IFEO 接管项，Windows 原生任务管理器已恢复。",
-                    false,
-                );
+                show_message_box("Velt 安全恢复", "已恢复 Windows 默认任务管理器。", false);
             }
             Err(e) => {
                 show_message_box(
                     "Velt 安全恢复失败",
-                    &format!(
-                        "清理 IFEO 接管项失败（请以管理员身份运行 velt.exe --recover-taskmgr）：{e}"
-                    ),
+                    &format!("恢复失败，请以管理员身份运行 velt.exe --recover-taskmgr：{e}"),
                     true,
                 );
             }
