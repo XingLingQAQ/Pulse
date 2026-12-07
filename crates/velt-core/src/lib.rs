@@ -53,9 +53,9 @@ pub use ports::{ListeningPort, PortProtocol, disconnect_tcp_port_connections};
 pub use process::{
     ModuleInfo, PriorityClass, ProcessDetail, ProcessHandleItem, ThreadInfo, ThreadState,
     default_minidump_path, empty_working_set, inspect_process, inspect_process_handles,
-    inspect_process_modules, inspect_process_threads, resume_process, run_new_task,
+    inspect_process_modules, inspect_process_threads, resume_process, resume_thread, run_new_task,
     set_efficiency_mode, set_process_affinity, set_process_priority, suspend_process,
-    terminate_process_tree, trim_current_working_set, write_minidump,
+    suspend_thread, terminate_process_tree, trim_current_working_set, write_minidump,
 };
 pub use rules::{
     PaletteCommand, RuleAction, RuleAlert, RuleEvaluator, ServiceOp, WatchdogRule, load_rules,

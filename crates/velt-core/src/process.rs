@@ -24,15 +24,17 @@ use windows::Win32::System::SystemInformation::{
     IMAGE_FILE_MACHINE_UNKNOWN,
 };
 use windows::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass,
-    GetProcessAffinityMask, GetProcessInformation, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
-    IsWow64Process2, NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS,
-    PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
+    GetCurrentThreadId, GetPriorityClass, GetProcessAffinityMask, GetProcessInformation,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IsWow64Process2, NORMAL_PRIORITY_CLASS, OpenProcess,
+    OpenProcessToken, OpenThread, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS,
+    PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
     PROCESS_SET_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_VM_READ,
-    ProcessPowerThrottling, QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
-    SetProcessAffinityMask, SetProcessInformation,
+    ProcessPowerThrottling, QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, ResumeThread,
+    SetPriorityClass, SetProcessAffinityMask, SetProcessInformation, SuspendThread,
+    THREAD_SUSPEND_RESUME,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -378,6 +380,39 @@ pub struct ProcessHandleItem {
 
 pub fn inspect_process_threads(pid: u32) -> Result<Vec<ThreadInfo>, CoreError> {
     nt::query_process_threads(pid)
+}
+
+pub fn suspend_thread(tid: u32) -> Result<(), CoreError> {
+    // SAFETY: GetCurrentThreadId has no pointer arguments or preconditions.
+    if tid == 0 || tid == unsafe { GetCurrentThreadId() } {
+        return Err(CoreError::AccessDenied);
+    }
+    // SAFETY: OpenThread requests only THREAD_SUSPEND_RESUME on the target TID.
+    let raw = unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, tid) }.map_err(win32_error)?;
+    // SAFETY: raw is a newly opened thread handle owned by this function.
+    let owned = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+    // SAFETY: owned holds a valid thread handle with THREAD_SUSPEND_RESUME.
+    let prev = unsafe { SuspendThread(HANDLE(owned.as_raw_handle())) };
+    if prev == u32::MAX {
+        return Err(win32_error(windows::core::Error::from_thread()));
+    }
+    Ok(())
+}
+
+pub fn resume_thread(tid: u32) -> Result<(), CoreError> {
+    if tid == 0 {
+        return Err(CoreError::AccessDenied);
+    }
+    // SAFETY: OpenThread requests only THREAD_SUSPEND_RESUME on the target TID.
+    let raw = unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, tid) }.map_err(win32_error)?;
+    // SAFETY: raw is a newly opened thread handle owned by this function.
+    let owned = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+    // SAFETY: owned holds a valid thread handle with THREAD_SUSPEND_RESUME.
+    let prev = unsafe { ResumeThread(HANDLE(owned.as_raw_handle())) };
+    if prev == u32::MAX {
+        return Err(win32_error(windows::core::Error::from_thread()));
+    }
+    Ok(())
 }
 
 pub fn inspect_process_modules(pid: u32) -> Result<Vec<ModuleInfo>, CoreError> {

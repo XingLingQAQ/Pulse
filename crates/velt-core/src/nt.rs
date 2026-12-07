@@ -1,6 +1,16 @@
 use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_NOT_ENOUGH_MEMORY, HANDLE};
+use windows::Win32::Foundation::{
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_DATA, ERROR_NOT_ENOUGH_MEMORY, HANDLE,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
 
 use crate::{
     CoreError, ProcessCounters, ProcessGroup, ProcessHandleItem, ProcessSample, ThreadInfo,
@@ -489,7 +499,17 @@ pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandle
         let entries_bytes = slice
             .get(size_of::<SystemHandleInformationExHeader>()..)
             .ok_or_else(invalid_data)?;
+        let source_proc = if target_pid > 4 {
+            // SAFETY: PROCESS_DUP_HANDLE is requested only to duplicate handles for file-path inspection.
+            unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, target_pid) }
+                .ok()
+                // SAFETY: OpenProcess returned a newly owned process handle.
+                .map(|h| unsafe { OwnedHandle::from_raw_handle(h.0) })
+        } else {
+            None
+        };
         let mut items = Vec::new();
+        let mut file_probes = 0usize;
         for chunk in entries_bytes
             .chunks_exact(size_of::<SystemHandleTableEntryInfoEx>())
             .take(hdr.number_of_handles)
@@ -502,12 +522,25 @@ pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandle
                     .read_unaligned()
             };
             if entry.unique_process_id == target_pid as usize {
+                let mut kind = "Handle".to_owned();
+                let mut target = format!(
+                    "0x{:X} · Type #{} (0x{:06X})",
+                    entry.handle_value, entry.object_type_index, entry.granted_access
+                );
+                if file_probes < 48
+                    && let Some(proc_guard) = &source_proc
+                    && let Some(path) = resolve_disk_file_handle_path(
+                        HANDLE(proc_guard.as_raw_handle()),
+                        entry.handle_value,
+                    )
+                {
+                    file_probes += 1;
+                    kind = "File".to_owned();
+                    target = path;
+                }
                 items.push(ProcessHandleItem {
-                    kind: "Handle".to_owned(),
-                    target: format!(
-                        "0x{:X} · Type #{} (0x{:06X})",
-                        entry.handle_value, entry.object_type_index, entry.granted_access
-                    ),
+                    kind,
+                    target,
                     handle_value: entry.handle_value,
                 });
                 if items.len() >= 128 {
@@ -515,8 +548,73 @@ pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandle
                 }
             }
         }
+        items.sort_by(|a, b| {
+            let a_is_file = a.kind == "File";
+            let b_is_file = b.kind == "File";
+            b_is_file
+                .cmp(&a_is_file)
+                .then_with(|| a.target.cmp(&b.target))
+        });
         return Ok(items);
     }
+}
+
+fn resolve_disk_file_handle_path(source_proc: HANDLE, remote_handle: usize) -> Option<String> {
+    if remote_handle == 0 {
+        return None;
+    }
+    let mut dup = HANDLE::default();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle; dup receives a newly duplicated handle.
+    let current_proc = unsafe { GetCurrentProcess() };
+    // SAFETY: source_proc has PROCESS_DUP_HANDLE; dup is writable and wrapped in OwnedHandle below.
+    unsafe {
+        DuplicateHandle(
+            source_proc,
+            HANDLE(remote_handle as *mut c_void),
+            current_proc,
+            &mut dup,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+    }
+    .ok()?;
+    if dup.is_invalid() {
+        return None;
+    }
+    // SAFETY: dup is a newly duplicated handle owned by this function.
+    let owned_dup = unsafe { OwnedHandle::from_raw_handle(dup.0) };
+    // SAFETY: GetFileType inspects the duplicated handle; non-disk types (including FILE_TYPE_PIPE) are skipped to avoid blocking.
+    if unsafe { GetFileType(HANDLE(owned_dup.as_raw_handle())) } != FILE_TYPE_DISK {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = [0u16; 1024];
+        // SAFETY: owned_dup stays alive inside this worker thread for the duration of GetFinalPathNameByHandleW.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                HANDLE(owned_dup.as_raw_handle()),
+                &mut buf,
+                FILE_NAME_NORMALIZED,
+            )
+        } as usize;
+        let path = if len > 0 && len < buf.len() {
+            let raw = crate::decode_utf16_nul(&buf[..len]);
+            Some(strip_win32_device_prefix(&raw).to_owned())
+        } else {
+            None
+        };
+        let _ = tx.send(path);
+    });
+    rx.recv_timeout(Duration::from_millis(35)).ok().flatten()
+}
+
+pub(crate) fn strip_win32_device_prefix(path: &str) -> &str {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return unc;
+    }
+    path.strip_prefix(r"\\?\").unwrap_or(path)
 }
 
 #[repr(C)]

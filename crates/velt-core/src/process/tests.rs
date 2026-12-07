@@ -435,3 +435,15 @@ fn select_best_window_title_prefers_unowned_main_window_over_noise() {
         "GitHub - 个人 - Microsoft Edge (+1 窗口)"
     );
 }
+
+#[test]
+fn suspend_thread_refuses_zero_and_current_thread() {
+    assert!(matches!(suspend_thread(0), Err(CoreError::AccessDenied)));
+    // SAFETY: GetCurrentThreadId has no pointer arguments or preconditions.
+    let current_tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    assert!(matches!(
+        suspend_thread(current_tid),
+        Err(CoreError::AccessDenied)
+    ));
+    assert!(matches!(resume_thread(0), Err(CoreError::AccessDenied)));
+}

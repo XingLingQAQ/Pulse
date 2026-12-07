@@ -138,10 +138,8 @@ fn warmed_frames_do_not_allocate_rust_heap_storage() -> Result<(), Box<dyn std::
         ui.drawer_progress = 1.0;
         for tab in [
             DrawerTab::Overview,
-            DrawerTab::Environment,
-            DrawerTab::Threads,
-            DrawerTab::Handles,
             DrawerTab::Modules,
+            DrawerTab::ThreadsHandles,
         ] {
             state.drawer_tab = tab;
             ui.paint(hwnd, &state);

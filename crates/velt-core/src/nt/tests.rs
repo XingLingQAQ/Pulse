@@ -268,3 +268,19 @@ fn process_buffer_keeps_small_allocations_and_growth_headroom() {
     shrink_process_buffer(&mut bytes, 128 * 1024);
     assert_eq!(bytes.as_ptr(), pointer);
 }
+
+#[test]
+fn strip_win32_device_prefix_normalizes_paths() {
+    assert_eq!(
+        strip_win32_device_prefix(r"\\?\D:\Project\velt-next\Cargo.toml"),
+        r"D:\Project\velt-next\Cargo.toml"
+    );
+    assert_eq!(
+        strip_win32_device_prefix(r"\\?\UNC\server\share\file.txt"),
+        r"server\share\file.txt"
+    );
+    assert_eq!(
+        strip_win32_device_prefix(r"C:\Windows\System32\ntdll.dll"),
+        r"C:\Windows\System32\ntdll.dll"
+    );
+}

@@ -19,16 +19,17 @@ use velt_core::{
     clean_system_memory_with_targets, default_minidump_path, disconnect_session,
     disconnect_tcp_port_connections, download_and_apply_update, empty_working_set,
     extract_exe_icon, find_lockers_for_paths, flush_dns_cache, inspect_process,
-    inspect_process_env, inspect_process_handles, inspect_process_modules, inspect_process_threads,
-    is_elevated, is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
+    inspect_process_handles, inspect_process_modules, inspect_process_threads, is_elevated,
+    is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
     list_startup_items, list_user_sessions, load_clean_history, load_rules, load_settings,
     logoff_session, normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
-    query_memory_overview, remove_startup_item, restart_service, resume_process, run_new_task,
-    save_clean_history, save_rules, save_settings, set_efficiency_mode, set_process_affinity,
-    set_process_priority, set_run_at_startup, set_startup_enabled, set_taskmgr_replacement,
-    start_service, stop_service, suspend_process, sync_taskmgr_replacement_if_needed,
-    terminate_process, terminate_process_tree, toggle_window_topmost, top5_from_processes,
-    trim_current_working_set, verify_process_trust, write_minidump,
+    query_memory_overview, remove_startup_item, restart_service, resume_process, resume_thread,
+    run_new_task, save_clean_history, save_rules, save_settings, set_efficiency_mode,
+    set_process_affinity, set_process_priority, set_run_at_startup, set_startup_enabled,
+    set_taskmgr_replacement, start_service, stop_service, suspend_process, suspend_thread,
+    sync_taskmgr_replacement_if_needed, terminate_process, terminate_process_tree,
+    toggle_window_topmost, top5_from_processes, trim_current_working_set, verify_process_trust,
+    write_minidump,
 };
 use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use velt_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
@@ -756,17 +757,14 @@ impl VeltApp {
                 };
                 match tab {
                     DrawerTab::Overview => {}
-                    DrawerTab::Environment => result.env = inspect_process_env(pid).ok(),
-                    DrawerTab::Threads => {
-                        result.threads = inspect_process_threads(pid).unwrap_or_default()
-                    }
                     DrawerTab::Modules => {
-                        result.modules = inspect_process_modules(pid).unwrap_or_default()
+                        result.modules = inspect_process_modules(pid).unwrap_or_default();
                     }
-                    DrawerTab::Handles => {
+                    DrawerTab::ThreadsHandles => {
+                        result.threads = inspect_process_threads(pid).unwrap_or_default();
                         result.handles = list_listening_ports(&[])
                             .and_then(|ports| inspect_process_handles(pid, &ports))
-                            .unwrap_or_default()
+                            .unwrap_or_default();
                     }
                 }
                 result
@@ -2510,6 +2508,26 @@ impl WindowHandler for VeltApp {
                 self.state.drawer_tab = dt;
                 if let Some(ui) = &mut self.ui {
                     ui.reset_drawer_scroll();
+                }
+                self.refresh_selected_detail();
+            }
+            UiAction::SuspendThread(tid) => {
+                let msg = match suspend_thread(tid) {
+                    Ok(()) => format!("已暂停线程 TID {tid}"),
+                    Err(e) => format!("暂停线程失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(msg);
+                }
+                self.refresh_selected_detail();
+            }
+            UiAction::ResumeThread(tid) => {
+                let msg = match resume_thread(tid) {
+                    Ok(()) => format!("已恢复线程 TID {tid}"),
+                    Err(e) => format!("恢复线程失败: {e}"),
+                };
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast(msg);
                 }
                 self.refresh_selected_detail();
             }

@@ -182,6 +182,8 @@ pub enum UiAction {
     SelectProcess(u32),
     ToggleExpandPid(u32),
     SetDrawerTab(DrawerTab),
+    SuspendThread(u32),
+    ResumeThread(u32),
     CloseDrawer,
     ToggleDrawer,
     FocusCustomAccentInput,
@@ -2208,10 +2210,8 @@ impl VeltUi {
 
         let dtab_target = match state.drawer_tab {
             DrawerTab::Overview => 0.0,
-            DrawerTab::Environment => 1.0,
-            DrawerTab::Threads => 2.0,
-            DrawerTab::Handles => 3.0,
-            DrawerTab::Modules => 4.0,
+            DrawerTab::Modules => 1.0,
+            DrawerTab::ThreadsHandles => 2.0,
         };
         active |= step_toward(&mut self.dtab_indicator_x, dtab_target, fast_decay);
 
@@ -4836,12 +4836,10 @@ impl VeltUi {
         let tabs_h = 34.0;
         let tabs = [
             (DrawerTab::Overview, "概览"),
-            (DrawerTab::Environment, "环境"),
-            (DrawerTab::Threads, "线程"),
-            (DrawerTab::Handles, "句柄/端口"),
             (DrawerTab::Modules, "模块"),
+            (DrawerTab::ThreadsHandles, "线程 & 句柄"),
         ];
-        let tab_w = (r.w - 24.0) / 5.0;
+        let tab_w = (r.w - 24.0) / 3.0;
         for (i, (dt, lbl)) in tabs.into_iter().enumerate() {
             let tr = Rect::new(r.x + 12.0 + i as f32 * tab_w, tabs_y, tab_w, tabs_h);
             let active = state.drawer_tab == dt;
@@ -4885,10 +4883,8 @@ impl VeltUi {
         }
         match state.drawer_tab {
             DrawerTab::Overview => self.draw_drawer_overview(body_r, row),
-            DrawerTab::Environment => self.draw_drawer_environment(body_r),
-            DrawerTab::Threads => self.draw_drawer_threads(body_r, row),
-            DrawerTab::Handles => self.draw_drawer_handles(body_r, row),
             DrawerTab::Modules => self.draw_drawer_modules(body_r),
+            DrawerTab::ThreadsHandles => self.draw_drawer_threads_and_handles(body_r, row),
         }
     }
 
@@ -4907,114 +4903,6 @@ impl VeltUi {
         let mut color = t.border_strong;
         color.a = 0.6;
         self.painter.fill_rounded_rect(thumb, 2.0, color);
-    }
-
-    fn draw_drawer_environment(&mut self, r: Rect) {
-        let t = self.theme;
-        let cw = (r.w - 16.0).max(80.0);
-        let Some(env) = &self.selected_env else {
-            self.painter.draw_text(
-                "无权限读取进程 PEB 环境块或进程已退出",
-                Rect::new(r.x, r.y + 16.0, cw, 24.0),
-                FontStyle::Small,
-                TextAlign::Center,
-                t.text_3,
-            );
-            return;
-        };
-
-        let mut y = r.y;
-        self.painter.draw_text(
-            "当前工作目录 (CWD)",
-            Rect::new(r.x, y, cw, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        y += 20.0;
-        let cwd_r = Rect::new(r.x, y, cw, 34.0);
-        self.painter.fill_rounded_rect(cwd_r, 7.0, t.subtle);
-        self.painter.draw_text(
-            if env.current_directory.is_empty() {
-                "—"
-            } else {
-                &env.current_directory
-            },
-            Rect::new(cwd_r.x + 8.0, cwd_r.y, cwd_r.w - 16.0, cwd_r.h),
-            FontStyle::SmallMono,
-            TextAlign::Left,
-            t.text_1,
-        );
-        y += 44.0;
-
-        if !env.status_note.is_empty() {
-            self.painter.draw_text(
-                &env.status_note,
-                Rect::new(r.x, y, cw, 18.0),
-                FontStyle::Small,
-                TextAlign::Left,
-                t.danger,
-            );
-            y += 24.0;
-        }
-
-        self.painter.draw_text(
-            format_text(
-                &mut self.fmt_buf,
-                format_args!("环境变量 ({})", env.env_vars.len()),
-            ),
-            Rect::new(r.x, y, cw, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        y += 22.0;
-
-        let list_r = Rect::new(r.x, y, r.w, (r.y + r.h - y).max(1.0));
-        let stride = 34.0;
-        let content_h = env.env_vars.len() as f32 * stride + 4.0;
-        self.drawer_viewport = list_r;
-        self.drawer_content_h = content_h;
-        let max_scroll = (content_h - list_r.h).max(0.0);
-        if self.drawer_scroll_offset > max_scroll {
-            self.drawer_scroll_offset = max_scroll;
-            self.drawer_scroll_target = max_scroll;
-        }
-        let first_idx = (self.drawer_scroll_offset / stride).floor().max(0.0) as usize;
-        let visible_cnt = ((list_r.h / stride).ceil() as usize) + 2;
-
-        self.painter.push_clip(list_r);
-        for (idx, (k, v)) in env
-            .env_vars
-            .iter()
-            .enumerate()
-            .skip(first_idx)
-            .take(visible_cnt)
-        {
-            let ry = (list_r.y + idx as f32 * stride - self.drawer_scroll_offset).round();
-            if ry + 30.0 < list_r.y || ry > list_r.y + list_r.h {
-                continue;
-            }
-            let mr = Rect::new(list_r.x, ry, cw, 30.0);
-            self.painter.fill_rounded_rect(mr, 6.0, t.subtle);
-            let key_w = (mr.w * 0.36).clamp(96.0, 128.0);
-            self.painter.draw_text(
-                k,
-                Rect::new(mr.x + 8.0, mr.y, key_w, mr.h),
-                FontStyle::SmallMono,
-                TextAlign::Left,
-                t.text_1,
-            );
-            self.painter.draw_text(
-                v,
-                Rect::new(mr.x + key_w + 12.0, mr.y, mr.w - key_w - 20.0, mr.h),
-                FontStyle::SmallMono,
-                TextAlign::Left,
-                t.text_3,
-            );
-        }
-        self.painter.pop_clip();
-        self.draw_drawer_scrollbar(list_r, content_h);
     }
 
     fn draw_drawer_overview(&mut self, r: Rect, row: &ProcessRow) {
@@ -5357,162 +5245,171 @@ impl VeltUi {
         self.label_buf = label_buf;
     }
 
-    fn draw_drawer_threads(&mut self, r: Rect, row: &ProcessRow) {
+    fn draw_drawer_threads_and_handles(&mut self, r: Rect, row: &ProcessRow) {
         let t = self.theme;
         let cw = (r.w - 16.0).max(80.0);
-        self.painter.draw_text(
-            format_text(
-                &mut self.fmt_buf,
-                format_args!("活跃线程 ({})", row.threads),
-            ),
-            Rect::new(r.x, r.y, 160.0, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        self.painter.draw_text(
-            "TID · 状态 · 地址",
-            Rect::new(r.x + cw - 140.0, r.y, 140.0, 16.0),
-            FontStyle::SmallMono,
-            TextAlign::Right,
-            t.text_3,
-        );
-        let list_r = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(1.0));
-        let stride = 42.0;
-        let content_h = self.selected_threads.len() as f32 * stride + 4.0;
-        self.drawer_viewport = list_r;
+        let thread_hdr_h = 22.0;
+        let thread_stride = 42.0;
+        let handle_hdr_h = 26.0;
+        let handle_stride = 34.0;
+        let threads_len = self.selected_threads.len();
+        let handles_len = self.selected_handles.len();
+
+        let threads_block_h = if threads_len == 0 {
+            28.0
+        } else {
+            threads_len as f32 * thread_stride
+        };
+        let handles_block_h = if handles_len == 0 {
+            28.0
+        } else {
+            handles_len as f32 * handle_stride
+        };
+        let content_h =
+            thread_hdr_h + threads_block_h + 10.0 + handle_hdr_h + handles_block_h + 6.0;
+        self.drawer_viewport = r;
         self.drawer_content_h = content_h;
-        let max_scroll = (content_h - list_r.h).max(0.0);
+        let max_scroll = (content_h - r.h).max(0.0);
         if self.drawer_scroll_offset > max_scroll {
             self.drawer_scroll_offset = max_scroll;
             self.drawer_scroll_target = max_scroll;
         }
-        let first_idx = (self.drawer_scroll_offset / stride).floor().max(0.0) as usize;
-        let visible_cnt = ((list_r.h / stride).ceil() as usize) + 2;
 
-        self.painter.push_clip(list_r);
-        for (idx, th) in self
-            .selected_threads
-            .iter()
-            .enumerate()
-            .skip(first_idx)
-            .take(visible_cnt)
-        {
-            let ry = (list_r.y + idx as f32 * stride - self.drawer_scroll_offset).round();
-            if ry + 38.0 < list_r.y || ry > list_r.y + list_r.h {
-                continue;
+        let hit_start = self.hit_regions.len();
+        let dbl_start = self.dbl_regions.len();
+        let rclick_start = self.rclick_regions.len();
+        self.painter.push_clip(r);
+
+        let mut y = (r.y - self.drawer_scroll_offset).round();
+        if y + 16.0 >= r.y && y <= r.y + r.h {
+            self.painter.draw_text(
+                format_text(&mut self.fmt_buf, format_args!("线程 ({})", row.threads)),
+                Rect::new(r.x, y, 160.0, 16.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+            self.painter.draw_text(
+                "TID · 状态 · 控制",
+                Rect::new(r.x + cw - 130.0, y, 130.0, 16.0),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                t.text_3,
+            );
+        }
+        y += thread_hdr_h;
+
+        if threads_len == 0 {
+            if y + 24.0 >= r.y && y <= r.y + r.h {
+                self.painter.draw_text(
+                    "无可用线程信息或无权限访问",
+                    Rect::new(r.x, y, cw, 24.0),
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.text_3,
+                );
             }
-            let mr = Rect::new(list_r.x, ry, cw, 38.0);
-            self.painter.fill_rounded_rect(mr, 7.0, t.subtle);
-            let st = match th.state {
-                ThreadState::Running => "Running",
-                ThreadState::Ready => "Ready",
-                ThreadState::Waiting => "Waiting",
-                ThreadState::Standby => "Standby",
-                ThreadState::Terminated => "Terminated",
-                ThreadState::Transition => "Transition",
-                ThreadState::Initialized => "Init",
-                ThreadState::Unknown => "Unknown",
-            };
+            y += 28.0;
+        } else {
+            let mut idx = 0usize;
+            while idx < threads_len {
+                let ry = y + idx as f32 * thread_stride;
+                if ry + 38.0 >= r.y && ry <= r.y + r.h {
+                    let th = &self.selected_threads[idx];
+                    let mr = Rect::new(r.x, ry, cw, 38.0);
+                    self.painter.fill_rounded_rect(mr, 7.0, t.subtle);
+                    let st = match th.state {
+                        ThreadState::Running => "Running",
+                        ThreadState::Ready => "Ready",
+                        ThreadState::Waiting => "Waiting",
+                        ThreadState::Standby => "Standby",
+                        ThreadState::Terminated => "Terminated",
+                        ThreadState::Transition => "Transition",
+                        ThreadState::Initialized => "Init",
+                        ThreadState::Unknown => "Unknown",
+                    };
+                    let btn_w = 42.0;
+                    let text_w = (mr.w - btn_w - 72.0).max(60.0);
+                    self.painter.draw_text(
+                        format_text(&mut self.fmt_buf, format_args!("TID {} · {}", th.tid, st)),
+                        Rect::new(mr.x + 9.0, mr.y + 3.0, text_w, 16.0),
+                        FontStyle::SmallMono,
+                        TextAlign::Left,
+                        t.text_1,
+                    );
+                    let cpu_ms = (th.kernel_time_100ns + th.user_time_100ns) / 10_000;
+                    self.painter.draw_text(
+                        format_text(
+                            &mut self.fmt_buf,
+                            format_args!("P{} · {cpu_ms}ms · {}", th.priority, th.wait_reason),
+                        ),
+                        Rect::new(mr.x + 9.0, mr.y + 19.0, text_w, 15.0),
+                        FontStyle::SmallMono,
+                        TextAlign::Left,
+                        t.text_3,
+                    );
+                    let is_suspended = th.wait_reason == "Suspended";
+                    let btn_r = Rect::new(mr.x + mr.w - btn_w - 8.0, mr.y + 8.0, btn_w, 22.0);
+                    let (btn_lbl, btn_act) = if is_suspended {
+                        ("恢复", UiAction::ResumeThread(th.tid))
+                    } else {
+                        ("暂停", UiAction::SuspendThread(th.tid))
+                    };
+                    self.draw_outline_btn(btn_r, btn_lbl, false, false, btn_act);
+                }
+                idx += 1;
+            }
+            y += threads_len as f32 * thread_stride;
+        }
+
+        y += 10.0;
+        if y + 18.0 >= r.y && y <= r.y + r.h {
             self.painter.draw_text(
                 format_text(
                     &mut self.fmt_buf,
-                    format_args!("TID {} · {} ({})", th.tid, st, th.wait_reason),
+                    format_args!("文件句柄 & 端口 ({})", handles_len),
                 ),
-                Rect::new(mr.x + 9.0, mr.y + 3.0, mr.w - 76.0, 16.0),
-                FontStyle::SmallMono,
-                TextAlign::Left,
-                t.text_1,
-            );
-            self.painter.draw_text(
-                format_text(&mut self.fmt_buf, format_args!("0x{:X}", th.start_address)),
-                Rect::new(mr.x + 9.0, mr.y + 19.0, mr.w - 76.0, 15.0),
-                FontStyle::SmallMono,
-                TextAlign::Left,
-                t.text_3,
-            );
-            let cpu_ms = (th.kernel_time_100ns + th.user_time_100ns) / 10_000;
-            self.painter.draw_text(
-                format_text(&mut self.fmt_buf, format_args!("{cpu_ms}ms")),
-                Rect::new(mr.x + mr.w - 64.0, mr.y + 3.0, 55.0, 16.0),
-                FontStyle::SmallMono,
-                TextAlign::Right,
-                t.text_1,
-            );
-            self.painter.draw_text(
-                format_text(&mut self.fmt_buf, format_args!("P{}", th.priority)),
-                Rect::new(mr.x + mr.w - 64.0, mr.y + 19.0, 55.0, 15.0),
-                FontStyle::SmallMono,
-                TextAlign::Right,
-                t.text_3,
-            );
-        }
-        self.painter.pop_clip();
-        self.draw_drawer_scrollbar(list_r, content_h);
-    }
-
-    fn draw_drawer_handles(&mut self, r: Rect, row: &ProcessRow) {
-        let t = self.theme;
-        let cw = (r.w - 16.0).max(80.0);
-        self.painter.draw_text(
-            format_text(
-                &mut self.fmt_buf,
-                format_args!("监听端口与内核句柄 ({})", row.handles),
-            ),
-            Rect::new(r.x, r.y, cw, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        let list_r = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(1.0));
-        if self.selected_handles.is_empty() {
-            self.painter.draw_text(
-                "无可用句柄或无权限访问",
-                Rect::new(list_r.x, list_r.y + 16.0, cw, 24.0),
+                Rect::new(r.x, y + 4.0, cw, 16.0),
                 FontStyle::Small,
-                TextAlign::Center,
+                TextAlign::Left,
                 t.text_3,
             );
-            return;
         }
-        let stride = 34.0;
-        let content_h = self.selected_handles.len() as f32 * stride + 4.0;
-        self.drawer_viewport = list_r;
-        self.drawer_content_h = content_h;
-        let max_scroll = (content_h - list_r.h).max(0.0);
-        if self.drawer_scroll_offset > max_scroll {
-            self.drawer_scroll_offset = max_scroll;
-            self.drawer_scroll_target = max_scroll;
-        }
-        let first_idx = (self.drawer_scroll_offset / stride).floor().max(0.0) as usize;
-        let visible_cnt = ((list_r.h / stride).ceil() as usize) + 2;
+        y += handle_hdr_h;
 
-        self.painter.push_clip(list_r);
-        for (idx, h) in self
-            .selected_handles
-            .iter()
-            .enumerate()
-            .skip(first_idx)
-            .take(visible_cnt)
-        {
-            let ry = (list_r.y + idx as f32 * stride - self.drawer_scroll_offset).round();
-            if ry + 30.0 < list_r.y || ry > list_r.y + list_r.h {
-                continue;
+        if handles_len == 0 {
+            if y + 24.0 >= r.y && y <= r.y + r.h {
+                self.painter.draw_text(
+                    "无可用文件句柄或无权限访问",
+                    Rect::new(r.x, y, cw, 24.0),
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.text_3,
+                );
             }
-            let mr = Rect::new(list_r.x, ry, cw, 30.0);
-            self.painter.fill_rounded_rect(mr, 7.0, t.subtle);
-            let badge_r = Rect::new(mr.x + 8.0, mr.y + 5.0, 52.0, 20.0);
-            self.draw_mini_badge(badge_r, &h.kind);
-            self.painter.draw_text(
-                &h.target,
-                Rect::new(badge_r.x + 58.0, mr.y, mr.w - 74.0, mr.h),
-                FontStyle::SmallMono,
-                TextAlign::Left,
-                t.text_2,
-            );
+        } else {
+            for (idx, h) in self.selected_handles.iter().enumerate() {
+                let ry = y + idx as f32 * handle_stride;
+                if ry + 30.0 < r.y || ry > r.y + r.h {
+                    continue;
+                }
+                let mr = Rect::new(r.x, ry, cw, 30.0);
+                self.painter.fill_rounded_rect(mr, 7.0, t.subtle);
+                let badge_r = Rect::new(mr.x + 8.0, mr.y + 5.0, 52.0, 20.0);
+                self.draw_mini_badge(badge_r, &h.kind);
+                self.painter.draw_text(
+                    &h.target,
+                    Rect::new(badge_r.x + 58.0, mr.y, (mr.w - 74.0).max(40.0), mr.h),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    t.text_2,
+                );
+            }
         }
+
         self.painter.pop_clip();
-        self.draw_drawer_scrollbar(list_r, content_h);
+        self.clip_regions_since(hit_start, dbl_start, rclick_start, r);
+        self.draw_drawer_scrollbar(r, content_h);
     }
 
     fn draw_drawer_modules(&mut self, r: Rect) {
@@ -14257,5 +14154,111 @@ mod tests {
             assert!(gl.stats_y >= gl.engines_r.y + gl.engines_r.h + 12.0);
             assert!(gl.stats_y + 58.0 <= right_r.y + right_r.h);
         }
+    }
+
+    #[test]
+    fn drawer_three_tabs_hit_test_and_reset_scroll_on_switch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use velt_core::{SystemSnapshot, SystemSummary};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+        // SAFETY: CreateWindowExW creates a temporary hidden STATIC popup window for offscreen UI testing.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("VeltUiDrawerTabsTest"),
+                WS_POPUP,
+                0,
+                0,
+                1200,
+                760,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut state = AppState::new();
+            let pid = std::process::id();
+            state.selected_pid = Some(pid);
+            let mut snap = SystemSnapshot {
+                timestamp_ms: 1_000,
+                summary: SystemSummary::default(),
+                processes: vec![],
+                ports: Vec::new(),
+            };
+            snap.processes.push(velt_core::ProcessSample {
+                pid,
+                ppid: 4,
+                name: "velt.exe".to_owned(),
+                group: velt_core::ProcessGroup::App,
+                cpu_percent: 1.0,
+                private_working_set: 10 * 1024 * 1024,
+                disk_bytes_per_sec: 0,
+                net_bps: 0,
+                threads: 4,
+                handles: 32,
+                priority_base: 8,
+                is_suspended: false,
+                session_id: 1,
+                commit_bytes: 10 * 1024 * 1024,
+                kernel_percent: 0.2,
+                user_percent: 0.8,
+                read_total_bytes: 0,
+                write_total_bytes: 0,
+                create_time: 100,
+                exe_path: Arc::from(""),
+                file_description: Arc::from(""),
+                window_title: String::new(),
+                subprocess_role: String::new(),
+                semantic_tag: String::new(),
+                user: Arc::from(""),
+                arch: "x64".to_owned(),
+                integrity: "中".to_owned(),
+                is_efficiency_mode: false,
+                is_hung: false,
+                gpu_percent: 0.0,
+            });
+            state.apply_snapshot(Arc::new(snap));
+
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize(1200, 760, 96);
+            ui.drawer_open = true;
+            ui.drawer_progress = 1.0;
+            ui.drawer_scroll_offset = 120.0;
+            ui.drawer_scroll_target = 120.0;
+            ui.paint(hwnd, &state);
+
+            let tab_regions: Vec<_> = ui
+                .hit_regions
+                .iter()
+                .filter_map(|r| match r.action {
+                    UiAction::SetDrawerTab(dt) => Some((dt, r.rect)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tab_regions.len(), 3);
+            assert_eq!(tab_regions[0].0, DrawerTab::Overview);
+            assert_eq!(tab_regions[1].0, DrawerTab::Modules);
+            assert_eq!(tab_regions[2].0, DrawerTab::ThreadsHandles);
+
+            for (dt, rect) in &tab_regions {
+                let hit = ui.hit_test(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+                assert_eq!(hit, UiAction::SetDrawerTab(*dt));
+            }
+
+            ui.reset_drawer_scroll();
+            assert_eq!(ui.drawer_scroll_offset, 0.0);
+            assert_eq!(ui.drawer_scroll_target, 0.0);
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
     }
 }

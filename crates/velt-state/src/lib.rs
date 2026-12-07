@@ -64,10 +64,8 @@ impl SortColumn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerTab {
     Overview,
-    Environment,
-    Threads,
-    Handles,
     Modules,
+    ThreadsHandles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
