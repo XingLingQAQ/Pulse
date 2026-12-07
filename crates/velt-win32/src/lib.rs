@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, DeleteObject, EndPaint, GetMonitorInfoW, HGDIOBJ, InvalidateRect,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, ScreenToClient,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, ScreenToClient,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{
@@ -1069,6 +1069,16 @@ pub fn launch_native_taskmgr() -> bool {
     }
 }
 
+/// Computes the centered `(x, y)` origin inside `work` for a window of size `(win_w, win_h)`,
+/// clamping to `work.left`/`work.top` when the window exceeds the work area.
+pub fn center_in_work_area(work: RECT, win_w: i32, win_h: i32) -> (i32, i32) {
+    let work_w = (work.right - work.left).max(0);
+    let work_h = (work.bottom - work.top).max(0);
+    let x = work.left + ((work_w - win_w) / 2).max(0);
+    let y = work.top + ((work_h - win_h) / 2).max(0);
+    (x, y)
+}
+
 /// Creates the borderless main window, initializes DWM/tray/IME, and runs the Win32 message loop.
 pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows_core::Result<()> {
     // SAFETY: Standard Win32 process DPI awareness and window class registration.
@@ -1118,11 +1128,24 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
 
         let mut dpi = GetDpiForSystem();
         let mut work_rect: Option<RECT> = None;
-        let target_pt = POINT {
-            x: config.x.unwrap_or(0),
-            y: config.y.unwrap_or(0),
+        let target_pt = match (config.x, config.y) {
+            (Some(x), Some(y)) => POINT { x, y },
+            _ => {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    POINT {
+                        x: config.x.unwrap_or(pt.x),
+                        y: config.y.unwrap_or(pt.y),
+                    }
+                } else {
+                    POINT {
+                        x: config.x.unwrap_or(0),
+                        y: config.y.unwrap_or(0),
+                    }
+                }
+            }
         };
-        let hmon = MonitorFromPoint(target_pt, MONITOR_DEFAULTTOPRIMARY);
+        let hmon = MonitorFromPoint(target_pt, MONITOR_DEFAULTTONEAREST);
         if !hmon.is_invalid() {
             let mut mi = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
@@ -1148,14 +1171,19 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             init_w = init_w.min(work_w);
             init_h = init_h.min(work_h);
         }
+        let (centered_x, centered_y) = work_rect
+            .map(|work| center_in_work_area(work, init_w, init_h))
+            .unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
+        let init_x = config.x.unwrap_or(centered_x);
+        let init_y = config.y.unwrap_or(centered_y);
 
         let hwnd = match CreateWindowExW(
             Default::default(),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title_wide.as_ptr()),
             style,
-            config.x.unwrap_or(CW_USEDEFAULT),
-            config.y.unwrap_or(CW_USEDEFAULT),
+            init_x,
+            init_y,
             init_w,
             init_h,
             None,
@@ -1638,5 +1666,51 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         }
         // SAFETY: Standard Win32 default window procedure for unhandled messages.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn center_in_work_area_primary_monitor() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        assert_eq!(center_in_work_area(work, 1240, 780), (340, 126));
+    }
+
+    #[test]
+    fn center_in_work_area_secondary_monitors() {
+        let left_monitor = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        assert_eq!(center_in_work_area(left_monitor, 1240, 780), (-1580, 130));
+
+        let right_monitor = RECT {
+            left: 1920,
+            top: 120,
+            right: 3840,
+            bottom: 1160,
+        };
+        assert_eq!(center_in_work_area(right_monitor, 1240, 780), (2260, 250));
+    }
+
+    #[test]
+    fn center_in_work_area_clamps_when_window_exceeds_work_area() {
+        let small_work = RECT {
+            left: 100,
+            top: 48,
+            right: 900,
+            bottom: 648,
+        };
+        assert_eq!(center_in_work_area(small_work, 1240, 780), (100, 48));
     }
 }
