@@ -4320,26 +4320,63 @@ impl VeltUi {
                 t.text_1
             };
             let primary_measured = self.painter.measure_text_width(primary, primary_style);
-            let primary_draw_w = primary_measured.min(label_w);
+            let tag_measured = (!row.semantic_tag.is_empty()).then(|| {
+                self.painter
+                    .measure_text_width(&row.semantic_tag, FontStyle::Small)
+            });
+            let cell_layout = layout_name_cell_segments(
+                label_x,
+                label_w,
+                primary_measured,
+                tag_measured,
+                secondary_exe.is_some(),
+            );
             self.painter.draw_text(
                 primary,
-                Rect::new(label_x, rr.y, primary_draw_w, rr.h),
+                Rect::new(label_x, rr.y, cell_layout.primary_rect_w, rr.h),
                 primary_style,
                 TextAlign::Left,
                 primary_color,
             );
-            if let Some(exe) = secondary_exe {
-                let sec_x = label_x + primary_draw_w + 8.0;
-                let sec_w = (label_x + label_w - sec_x).max(0.0);
-                if sec_w > 34.0 {
+            if let Some((pill_x, pill_w)) = cell_layout.tag_rect {
+                let pill_bg = if t.mode == ThemeMode::Dark {
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.08,
+                    }
+                } else {
+                    D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.055,
+                    }
+                };
+                self.painter.fill_rounded_rect(
+                    Rect::new(pill_x.round(), (rr.y + 9.0).round(), pill_w.round(), 18.0),
+                    4.0,
+                    pill_bg,
+                );
+                if let Some((text_x, text_w)) = cell_layout.tag_text_rect {
                     self.painter.draw_text(
-                        exe,
-                        Rect::new(sec_x, rr.y, sec_w, rr.h),
+                        &row.semantic_tag,
+                        Rect::new(text_x, rr.y, text_w, rr.h),
                         FontStyle::Small,
                         TextAlign::Left,
-                        t.text_3,
+                        t.text_2,
                     );
                 }
+            }
+            if let (Some(exe), Some((sec_x, sec_w))) = (secondary_exe, cell_layout.secondary_rect) {
+                self.painter.draw_text(
+                    exe,
+                    Rect::new(sec_x, rr.y, sec_w, rr.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
             }
 
             let mut vx = rr.x + 10.0 + name_w;
@@ -12089,6 +12126,58 @@ fn format_text<'a>(buf: &'a mut String, args: fmt::Arguments<'_>) -> &'a str {
     buf
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NameCellLayout {
+    primary_rect_w: f32,
+    tag_rect: Option<(f32, f32)>,
+    tag_text_rect: Option<(f32, f32)>,
+    secondary_rect: Option<(f32, f32)>,
+}
+
+fn layout_name_cell_segments(
+    label_x: f32,
+    label_w: f32,
+    primary_w: f32,
+    tag_w: Option<f32>,
+    has_secondary: bool,
+) -> NameCellLayout {
+    let label_w = label_w.max(0.0);
+    let primary_rect_w = primary_w.max(0.0).min(label_w);
+    let right_edge = label_x + label_w;
+    let mut cursor = label_x + primary_rect_w;
+
+    let mut tag_rect = None;
+    let mut tag_text_rect = None;
+    if let Some(tw) = tag_w {
+        let tag_x = cursor + 6.0;
+        let avail = (right_edge - tag_x).max(0.0);
+        if avail > 24.0 {
+            let pill_w = (tw.max(0.0) + 10.0).min(avail);
+            tag_rect = Some((tag_x, pill_w));
+            let text_w = (pill_w - 10.0).max(0.0);
+            if text_w > 4.0 {
+                tag_text_rect = Some((tag_x + 5.0, text_w));
+            }
+            cursor = tag_x + pill_w;
+        }
+    }
+
+    let secondary_rect = if has_secondary {
+        let sec_x = cursor + 8.0;
+        let sec_w = (right_edge - sec_x).max(0.0);
+        (sec_w > 34.0).then_some((sec_x, sec_w))
+    } else {
+        None
+    };
+
+    NameCellLayout {
+        primary_rect_w,
+        tag_rect,
+        tag_text_rect,
+        secondary_rect,
+    }
+}
+
 fn sidebar_icon_rect(btn: Rect, font_scale: f32) -> Rect {
     let side = (16.0 * font_scale.clamp(0.9, 1.2)).round();
     let x = btn.x + 12.0;
@@ -13196,6 +13285,7 @@ mod tests {
                 file_description: Arc::clone(&empty_arc),
                 window_title: String::new(),
                 subprocess_role: String::new(),
+                semantic_tag: String::new(),
                 user: empty_arc,
                 arch: "x64".to_owned(),
                 integrity: "中".to_owned(),
@@ -13810,5 +13900,29 @@ mod tests {
             assert!(r.y + r.h <= btn.y + btn.h);
             assert!((btn.y + btn.h * 0.5 - (r.y + r.h * 0.5)).abs() <= 0.5);
         }
+    }
+
+    #[test]
+    fn name_cell_layout_stays_single_line_and_never_overflows() {
+        let wide = layout_name_cell_segments(50.0, 260.0, 90.0, Some(64.0), true);
+        assert_eq!(wide.primary_rect_w, 90.0);
+        let (px, pw) = wide.tag_rect.expect("tag pill should fit");
+        assert!(px >= 50.0 + 90.0);
+        assert!(px + pw <= 310.0);
+        let (sx, sw) = wide.secondary_rect.expect("secondary exe should fit");
+        assert!(sx >= px + pw);
+        assert!(sx + sw <= 310.0);
+
+        let tight = layout_name_cell_segments(50.0, 120.0, 95.0, Some(80.0), true);
+        assert_eq!(tight.primary_rect_w, 95.0);
+        if let Some((tpx, tpw)) = tight.tag_rect {
+            assert!(tpx + tpw <= 170.0);
+        }
+        assert!(tight.secondary_rect.is_none());
+
+        let ultra_narrow = layout_name_cell_segments(50.0, 40.0, 140.0, Some(60.0), true);
+        assert_eq!(ultra_narrow.primary_rect_w, 40.0);
+        assert!(ultra_narrow.tag_rect.is_none());
+        assert!(ultra_narrow.secondary_rect.is_none());
     }
 }

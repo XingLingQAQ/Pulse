@@ -100,6 +100,7 @@ fn process(pid: u32, ppid: u32) -> ProcessSample {
         file_description: Default::default(),
         window_title: String::new(),
         subprocess_role: String::new(),
+        semantic_tag: String::new(),
         user: Default::default(),
         arch: String::new(),
         integrity: String::new(),

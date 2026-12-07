@@ -518,6 +518,7 @@ pub(crate) struct ProcessMeta {
     pub arch: String,
     pub integrity: String,
     pub subprocess_role: String,
+    pub semantic_tag: String,
 }
 
 pub fn classify_subprocess_role(cmd_line: &str) -> Option<&'static str> {
@@ -599,11 +600,14 @@ pub(crate) fn query_process_meta(
         user
     };
     let arch = query_process_arch(handle);
-    let subprocess_role = nt::command_line(handle)
-        .ok()
-        .and_then(|cmd| classify_subprocess_role(&cmd))
+    let cmd_line = nt::command_line(handle).ok();
+    let subprocess_role = cmd_line
+        .as_deref()
+        .and_then(classify_subprocess_role)
         .unwrap_or("")
         .to_owned();
+    let semantic_tag = crate::semantic::extract_semantic_tag(&exe_path, cmd_line.as_deref(), None)
+        .unwrap_or_default();
 
     ProcessMeta {
         exe_path,
@@ -612,6 +616,7 @@ pub(crate) fn query_process_meta(
         arch,
         integrity,
         subprocess_role,
+        semantic_tag,
     }
 }
 

@@ -125,6 +125,7 @@ fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSample {
         file_description: format!("{name} Desc").into(),
         window_title: String::new(),
         subprocess_role: String::new(),
+        semantic_tag: String::new(),
         user: "Tester".into(),
         arch: "x64".to_owned(),
         integrity: "中".to_owned(),

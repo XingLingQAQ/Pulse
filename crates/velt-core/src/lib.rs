@@ -18,6 +18,7 @@ mod ports;
 mod process;
 mod registry;
 mod rules;
+mod semantic;
 mod service;
 mod session;
 mod settings;
@@ -60,6 +61,7 @@ pub use rules::{
     PaletteCommand, RuleAction, RuleAlert, RuleEvaluator, ServiceOp, WatchdogRule, load_rules,
     parse_palette_command, save_rules,
 };
+pub use semantic::{MAX_SEMANTIC_TAG_CHARS, SemanticTagCache, extract_semantic_tag};
 pub use service::{
     ServiceInfo, ServiceStartType, ServiceStatus, list_services, restart_service, start_service,
     stop_service,
@@ -132,6 +134,7 @@ pub struct ProcessSample {
     pub file_description: Arc<str>,
     pub window_title: String,
     pub subprocess_role: String,
+    pub semantic_tag: String,
     pub user: Arc<str>,
     pub arch: String,
     pub integrity: String,
@@ -429,6 +432,7 @@ impl SystemCollector {
                 process.exe_path = meta.exe_path.clone();
                 process.file_description = meta.file_description.clone();
                 process.subprocess_role = meta.subprocess_role.clone();
+                process.semantic_tag = meta.semantic_tag.clone();
                 process.user = meta.user.clone();
                 process.arch = meta.arch.clone();
                 process.integrity = meta.integrity.clone();
@@ -438,6 +442,8 @@ impl SystemCollector {
                 }
                 process.is_efficiency_mode = process::query_efficiency_mode(process.pid);
             } else {
+                process.semantic_tag =
+                    semantic::extract_semantic_tag(&process.name, None, None).unwrap_or_default();
                 process.user = "SYSTEM".into();
                 process.arch = "x64".to_owned();
                 process.integrity = "系统".to_owned();

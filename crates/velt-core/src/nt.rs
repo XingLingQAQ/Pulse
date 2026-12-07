@@ -278,6 +278,7 @@ pub(super) fn parse_processes(
                 file_description: Default::default(),
                 window_title: String::new(),
                 subprocess_role: String::new(),
+                semantic_tag: String::new(),
                 user: Default::default(),
                 arch: String::new(),
                 integrity: String::new(),
