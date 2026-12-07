@@ -174,6 +174,8 @@ pub struct SystemSummary {
     pub per_core_cpu: Vec<f32>,
     pub gpu_name: String,
     pub gpu_vram_total_bytes: u64,
+    pub gpu_vram_used_bytes: u64,
+    pub gpu_shared_vram_used_bytes: u64,
     pub gpu_utilization_percent: f32,
     pub self_private_bytes: u64,
     pub uptime_secs: u64,
@@ -358,7 +360,7 @@ impl SystemCollector {
         let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
         self.previous_cores = curr_cores;
         let disk_active_percent = self.disk.sample_active_percent();
-        let (gpu_utilization_percent, gpu_per_pid) = self.gpu.sample_with_processes();
+        let gpu_sample = self.gpu.sample();
         let net_per_pid = self.net_tracker.sample(elapsed_secs);
         let mut summary = SystemSummary {
             memory_used_bytes: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
@@ -381,7 +383,9 @@ impl SystemCollector {
             per_core_cpu,
             gpu_name: self.gpu.name.clone(),
             gpu_vram_total_bytes: self.gpu.dedicated_vram_bytes,
-            gpu_utilization_percent,
+            gpu_vram_used_bytes: gpu_sample.dedicated_vram_used_bytes,
+            gpu_shared_vram_used_bytes: gpu_sample.shared_vram_used_bytes,
+            gpu_utilization_percent: gpu_sample.utilization_percent,
             uptime_secs: timestamp_ms / 1000,
             ..Default::default()
         };
@@ -406,7 +410,7 @@ impl SystemCollector {
             }
             process.disk_bytes_per_sec = disk;
             process.net_bps = net_per_pid.get(&process.pid).copied().unwrap_or(0);
-            process.gpu_percent = gpu_per_pid.get(&process.pid).copied().unwrap_or(0.0);
+            process.gpu_percent = gpu_sample.per_pid.get(&process.pid).copied().unwrap_or(0.0);
 
             if process.pid > 4 {
                 let key = (process.pid, process.create_time);

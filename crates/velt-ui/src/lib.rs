@@ -5929,10 +5929,19 @@ impl VeltUi {
                         })
                         .unwrap_or_else(|| "—".to_owned());
                     let stats = if let Some(x) = s {
+                        let vram_str = if x.gpu_vram_total_bytes > 0 {
+                            format!(
+                                "{} / {}",
+                                format_mem(x.gpu_vram_used_bytes),
+                                format_mem(x.gpu_vram_total_bytes)
+                            )
+                        } else {
+                            "—".to_owned()
+                        };
                         [
-                            ("专用显存", format_mem(x.gpu_vram_total_bytes)),
+                            ("专用显存", vram_str),
                             ("当前占用", big.clone()),
-                            ("枚举方式", "DXGI 1.1".to_owned()),
+                            ("枚举方式", "DXGI 1.1 + PDH".to_owned()),
                             ("采样间隔", format!("{} ms", self.sample_interval_ms)),
                         ]
                     } else {
