@@ -4,9 +4,9 @@
 mod pill;
 mod popup_menu;
 pub use pill::{
-    PillHandler, compute_taskbar_dock_rect, create_pill_window, destroy_pill_window,
-    is_foreground_fullscreen, resize_pill_window, set_pill_opacity, set_pill_visible,
-    sync_pill_dock_position, toggle_main_window_visibility,
+    PillHandler, apply_pill_region, compute_taskbar_dock_rect, create_pill_window,
+    destroy_pill_window, is_foreground_fullscreen, resize_pill_window, set_pill_opacity,
+    set_pill_visible, sync_pill_dock_position, toggle_main_window_visibility,
 };
 pub use popup_menu::{PopupMenuHandler, show_popup_menu};
 

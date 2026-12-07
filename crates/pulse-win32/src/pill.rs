@@ -6,15 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW, HRGN,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
+    PAINTSTRUCT, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -172,22 +172,46 @@ pub fn create_pill_window<P: PillHandler>(
             }
         }
 
-        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             &corner as *const _ as *const c_void,
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
-        let margins = MARGINS {
-            cxLeftWidth: 1,
-            cxRightWidth: 1,
-            cyTopHeight: 1,
-            cyBottomHeight: 1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let no_border: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const _ as *const c_void,
+            size_of::<u32>() as u32,
+        );
+        apply_pill_region(hwnd, width, height, height / 2);
 
         Ok(hwnd)
+    }
+}
+
+pub fn apply_pill_region(hwnd: HWND, width: i32, height: i32, radius_px: i32) {
+    // SAFETY: Queries actual window rect via GetWindowRect and transfers HRGN ownership to SetWindowRgn.
+    unsafe {
+        let mut rc = RECT::default();
+        let (w, h) = if GetWindowRect(hwnd, &mut rc).is_ok()
+            && (rc.right - rc.left) > 0
+            && (rc.bottom - rc.top) > 0
+        {
+            (rc.right - rc.left, rc.bottom - rc.top)
+        } else {
+            (width, height)
+        };
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let d = (radius_px.max(1) * 2).min(h.max(2));
+        let rgn: HRGN = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+        if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+            let _ = DeleteObject(rgn.into());
+        }
     }
 }
 
