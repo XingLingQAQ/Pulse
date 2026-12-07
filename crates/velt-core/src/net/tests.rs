@@ -159,3 +159,28 @@ fn adapter_description_replaces_invalid_utf16_and_handles_full_buffers() {
     row.Description.fill(b'X' as u16);
     assert_eq!(summarize_adapters(&[row])[0].description, "X".repeat(257));
 }
+
+#[test]
+fn virtual_adapter_keywords_override_hardware_flag() {
+    let cases = [
+        ("Mihomo", "Mihomo Tunnel"),
+        ("Clash", "Clash Meta"),
+        ("Tailscale", "Tailscale Tunnel"),
+        ("wg0", "WireGuard Tunnel"),
+        ("eth0", "Wintun Userspace Tunnel"),
+        ("TAP", "TAP-Windows Adapter V9"),
+        ("sing-box", "sing-box TUN"),
+        ("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter"),
+        ("VMware Network Adapter VMnet8", "VMware Virtual Ethernet"),
+        ("本地连接* 10", "Microsoft Wi-Fi Direct Virtual Adapter"),
+        ("Hosted", "Microsoft Hosted Network Virtual Adapter"),
+    ];
+    let rows: Vec<MIB_IF_ROW2> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (alias, desc))| interface(100 + i as u64, alias, desc, true, 10, 20))
+        .collect();
+    let adapters = summarize_adapters(&rows);
+    assert_eq!(adapters.len(), cases.len());
+    assert!(adapters.iter().all(|a| !a.is_hardware));
+}

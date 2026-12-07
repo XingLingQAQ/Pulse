@@ -16,6 +16,33 @@ use crate::{CoreError, decode_utf16_nul, win32_error};
 const HARDWARE_INTERFACE: u8 = 1;
 const FILTER_INTERFACE: u8 = 2;
 
+const VIRTUAL_ADAPTER_KEYWORDS: &[&str] = &[
+    "vethernet",
+    "virtual",
+    "wsl",
+    "vmware",
+    "hyper-v",
+    "wi-fi direct",
+    "hosted network",
+    "meta",
+    "mihomo",
+    "clash",
+    "tailscale",
+    "wireguard",
+    "wintun",
+    "tap-windows",
+    "sing-box",
+    "tun",
+];
+
+pub(crate) fn is_virtual_adapter_name(name: &str, description: &str) -> bool {
+    let name_lower = name.to_ascii_lowercase();
+    let desc_lower = description.to_ascii_lowercase();
+    VIRTUAL_ADAPTER_KEYWORDS
+        .iter()
+        .any(|kw| name_lower.contains(kw) || desc_lower.contains(kw))
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct NetworkCounters {
     rx_bytes: u64,
@@ -84,11 +111,12 @@ fn summarize_adapters(rows: &[MIB_IF_ROW2]) -> Vec<CollectedAdapter> {
             } else {
                 alias
             };
+            let hw_flag = row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0;
             CollectedAdapter {
                 luid,
-                name,
-                description,
-                is_hardware: row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0,
+                name: name.clone(),
+                description: description.clone(),
+                is_hardware: hw_flag && !is_virtual_adapter_name(&name, &description),
                 counters: NetworkCounters {
                     rx_bytes: row.InOctets,
                     tx_bytes: row.OutOctets,
@@ -423,7 +451,13 @@ pub fn flush_dns_cache() -> Result<(), CoreError> {
     if unsafe { DnsFlushResolverCache() } != 0 {
         Ok(())
     } else {
-        Err(CoreError::Win32(5))
+        // SAFETY: GetLastError reads the calling thread's last Win32 error code.
+        let code = unsafe { windows::Win32::Foundation::GetLastError().0 };
+        match code {
+            5 => Err(CoreError::AccessDenied),
+            0 => Err(CoreError::Win32(1)),
+            _ => Err(CoreError::Win32(code)),
+        }
     }
 }
 

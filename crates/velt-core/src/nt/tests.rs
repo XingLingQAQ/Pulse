@@ -66,6 +66,11 @@ fn fixture(names: &[&[u16]]) -> Vec<u8> {
         }
         put_u32(&mut bytes, offset + 4, 1);
         put_u64(&mut bytes, offset + 8, 4096);
+        put_u64(
+            &mut bytes,
+            offset + offset_of!(SystemProcessInformation, working_set_size),
+            65536,
+        );
         put_u64(&mut bytes, offset + 32, 1234);
         put_u64(&mut bytes, offset + 40, 200);
         put_u64(&mut bytes, offset + 48, 300);

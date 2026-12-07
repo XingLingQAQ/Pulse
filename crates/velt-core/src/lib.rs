@@ -5,6 +5,7 @@
 
 mod cpu;
 mod disk;
+mod etw;
 mod gpu;
 mod history;
 mod icon;
@@ -68,7 +69,7 @@ pub use session::{
     SessionState, UserSession, disconnect_session, list_user_sessions, logoff_session,
 };
 pub use settings::{
-    CloseBehavior, VeltSettings, is_run_at_startup, load_settings, save_settings,
+    CloseBehavior, TaskbarDockSide, VeltSettings, is_run_at_startup, load_settings, save_settings,
     set_run_at_startup,
 };
 pub use startup::{
@@ -282,6 +283,7 @@ pub struct SystemCollector {
     previous_net_adapters: HashMap<u64, net::NetworkCounters>,
     selected_net_adapter: Option<u64>,
     net_tracker: net::ProcessNetTracker,
+    etw: Option<etw::EtwCollector>,
 }
 
 impl SystemCollector {
@@ -309,11 +311,16 @@ impl SystemCollector {
             previous_net_adapters: HashMap::new(),
             selected_net_adapter: None,
             net_tracker: net::ProcessNetTracker::default(),
+            etw: etw::EtwCollector::try_start(),
         })
     }
 
     pub fn set_net_adapter(&mut self, luid: Option<u64>) {
         self.selected_net_adapter = luid;
+    }
+
+    pub fn set_cpu_use_utility(&mut self, use_utility: bool) {
+        self.cpu.set_use_utility(use_utility);
     }
 
     pub fn collect(&mut self) -> Result<SystemSnapshot, CoreError> {
@@ -363,9 +370,18 @@ impl SystemCollector {
         let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
         self.previous_cores = curr_cores;
         let (total_cpu_percent, live_cpu_mhz) = self.cpu.sample(self.cpu_mhz);
-        let disk_active_percent = self.disk.sample_active_percent();
+        let disk_sample = self.disk.sample();
         let gpu_sample = self.gpu.sample();
-        let net_per_pid = self.net_tracker.sample(elapsed_secs);
+        let etw_rates = self
+            .etw
+            .as_ref()
+            .filter(|e| e.is_active())
+            .map(|e| e.take_rates(elapsed_secs));
+        let net_per_pid = if etw_rates.is_none() {
+            Some(self.net_tracker.sample(elapsed_secs))
+        } else {
+            None
+        };
         let mut summary = SystemSummary {
             total_cpu_percent,
             memory_used_bytes: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
@@ -374,7 +390,8 @@ impl SystemCollector {
                 .ullTotalPageFile
                 .saturating_sub(memory.ullAvailPageFile),
             memory_commit_limit_bytes: memory.ullTotalPageFile,
-            disk_active_percent,
+            disk_active_percent: disk_sample.active_percent,
+            disk_total_bytes_per_sec: disk_sample.total_bytes_per_sec(),
             net_rx_bytes_per_sec,
             net_tx_bytes_per_sec,
             cpu_name: self.cpu_name.clone(),
@@ -413,8 +430,20 @@ impl SystemCollector {
                 process.kernel_percent = kernel_pct;
                 process.user_percent = user_pct;
             }
-            process.disk_bytes_per_sec = disk;
-            process.net_bps = net_per_pid.get(&process.pid).copied().unwrap_or(0);
+            let (etw_disk, etw_net) = etw_rates
+                .as_ref()
+                .and_then(|map| map.get(&process.pid))
+                .copied()
+                .unwrap_or((0, 0));
+            process.disk_bytes_per_sec = if etw_rates.is_some() { etw_disk } else { disk };
+            process.net_bps = if etw_rates.is_some() {
+                etw_net
+            } else {
+                net_per_pid
+                    .as_ref()
+                    .and_then(|m| m.get(&process.pid).copied())
+                    .unwrap_or(0)
+            };
             process.gpu_percent = gpu_sample.per_pid.get(&process.pid).copied().unwrap_or(0.0);
 
             if process.pid > 4 {
@@ -443,8 +472,6 @@ impl SystemCollector {
                 process.integrity = "系统".to_owned();
             }
 
-            summary.disk_total_bytes_per_sec =
-                summary.disk_total_bytes_per_sec.saturating_add(disk);
             summary.thread_count = summary.thread_count.saturating_add(process.threads);
             summary.handle_count = summary.handle_count.saturating_add(process.handles);
             if process.pid == std::process::id() {
@@ -495,15 +522,21 @@ fn select_network_summary(
             None => (0, 0, "所选网卡已断开".to_owned(), 0),
         };
     }
+    let hw: Vec<&NetworkAdapterSample> = adapters.iter().filter(|a| a.is_hardware).collect();
+    let active: Vec<&NetworkAdapterSample> = if hw.is_empty() {
+        adapters.iter().collect()
+    } else {
+        hw
+    };
     let mut rx = 0_u64;
     let mut tx = 0_u64;
     let mut max_link = 0_u64;
-    for a in adapters {
+    for a in &active {
         rx = rx.saturating_add(a.rx_bytes_per_sec);
         tx = tx.saturating_add(a.tx_bytes_per_sec);
         max_link = max_link.max(a.link_speed_bps);
     }
-    let label = match adapters {
+    let label = match active.as_slice() {
         [] => String::new(),
         [only] => only.name.clone(),
         many => format!("全部网卡 ({})", many.len()),

@@ -307,6 +307,7 @@ enum CollectorCommand {
     Ports(bool),
     SetInterval(u64),
     SetNetAdapter(Option<u64>),
+    SetCpuUseUtility(bool),
     Refresh,
 }
 
@@ -353,6 +354,9 @@ impl CollectorLoop {
                             Ok(CollectorCommand::SetNetAdapter(luid)) => {
                                 collector.set_net_adapter(luid);
                             }
+                            Ok(CollectorCommand::SetCpuUseUtility(use_utility)) => {
+                                collector.set_cpu_use_utility(use_utility);
+                            }
                             Ok(CollectorCommand::Refresh) => {}
                             Err(mpsc::TryRecvError::Empty) => break,
                         }
@@ -368,6 +372,9 @@ impl CollectorLoop {
                         }
                         Ok(CollectorCommand::SetNetAdapter(luid)) => {
                             collector.set_net_adapter(luid);
+                        }
+                        Ok(CollectorCommand::SetCpuUseUtility(use_utility)) => {
+                            collector.set_cpu_use_utility(use_utility);
                         }
                         Ok(CollectorCommand::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Ok(CollectorCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -401,6 +408,13 @@ impl CollectorLoop {
         let _ = self
             .command_sender
             .send(CollectorCommand::SetNetAdapter(luid));
+        let _ = self.command_sender.send(CollectorCommand::Refresh);
+    }
+
+    pub fn set_cpu_use_utility(&self, use_utility: bool) {
+        let _ = self
+            .command_sender
+            .send(CollectorCommand::SetCpuUseUtility(use_utility));
         let _ = self.command_sender.send(CollectorCommand::Refresh);
     }
 
