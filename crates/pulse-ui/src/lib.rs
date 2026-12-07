@@ -393,6 +393,9 @@ pub struct PulseUi {
     pub active_metric: PerfMetric,
     pub cpu_grid_mode: bool,
     pub search_focused: bool,
+    pub search_caret: usize,
+    pub search_sel_anchor: Option<usize>,
+    pub search_dragging: bool,
     pub text_selected_all: bool,
     pub caret_visible: bool,
     pub scroll_offset: f32,
@@ -536,6 +539,8 @@ pub struct PulseUi {
     selected_row_index: Option<usize>,
     header_rect: Rect,
     search_rect: Rect,
+    search_text_rect: Rect,
+    search_text_overflow: Cell<f32>,
     #[cfg(test)]
     header_control_rects: Vec<Rect>,
     list_viewport: Rect,
@@ -592,10 +597,10 @@ pub struct PulseUi {
 const SIDEBAR_W: f32 = 194.0;
 const HEADER_H: f32 = 44.0;
 const PAGE_HEADER_H: f32 = 54.0;
-const KPI_H: f32 = 50.0;
+const KPI_H: f32 = 80.0;
 const SUBBAR_H: f32 = 40.0;
 const COLHDR_H: f32 = 30.0;
-const DRAWER_W: f32 = 360.0;
+const DRAWER_W: f32 = 380.0;
 
 #[inline]
 fn safe_clamp(val: f32, lo: f32, hi: f32) -> f32 {
@@ -716,6 +721,9 @@ impl PulseUi {
             active_metric: PerfMetric::Cpu,
             cpu_grid_mode: false,
             search_focused: false,
+            search_caret: 0,
+            search_sel_anchor: None,
+            search_dragging: false,
             text_selected_all: false,
             scroll_offset: 0.0,
             scroll_target: 0.0,
@@ -856,6 +864,8 @@ impl PulseUi {
             selected_row_index: None,
             header_rect: Rect::default(),
             search_rect: Rect::default(),
+            search_text_rect: Rect::default(),
+            search_text_overflow: Cell::new(0.0),
             #[cfg(test)]
             header_control_rects: Vec::new(),
             list_viewport: Rect::default(),
@@ -932,6 +942,8 @@ impl PulseUi {
 
     pub fn clear_text_focus(&mut self) {
         self.search_focused = false;
+        self.search_dragging = false;
+        self.search_sel_anchor = None;
         self.run_input_focused = false;
         self.rule_input_focused = false;
         self.hunter_file_focused = false;
@@ -1372,6 +1384,99 @@ impl PulseUi {
         }
     }
 
+    pub fn search_selection_range(&self, text_len: usize) -> Option<(usize, usize)> {
+        if self.text_selected_all && text_len > 0 {
+            return Some((0, text_len));
+        }
+        let anchor = self.search_sel_anchor?.min(text_len);
+        let caret = self.search_caret.min(text_len);
+        if anchor != caret {
+            Some((anchor.min(caret), anchor.max(caret)))
+        } else {
+            None
+        }
+    }
+
+    pub fn sync_search_caret_bounds(&mut self, text: &str) {
+        let clamp_boundary = |idx: usize| -> usize {
+            let mut i = idx.min(text.len());
+            while i > 0 && !text.is_char_boundary(i) {
+                i -= 1;
+            }
+            i
+        };
+        self.search_caret = clamp_boundary(self.search_caret);
+        if let Some(a) = self.search_sel_anchor {
+            self.search_sel_anchor = Some(clamp_boundary(a));
+        }
+    }
+
+    pub fn select_all_search(&mut self, text: &str) {
+        self.search_focused = true;
+        self.search_caret = text.len();
+        if text.is_empty() {
+            self.search_sel_anchor = None;
+            self.text_selected_all = false;
+        } else {
+            self.search_sel_anchor = Some(0);
+            self.text_selected_all = true;
+        }
+    }
+
+    pub fn search_hit_test_x(&self, text: &str, x: f32) -> usize {
+        if text.is_empty() || self.search_text_rect.w <= 0.0 {
+            return 0;
+        }
+        let rel_x = (x - (self.search_text_rect.x - self.search_text_overflow.get())).max(0.0);
+        self.painter
+            .hit_test_text_offset(text, FontStyle::Small, rel_x)
+    }
+
+    pub fn start_search_drag(&mut self, text: &str, x: f32, y: f32) -> bool {
+        if self.any_overlay_open() || self.col_menu_open || self.search_text_rect.w <= 0.0 {
+            return false;
+        }
+        let hit_r = Rect::new(
+            self.search_rect.x,
+            self.search_rect.y,
+            (self.search_text_rect.x + self.search_text_rect.w - self.search_rect.x).max(0.0),
+            self.search_rect.h,
+        );
+        if !hit_r.contains(x, y) {
+            return false;
+        }
+        let pos = self.search_hit_test_x(text, x);
+        self.clear_text_focus();
+        self.search_focused = true;
+        self.search_caret = pos;
+        self.search_sel_anchor = Some(pos);
+        self.search_dragging = true;
+        true
+    }
+
+    pub fn update_search_drag(&mut self, text: &str, x: f32) -> bool {
+        if !self.search_dragging {
+            return false;
+        }
+        let pos = self.search_hit_test_x(text, x);
+        if pos != self.search_caret {
+            self.search_caret = pos;
+            self.text_selected_all = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn stop_search_drag(&mut self) {
+        if self.search_dragging {
+            self.search_dragging = false;
+            if self.search_sel_anchor == Some(self.search_caret) {
+                self.search_sel_anchor = None;
+            }
+        }
+    }
+
     fn draw_text_with_caret(
         &self,
         text: &str,
@@ -1381,8 +1486,28 @@ impl PulseUi {
         focused: bool,
         alpha: f32,
     ) {
+        self.draw_text_with_caret_sel(text, placeholder, rect, style, focused, alpha, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_with_caret_sel(
+        &self,
+        text: &str,
+        placeholder: &str,
+        rect: Rect,
+        style: FontStyle,
+        focused: bool,
+        alpha: f32,
+        search_state: Option<(usize, Option<(usize, usize)>)>,
+    ) {
         let t = self.theme;
         self.painter.push_clip(rect);
+        let mut overflow = 0.0_f32;
+        let caret_pos = search_state.map_or(text.len(), |(c, _)| c.min(text.len()));
+        let sel_range = search_state.map(|(_, s)| s).unwrap_or_else(|| {
+            (focused && self.text_selected_all && !text.is_empty()).then_some((0, text.len()))
+        });
+
         if text.is_empty() {
             if !focused {
                 self.painter.draw_text(
@@ -1395,24 +1520,53 @@ impl PulseUi {
             }
         } else {
             let text_w = self.painter.measure_text_width(text, style);
-            let overflow = (text_w - (rect.w - 3.0)).max(0.0);
+            let caret_w = if caret_pos == text.len() {
+                text_w
+            } else {
+                self.painter.measure_text_width(&text[..caret_pos], style)
+            };
+            let max_overflow = (text_w - (rect.w - 3.0)).max(0.0);
+            if search_state.is_some() {
+                let prev = self.search_text_overflow.get().clamp(0.0, max_overflow);
+                overflow = if caret_w - prev > (rect.w - 4.0).max(0.0) {
+                    (caret_w - (rect.w - 4.0).max(0.0)).min(max_overflow)
+                } else if caret_w < prev {
+                    caret_w.max(0.0)
+                } else {
+                    prev
+                };
+            } else {
+                overflow = max_overflow;
+            }
             let text_rect = Rect::new(rect.x - overflow, rect.y, text_w + 8.0, rect.h);
-            let selected = focused && self.text_selected_all;
-            if selected {
+            if let Some((s0, s1)) = sel_range
+                && s1 > s0
+            {
+                let x0 = self.painter.measure_text_width(&text[..s0], style);
+                let x1 = if s1 == text.len() {
+                    text_w
+                } else {
+                    self.painter.measure_text_width(&text[..s1], style)
+                };
                 let sel_h = match style {
                     FontStyle::Small | FontStyle::SmallMono => 16.0,
                     _ => 18.0,
                 };
                 let sel_y = (rect.y + (rect.h - sel_h) * 0.5).round();
+                let sel_a = if t.mode == ThemeMode::Dark {
+                    0.34
+                } else {
+                    0.22
+                };
                 self.painter.fill_rounded_rect(
                     Rect::new(
-                        (rect.x - overflow).round(),
+                        (rect.x - overflow + x0).round(),
                         sel_y,
-                        text_w.ceil().max(4.0),
+                        (x1 - x0).ceil().max(4.0),
                         sel_h,
                     ),
                     3.0,
-                    fade_color(t.accent, alpha),
+                    fade_color(t.accent, sel_a * alpha),
                 );
             }
             self.painter.draw_text(
@@ -1420,12 +1574,22 @@ impl PulseUi {
                 text_rect,
                 style,
                 TextAlign::Left,
-                fade_color(if selected { t.accent_inv } else { t.text_1 }, alpha),
+                fade_color(t.text_1, alpha),
             );
         }
+        if search_state.is_some() {
+            self.search_text_overflow.set(overflow);
+        }
         if focused {
-            let text_w = self.painter.measure_text_width(text, style);
-            let caret_x = (rect.x + text_w.min((rect.w - 2.5).max(0.0))).round() + 0.25;
+            let caret_w = if text.is_empty() || caret_pos == 0 {
+                0.0
+            } else {
+                self.painter.measure_text_width(&text[..caret_pos], style)
+            };
+            let caret_x = (rect.x - overflow + caret_w)
+                .clamp(rect.x, (rect.x + rect.w - 2.0).max(rect.x))
+                .round()
+                + 0.25;
             let caret_h = match style {
                 FontStyle::Small | FontStyle::SmallMono => 14.0,
                 _ => 16.0,
@@ -1433,10 +1597,8 @@ impl PulseUi {
             let caret_y = (rect.y + (rect.h - caret_h) * 0.5).round();
             self.active_ime_pos
                 .set(Some((caret_x, caret_y + caret_h + 2.0)));
-            if self.window_focused
-                && self.caret_visible
-                && !(self.text_selected_all && !text.is_empty())
-            {
+            let has_nonempty_sel = sel_range.is_some_and(|(s0, s1)| s1 > s0);
+            if self.window_focused && self.caret_visible && !has_nonempty_sel {
                 self.painter.fill_rect(
                     Rect::new(caret_x, caret_y, 1.5, caret_h),
                     fade_color(t.ink, alpha),
@@ -2047,7 +2209,7 @@ impl PulseUi {
         } else if idx == 7 {
             68.0 + 6.0 * 35.0 + 30.0 + 35.0 + 7.5
         } else {
-            (self.height - 53.0).round() + 0.5 + 10.0 + 7.5
+            (self.height - 68.0).round() + 0.5 + 8.0 + 7.5
         }
     }
 
@@ -2676,20 +2838,10 @@ impl PulseUi {
             .fill_circle(r.x + 22.0, r.y + 22.0, 4.0, t.accent);
         self.painter.draw_text(
             "Pulse",
-            Rect::new(r.x + 34.0, r.y + 9.0, 86.0, 26.0),
+            Rect::new(r.x + 34.0, r.y + 9.0, 120.0, 26.0),
             FontStyle::Brand,
             TextAlign::Left,
             t.text_1,
-        );
-        let ver_r = Rect::new(r.x + r.w - 58.0, r.y + 13.0, 44.0, 18.0);
-        self.painter.fill_rounded_rect(ver_r, 5.0, t.subtle);
-        self.painter.stroke_rounded_rect(ver_r, 5.0, 1.0, t.border);
-        self.painter.draw_text(
-            concat!("v", env!("CARGO_PKG_VERSION")),
-            ver_r,
-            FontStyle::SmallMono,
-            TextAlign::Center,
-            t.text_3,
         );
 
         let user_count = (!self.sessions.is_empty()).then_some(self.sessions.len());
@@ -2759,14 +2911,21 @@ impl PulseUi {
         }
         self.draw_nav_button(cleaner_btn, ActiveTab::MemoryCleaner, "✦", "内存清理", None);
 
-        let footer_y = (r.y + r.h - 53.0).round() + 0.5;
+        let footer_y = (r.y + r.h - 68.0).round() + 0.5;
         self.painter
             .draw_line(r.x, footer_y, r.x + r.w, footer_y, 1.0, t.border);
-        let settings_btn = Rect::new(r.x + 10.0, footer_y + 10.0, r.w - 20.0, 33.0);
+        let settings_btn = Rect::new(r.x + 10.0, footer_y + 8.0, r.w - 20.0, 33.0);
         if self.active_tab == ActiveTab::Settings {
             active_indicator_y = Some(settings_btn.y + 7.5);
         }
         self.draw_nav_button(settings_btn, ActiveTab::Settings, "⚙", "设置", None);
+        self.painter.draw_text(
+            concat!("Pulse v", env!("CARGO_PKG_VERSION")),
+            Rect::new(r.x + 18.0, r.y + r.h - 22.0, r.w - 36.0, 14.0),
+            FontStyle::SmallMono,
+            TextAlign::Left,
+            fade_color(t.text_3, 0.72),
+        );
         if matches!(
             self.update_status,
             UpdateStatus::Available { .. } | UpdateStatus::ReadyToRestart { .. }
@@ -3064,18 +3223,23 @@ impl PulseUi {
                 ActiveTab::Services => "搜索服务名或显示名称...",
                 _ => "搜索进程、端口或 ⌘K 执行指令...",
             };
-            self.draw_text_with_caret(
+            let search_inner = Rect::new(
+                search_r.x + 12.0,
+                search_r.y,
+                (search_r.w - 12.0 - text_right_pad).max(0.0),
+                search_r.h,
+            );
+            self.search_text_rect = search_inner;
+            self.sync_search_caret_bounds(&state.search_query);
+            let sel_range = self.search_selection_range(state.search_query.len());
+            self.draw_text_with_caret_sel(
                 &state.search_query,
                 placeholder,
-                Rect::new(
-                    search_r.x + 12.0,
-                    search_r.y,
-                    (search_r.w - 12.0 - text_right_pad).max(0.0),
-                    search_r.h,
-                ),
+                search_inner,
                 FontStyle::Small,
                 self.search_focused,
                 1.0,
+                Some((self.search_caret, sel_range)),
             );
             let focus_w = if has_query {
                 (pal_btn_r.x - 24.0 - search_r.x).max(0.0)
@@ -3116,6 +3280,7 @@ impl PulseUi {
             self.header_control_rects.push(search_r);
         } else {
             self.search_rect = Rect::default();
+            self.search_text_rect = Rect::default();
         }
     }
 
@@ -3246,78 +3411,78 @@ impl PulseUi {
             (net_hist, 10.0),
         ];
         let pad_x = 16.0;
-        let gap = 8.0;
+        let gap = 10.0;
         let card_w = ((r.w - pad_x * 2.0 - gap * 3.0) / 4.0).max(60.0);
-        let card_h = (r.h - 10.0).max(36.0);
+        let card_h = (r.h - 12.0).max(60.0);
         for (i, ((val, sub), (lbl, pmetric, mkind))) in
             self.kpi_text.iter().zip(kpi_meta).enumerate()
         {
             let card_x = (r.x + pad_x + i as f32 * (card_w + gap)).round();
-            let cell_r = Rect::new(card_x, r.y + 5.0, card_w.floor(), card_h);
+            let cell_r = Rect::new(card_x, r.y + 6.0, card_w.floor(), card_h);
             let hov =
                 !self.any_overlay_open() && cell_r.contains(self.hover_pos.0, self.hover_pos.1);
             let mcol = t.metric_color(mkind);
             self.painter
-                .fill_rounded_rect(cell_r, 8.0, if hov { t.hover } else { t.panel });
+                .fill_rounded_rect(cell_r, 9.0, if hov { t.hover } else { t.panel });
             self.painter.stroke_rounded_rect(
                 cell_r,
-                8.0,
+                9.0,
                 1.0,
                 if hov { t.border_strong } else { t.border },
             );
 
-            let inner_x = cell_r.x + 10.0;
-            let inner_w = (cell_r.w - 20.0).max(24.0);
+            let inner_x = cell_r.x + 12.0;
+            let inner_w = (cell_r.w - 24.0).max(24.0);
             self.painter
-                .fill_circle(inner_x + 3.0, cell_r.y + 10.5, 2.5, mcol);
+                .fill_circle(inner_x + 3.5, cell_r.y + 15.5, 3.0, mcol);
             self.painter.draw_text(
                 lbl,
-                Rect::new(inner_x + 9.0, cell_r.y + 4.0, 44.0, 13.0),
+                Rect::new(inner_x + 11.0, cell_r.y + 8.0, 48.0, 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 t.text_3,
             );
             let (s_vals, s_max) = kpi_series[i];
-            let spark_w = 38.0;
-            if inner_w > 96.0 {
-                let tail = if s_vals.len() > 14 {
-                    &s_vals[s_vals.len() - 14..]
+            let spark_w = 50.0;
+            if inner_w > 104.0 {
+                let tail = if s_vals.len() > 16 {
+                    &s_vals[s_vals.len() - 16..]
                 } else {
                     s_vals
                 };
                 self.painter.draw_sparkline(
-                    Rect::new(inner_x + inner_w - spark_w, cell_r.y + 5.5, spark_w, 9.5),
+                    Rect::new(inner_x + inner_w - spark_w, cell_r.y + 9.0, spark_w, 14.0),
                     tail,
                     s_max,
-                    1.3,
+                    1.5,
                     mcol,
                 );
             }
-            let val_w = (inner_w * 0.56).max(52.0);
+            let val_w = (inner_w * 0.58).max(56.0);
             self.painter.draw_text(
                 val,
-                Rect::new(inner_x, cell_r.y + 17.0, val_w, 18.0),
-                FontStyle::BodyMedium,
+                Rect::new(inner_x, cell_r.y + 27.0, val_w, 24.0),
+                FontStyle::KpiValue,
                 TextAlign::Left,
                 t.text_1,
             );
-            if inner_w > 90.0 {
+            if inner_w > 96.0 {
                 self.painter.draw_text(
                     sub,
                     Rect::new(
                         inner_x + val_w,
-                        cell_r.y + 18.0,
+                        cell_r.y + 31.0,
                         (inner_w - val_w).max(12.0),
-                        16.0,
+                        18.0,
                     ),
                     FontStyle::SmallMono,
                     TextAlign::Right,
                     t.text_3,
                 );
             }
-            let bar_y = (cell_r.y + cell_r.h - 5.5).round();
+            let bar_y = (cell_r.y + cell_r.h - 10.0).round();
             self.painter
-                .fill_rounded_rect(Rect::new(inner_x, bar_y, inner_w, 2.5), 1.25, t.track);
+                .fill_rounded_rect(Rect::new(inner_x, bar_y, inner_w, 3.5), 1.75, t.track);
             let anim_pct = self.anim_kpi_pct[i].clamp(0.0, 100.0);
             let fill_w = (inner_w * (anim_pct / 100.0)).max(if anim_pct > 0.5 { 2.0 } else { 0.0 });
             if fill_w > 0.0 {
@@ -3329,7 +3494,7 @@ impl PulseUi {
                     mcol
                 };
                 self.painter
-                    .fill_rounded_rect(Rect::new(inner_x, bar_y, fill_w, 2.5), 1.25, bar_c);
+                    .fill_rounded_rect(Rect::new(inner_x, bar_y, fill_w, 3.5), 1.75, bar_c);
             }
             self.hit_regions.push(HitRegion {
                 rect: cell_r,
@@ -4472,7 +4637,12 @@ impl PulseUi {
         self.painter
             .draw_line(r.x, body_y, r.x + r.w, body_y, 1.0, t.border);
 
-        let body_r = Rect::new(px, body_y + 12.0, pw, (r.y + r.h - body_y - 16.0).max(1.0));
+        let body_r = Rect::new(
+            px,
+            body_y + 12.0,
+            (r.w - 22.0).max(100.0),
+            (r.y + r.h - body_y - 16.0).max(1.0),
+        );
         if self.detail_loading {
             self.painter.draw_text(
                 "正在读取进程信息…",
@@ -4503,7 +4673,7 @@ impl PulseUi {
         let thumb_h = (list_r.h * ratio).max(24.0);
         let track_h = (list_r.h - thumb_h).max(1.0);
         let thumb_y = list_r.y + (offset / max_scroll) * track_h;
-        let thumb = Rect::new(list_r.x + list_r.w - 4.0, thumb_y, 3.5, thumb_h);
+        let thumb = Rect::new(list_r.x + list_r.w - 5.0, thumb_y, 4.0, thumb_h);
         let mut color = t.border_strong;
         color.a = 0.6;
         self.painter.fill_rounded_rect(thumb, 2.0, color);
@@ -4511,10 +4681,11 @@ impl PulseUi {
 
     fn draw_drawer_environment(&mut self, r: Rect) {
         let t = self.theme;
+        let cw = (r.w - 16.0).max(80.0);
         let Some(env) = &self.selected_env else {
             self.painter.draw_text(
                 "无权限读取进程 PEB 环境块或进程已退出",
-                Rect::new(r.x, r.y + 16.0, r.w, 24.0),
+                Rect::new(r.x, r.y + 16.0, cw, 24.0),
                 FontStyle::Small,
                 TextAlign::Center,
                 t.text_3,
@@ -4525,13 +4696,13 @@ impl PulseUi {
         let mut y = r.y;
         self.painter.draw_text(
             "当前工作目录 (CWD)",
-            Rect::new(r.x, y, r.w, 16.0),
+            Rect::new(r.x, y, cw, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
         );
         y += 20.0;
-        let cwd_r = Rect::new(r.x, y, r.w, 34.0);
+        let cwd_r = Rect::new(r.x, y, cw, 34.0);
         self.painter.fill_rounded_rect(cwd_r, 7.0, t.subtle);
         self.painter.draw_text(
             if env.current_directory.is_empty() {
@@ -4549,7 +4720,7 @@ impl PulseUi {
         if !env.status_note.is_empty() {
             self.painter.draw_text(
                 &env.status_note,
-                Rect::new(r.x, y, r.w, 18.0),
+                Rect::new(r.x, y, cw, 18.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 t.danger,
@@ -4562,7 +4733,7 @@ impl PulseUi {
                 &mut self.fmt_buf,
                 format_args!("环境变量 ({})", env.env_vars.len()),
             ),
-            Rect::new(r.x, y, r.w, 16.0),
+            Rect::new(r.x, y, cw, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
@@ -4570,7 +4741,7 @@ impl PulseUi {
         y += 22.0;
 
         let list_r = Rect::new(r.x, y, r.w, (r.y + r.h - y).max(1.0));
-        let stride = 33.0;
+        let stride = 34.0;
         let content_h = env.env_vars.len() as f32 * stride + 4.0;
         self.drawer_viewport = list_r;
         self.drawer_content_h = content_h;
@@ -4594,7 +4765,7 @@ impl PulseUi {
             if ry + 30.0 < list_r.y || ry > list_r.y + list_r.h {
                 continue;
             }
-            let mr = Rect::new(list_r.x, ry, list_r.w - 6.0, 30.0);
+            let mr = Rect::new(list_r.x, ry, cw, 30.0);
             self.painter.fill_rounded_rect(mr, 6.0, t.subtle);
             let key_w = (mr.w * 0.36).clamp(96.0, 128.0);
             self.painter.draw_text(
@@ -4635,7 +4806,8 @@ impl PulseUi {
             .map(|d| d.system_affinity_mask.count_ones().min(16) as usize)
             .unwrap_or(8);
         let core_rows = cores.div_ceil(4);
-        let content_h = 404.0 + core_rows as f32 * 30.0 + 12.0;
+        let cw = (r.w - 16.0).max(80.0);
+        let content_h = 434.0 + core_rows as f32 * 30.0 + 16.0;
         self.drawer_viewport = r;
         self.drawer_content_h = content_h;
         self.clamp_drawer_scroll(r.h, content_h);
@@ -4648,7 +4820,7 @@ impl PulseUi {
         let mut y = r.y - self.drawer_scroll_offset;
         let mut buf = std::mem::take(&mut self.fmt_buf);
 
-        let c3_w = r.w / 3.0;
+        let c3_w = cw / 3.0;
         let user_str = if row.user.is_empty() {
             "—"
         } else {
@@ -4672,18 +4844,18 @@ impl PulseUi {
             rect: ppid_r,
             action: UiAction::JumpToPpid(row.ppid),
         });
-        y += 42.0;
+        y += 46.0;
         self.painter.draw_line(
             r.x,
             y.round() + 0.5,
-            r.x + r.w,
+            r.x + cw,
             y.round() + 0.5,
             1.0,
             t.border,
         );
-        y += 10.0;
+        y += 12.0;
 
-        let c2_w = r.w * 0.5;
+        let c2_w = cw * 0.5;
         label_buf.clear();
         write_mem(&mut label_buf, row.memory_bytes);
         label_buf.push_str(" / ");
@@ -4703,7 +4875,7 @@ impl PulseUi {
             ),
             true,
         );
-        y += 40.0;
+        y += 44.0;
         self.draw_kv(
             Rect::new(r.x, y, c2_w, 34.0),
             "累计磁盘读 / 写",
@@ -4723,7 +4895,7 @@ impl PulseUi {
             format_text(&mut buf, format_args!("{} / {}", row.threads, row.handles)),
             true,
         );
-        y += 40.0;
+        y += 44.0;
         let trust_str = self
             .selected_trust
             .as_ref()
@@ -4759,16 +4931,16 @@ impl PulseUi {
             false,
         );
         self.fmt_buf = buf;
-        y += 42.0;
+        y += 46.0;
         self.painter.draw_line(
             r.x,
             y.round() + 0.5,
-            r.x + r.w,
+            r.x + cw,
             y.round() + 0.5,
             1.0,
             t.border,
         );
-        y += 12.0;
+        y += 14.0;
 
         self.painter.draw_text(
             "命令行",
@@ -4777,8 +4949,8 @@ impl PulseUi {
             TextAlign::Left,
             t.text_3,
         );
-        let open_r = Rect::new(r.x + r.w - 94.0, y, 52.0, 16.0);
-        let copy_r = Rect::new(r.x + r.w - 34.0, y, 34.0, 16.0);
+        let open_r = Rect::new(r.x + cw - 94.0, y, 52.0, 16.0);
+        let copy_r = Rect::new(r.x + cw - 34.0, y, 34.0, 16.0);
         self.painter.draw_text(
             "打开目录",
             open_r,
@@ -4798,7 +4970,7 @@ impl PulseUi {
         });
         y += 22.0;
 
-        let cmd_r = Rect::new(r.x, y, r.w, 54.0);
+        let cmd_r = Rect::new(r.x, y, cw, 56.0);
         self.painter.fill_rounded_rect(cmd_r, 7.0, t.subtle);
         let cmd_text = self
             .selected_detail
@@ -4825,7 +4997,7 @@ impl PulseUi {
             TextAlign::Left,
             t.text_2,
         );
-        y += 64.0;
+        y += 68.0;
 
         let cur_prio = self
             .selected_detail
@@ -4850,14 +5022,14 @@ impl PulseUi {
         );
         self.painter.draw_text(
             prio_label,
-            Rect::new(r.x + r.w - 80.0, y, 80.0, 16.0),
+            Rect::new(r.x + cw - 80.0, y, 80.0, 16.0),
             FontStyle::SmallMono,
             TextAlign::Right,
             t.text_2,
         );
         y += 22.0;
 
-        let p_seg = Rect::new(r.x, y, r.w, 26.0);
+        let p_seg = Rect::new(r.x, y, cw, 26.0);
         self.painter.fill_rounded_rect(p_seg, 7.0, t.track);
         let prios = [
             (PriorityClass::Idle, "低"),
@@ -4866,7 +5038,7 @@ impl PulseUi {
             (PriorityClass::AboveNormal, "高于正常"),
             (PriorityClass::High, "高"),
         ];
-        let pw = (r.w - 4.0) / 5.0;
+        let pw = (cw - 4.0) / 5.0;
         for (i, (pc, lbl)) in prios.into_iter().enumerate() {
             let pr = Rect::new(p_seg.x + 2.0 + i as f32 * pw, p_seg.y + 2.0, pw, 22.0);
             let active = cur_prio == Some(pc);
@@ -4885,7 +5057,7 @@ impl PulseUi {
                 action: UiAction::SetPrioritySelected(pc),
             });
         }
-        y += 38.0;
+        y += 40.0;
 
         self.painter.draw_text(
             "核心亲和性",
@@ -4899,7 +5071,7 @@ impl PulseUi {
             (AffinityPreset::PCores, "前4核", 42.0),
             (AffinityPreset::ECores, "后4核", 42.0),
         ];
-        let mut px_right = r.x + r.w;
+        let mut px_right = r.x + cw;
         for (preset, lbl, w) in preset_btns.into_iter().rev() {
             px_right -= w;
             let br = Rect::new(px_right, y, w, 16.0);
@@ -4925,7 +5097,7 @@ impl PulseUi {
             .filter(|d| d.pid == row.pid)
             .map(|d| d.system_affinity_mask.count_ones().min(16) as usize)
             .unwrap_or(8);
-        let cell_w = (r.w - 15.0) / 4.0;
+        let cell_w = (cw - 15.0) / 4.0;
         for c in 0..cores {
             let col = c % 4;
             let row_i = c / 4;
@@ -4957,6 +5129,7 @@ impl PulseUi {
 
     fn draw_drawer_threads(&mut self, r: Rect, row: &ProcessRow) {
         let t = self.theme;
+        let cw = (r.w - 16.0).max(80.0);
         self.painter.draw_text(
             format_text(
                 &mut self.fmt_buf,
@@ -4969,7 +5142,7 @@ impl PulseUi {
         );
         self.painter.draw_text(
             "TID · 状态 · 地址",
-            Rect::new(r.x + r.w - 140.0, r.y, 140.0, 16.0),
+            Rect::new(r.x + cw - 140.0, r.y, 140.0, 16.0),
             FontStyle::SmallMono,
             TextAlign::Right,
             t.text_3,
@@ -4999,7 +5172,7 @@ impl PulseUi {
             if ry + 38.0 < list_r.y || ry > list_r.y + list_r.h {
                 continue;
             }
-            let mr = Rect::new(list_r.x, ry, list_r.w - 6.0, 38.0);
+            let mr = Rect::new(list_r.x, ry, cw, 38.0);
             self.painter.fill_rounded_rect(mr, 7.0, t.subtle);
             let st = match th.state {
                 ThreadState::Running => "Running",
@@ -5050,12 +5223,13 @@ impl PulseUi {
 
     fn draw_drawer_handles(&mut self, r: Rect, row: &ProcessRow) {
         let t = self.theme;
+        let cw = (r.w - 16.0).max(80.0);
         self.painter.draw_text(
             format_text(
                 &mut self.fmt_buf,
                 format_args!("监听端口与内核句柄 ({})", row.handles),
             ),
-            Rect::new(r.x, r.y, r.w, 16.0),
+            Rect::new(r.x, r.y, cw, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
@@ -5064,7 +5238,7 @@ impl PulseUi {
         if self.selected_handles.is_empty() {
             self.painter.draw_text(
                 "无可用句柄或无权限访问",
-                Rect::new(list_r.x, list_r.y + 16.0, list_r.w, 24.0),
+                Rect::new(list_r.x, list_r.y + 16.0, cw, 24.0),
                 FontStyle::Small,
                 TextAlign::Center,
                 t.text_3,
@@ -5095,7 +5269,7 @@ impl PulseUi {
             if ry + 30.0 < list_r.y || ry > list_r.y + list_r.h {
                 continue;
             }
-            let mr = Rect::new(list_r.x, ry, list_r.w - 6.0, 30.0);
+            let mr = Rect::new(list_r.x, ry, cw, 30.0);
             self.painter.fill_rounded_rect(mr, 7.0, t.subtle);
             let badge_r = Rect::new(mr.x + 8.0, mr.y + 5.0, 52.0, 20.0);
             self.draw_mini_badge(badge_r, &h.kind);
@@ -5113,6 +5287,7 @@ impl PulseUi {
 
     fn draw_drawer_modules(&mut self, r: Rect) {
         let t = self.theme;
+        let cw = (r.w - 16.0).max(80.0);
         self.painter.draw_text(
             format_text(
                 &mut self.fmt_buf,
@@ -5125,7 +5300,7 @@ impl PulseUi {
         );
         self.painter.draw_text(
             "基址 · 大小",
-            Rect::new(r.x + r.w - 120.0, r.y, 120.0, 16.0),
+            Rect::new(r.x + cw - 120.0, r.y, 120.0, 16.0),
             FontStyle::SmallMono,
             TextAlign::Right,
             t.text_3,
@@ -5134,7 +5309,7 @@ impl PulseUi {
         if self.selected_modules.is_empty() {
             self.painter.draw_text(
                 "无权限读取模块列表或进程已退出",
-                Rect::new(list_r.x, list_r.y + 16.0, list_r.w, 24.0),
+                Rect::new(list_r.x, list_r.y + 16.0, cw, 24.0),
                 FontStyle::Small,
                 TextAlign::Center,
                 t.text_3,
@@ -5165,7 +5340,7 @@ impl PulseUi {
             if ry + 30.0 < list_r.y || ry > list_r.y + list_r.h {
                 continue;
             }
-            let mr = Rect::new(list_r.x, ry, list_r.w - 6.0, 30.0);
+            let mr = Rect::new(list_r.x, ry, cw, 30.0);
             self.painter.fill_rounded_rect(mr, 7.0, t.subtle);
             let meta_w = 132.0;
             self.painter.draw_text(
