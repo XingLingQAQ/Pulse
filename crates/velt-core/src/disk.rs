@@ -11,6 +11,12 @@ struct PdhFmtCounterValue {
     double_value: f64,
 }
 
+#[repr(C)]
+struct PdhFmtCounterValueItemW {
+    sz_name: *mut u16,
+    fmt_value: PdhFmtCounterValue,
+}
+
 type PdhOpenQueryWFn = unsafe extern "system" fn(
     data_source: PCWSTR,
     user_data: usize,
@@ -23,22 +29,25 @@ type PdhAddEnglishCounterWFn = unsafe extern "system" fn(
     counter: *mut *mut c_void,
 ) -> u32;
 type PdhCollectQueryDataFn = unsafe extern "system" fn(query: *mut c_void) -> u32;
-type PdhGetFormattedCounterValueFn = unsafe extern "system" fn(
+type PdhGetFormattedCounterArrayWFn = unsafe extern "system" fn(
     counter: *mut c_void,
     format: u32,
-    counter_type: *mut u32,
-    value: *mut PdhFmtCounterValue,
+    buffer_size: *mut u32,
+    item_count: *mut u32,
+    item_buffer: *mut PdhFmtCounterValueItemW,
 ) -> u32;
 type PdhCloseQueryFn = unsafe extern "system" fn(query: *mut c_void) -> u32;
 
-/// Queries system-wide physical disk active time (`100.0 - % Idle Time`) via English PDH counters.
+/// Queries physical disk active time (`max(100.0 - % Idle Time)` across disks, excluding
+/// `_Total`) via English PDH counters.
 pub(crate) struct DiskCollector {
     pdh_lib: HMODULE,
     query: *mut c_void,
     counter: *mut c_void,
     collect_fn: Option<PdhCollectQueryDataFn>,
-    get_val_fn: Option<PdhGetFormattedCounterValueFn>,
+    get_array_fn: Option<PdhGetFormattedCounterArrayWFn>,
     close_fn: Option<PdhCloseQueryFn>,
+    array_buf: Vec<u64>,
     primed: bool,
 }
 
@@ -52,8 +61,9 @@ impl DiskCollector {
             query: std::ptr::null_mut(),
             counter: std::ptr::null_mut(),
             collect_fn: None,
-            get_val_fn: None,
+            get_array_fn: None,
             close_fn: None,
+            array_buf: Vec::new(),
             primed: false,
         };
         collector.init_pdh();
@@ -68,11 +78,11 @@ impl DiskCollector {
         self.pdh_lib = lib;
         // SAFETY: resolving standard PDH functions from pdh.dll.
         unsafe {
-            let (Some(open), Some(add), Some(collect), Some(get_val), Some(close)) = (
+            let (Some(open), Some(add), Some(collect), Some(get_array), Some(close)) = (
                 GetProcAddress(lib, s!("PdhOpenQueryW")),
                 GetProcAddress(lib, s!("PdhAddEnglishCounterW")),
                 GetProcAddress(lib, s!("PdhCollectQueryData")),
-                GetProcAddress(lib, s!("PdhGetFormattedCounterValue")),
+                GetProcAddress(lib, s!("PdhGetFormattedCounterArrayW")),
                 GetProcAddress(lib, s!("PdhCloseQuery")),
             ) else {
                 return;
@@ -80,7 +90,7 @@ impl DiskCollector {
             let open_fn: PdhOpenQueryWFn = std::mem::transmute(open);
             let add_fn: PdhAddEnglishCounterWFn = std::mem::transmute(add);
             let collect_fn: PdhCollectQueryDataFn = std::mem::transmute(collect);
-            let get_val_fn: PdhGetFormattedCounterValueFn = std::mem::transmute(get_val);
+            let get_array_fn: PdhGetFormattedCounterArrayWFn = std::mem::transmute(get_array);
             let close_fn: PdhCloseQueryFn = std::mem::transmute(close);
 
             let mut query: *mut c_void = std::ptr::null_mut();
@@ -88,12 +98,7 @@ impl DiskCollector {
                 return;
             }
             let mut counter: *mut c_void = std::ptr::null_mut();
-            if add_fn(
-                query,
-                w!("\\PhysicalDisk(_Total)\\% Idle Time"),
-                0,
-                &mut counter,
-            ) != 0
+            if add_fn(query, w!("\\PhysicalDisk(*)\\% Idle Time"), 0, &mut counter) != 0
                 || counter.is_null()
             {
                 let _ = close_fn(query);
@@ -102,13 +107,13 @@ impl DiskCollector {
             self.query = query;
             self.counter = counter;
             self.collect_fn = Some(collect_fn);
-            self.get_val_fn = Some(get_val_fn);
+            self.get_array_fn = Some(get_array_fn);
             self.close_fn = Some(close_fn);
         }
     }
 
     pub fn sample_active_percent(&mut self) -> f32 {
-        let (Some(collect), Some(get_val)) = (self.collect_fn, self.get_val_fn) else {
+        let (Some(collect), Some(get_array)) = (self.collect_fn, self.get_array_fn) else {
             return 0.0;
         };
         if self.query.is_null() || self.counter.is_null() {
@@ -123,16 +128,80 @@ impl DiskCollector {
             return 0.0;
         }
         const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
-        let mut val = PdhFmtCounterValue::default();
-        // SAFETY: val is writable PdhFmtCounterValue.
-        if unsafe { get_val(self.counter, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut val) } == 0
-            && val.status == 0
-        {
-            active_percent_from_idle(val.double_value)
-        } else {
-            0.0
+        const PDH_MORE_DATA: u32 = 0x8000_07D2;
+
+        let mut buf_bytes: u32 = 0;
+        let mut item_count: u32 = 0;
+        // SAFETY: querying required buffer size for PdhGetFormattedCounterArrayW.
+        let probe = unsafe {
+            get_array(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_bytes,
+                &mut item_count,
+                std::ptr::null_mut(),
+            )
+        };
+        if (probe != PDH_MORE_DATA && probe != 0) || buf_bytes == 0 || item_count == 0 {
+            return 0.0;
         }
+        let needed_words = (buf_bytes as usize).div_ceil(size_of::<u64>());
+        if self.array_buf.len() < needed_words {
+            self.array_buf.resize(needed_words, 0);
+        }
+        buf_bytes = (self.array_buf.len() * size_of::<u64>()) as u32;
+        item_count = 0;
+        // SAFETY: array_buf is 8-byte aligned and has at least buf_bytes writable bytes.
+        let status = unsafe {
+            get_array(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_bytes,
+                &mut item_count,
+                self.array_buf.as_mut_ptr().cast(),
+            )
+        };
+        if status != 0 || item_count == 0 {
+            return 0.0;
+        }
+        let byte_cap = self.array_buf.len() * size_of::<u64>();
+        let items_bytes =
+            (item_count as usize).saturating_mul(size_of::<PdhFmtCounterValueItemW>());
+        if items_bytes > byte_cap {
+            return 0.0;
+        }
+        let buf_start = self.array_buf.as_ptr() as usize;
+        let buf_end = buf_start + byte_cap;
+        // SAFETY: PdhGetFormattedCounterArrayW populated item_count items within array_buf.
+        let items = unsafe {
+            std::slice::from_raw_parts(
+                self.array_buf.as_ptr().cast::<PdhFmtCounterValueItemW>(),
+                item_count as usize,
+            )
+        };
+
+        aggregate_physical_disk_active_percent(items.iter().filter_map(|item| {
+            if !is_valid_pdh_status(item.fmt_value.status) {
+                return None;
+            }
+            let name = read_pdh_item_name(item.sz_name, buf_start, buf_end);
+            Some((name, item.fmt_value.double_value))
+        }))
     }
+}
+
+fn read_pdh_item_name(ptr: *const u16, buf_start: usize, buf_end: usize) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let addr = ptr as usize;
+    if addr < buf_start || addr >= buf_end {
+        return String::new();
+    }
+    let max_units = (buf_end - addr) / size_of::<u16>();
+    // SAFETY: ptr lies within array_buf and max_units does not exceed remaining buffer bounds.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, max_units) };
+    crate::decode_utf16_nul(slice)
 }
 
 impl Drop for DiskCollector {
@@ -148,6 +217,25 @@ impl Drop for DiskCollector {
             let _ = unsafe { FreeLibrary(self.pdh_lib) };
         }
     }
+}
+
+/// Returns true for `PDH_CSTATUS_VALID_DATA` (0) and `PDH_CSTATUS_NEW_DATA` (1).
+pub(crate) const fn is_valid_pdh_status(status: u32) -> bool {
+    status == 0 || status == 1
+}
+
+/// Aggregates physical disk active time across instances, excluding `_Total`.
+pub(crate) fn aggregate_physical_disk_active_percent<S: AsRef<str>>(
+    instances: impl IntoIterator<Item = (S, f64)>,
+) -> f32 {
+    let mut max_active = 0.0_f32;
+    for (name, idle_percent) in instances {
+        if name.as_ref().eq_ignore_ascii_case("_Total") {
+            continue;
+        }
+        max_active = max_active.max(active_percent_from_idle(idle_percent));
+    }
+    max_active
 }
 
 /// Converts `% Idle Time` to Task Manager-equivalent active time (`0.0..=100.0`).

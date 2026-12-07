@@ -362,6 +362,16 @@ fn flush_system_file_cache() -> Result<(), u32> {
     unsafe { SetSystemFileCacheSize(usize::MAX, usize::MAX, 0) }.map_err(|e| e.code().0 as u32)
 }
 
+/// Computes Task Manager-aligned physical memory usage percentage (rounded to nearest integer).
+pub fn memory_usage_percent(used_bytes: u64, total_bytes: u64) -> u8 {
+    if total_bytes == 0 {
+        return 0;
+    }
+    ((used_bytes as f64 / total_bytes as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8
+}
+
 pub(crate) fn compute_report(
     mode: MemoryCleanMode,
     before_used: u64,
@@ -370,17 +380,8 @@ pub(crate) fn compute_report(
     elevated_needed: bool,
 ) -> MemoryCleanReport {
     let freed_bytes = before_used.saturating_sub(after_used);
-    let pct = |used: u64| -> u8 {
-        if total_phys == 0 {
-            0
-        } else {
-            ((used as f64 / total_phys as f64) * 100.0)
-                .round()
-                .clamp(0.0, 100.0) as u8
-        }
-    };
-    let before_pct = pct(before_used);
-    let after_pct = pct(after_used);
+    let before_pct = memory_usage_percent(before_used, total_phys);
+    let after_pct = memory_usage_percent(after_used, total_phys);
     let message = if elevated_needed {
         "权限不足，请以管理员身份运行 Velt 后再清理系统内存".to_owned()
     } else if freed_bytes > 0 {

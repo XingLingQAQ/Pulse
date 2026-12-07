@@ -43,7 +43,8 @@ pub use lock::{
 pub use memory::{
     MAX_CLEAN_LOG_ENTRIES, MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport,
     MemoryCleanTargets, MemoryOverview, clean_system_memory, clean_system_memory_with_targets,
-    format_freed_bytes, load_clean_history, query_memory_overview, save_clean_history,
+    format_freed_bytes, load_clean_history, memory_usage_percent, query_memory_overview,
+    save_clean_history,
 };
 pub use net::flush_dns_cache;
 pub use peb::{ProcessEnvInfo, inspect_process_env};
@@ -275,6 +276,7 @@ pub struct SystemCollector {
     cpu_name: String,
     cpu_mhz: u32,
     previous_cores: Vec<nt::CorePerfCounters>,
+    cpu: cpu::CpuCollector,
     disk: disk::DiskCollector,
     gpu: gpu::GpuCollector,
     previous_net_adapters: HashMap<u64, net::NetworkCounters>,
@@ -301,6 +303,7 @@ impl SystemCollector {
             cpu_name,
             cpu_mhz,
             previous_cores: Vec::new(),
+            cpu: cpu::CpuCollector::new(),
             disk: disk::DiskCollector::new(),
             gpu: gpu::GpuCollector::new(),
             previous_net_adapters: HashMap::new(),
@@ -359,10 +362,12 @@ impl SystemCollector {
         let curr_cores = nt::query_core_counters(self.logical_cpus);
         let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
         self.previous_cores = curr_cores;
+        let (total_cpu_percent, live_cpu_mhz) = self.cpu.sample(self.cpu_mhz);
         let disk_active_percent = self.disk.sample_active_percent();
         let gpu_sample = self.gpu.sample();
         let net_per_pid = self.net_tracker.sample(elapsed_secs);
         let mut summary = SystemSummary {
+            total_cpu_percent,
             memory_used_bytes: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
             memory_total_bytes: memory.ullTotalPhys,
             memory_committed_bytes: memory
@@ -373,7 +378,7 @@ impl SystemCollector {
             net_rx_bytes_per_sec,
             net_tx_bytes_per_sec,
             cpu_name: self.cpu_name.clone(),
-            cpu_mhz: self.cpu_mhz,
+            cpu_mhz: live_cpu_mhz,
             net_adapter_name,
             net_adapters,
             active_net_adapter_luid: self.selected_net_adapter,
@@ -440,7 +445,6 @@ impl SystemCollector {
 
             summary.disk_total_bytes_per_sec =
                 summary.disk_total_bytes_per_sec.saturating_add(disk);
-            summary.total_cpu_percent += process.cpu_percent;
             summary.thread_count = summary.thread_count.saturating_add(process.threads);
             summary.handle_count = summary.handle_count.saturating_add(process.handles);
             if process.pid == std::process::id() {
@@ -459,7 +463,6 @@ impl SystemCollector {
         self.desc_cache
             .retain(|path, _| Arc::strong_count(path) > 1);
         self.user_cache.retain(|user| Arc::strong_count(user) > 1);
-        summary.total_cpu_percent = summary.total_cpu_percent.clamp(0.0, 100.0);
         let ports = if include_ports {
             ports::collect(&mut self.port_buffer, &processes)?
         } else {

@@ -214,7 +214,9 @@ fn collects_real_windows_snapshots() -> Result<(), Box<dyn std::error::Error>> {
     assert!(second.summary.memory_commit_limit_bytes > 0);
     assert!(second.summary.memory_committed_bytes <= second.summary.memory_commit_limit_bytes);
     assert_eq!(second.summary.cpu_name, cpu_name);
-    assert_eq!(second.summary.cpu_mhz, cpu_mhz);
+    if cpu_mhz > 0 {
+        assert!(second.summary.cpu_mhz > 0);
+    }
     assert_eq!(
         second.summary.disk_total_bytes_per_sec,
         second.processes.iter().fold(0u64, |total, process| {
@@ -239,8 +241,7 @@ fn collects_real_windows_snapshots() -> Result<(), Box<dyn std::error::Error>> {
             .iter()
             .all(|p| (0.0..=100.0).contains(&p.cpu_percent))
     );
-    let cpu_sum: f32 = second.processes.iter().map(|p| p.cpu_percent).sum();
-    assert_eq!(second.summary.total_cpu_percent, cpu_sum.clamp(0.0, 100.0));
+    assert!((0.0..=100.0).contains(&second.summary.total_cpu_percent));
     assert!(
         second
             .processes
@@ -275,11 +276,12 @@ fn collect_uses_cached_cpu_information() -> Result<(), CoreError> {
     let mut collector = SystemCollector::new()?;
     collector.cpu_name = "Cached CPU".to_owned();
     collector.cpu_mhz = 1234;
-    for _ in 0..2 {
-        let snapshot = collector.collect()?;
-        assert_eq!(snapshot.summary.cpu_name, "Cached CPU");
-        assert_eq!(snapshot.summary.cpu_mhz, 1234);
-    }
+    let first = collector.collect()?;
+    assert_eq!(first.summary.cpu_name, "Cached CPU");
+    assert_eq!(first.summary.cpu_mhz, 1234);
+    let second = collector.collect()?;
+    assert_eq!(second.summary.cpu_name, "Cached CPU");
+    assert!(second.summary.cpu_mhz > 0);
     Ok(())
 }
 
@@ -334,6 +336,61 @@ fn disk_active_percent_clamps_idle_time_and_handles_non_finite() {
     assert!((disk::active_percent_from_idle(72.5) - 27.5).abs() < 0.001);
     assert_eq!(disk::active_percent_from_idle(f64::NAN), 0.0);
     assert_eq!(disk::active_percent_from_idle(f64::INFINITY), 0.0);
+}
+
+#[test]
+fn multi_disk_active_percent_excludes_total_and_accepts_valid_or_new_pdh_data() {
+    assert!(disk::is_valid_pdh_status(0));
+    assert!(disk::is_valid_pdh_status(1));
+    assert!(!disk::is_valid_pdh_status(2));
+
+    let single = [("0 C:", 96.2), ("_Total", 96.2)];
+    assert!((disk::aggregate_physical_disk_active_percent(single) - 3.8).abs() < 0.01);
+
+    let multi = [("0 C:", 10.0), ("1 D:", 100.0), ("_Total", 55.0)];
+    assert!((disk::aggregate_physical_disk_active_percent(multi) - 90.0).abs() < 0.01);
+
+    let only_total = [("_Total", 10.0)];
+    assert_eq!(
+        disk::aggregate_physical_disk_active_percent(only_total),
+        0.0
+    );
+}
+
+#[test]
+fn cpu_utility_and_live_frequency_boundaries() {
+    assert_eq!(cpu::clamp_cpu_utility(-5.0), Some(0.0));
+    assert_eq!(cpu::clamp_cpu_utility(59.375), Some(59.375));
+    assert_eq!(cpu::clamp_cpu_utility(142.8), Some(100.0));
+    assert_eq!(cpu::clamp_cpu_utility(f64::NAN), None);
+    assert_eq!(cpu::clamp_cpu_utility(f64::INFINITY), None);
+
+    assert_eq!(cpu::compute_live_mhz(2400, 100.0), 2400);
+    assert_eq!(cpu::compute_live_mhz(2400, 150.0), 3600);
+    assert_eq!(cpu::compute_live_mhz(2400, 50.0), 1200);
+    assert_eq!(cpu::compute_live_mhz(2394, 100.074), 2396);
+    assert_eq!(cpu::compute_live_mhz(2400, 0.0), 2400);
+    assert_eq!(cpu::compute_live_mhz(2400, f64::NAN), 2400);
+    assert_eq!(cpu::compute_live_mhz(0, 120.0), 0);
+
+    assert_eq!(
+        cpu::cpu_percent_from_system_times((100, 200, 100), (150, 300, 200)),
+        75.0
+    );
+    assert_eq!(
+        cpu::cpu_percent_from_system_times((100, 200, 100), (100, 200, 100)),
+        0.0
+    );
+}
+
+#[test]
+fn memory_usage_percent_rounding_boundaries() {
+    assert_eq!(memory_usage_percent(0, 0), 0);
+    assert_eq!(memory_usage_percent(0, 16_000), 0);
+    assert_eq!(memory_usage_percent(6_349, 10_000), 63);
+    assert_eq!(memory_usage_percent(6_350, 10_000), 64);
+    assert_eq!(memory_usage_percent(16_000, 16_000), 100);
+    assert_eq!(memory_usage_percent(20_000, 16_000), 100);
 }
 
 #[test]
