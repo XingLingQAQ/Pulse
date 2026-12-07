@@ -42,14 +42,14 @@ use pulse_ui::{
 use pulse_win32::{
     CursorKind, PillHandler, PopupMenuHandler, SingleInstanceGuard, TrayIconStyle, TrayMenuCmd,
     TrayMenuState, WindowBounds, WindowConfig, WindowHandler, activate_existing_instance,
-    begin_window_spy, close_and_wait_takeover, close_window, copy_to_clipboard, create_pill_window,
-    end_window_spy_at_cursor, force_close_window, get_window_bounds, hide_to_tray, invalidate,
-    is_foreground_fullscreen, is_shift_down, launch_native_taskmgr, open_file_location,
-    pick_files_dialog, pick_folder_dialog, post_icon_ready, post_snapshot_ready,
-    read_from_clipboard, relaunch_elevated, relaunch_elevated_with_args, release_capture,
-    resize_pill_window, restore_and_focus_window, run_window, set_animation_timer, set_capture,
-    set_caret_timer, set_pill_opacity, set_pill_visible, set_window_topmost, show_message_box,
-    show_popup_menu, sync_pill_dock_position, toggle_main_window_visibility,
+    apply_pill_region, begin_window_spy, close_and_wait_takeover, close_window, copy_to_clipboard,
+    create_pill_window, end_window_spy_at_cursor, force_close_window, get_window_bounds,
+    hide_to_tray, invalidate, is_foreground_fullscreen, is_shift_down, launch_native_taskmgr,
+    open_file_location, pick_files_dialog, pick_folder_dialog, post_icon_ready,
+    post_snapshot_ready, read_from_clipboard, relaunch_elevated, relaunch_elevated_with_args,
+    release_capture, resize_pill_window, restore_and_focus_window, run_window, set_animation_timer,
+    set_capture, set_caret_timer, set_pill_opacity, set_pill_visible, set_window_topmost,
+    show_message_box, show_popup_menu, sync_pill_dock_position, toggle_main_window_visibility,
     toggle_maximize_window, try_acquire_single_instance, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
@@ -113,10 +113,23 @@ struct PillShared {
     pending_clean: Arc<Mutex<Option<(&'static str, MemoryCleanReport)>>>,
 }
 
+fn pill_radius_px(cfg: &PillDisplayConfig, ph: i32, scale: f32) -> i32 {
+    let effective_style = if cfg.dock_to_taskbar && cfg.style == PillStyle::Card {
+        PillStyle::Compact
+    } else {
+        cfg.style
+    };
+    match effective_style {
+        PillStyle::Compact => ph / 2,
+        PillStyle::Card => (13.0 * scale).round() as i32,
+        PillStyle::Micro => (7.0 * scale).round() as i32,
+    }
+}
+
 struct AppPillHandler {
     shared: Rc<RefCell<PillShared>>,
     view: Option<FloatingPillView>,
-    last_dims: (i32, i32),
+    last_dims: (i32, i32, i32),
 }
 
 impl PillHandler for AppPillHandler {
@@ -141,13 +154,15 @@ impl PillHandler for AppPillHandler {
         let scale = window_scale(hwnd);
         let pw = (lw * scale).round() as i32;
         let ph = (lh * scale).round() as i32;
-        if (pw, ph) != self.last_dims {
-            self.last_dims = (pw, ph);
+        let radius_px = pill_radius_px(&cfg, ph, scale);
+        if (pw, ph, radius_px) != self.last_dims {
+            self.last_dims = (pw, ph, radius_px);
             if dock {
                 sync_pill_dock_position(hwnd, pw, ph, true, saved_pos);
             } else {
                 resize_pill_window(hwnd, pw, ph);
             }
+            apply_pill_region(hwnd, pw, ph, radius_px);
         }
         if let Some(view) = &mut self.view {
             view.theme = theme;
@@ -208,8 +223,10 @@ impl PillHandler for AppPillHandler {
             let scale = window_scale(hwnd);
             let pw = (lw * scale).round() as i32;
             let ph = (lh * scale).round() as i32;
-            self.last_dims = (pw, ph);
+            let radius_px = pill_radius_px(&cfg, ph, scale);
+            self.last_dims = (pw, ph, radius_px);
             sync_pill_dock_position(hwnd, pw, ph, true, saved_pos);
+            apply_pill_region(hwnd, pw, ph, radius_px);
             invalidate(hwnd);
         }
     }
@@ -447,8 +464,10 @@ impl PillHandler for AppPillHandler {
                 let scale = window_scale(hwnd);
                 let pw = (lw * scale).round() as i32;
                 let ph = (lh * scale).round() as i32;
-                self.last_dims = (pw, ph);
+                let radius_px = pill_radius_px(&cfg, ph, scale);
+                self.last_dims = (pw, ph, radius_px);
                 sync_pill_dock_position(hwnd, pw, ph, next_dock, saved_pos);
+                apply_pill_region(hwnd, pw, ph, radius_px);
                 invalidate(hwnd);
                 if let Some(mh) = main_hwnd {
                     invalidate(mh);
@@ -925,16 +944,18 @@ impl PulseApp {
         let (lw, lh) = pill_dimensions(&cfg, has_gpu);
         let w = (lw * scale).round() as i32;
         let h = (lh * scale).round() as i32;
+        let radius_px = pill_radius_px(&cfg, h, scale);
         let view = FloatingPillView::new(self.dpi, theme).ok()?;
         let handler = AppPillHandler {
             shared: self.pill_shared.clone(),
             view: Some(view),
-            last_dims: (w, h),
+            last_dims: (w, h, radius_px),
         };
         let ph = create_pill_window(w, h, pos, opacity, handler).ok()?;
         if dock {
             sync_pill_dock_position(ph, w, h, true, pos);
         }
+        apply_pill_region(ph, w, h, radius_px);
         self.pill_shared.borrow_mut().pill_hwnd = Some(ph);
         Some(ph)
     }

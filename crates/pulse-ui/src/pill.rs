@@ -218,7 +218,7 @@ impl FloatingPillView {
         let disp_cpu = self.anim_cpu.clamp(0.0, 100.0);
         let disp_mem = self.anim_mem.clamp(0.0, 100.0);
         let t = self.theme;
-        if self.painter.begin(hwnd, t.surface).is_err() {
+        if self.painter.begin(hwnd, t.panel).is_err() {
             return;
         }
         let (w, h) = pill_dimensions(cfg, gpu_pct.is_some());
