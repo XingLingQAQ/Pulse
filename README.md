@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="assets/pulse-icon.svg" width="84" height="84" alt="Pulse Icon" />
-  <h1>Pulse</h1>
+  <img src="assets/velt-icon.svg" width="84" height="84" alt="Velt Icon" />
+  <h1>Velt</h1>
   <p>不到 1 MB 的原生 Windows 任务管理器，Rust + Direct2D 实现，开箱即用。</p>
   <p>
     <img src="https://img.shields.io/badge/version-v0.1.40-111827?style=flat-square" alt="v0.1.40" />
@@ -13,7 +13,7 @@
 
 ## 为什么选择我们
 
-- **点开就用，不拖系统后腿**：Windows 自带任务管理器越来越重，冷启动常常要等接近两秒；Pulse 是不到 1 MB 的单文件程序，无安装向导、零外部运行库依赖，实测冷启动中位数 **146.8 ms**，最小化后总工作集仅 **7.85 MB**。
+- **点开就用，不拖系统后腿**：Windows 自带任务管理器越来越重，冷启动常常要等接近两秒；Velt 是不到 1 MB 的单文件程序，无安装向导、零外部运行库依赖，实测冷启动中位数 **146.8 ms**，最小化后总工作集仅 **7.85 MB**。
 - **把常用排障工具收在一个窗口里**：不用再为了查文件被谁锁住、查哪个进程占了 `:3000` 端口、或者顺手清一下内存而反复切多个第三方工具。
 - **日常够简，专业够深**：默认模式按应用聚合展示，界面干净克制；需要深入排查时一键切到专业模式，直接看 PPID 进程树、线程等待链、数字签名、模块与环境变量，也能随时用 `Ctrl+K` 命令面板快速执行操作。
 - **桌面与无显卡服务器通吃**：默认采用 Direct2D 硬件加速，在无独立显卡的 Windows Server 或远程桌面（RDP）环境下会自动回退到 Direct2D 软件光栅渲染，依然保持 ClearType 清晰字体与流畅响应。
@@ -47,7 +47,7 @@
 
 在 Windows Server 2025 Datacenter（Intel Xeon Gold 6148 16C / 15.62 GB RAM）同机同负载下实测，详细方法见 [实机基准报告](docs/showcase/BENCHMARK.md)：
 
-| 对比项 | Pulse v0.1.0 | Windows 原生 Taskmgr.exe |
+| 对比项 | Velt v0.1.0 | Windows 原生 Taskmgr.exe |
 | :--- | :---: | :---: |
 | **单文件体积** | **905.5 KB**（零外部依赖） | 5.30 MB |
 | **冷启动耗时（3 次中位数）** | **146.8 ms** | 1935.9 ms |
@@ -66,7 +66,7 @@
 | `Delete` | 结束当前选中的进程 |
 | `F5` | 立即手动刷新当前视图 |
 | `Esc` | 关闭当前弹窗/菜单、清空搜索或收起检查器 |
-| `pulse.exe --recover-taskmgr` | 若曾启用接管系统任务管理器（IFEO），运行此命令可一键恢复原生 `taskmgr.exe` |
+| `velt.exe --recover-taskmgr` | 若曾启用接管系统任务管理器（IFEO），运行此命令可一键恢复原生 `taskmgr.exe` |
 
 更细的设置项和排障说明见 [使用说明](docs/user-guide.md)。
 
@@ -82,26 +82,26 @@
 
 | Crate | 职责说明 |
 | :--- | :--- |
-| `crates/pulse-core` | Windows 系统遥测与底层控制（`NtQuerySystemInformation`、CPU/内存/GPU/网络采样、进程与服务控制、内存清理、文件占用与端口查询），纯后端无 UI 依赖 |
-| `crates/pulse-state` | 快照状态管理、60 秒固定容量环形缓冲、应用聚合与 PPID 进程树构建、过滤与排序逻辑 |
-| `crates/pulse-win32` | 无边框圆角 Win32 主窗口、Per-Monitor V2 DPI 适配、托盘图标与悬浮窗窗口、IME 候选框定位、IFEO 与按需提权 |
-| `crates/pulse-ui` | 基于 `taffy` Flexbox 布局与 Direct2D / DirectWrite 绘制管线（硬件优先 + 软件光栅自动回退）、浅/暗双主题、虚拟化列表与图表 |
-| `crates/pulse-app` | 二进制入口，负责串联 `pulse-win32`、`pulse-ui`、`pulse-state` 与 `pulse-core` |
+| `crates/velt-core` | Windows 系统遥测与底层控制（`NtQuerySystemInformation`、CPU/内存/GPU/网络采样、进程与服务控制、内存清理、文件占用与端口查询），纯后端无 UI 依赖 |
+| `crates/velt-state` | 快照状态管理、60 秒固定容量环形缓冲、应用聚合与 PPID 进程树构建、过滤与排序逻辑 |
+| `crates/velt-win32` | 无边框圆角 Win32 主窗口、Per-Monitor V2 DPI 适配、托盘图标与悬浮窗窗口、IME 候选框定位、IFEO 与按需提权 |
+| `crates/velt-ui` | 基于 `taffy` Flexbox 布局与 Direct2D / DirectWrite 绘制管线（硬件优先 + 软件光栅自动回退）、浅/暗双主题、虚拟化列表与图表 |
+| `crates/velt-app` | 二进制入口，负责串联 `velt-win32`、`velt-ui`、`velt-state` 与 `velt-core` |
 
 ### 本地开发、测试与发布构建
 
 ```bash
 # 本地开发运行（Debug 模式不嵌入 UAC 清单，免弹窗直接调试）
-cargo run -p pulse-app
+cargo run -p velt-app
 
 # 运行全量单元测试（同样无需提权）
 cargo test --workspace
 
-# 编译 Release 单文件（仅 Release 构建会自动嵌入 pulse.manifest 管理员权限清单）
+# 编译 Release 单文件（仅 Release 构建会自动嵌入 velt.manifest 管理员权限清单）
 cargo build --release
 ```
 
-Release 编译产物位于 `target/release/pulse.exe`。
+Release 编译产物位于 `target/release/velt.exe`。
 
 ### 参与贡献
 

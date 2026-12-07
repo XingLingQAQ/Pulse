@@ -1,4 +1,4 @@
-# Pulse v0.1.0 实机性能基准与截图清单
+# Velt v0.1.0 实机性能基准与截图清单
 
 ## 测试环境与方法
 
@@ -6,17 +6,17 @@
 - **处理器**：Intel(R) Xeon(R) Gold 6148 CPU @ 2.40GHz（16 核 / 16 线程）
 - **物理内存**：15.62 GB
 - **被测对象**：
-  - `D:\Project\pulse\target\release\pulse.exe`（v0.1.0，零外部运行库依赖）
+  - `D:\Project\pulse\target\release\velt.exe`（v0.1.0，零外部运行库依赖）
   - `C:\Windows\System32\Taskmgr.exe`（Windows 原生任务管理器）
 - **采集条件**：
-  - 同一台机器、同一系统负载下串行采集，Pulse 使用独立临时 `APPDATA` 目录，默认进程页与 `1000 ms` 采样间隔，不读写用户真实配置。
+  - 同一台机器、同一系统负载下串行采集，Velt 使用独立临时 `APPDATA` 目录，默认进程页与 `1000 ms` 采样间隔，不读写用户真实配置。
   - **冷启动耗时**：从 `Start-Process` 启动进程起，每 5 ms 轮询直到主窗口句柄有效且 `IsWindowVisible` 为 `true`，连续实测 3 次取中位数与均值。
   - **开窗稳态与 CPU**：主窗口可见后连续运行 10 秒，采集 `PrivateMemorySize64`、`WorkingSet64`，并通过 10 秒前后 `TotalProcessorTime` 差值除以 `采样时长 × 16 逻辑核心` 计算整机 CPU 占比均值。
   - **最小化内存**：调用 `ShowWindow(hwnd, SW_MINIMIZE)` 最小化并等待 5 秒后采集 `PrivateMemorySize64` 与 `WorkingSet64`。
 
-## 实测性能对比（Pulse v0.1.0 vs 原生 Taskmgr.exe）
+## 实测性能对比（Velt v0.1.0 vs 原生 Taskmgr.exe）
 
-| 指标 | Pulse v0.1.0 | Windows 原生 Taskmgr.exe | 实测差异 |
+| 指标 | Velt v0.1.0 | Windows 原生 Taskmgr.exe | 实测差异 |
 | :--- | :---: | :---: | :--- |
 | **单文件体积** | **905.5 KB**（927,232 B，零外部依赖） | 5.30 MB（5,554,992 B，依赖系统 WinUI/Shell 组件） | 体积约 **1/6**（小 83.3%） |
 | **冷启动耗时（3 次）** | 208.6 / 130.1 / 146.8 ms | 1935.9 / 1934.0 / 1995.0 ms | — |
@@ -44,11 +44,11 @@
 
 ## 社区发帖文案草稿（linux.do / GitHub Release）
 
-> **标题参考**：开源一个不到 1 MB 的 Rust 原生 Windows 任务管理器：Pulse v0.1.0（附与原生 Taskmgr 实机对比）
+> **标题参考**：开源一个不到 1 MB 的 Rust 原生 Windows 任务管理器：Velt v0.1.0（附与原生 Taskmgr 实机对比）
 
-前阵子受不了 Windows 11 任务管理器越做越慢，点开常要等一两秒，顺手用 Rust + Direct2D 写了个轻量替代品 **Pulse**，目前整理出第一个相对完整的 **v0.1.0**（MIT 开源）。
+前阵子受不了 Windows 11 任务管理器越做越慢，点开常要等一两秒，顺手用 Rust + Direct2D 写了个轻量替代品 **Velt**，目前整理出第一个相对完整的 **v0.1.0**（MIT 开源）。
 
-没有多余的运行时依赖，编译出来就是一个 **905.5 KB** 的单文件 `pulse.exe`。
+没有多余的运行时依赖，编译出来就是一个 **905.5 KB** 的单文件 `velt.exe`。
 
 ### 做了哪些实用功能
 
@@ -62,10 +62,10 @@
 
 在 Windows Server 2025（Xeon Gold 6148 16C / 16 GB RAM）同环境下实测：
 
-- **单文件体积**：Pulse **905.5 KB** vs Taskmgr **5.30 MB**
-- **冷启动到窗口可见（3 次中位数）**：Pulse **146.8 ms** vs Taskmgr **1935.9 ms**（快约 13.2 倍）
-- **开窗稳态内存**：Pulse 专用 **28.25 MB** / 工作集 **61.50 MB** vs Taskmgr 专用 **53.70 MB** / 工作集 **128.29 MB**
-- **最小化 5 秒后总工作集**：Pulse **7.85 MB** vs Taskmgr **144.69 MB**
-- **静置 10 秒 CPU 均值**：Pulse **1.36%** vs Taskmgr **5.14%**
+- **单文件体积**：Velt **905.5 KB** vs Taskmgr **5.30 MB**
+- **冷启动到窗口可见（3 次中位数）**：Velt **146.8 ms** vs Taskmgr **1935.9 ms**（快约 13.2 倍）
+- **开窗稳态内存**：Velt 专用 **28.25 MB** / 工作集 **61.50 MB** vs Taskmgr 专用 **53.70 MB** / 工作集 **128.29 MB**
+- **最小化 5 秒后总工作集**：Velt **7.85 MB** vs Taskmgr **144.69 MB**
+- **静置 10 秒 CPU 均值**：Velt **1.36%** vs Taskmgr **5.14%**
 
 项目还在持续打磨中，欢迎大家试用、提 Issue 或 PR 交流。

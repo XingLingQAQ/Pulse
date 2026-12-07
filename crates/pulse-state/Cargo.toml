@@ -1,8 +1,0 @@
-[package]
-name = "pulse-state"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-pulse-core = { workspace = true }

@@ -51,32 +51,32 @@ jobs:
         with:
           key: nightly-${{ matrix.target }}
 
-      - name: Build portable pulse.exe (${{ matrix.arch }})
+      - name: Build portable velt.exe (${{ matrix.arch }})
         shell: bash
         env:
           RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF -Clink-arg=/DEBUG:NONE"
         run: |
-          cargo build --release --target ${{ matrix.target }} -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -p pulse-app
+          cargo build --release --target ${{ matrix.target }} -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -p velt-app
 
       - name: Build custom installer (${{ matrix.arch }})
         shell: bash
         env:
-          PULSE_PAYLOAD_PATH: ${{ github.workspace }}/target/${{ matrix.target }}/release/pulse.exe
+          VELT_PAYLOAD_PATH: ${{ github.workspace }}/target/${{ matrix.target }}/release/velt.exe
           RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF -Clink-arg=/DEBUG:NONE"
         run: |
-          cargo build --release --target ${{ matrix.target }} -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -p pulse-setup
+          cargo build --release --target ${{ matrix.target }} -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -p velt-setup
 
       - name: Stage release binaries
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/pulse.exe" "dist/pulse-${RELEASE_TAG}-${{ matrix.arch }}.exe"
-          cp "target/${{ matrix.target }}/release/pulse-setup.exe" "dist/pulse-${RELEASE_TAG}-${{ matrix.arch }}-setup.exe"
+          cp "target/${{ matrix.target }}/release/velt.exe" "dist/velt-${RELEASE_TAG}-${{ matrix.arch }}.exe"
+          cp "target/${{ matrix.target }}/release/velt-setup.exe" "dist/velt-${RELEASE_TAG}-${{ matrix.arch }}-setup.exe"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: pulse-${{ matrix.arch }}
+          name: velt-${{ matrix.arch }}
           path: dist/*.exe
 
   publish:
@@ -192,10 +192,10 @@ jobs:
 
           assets_dir = Path("release-assets")
           expected_files = [
-              (f"pulse-{tag}-x64.exe", "Windows x64 便携版（单文件直接运行）"),
-              (f"pulse-{tag}-x64-setup.exe", "Windows x64 安装包（含卸载程序与任务管理器替换向导）"),
-              (f"pulse-{tag}-arm64.exe", "Windows ARM64 便携版（单文件直接运行）"),
-              (f"pulse-{tag}-arm64-setup.exe", "Windows ARM64 安装包（含卸载程序与任务管理器替换向导）"),
+              (f"velt-{tag}-x64.exe", "Windows x64 便携版（单文件直接运行）"),
+              (f"velt-{tag}-x64-setup.exe", "Windows x64 安装包（含卸载程序与任务管理器替换向导）"),
+              (f"velt-{tag}-arm64.exe", "Windows ARM64 便携版（单文件直接运行）"),
+              (f"velt-{tag}-arm64-setup.exe", "Windows ARM64 安装包（含卸载程序与任务管理器替换向导）"),
           ]
 
           def fmt_size(num_bytes: int) -> str:
@@ -222,7 +222,7 @@ jobs:
 
           lines.append("### 提示")
           lines.append(
-              "如果此前开启了「替换系统任务管理器（IFEO）」，应用内更新、覆盖安装和卸载都会自动同步或恢复原生任务管理器；若遇到极端异常需要手动恢复，请以管理员身份运行 `pulse.exe --recover-taskmgr`。"
+              "如果此前开启了「替换系统任务管理器（IFEO）」，应用内更新、覆盖安装和卸载都会自动同步或恢复原生任务管理器；若遇到极端异常需要手动恢复，请以管理员身份运行 `velt.exe --recover-taskmgr`。"
           )
           lines.append("")
 
@@ -242,5 +242,5 @@ jobs:
             gh release edit "${TAG}" --notes-file release_notes.md
             gh release upload "${TAG}" release-assets/*.exe release-assets/SHA256SUMS.txt --clobber
           else
-            gh release create "${TAG}" release-assets/*.exe release-assets/SHA256SUMS.txt --title "Pulse ${TAG}" --notes-file release_notes.md
+            gh release create "${TAG}" release-assets/*.exe release-assets/SHA256SUMS.txt --title "Velt ${TAG}" --notes-file release_notes.md
           fi

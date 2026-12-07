@@ -1,0 +1,1616 @@
+//! Win32 windowing shell for Velt: borderless rounded main window, Per-Monitor V2 DPI,
+//! Chinese IME candidate positioning, floating pill window, popup menus, and tray lifecycle.
+
+mod pill;
+mod popup_menu;
+pub use pill::{
+    PillHandler, apply_pill_region, compute_taskbar_dock_rect, create_pill_window,
+    destroy_pill_window, is_foreground_fullscreen, resize_pill_window, set_pill_opacity,
+    set_pill_visible, sync_pill_dock_position, toggle_main_window_visibility,
+};
+pub use popup_menu::{PopupMenuHandler, show_popup_menu};
+
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateBitmap, DeleteObject, EndPaint, GetMonitorInfoW, HGDIOBJ, InvalidateRect,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, ScreenToClient,
+};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow,
+    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::Ime::{
+    CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext,
+    ImmSetCandidateWindow, ImmSetCompositionWindow,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+    FileOpenDialog, HDROP, IFileOpenDialog, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH, Shell_NotifyIconW, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::HICON;
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DispatchMessageW, EnumWindows, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO,
+    FindWindowW, FlashWindowEx, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON,
+    IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_SHARED,
+    LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, MSGFLT_ALLOW,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SC_MAXIMIZE, SC_RESTORE,
+    SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WindowFromPoint,
+};
+use windows_core::{PCWSTR, PWSTR, w};
+
+pub const WM_APP_SNAPSHOT: u32 = WM_APP + 1;
+const WM_APP_TRAY: u32 = WM_APP + 2;
+pub const WM_APP_ICON_READY: u32 = WM_APP + 3;
+const WM_APP_VISIBILITY: u32 = WM_APP + 4;
+const FORCE_CLOSE_WPARAM: usize = 0x5055_4C53;
+pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP + 5;
+const ANIM_TIMER_ID: usize = 1;
+const CARET_TIMER_ID: usize = 2;
+const ICON_TIMER_ID: usize = 3;
+const TRAY_ICON_ID: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayIconStyle {
+    AppIcon = 0,
+    MinimalBars = 1,
+    MinimalNumber = 2,
+}
+
+impl TrayIconStyle {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::AppIcon,
+            2 => Self::MinimalNumber,
+            _ => Self::MinimalBars,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayMenuCmd {
+    ToggleMainWindow,
+    ToggleFloatingPill,
+    CleanMemoryGentle,
+    CleanMemoryDeep,
+    FlushDns,
+    ToggleTheme,
+    ToggleAlwaysOnTop,
+    RestartElevated,
+    Exit,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrayMenuState {
+    pub pill_enabled: bool,
+    pub always_on_top: bool,
+    pub is_elevated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorKind {
+    Arrow,
+    Hand,
+    IBeam,
+    Cross,
+    SizeWE,
+}
+
+pub struct WindowConfig {
+    pub title: String,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: i32,
+    pub height: i32,
+    pub min_width: i32,
+    pub min_height: i32,
+    pub maximized: bool,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            title: "Velt".to_string(),
+            x: None,
+            y: None,
+            width: 1240,
+            height: 780,
+            min_width: 720,
+            min_height: 480,
+            maximized: false,
+        }
+    }
+}
+
+/// Win32 event callbacks implemented by the application shell on the UI thread.
+pub trait WindowHandler: 'static {
+    fn on_create(&mut self, hwnd: HWND, dpi: u32);
+    fn on_paint(&mut self, hwnd: HWND);
+    fn on_resize(&mut self, hwnd: HWND, width: u32, height: u32);
+    fn on_dpi_changed(&mut self, hwnd: HWND, dpi: u32);
+    fn on_mouse_move(&mut self, hwnd: HWND, x: f32, y: f32);
+    fn on_mouse_down(&mut self, hwnd: HWND, x: f32, y: f32);
+    fn on_mouse_up(&mut self, hwnd: HWND, x: f32, y: f32);
+    fn on_mouse_right_up(&mut self, hwnd: HWND, x: f32, y: f32);
+    fn on_mouse_double_click(&mut self, hwnd: HWND, x: f32, y: f32);
+    fn on_mouse_wheel(&mut self, hwnd: HWND, x: f32, y: f32, delta: f32);
+    fn on_capture_lost(&mut self, _hwnd: HWND) {}
+    fn on_focus_changed(&mut self, _hwnd: HWND, _focused: bool) {}
+    fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool);
+    fn on_char(&mut self, hwnd: HWND, ch: char);
+    fn on_timer(&mut self, hwnd: HWND);
+    fn on_caret_timer(&mut self, _hwnd: HWND) {}
+    fn on_files_dropped(&mut self, hwnd: HWND, paths: Vec<String>);
+    fn on_snapshot_ready(&mut self, hwnd: HWND);
+    fn on_icon_ready(&mut self, hwnd: HWND) {
+        let _ = hwnd;
+    }
+    fn on_hidden_to_tray(&mut self);
+    fn on_close_requested(&mut self, _hwnd: HWND) -> bool {
+        true
+    }
+    fn is_drag_region(&self, x: f32, y: f32) -> bool;
+    fn cursor_at(&self, _x: f32, _y: f32) -> CursorKind {
+        CursorKind::Arrow
+    }
+    fn ime_position(&self) -> Option<(f32, f32)>;
+    fn tray_menu_state(&self) -> TrayMenuState {
+        TrayMenuState::default()
+    }
+    fn on_tray_menu_cmd(&mut self, _hwnd: HWND, _cmd: TrayMenuCmd) {}
+    fn on_tray_right_click(&mut self, _hwnd: HWND) {}
+}
+
+static ANIM_PERIOD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_animation_timer(hwnd: HWND, active: bool) {
+    // SAFETY: SetTimer/KillTimer manage a 10ms UI timer on the window handle only while animating,
+    // paired with timeBeginPeriod(1)/timeEndPeriod(1) to avoid 15.6ms Windows timer jitter.
+    unsafe {
+        if active {
+            if !ANIM_PERIOD_ACTIVE.swap(true, Ordering::Relaxed) {
+                let _ = timeBeginPeriod(1);
+            }
+            let _ = SetTimer(Some(hwnd), ANIM_TIMER_ID, 10, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+            if ANIM_PERIOD_ACTIVE.swap(false, Ordering::Relaxed) {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+pub fn set_caret_timer(hwnd: HWND, active: bool) {
+    // SAFETY: SetTimer/KillTimer manage a 530ms caret blink timer only while a text input is focused.
+    unsafe {
+        if active {
+            let _ = SetTimer(Some(hwnd), CARET_TIMER_ID, 530, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), CARET_TIMER_ID);
+        }
+    }
+}
+
+pub fn pick_files_dialog(hwnd: HWND) -> Vec<String> {
+    let mut buf = vec![0u16; 32768];
+    let filter = to_wide("所有文件 (*.*)\0*.*\0");
+    let title = to_wide("选择要检查占用的文件（可多选）");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_ALLOWMULTISELECT
+            | OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: ofn points to valid NUL-terminated strings and a writable 32K UTF-16 buffer.
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for (idx, &ch) in buf.iter().enumerate() {
+        if ch == 0 {
+            if idx == start {
+                break;
+            }
+            parts.push(String::from_utf16_lossy(&buf[start..idx]));
+            start = idx + 1;
+        }
+    }
+    match parts.len() {
+        0 => Vec::new(),
+        1 => parts,
+        _ => {
+            let dir = &parts[0];
+            parts[1..]
+                .iter()
+                .map(|name| format!("{}\\{}", dir.trim_end_matches(['\\', '/']), name))
+                .collect()
+        }
+    }
+}
+
+pub fn pick_folder_dialog(hwnd: HWND) -> Option<String> {
+    // SAFETY: Standard STA COM FileOpenDialog with FOS_PICKFOLDERS; paired CoUninitialize on exit.
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr.is_ok();
+        let result = (|| -> Option<String> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)
+                .ok()?;
+            dialog.SetTitle(w!("选择要检查占用的文件夹")).ok()?;
+            if dialog.Show(Some(hwnd)).is_err() {
+                return None;
+            }
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            path
+        })();
+        if need_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+pub fn open_file_location(exe_path: &str) -> bool {
+    if exe_path.is_empty() {
+        return false;
+    }
+    let args = to_wide(&format!("/select,\"{exe_path}\""));
+    // SAFETY: explorer.exe /select,"path" opens Explorer highlighting the target binary.
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    res.0 as isize > 32
+}
+
+struct WindowState<H: WindowHandler> {
+    handler: H,
+    min_width: i32,
+    min_height: i32,
+    dpi: u32,
+    tray_added: bool,
+    resources_released: bool,
+    pending_surrogate: Option<u16>,
+    adopted: Arc<AtomicBool>,
+    icon_pending: bool,
+    size: (u32, u32, u32),
+}
+
+pub fn post_snapshot_ready(raw_hwnd: isize) {
+    let hwnd = HWND(raw_hwnd as *mut c_void);
+    if !hwnd.0.is_null() {
+        // SAFETY: PostMessageW with WM_APP_SNAPSHOT is thread-safe for a live window handle.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_SNAPSHOT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn post_icon_ready(raw_hwnd: isize) {
+    let hwnd = HWND(raw_hwnd as *mut c_void);
+    if !hwnd.0.is_null() {
+        // SAFETY: PostMessageW with WM_APP_ICON_READY is thread-safe for a live window handle.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_ICON_READY, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn invalidate(hwnd: HWND) {
+    // SAFETY: InvalidateRect marks the client area dirty without erasing background.
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+pub fn hide_to_tray(hwnd: HWND) {
+    // SAFETY: Hiding the main window lets the app release Direct2D surfaces while staying in tray.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+pub fn restore_from_tray(hwnd: HWND) {
+    // SAFETY: hwnd is a live main window handle on the UI thread.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn restore_and_focus_window(hwnd: HWND) {
+    // SAFETY: hwnd is a valid live main window handle.
+    unsafe {
+        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(hwnd);
+        if !SetForegroundWindow(hwnd).as_bool() {
+            let fi = FLASHWINFO {
+                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                hwnd,
+                dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                uCount: 3,
+                dwTimeout: 0,
+            };
+            let _ = FlashWindowEx(&fi);
+        }
+    }
+}
+
+pub fn toggle_maximize_window(hwnd: HWND) {
+    // SAFETY: hwnd is a valid window handle on the UI thread.
+    unsafe {
+        let cmd = if IsZoomed(hwnd).as_bool() {
+            SC_RESTORE
+        } else {
+            SC_MAXIMIZE
+        };
+        let _ = SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(cmd as usize)), None);
+    }
+}
+
+pub fn close_window(hwnd: HWND) {
+    // SAFETY: Posting WM_CLOSE to a valid window handle is thread-safe.
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn force_close_window(hwnd: HWND) {
+    // SAFETY: Posting WM_CLOSE with FORCE_CLOSE_WPARAM to a valid window handle.
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(FORCE_CLOSE_WPARAM), LPARAM(0));
+    }
+}
+
+pub fn set_capture(hwnd: HWND) {
+    // SAFETY: hwnd is a valid window handle on the UI thread.
+    unsafe {
+        SetCapture(hwnd);
+    }
+}
+
+pub fn release_capture() {
+    // SAFETY: Releases mouse capture held by the calling thread.
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+}
+
+pub fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide = to_wide(text);
+    let byte_len = wide.len() * size_of::<u16>();
+    // SAFETY: Standard Win32 clipboard ownership transfer via GlobalAlloc(GMEM_MOVEABLE).
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = SetClipboardData(
+            CF_UNICODETEXT,
+            Some(windows::Win32::Foundation::HANDLE(hmem.0)),
+        )
+        .is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(hmem));
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+pub fn read_from_clipboard(hwnd: HWND) -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: Standard Win32 clipboard read for CF_UNICODETEXT, bounded by GlobalSize.
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+            return None;
+        }
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return None;
+        }
+        let result = GetClipboardData(CF_UNICODETEXT).ok().and_then(|handle| {
+            let hglobal = HGLOBAL(handle.0);
+            let max_units = (GlobalSize(hglobal) / size_of::<u16>()).min(32768);
+            if max_units == 0 {
+                return None;
+            }
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let raw = std::slice::from_raw_parts(ptr, max_units);
+            let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+            let text = String::from_utf16_lossy(&raw[..len]);
+            let _ = GlobalUnlock(hglobal);
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub maximized: bool,
+}
+
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: self.0 is a valid mutex handle owned by this guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
+    // SAFETY: CreateMutexW with a static local-session mutex name is safe.
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, w!("Local\\VeltTaskManagerSingleInstance"))
+        else {
+            return None;
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
+pub fn activate_existing_instance() -> bool {
+    // SAFETY: FindWindowW + PostMessageW with a custom WM_APP message is safe.
+    unsafe {
+        let Ok(hwnd) = FindWindowW(w!("VeltMainWindowClass"), None) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        PostMessageW(Some(hwnd), WM_APP_ACTIVATE_INSTANCE, WPARAM(0), LPARAM(0)).is_ok()
+    }
+}
+
+pub fn get_window_bounds(hwnd: HWND) -> Option<WindowBounds> {
+    // SAFETY: Standard GetWindowRect / IsZoomed / GetWindowPlacement queries on a valid HWND.
+    unsafe {
+        let maximized = IsZoomed(hwnd).as_bool();
+        if maximized {
+            let mut wp = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                let r = wp.rcNormalPosition;
+                return Some(WindowBounds {
+                    x: r.left,
+                    y: r.top,
+                    w: (r.right - r.left).max(1),
+                    h: (r.bottom - r.top).max(1),
+                    maximized: true,
+                });
+            }
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        Some(WindowBounds {
+            x: rect.left,
+            y: rect.top,
+            w: (rect.right - rect.left).max(1),
+            h: (rect.bottom - rect.top).max(1),
+            maximized,
+        })
+    }
+}
+
+pub fn close_and_wait_takeover(old_pid: u32) -> Option<SingleInstanceGuard> {
+    unsafe extern "system" fn enum_close_cb(hwnd: HWND, lparam: LPARAM) -> windows_core::BOOL {
+        let target_pid = lparam.0 as u32;
+        let mut pid = 0u32;
+        // SAFETY: Standard Win32 window enumeration callback inspecting PID and class name.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == target_pid {
+                let mut cls = [0u16; 64];
+                let len = GetClassNameW(hwnd, &mut cls);
+                if len > 0
+                    && String::from_utf16_lossy(&cls[..len as usize]) == "VeltMainWindowClass"
+                {
+                    let _ =
+                        PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(FORCE_CLOSE_WPARAM), LPARAM(0));
+                }
+            }
+        }
+        windows_core::BOOL(1)
+    }
+
+    // SAFETY: EnumWindows + OpenProcess(PROCESS_SYNCHRONIZE) + WaitForSingleObject are safe on valid PIDs.
+    unsafe {
+        let _ = EnumWindows(Some(enum_close_cb), LPARAM(old_pid as isize));
+        if let Ok(proc_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) {
+            let _ = WaitForSingleObject(proc_handle, 3000);
+            let _ = CloseHandle(proc_handle);
+        }
+    }
+
+    for _ in 0..10 {
+        if let Some(guard) = try_acquire_single_instance() {
+            return Some(guard);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    None
+}
+
+pub fn relaunch_elevated_with_args(args: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_w = to_wide(&exe.to_string_lossy());
+    let args_w = to_wide(args);
+    let params = if args.is_empty() {
+        PCWSTR::null()
+    } else {
+        PCWSTR(args_w.as_ptr())
+    };
+    // SAFETY: Standard ShellExecuteW("runas") UAC elevation request for the current binary.
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(exe_w.as_ptr()),
+            params,
+            None,
+            SW_SHOW,
+        )
+    };
+    res.0 as isize > 32
+}
+
+pub fn relaunch_elevated() -> bool {
+    relaunch_elevated_with_args("")
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn load_app_icon(size: i32) -> HICON {
+    // SAFETY: Loads the embedded application icon (ID 1) from the current module or falls back to IDI_APPLICATION.
+    unsafe {
+        let Ok(hinstance) = GetModuleHandleW(None) else {
+            return LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        };
+        let flags = if size == 0 {
+            LR_DEFAULTSIZE | LR_DEFAULTCOLOR | LR_SHARED
+        } else {
+            LR_DEFAULTCOLOR | LR_SHARED
+        };
+        if let Ok(handle) = LoadImageW(
+            Some(hinstance.into()),
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
+            IMAGE_ICON,
+            size,
+            size,
+            flags,
+        ) && !handle.is_invalid()
+        {
+            return HICON(handle.0);
+        }
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+    }
+}
+
+pub fn is_shift_down() -> bool {
+    // SAFETY: GetKeyState reads the thread message queue key state for VK_SHIFT.
+    unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+fn add_tray_icon(hwnd: HWND) -> bool {
+    // SAFETY: Registers a standard Win32 taskbar notification icon for this HWND.
+    unsafe {
+        let icon = load_app_icon(16);
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_APP_TRAY,
+            hIcon: icon,
+            ..Default::default()
+        };
+        let tip: Vec<u16> = "Velt 任务管理器".encode_utf16().collect();
+        let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
+        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    // SAFETY: hwnd is the window handle that registered TRAY_ICON_ID via Shell_NotifyIconW(NIM_ADD).
+    unsafe {
+        let nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            ..Default::default()
+        };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+pub fn set_window_topmost(hwnd: HWND, topmost: bool) {
+    // SAFETY: hwnd is a valid window handle on the UI thread.
+    unsafe {
+        let insert = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32, style: TrayIconStyle) {
+    type TrayIconKey = (isize, TrayIconStyle, u32, u32, u32, u32, bool);
+    thread_local! {
+        static LAST: Cell<Option<TrayIconKey>> = const { Cell::new(None) };
+    }
+    let key = (
+        hwnd.0 as isize,
+        style,
+        cpu_pct.round() as u32,
+        mem_pct.round() as u32,
+        (cpu_pct.clamp(0.0, 100.0) / 10.0).round() as u32,
+        (mem_pct.clamp(0.0, 100.0) / 10.0).round() as u32,
+        cpu_pct >= 85.0,
+    );
+    let previous = LAST.with(Cell::get);
+    if previous == Some(key) {
+        return;
+    }
+    let icon_changed = previous.is_none_or(|old| {
+        old.0 != key.0
+            || old.1 != key.1
+            || match style {
+                TrayIconStyle::AppIcon => false,
+                TrayIconStyle::MinimalBars => {
+                    (old.4.max(1), old.5.max(1)) != (key.4.max(1), key.5.max(1))
+                }
+                TrayIconStyle::MinimalNumber => (old.2.min(99), old.6) != (key.2.min(99), key.6),
+            }
+    });
+    let tip_str = format!("Velt · CPU {cpu_pct:.0}% · 内存 {mem_pct:.0}%");
+    // SAFETY: Shell copies the icon; only dynamically created icons are owned here.
+    let set_icon_and_tip = |hicon: HICON| unsafe {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: if icon_changed {
+                NIF_ICON | NIF_TIP
+            } else {
+                NIF_TIP
+            },
+            hIcon: hicon,
+            ..Default::default()
+        };
+        for (out, unit) in nid.szTip.iter_mut().take(127).zip(tip_str.encode_utf16()) {
+            *out = unit;
+        }
+        if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+            LAST.with(|last| last.set(Some(key)));
+        }
+        if icon_changed && style != TrayIconStyle::AppIcon {
+            let _ = DestroyIcon(hicon);
+        }
+    };
+
+    if !icon_changed {
+        set_icon_and_tip(HICON::default());
+        return;
+    }
+
+    if style == TrayIconStyle::AppIcon {
+        set_icon_and_tip(load_app_icon(16));
+        return;
+    }
+
+    const W: usize = 16;
+    const H: usize = 16;
+    let mut pixels = [0u32; W * H];
+
+    let is_corner = |x: usize, y: usize| -> bool { (x == 0 || x == 15) && (y == 0 || y == 15) };
+
+    for y in 0..H {
+        for x in 0..W {
+            if is_corner(x, y) {
+                pixels[y * W + x] = 0x0000_0000;
+                continue;
+            }
+            let rim = x == 0
+                || x == 15
+                || y == 0
+                || y == 15
+                || ((x == 1 || x == 14) && (y == 1 || y == 14));
+            pixels[y * W + x] = if rim {
+                0xFFD4_D8E1
+            } else if y < 10 {
+                0xFFFF_FFFF
+            } else {
+                0xFFF2_F4F8
+            };
+        }
+    }
+
+    match style {
+        TrayIconStyle::AppIcon => unreachable!(),
+        TrayIconStyle::MinimalBars => {
+            let cpu_rows = ((cpu_pct.clamp(0.0, 100.0) / 100.0) * 10.0).round() as usize;
+            let mem_rows = ((mem_pct.clamp(0.0, 100.0) / 100.0) * 10.0).round() as usize;
+            for y in 3..=12 {
+                let from_bottom = 12usize.saturating_sub(y);
+                for x in 3..=6 {
+                    pixels[y * W + x] = if from_bottom < cpu_rows.max(1) {
+                        0xFF25_63EB
+                    } else {
+                        0xFFE5_E7EB
+                    };
+                }
+                for x in 9..=12 {
+                    pixels[y * W + x] = if from_bottom < mem_rows.max(1) {
+                        0xFF18_181B
+                    } else {
+                        0xFFE5_E7EB
+                    };
+                }
+            }
+        }
+        TrayIconStyle::MinimalNumber => {
+            let cpu_val = (cpu_pct.round().clamp(0.0, 99.0)) as u8;
+            let d1 = cpu_val / 10;
+            let d2 = cpu_val % 10;
+            let high_load = cpu_pct >= 85.0;
+            if high_load {
+                for y in 1..15 {
+                    for x in 1..15 {
+                        if !((x == 1 || x == 14) && (y == 1 || y == 14)) {
+                            pixels[y * W + x] = 0xFF25_63EB;
+                        }
+                    }
+                }
+            }
+            let fg = if high_load { 0xFFFF_FFFF } else { 0xFF11_1827 };
+            const DIGITS: [[u8; 5]; 10] = [
+                [0b111, 0b101, 0b101, 0b101, 0b111],
+                [0b010, 0b110, 0b010, 0b010, 0b111],
+                [0b111, 0b001, 0b111, 0b100, 0b111],
+                [0b111, 0b001, 0b111, 0b001, 0b111],
+                [0b101, 0b101, 0b111, 0b001, 0b001],
+                [0b111, 0b100, 0b111, 0b001, 0b111],
+                [0b111, 0b100, 0b111, 0b101, 0b111],
+                [0b111, 0b001, 0b001, 0b010, 0b010],
+                [0b111, 0b101, 0b111, 0b101, 0b111],
+                [0b111, 0b101, 0b111, 0b001, 0b111],
+            ];
+            let mut draw_digit = |digit: u8, ox: usize, oy: usize| {
+                let rows = DIGITS[(digit as usize).min(9)];
+                for (dy, &bits) in rows.iter().enumerate() {
+                    for dx in 0..3 {
+                        if (bits & (1 << (2 - dx))) != 0 {
+                            pixels[(oy + dy) * W + (ox + dx)] = fg;
+                        }
+                    }
+                }
+            };
+            draw_digit(d1, 4, 5);
+            draw_digit(d2, 9, 5);
+        }
+    }
+
+    let mask = [0u16; H];
+    // SAFETY: pixels is 16x16 32bpp BGRA; mask is 16x16 1bpp; all GDI handles are freed below.
+    unsafe {
+        let hbm_color = CreateBitmap(
+            W as i32,
+            H as i32,
+            1,
+            32,
+            Some(pixels.as_ptr().cast::<c_void>()),
+        );
+        let hbm_mask = CreateBitmap(
+            W as i32,
+            H as i32,
+            1,
+            1,
+            Some(mask.as_ptr().cast::<c_void>()),
+        );
+        if !hbm_color.is_invalid() && !hbm_mask.is_invalid() {
+            let ii = ICONINFO {
+                fIcon: true.into(),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: hbm_mask,
+                hbmColor: hbm_color,
+            };
+            if let Ok(hicon) = CreateIconIndirect(&ii) {
+                set_icon_and_tip(hicon);
+            }
+        }
+        if !hbm_color.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+        }
+        if !hbm_mask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
+        }
+    }
+}
+
+fn update_ime_candidate_pos(hwnd: HWND, x: i32, y: i32) {
+    // SAFETY: Standard IMM32 composition and candidate window positioning.
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if !himc.is_invalid() {
+            let form = COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: POINT { x, y },
+                rcArea: RECT::default(),
+            };
+            let _ = ImmSetCompositionWindow(himc, &form);
+            let cand = CANDIDATEFORM {
+                dwIndex: 0,
+                dwStyle: CFS_CANDIDATEPOS,
+                ptCurrentPos: POINT { x, y },
+                rcArea: RECT::default(),
+            };
+            let _ = ImmSetCandidateWindow(himc, &cand);
+            let _ = ImmReleaseContext(hwnd, himc);
+        }
+    }
+}
+
+pub fn begin_window_spy(hwnd: HWND) {
+    // SAFETY: hwnd is a valid window handle on the UI thread; IDC_CROSS is a standard system cursor.
+    unsafe {
+        SetCapture(hwnd);
+        if let Ok(cur) = LoadCursorW(None, IDC_CROSS) {
+            SetCursor(Some(cur));
+        }
+    }
+}
+
+pub fn end_window_spy_at_cursor(main_hwnd: HWND) -> Option<u32> {
+    // SAFETY: Releases capture and queries the window/PID at the current cursor position.
+    unsafe {
+        let _ = ReleaseCapture();
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        let target = WindowFromPoint(pt);
+        if target.is_invalid() {
+            return None;
+        }
+        let root = GetAncestor(target, GA_ROOT);
+        let picked = if root.is_invalid() { target } else { root };
+        if picked == main_hwnd {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(picked, Some(&mut pid));
+        if pid > 0 { Some(pid) } else { None }
+    }
+}
+
+pub fn show_message_box(title: &str, text: &str, is_error: bool) {
+    let title_w = to_wide(title);
+    let text_w = to_wide(text);
+    let flags = MB_OK
+        | if is_error {
+            MB_ICONERROR
+        } else {
+            MB_ICONINFORMATION
+        };
+    // SAFETY: text_w and title_w are NUL-terminated UTF-16 buffers that outlive MessageBoxW.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            flags,
+        );
+    }
+}
+
+pub fn launch_native_taskmgr() -> bool {
+    // SAFETY: "open" and "taskmgr.exe" are static NUL-terminated wide literals.
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("taskmgr.exe"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+        .0 as isize
+            > 32
+    }
+}
+
+/// Creates the borderless main window, initializes DWM/tray/IME, and runs the Win32 message loop.
+pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows_core::Result<()> {
+    // SAFETY: Standard Win32 process DPI awareness and window class registration.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let hinstance = GetModuleHandleW(None)?;
+        let class_name = to_wide("VeltMainWindowClass");
+        let title_wide = to_wide(&config.title);
+
+        let icon_big = load_app_icon(0);
+        let icon_sm = load_app_icon(16);
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(wnd_proc::<H>),
+            hInstance: hinstance.into(),
+            hIcon: icon_big,
+            hIconSm: icon_sm,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let adopted = Arc::new(AtomicBool::new(false));
+        let state = Box::new(WindowState {
+            handler,
+            min_width: config.min_width,
+            min_height: config.min_height,
+            dpi: 96,
+            tray_added: false,
+            resources_released: true,
+            pending_surrogate: None,
+            adopted: Arc::clone(&adopted),
+            icon_pending: false,
+            size: (0, 0, 0),
+        });
+        let state_ptr = Box::into_raw(state);
+
+        let style = WS_POPUP
+            | WS_THICKFRAME
+            | WS_MINIMIZEBOX
+            | WS_MAXIMIZEBOX
+            | WS_SYSMENU
+            | WS_CLIPCHILDREN;
+
+        let mut dpi = GetDpiForSystem();
+        let mut work_rect: Option<RECT> = None;
+        let target_pt = POINT {
+            x: config.x.unwrap_or(0),
+            y: config.y.unwrap_or(0),
+        };
+        let hmon = MonitorFromPoint(target_pt, MONITOR_DEFAULTTOPRIMARY);
+        if !hmon.is_invalid() {
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                work_rect = Some(mi.rcWork);
+            }
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && dpi_x >= 96
+            {
+                dpi = dpi_x;
+            }
+        }
+        let dpi = dpi.max(96);
+        let mut init_w = (config.width * dpi as i32 + 48) / 96;
+        let mut init_h = (config.height * dpi as i32 + 48) / 96;
+        if let Some(work) = work_rect {
+            let work_w = (work.right - work.left).max(1);
+            let work_h = (work.bottom - work.top).max(1);
+            init_w = init_w.min(work_w);
+            init_h = init_h.min(work_h);
+        }
+
+        let hwnd = match CreateWindowExW(
+            Default::default(),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title_wide.as_ptr()),
+            style,
+            config.x.unwrap_or(CW_USEDEFAULT),
+            config.y.unwrap_or(CW_USEDEFAULT),
+            init_w,
+            init_h,
+            None,
+            None,
+            Some(hinstance.into()),
+            Some(state_ptr as *const c_void),
+        ) {
+            Ok(hwnd) => hwnd,
+            Err(err) => {
+                if !adopted.load(Ordering::Acquire) {
+                    // SAFETY: WM_CREATE never took ownership of state_ptr.
+                    drop(Box::from_raw(state_ptr));
+                }
+                return Err(err);
+            }
+        };
+
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(icon_big.0 as isize)),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(icon_sm.0 as isize)),
+        );
+
+        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP_ACTIVATE_INSTANCE, MSGFLT_ALLOW, None);
+        let margins = MARGINS {
+            cxLeftWidth: 1,
+            cxRightWidth: 1,
+            cyTopHeight: 1,
+            cyBottomHeight: 1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let _ = ShowWindow(
+            hwnd,
+            if config.maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOW
+            },
+        );
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn wnd_proc<H: WindowHandler>(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        // SAFETY: Win32 passes a valid CREATESTRUCTW pointer in lparam during WM_CREATE.
+        let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        let state_ptr = cs.lpCreateParams as *mut WindowState<H>;
+        // SAFETY: state_ptr was allocated via Box::into_raw in run_window and stored in GWLP_USERDATA.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            if let Some(state) = state_ptr.as_mut() {
+                state.adopted.store(true, Ordering::Release);
+                let dpi = GetDpiForWindow(hwnd);
+                state.dpi = if dpi == 0 { 96 } else { dpi };
+                state.tray_added = add_tray_icon(hwnd);
+                DragAcceptFiles(hwnd, true);
+                state.handler.on_create(hwnd, state.dpi);
+            }
+        }
+        return LRESULT(0);
+    }
+
+    // SAFETY: GWLP_USERDATA holds the WindowState pointer from WM_CREATE until WM_DESTROY.
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState<H> };
+    // SAFETY: state_ptr is null before WM_CREATE / after WM_DESTROY, otherwise valid on the UI thread.
+    let Some(state) = (unsafe { state_ptr.as_mut() }) else {
+        // SAFETY: No WindowState attached yet or already destroyed; forward to DefWindowProcW.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+
+    match msg {
+        WM_NCCALCSIZE => LRESULT(0),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_GETMINMAXINFO => {
+            // SAFETY: Win32 passes a valid MINMAXINFO pointer in lparam for WM_GETMINMAXINFO.
+            let mmi = unsafe {
+                &mut *(lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO)
+            };
+            let scale = state.dpi.max(96) as f32 / 96.0;
+            mmi.ptMinTrackSize.x = (state.min_width as f32 * scale).round() as i32;
+            mmi.ptMinTrackSize.y = (state.min_height as f32 * scale).round() as i32;
+            LRESULT(0)
+        }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let mut rect = RECT::default();
+            // SAFETY: hwnd is valid and pt/rect are stack-allocated Win32 structs.
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let _ = GetClientRect(hwnd, &mut rect);
+            }
+            let border = ((6.0 * state.dpi as f32) / 96.0).round() as i32;
+            // SAFETY: hwnd is a valid window handle on the UI thread.
+            let maximized = unsafe { IsZoomed(hwnd).as_bool() };
+
+            if !maximized {
+                let left = pt.x < border;
+                let right = pt.x >= rect.right - border;
+                let top = pt.y < border;
+                let bottom = pt.y >= rect.bottom - border;
+                let hit = match (left, right, top, bottom) {
+                    (true, _, true, _) => Some(HTTOPLEFT),
+                    (_, true, true, _) => Some(HTTOPRIGHT),
+                    (true, _, _, true) => Some(HTBOTTOMLEFT),
+                    (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                    (true, _, _, _) => Some(HTLEFT),
+                    (_, true, _, _) => Some(HTRIGHT),
+                    (_, _, true, _) => Some(HTTOP),
+                    (_, _, _, true) => Some(HTBOTTOM),
+                    _ => None,
+                };
+                if let Some(h) = hit {
+                    return LRESULT(h as isize);
+                }
+            }
+
+            let scale = state.dpi as f32 / 96.0;
+            if state
+                .handler
+                .is_drag_region(pt.x as f32 / scale, pt.y as f32 / scale)
+            {
+                LRESULT(HTCAPTION as isize)
+            } else {
+                LRESULT(HTCLIENT as isize)
+            }
+        }
+        WM_SIZE => {
+            // SAFETY: defer cleanup until ShowWindow and any active handler have returned.
+            unsafe {
+                let hidden =
+                    wparam.0 == SIZE_MINIMIZED as usize || !IsWindowVisible(hwnd).as_bool();
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_APP_VISIBILITY,
+                    WPARAM(hidden as usize),
+                    LPARAM(0),
+                );
+            }
+            if wparam.0 != SIZE_MINIMIZED as usize {
+                let width = (lparam.0 & 0xFFFF) as u32;
+                let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                if width > 0 && height > 0 && state.size != (width, height, state.dpi) {
+                    state.size = (width, height, state.dpi);
+                    state.handler.on_resize(hwnd, width, height);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SHOWWINDOW => {
+            // SAFETY: hwnd owns this message queue; cleanup runs after ShowWindow returns.
+            unsafe {
+                let hidden = wparam.0 == 0 || IsIconic(hwnd).as_bool();
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_APP_VISIBILITY,
+                    WPARAM(hidden as usize),
+                    LPARAM(0),
+                );
+            }
+            LRESULT(0)
+        }
+        WM_APP_VISIBILITY => {
+            if wparam.0 == 0 {
+                state.resources_released = false;
+            } else if !state.resources_released {
+                state.resources_released = true;
+                state.handler.on_hidden_to_tray();
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xFFFF) as u32;
+            state.dpi = if dpi == 0 { 96 } else { dpi };
+            state.handler.on_dpi_changed(hwnd, state.dpi);
+            // SAFETY: Win32 passes a valid suggested RECT pointer in lparam for WM_DPICHANGED.
+            let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            // SAFETY: hwnd is a valid window handle and suggested bounds are finite screen coordinates.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let mut rc = RECT::default();
+                if GetClientRect(hwnd, &mut rc).is_ok() {
+                    let cw = (rc.right - rc.left).max(0) as u32;
+                    let ch = (rc.bottom - rc.top).max(0) as u32;
+                    if cw > 0 && ch > 0 && state.size != (cw, ch, state.dpi) {
+                        state.size = (cw, ch, state.dpi);
+                        state.handler.on_resize(hwnd, cw, ch);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_IME_STARTCOMPOSITION => {
+            if let Some((lx, ly)) = state.handler.ime_position() {
+                let scale = state.dpi as f32 / 96.0;
+                update_ime_candidate_pos(hwnd, (lx * scale) as i32, (ly * scale) as i32);
+            }
+            // SAFETY: Standard Win32 IME default processing after positioning the candidate window.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: hwnd is a valid window handle in WM_PAINT; BeginPaint/EndPaint are paired.
+            unsafe {
+                let _ = BeginPaint(hwnd, &mut ps);
+            }
+            // SAFETY: only a visible, restored window needs a render target.
+            if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
+                state.handler.on_paint(hwnd);
+            }
+            // SAFETY: ps was initialized by BeginPaint for hwnd above.
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let scale = state.dpi as f32 / 96.0;
+            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
+            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            state.handler.on_mouse_move(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let scale = state.dpi as f32 / 96.0;
+            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
+            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            state.handler.on_mouse_down(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let scale = state.dpi as f32 / 96.0;
+            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
+            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            state.handler.on_mouse_up(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let scale = state.dpi as f32 / 96.0;
+            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
+            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            state.handler.on_mouse_right_up(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let scale = state.dpi as f32 / 96.0;
+            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
+            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            state.handler.on_mouse_double_click(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == ANIM_TIMER_ID {
+                state.handler.on_timer(hwnd);
+            } else if wparam.0 == CARET_TIMER_ID {
+                state.handler.on_caret_timer(hwnd);
+            } else if wparam.0 == ICON_TIMER_ID {
+                // SAFETY: this window owns the one-shot icon timer.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), ICON_TIMER_ID);
+                }
+                state.icon_pending = false;
+                state.handler.on_icon_ready(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut c_void);
+            // SAFETY: hdrop is a valid HDROP handle from WM_DROPFILES; DragFinish releases it.
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+            let mut paths = Vec::with_capacity(count as usize);
+            let mut buf = vec![0u16; 1024];
+            for i in 0..count {
+                // SAFETY: buf is writable for buf.len() UTF-16 units.
+                let len = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) } as usize;
+                if len > 0 {
+                    paths.push(String::from_utf16_lossy(&buf[..len.min(buf.len())]));
+                }
+            }
+            // SAFETY: hdrop ownership ends here.
+            unsafe { DragFinish(hdrop) };
+            if !paths.is_empty() {
+                state.handler.on_files_dropped(hwnd, paths);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            // SAFETY: hwnd is valid and pt is a stack-allocated POINT.
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            let scale = state.dpi as f32 / 96.0;
+            state
+                .handler
+                .on_mouse_wheel(hwnd, pt.x as f32 / scale, pt.y as f32 / scale, delta);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            state.handler.on_capture_lost(hwnd);
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            state.pending_surrogate = None;
+            state.handler.on_focus_changed(hwnd, true);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            state.pending_surrogate = None;
+            state.handler.on_focus_changed(hwnd, false);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            // SAFETY: GetKeyState reads the thread message queue key state for VK_CONTROL.
+            let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+            state.handler.on_key_down(hwnd, wparam.0 as u16, ctrl);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let unit = wparam.0 as u32;
+            if (0xD800..=0xDBFF).contains(&unit) {
+                state.pending_surrogate = Some(unit as u16);
+            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                if let Some(hi) = state.pending_surrogate.take() {
+                    let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (unit - 0xDC00));
+                    if let Some(ch) = char::from_u32(cp) {
+                        state.handler.on_char(hwnd, ch);
+                    }
+                }
+            } else {
+                state.pending_surrogate = None;
+                if let Some(ch) = char::from_u32(unit) {
+                    state.handler.on_char(hwnd, ch);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let hit = (lparam.0 & 0xFFFF) as u16 as isize;
+            if hit == HTCLIENT as isize {
+                let mut pt = POINT::default();
+                // SAFETY: hwnd is valid and pt is a stack-allocated POINT.
+                let kind = unsafe {
+                    if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                        let scale = state.dpi as f32 / 96.0;
+                        state
+                            .handler
+                            .cursor_at(pt.x as f32 / scale, pt.y as f32 / scale)
+                    } else {
+                        CursorKind::Arrow
+                    }
+                };
+                let cursor_id = match kind {
+                    CursorKind::Arrow => IDC_ARROW,
+                    CursorKind::Hand => IDC_HAND,
+                    CursorKind::IBeam => IDC_IBEAM,
+                    CursorKind::Cross => IDC_CROSS,
+                    CursorKind::SizeWE => IDC_SIZEWE,
+                };
+                // SAFETY: cursor_id is a standard system cursor resource ID.
+                unsafe {
+                    if let Ok(hcursor) = LoadCursorW(None, cursor_id) {
+                        SetCursor(Some(hcursor));
+                    }
+                }
+                return LRESULT(1);
+            }
+            // SAFETY: Standard Win32 default cursor handling for non-client areas.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_APP_SNAPSHOT => {
+            state.handler.on_snapshot_ready(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_ICON_READY => {
+            if !state.icon_pending {
+                state.icon_pending = true;
+                // SAFETY: coalesces queued icon completions on this window's UI thread.
+                unsafe {
+                    SetTimer(Some(hwnd), ICON_TIMER_ID, 32, None);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_ACTIVATE_INSTANCE => {
+            restore_from_tray(hwnd);
+            invalidate(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let event = lparam.0 as u32;
+            match event {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    restore_from_tray(hwnd);
+                    invalidate(hwnd);
+                }
+                WM_RBUTTONUP => {
+                    state.handler.on_tray_right_click(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if wparam.0 == FORCE_CLOSE_WPARAM || state.handler.on_close_requested(hwnd) {
+                // SAFETY: hwnd is a valid live main window and close is approved or forced.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if ANIM_PERIOD_ACTIVE.swap(false, Ordering::Relaxed) {
+                // SAFETY: Balances the matching timeBeginPeriod(1) call when animation timer started.
+                unsafe {
+                    let _ = timeEndPeriod(1);
+                }
+            }
+            if state.tray_added {
+                remove_tray_icon(hwnd);
+            }
+            // SAFETY: state_ptr was allocated via Box::into_raw in run_window; zero GWLP_USERDATA before freeing.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(state_ptr));
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        // SAFETY: Standard Win32 default window procedure for unhandled messages.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}

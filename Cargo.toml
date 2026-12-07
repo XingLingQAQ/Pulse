@@ -1,19 +1,19 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/pulse-core",
-    "crates/pulse-state",
-    "crates/pulse-win32",
-    "crates/pulse-ui",
-    "crates/pulse-app",
-    "crates/pulse-setup",
+    "crates/velt-core",
+    "crates/velt-state",
+    "crates/velt-win32",
+    "crates/velt-ui",
+    "crates/velt-app",
+    "crates/velt-setup",
 ]
 
 [workspace.package]
 version = "0.1.40"
 edition = "2024"
 license = "MIT"
-authors = ["Pulse Contributors"]
+authors = ["Velt Contributors"]
 
 [workspace.dependencies]
 windows = "0.62"
@@ -21,10 +21,10 @@ windows-core = "0.62"
 windows-numerics = "0.3"
 taffy = { version = "0.7", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
 
-pulse-core = { path = "crates/pulse-core" }
-pulse-state = { path = "crates/pulse-state" }
-pulse-win32 = { path = "crates/pulse-win32" }
-pulse-ui = { path = "crates/pulse-ui" }
+velt-core = { path = "crates/velt-core" }
+velt-state = { path = "crates/velt-state" }
+velt-win32 = { path = "crates/velt-win32" }
+velt-ui = { path = "crates/velt-ui" }
 
 [profile.release]
 opt-level = "z"

@@ -1,15 +1,15 @@
-# Contributing to Pulse
+# Contributing to Velt
 
 ## Engineering Standards
 
-Pulse follows the Rust API Guidelines, the Rustonomicon `SAFETY` conventions, Clippy lints, and Effective Rust practices, tailored for lightweight Win32/Direct2D native development:
+Velt follows the Rust API Guidelines, the Rustonomicon `SAFETY` conventions, Clippy lints, and Effective Rust practices, tailored for lightweight Win32/Direct2D native development:
 
 - **Architecture Boundaries**:
-  - `pulse-core`: Windows telemetry & process/service/network control (no UI or Win32 windowing).
-  - `pulse-state`: Pure Rust snapshot store, ring buffers, aggregation, and tree building (no Win32 calls).
-  - `pulse-win32`: Borderless Win32 window shell, Per-Monitor V2 DPI, IME, tray, and popup menus.
-  - `pulse-ui`: `taffy` Flexbox layout and Direct2D/DirectWrite `Painter` (hardware-first with software fallback).
-  - `pulse-app` / `pulse-setup`: Desktop binary and standalone installer.
+  - `velt-core`: Windows telemetry & process/service/network control (no UI or Win32 windowing).
+  - `velt-state`: Pure Rust snapshot store, ring buffers, aggregation, and tree building (no Win32 calls).
+  - `velt-win32`: Borderless Win32 window shell, Per-Monitor V2 DPI, IME, tray, and popup menus.
+  - `velt-ui`: `taffy` Flexbox layout and Direct2D/DirectWrite `Painter` (hardware-first with software fallback).
+  - `velt-app` / `velt-setup`: Desktop binary and standalone installer.
 - **No Defensive Bloat**: Do not add speculative fallback layers, duplicate retry loops, or unused trait abstractions. Handle real Windows boundary conditions (`STATUS_INFO_LENGTH_MISMATCH`, `ERROR_ACCESS_DENIED`, exited PIDs, invalid UTF-16) directly and cleanly.
 - **Zero Panics on Runtime Data**: Never `.unwrap()` or `.expect()` on Win32/NTSTATUS returns, UTF-16 decoding, or external kernel buffers. Use checked bounds and explicit `Result` or clean defaults.
 - **Low Allocations**: Reuse scratch buffers across ticks and keep hot render paths free of per-frame heap allocations.

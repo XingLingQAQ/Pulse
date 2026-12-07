@@ -1,0 +1,524 @@
+//! Windows system telemetry, process/service/network inspection, and control primitives.
+//!
+//! Pure backend crate with zero UI or Win32 windowing dependencies; all external
+//! kernel/Win32 buffers are bounds-checked and mapped to [`CoreError`].
+
+mod cpu;
+mod gpu;
+mod history;
+mod icon;
+mod ifeo;
+mod lock;
+mod memory;
+mod net;
+mod nt;
+mod peb;
+mod ports;
+mod process;
+mod registry;
+mod rules;
+mod service;
+mod session;
+mod settings;
+mod startup;
+mod trust;
+mod updater;
+mod wait_chain;
+mod window_ops;
+
+pub use history::{
+    HistoryPoint, HistoryStore, HistorySummary, ONE_DAY_SECS, SEVEN_DAYS_SECS, TopProcessStat,
+    format_filetime_local, format_process_uptime, format_unix_local, now_unix_secs,
+    summarize_history, top5_from_processes,
+};
+pub use icon::{IconCache, IconPixels, extract_exe_icon};
+pub use ifeo::{
+    is_elevated, is_taskmgr_replaced, set_taskmgr_replacement, sync_taskmgr_replacement_if_needed,
+};
+pub use lock::{
+    FileLockerInfo, find_file_lockers, find_file_lockers_with_processes, find_lockers_for_paths,
+    format_lock_error, normalize_lock_path, parse_lock_paths,
+};
+pub use memory::{
+    MAX_CLEAN_LOG_ENTRIES, MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport,
+    MemoryCleanTargets, MemoryOverview, clean_system_memory, clean_system_memory_with_targets,
+    format_freed_bytes, load_clean_history, query_memory_overview, save_clean_history,
+};
+pub use net::flush_dns_cache;
+pub use peb::{ProcessEnvInfo, inspect_process_env};
+pub use ports::{ListeningPort, PortProtocol, disconnect_tcp_port_connections};
+pub use process::{
+    ModuleInfo, PriorityClass, ProcessDetail, ProcessHandleItem, ThreadInfo, ThreadState,
+    default_minidump_path, empty_working_set, inspect_process, inspect_process_handles,
+    inspect_process_modules, inspect_process_threads, resume_process, run_new_task,
+    set_efficiency_mode, set_process_affinity, set_process_priority, suspend_process,
+    terminate_process_tree, trim_current_working_set, write_minidump,
+};
+pub use rules::{
+    PaletteCommand, RuleAction, RuleAlert, RuleEvaluator, ServiceOp, WatchdogRule, load_rules,
+    parse_palette_command, save_rules,
+};
+pub use service::{
+    ServiceInfo, ServiceStartType, ServiceStatus, list_services, restart_service, start_service,
+    stop_service,
+};
+pub use session::{
+    SessionState, UserSession, disconnect_session, list_user_sessions, logoff_session,
+};
+pub use settings::{
+    CloseBehavior, VeltSettings, is_run_at_startup, load_settings, save_settings,
+    set_run_at_startup,
+};
+pub use startup::{StartupItem, StartupSource, list_startup_items, set_startup_enabled};
+pub use trust::{SignatureStatus, TrustReport, verify_process_trust};
+pub use updater::{
+    ReleaseInfo, SemVer, check_latest_release, download_and_apply_update, is_newer_version,
+    parse_semver,
+};
+pub use wait_chain::{
+    WaitChainNode, WaitChainReport, analyze_process_wait_chain, analyze_wait_chain,
+};
+pub use window_ops::{
+    center_process_window, find_main_window_for_pid, is_window_topmost, toggle_window_topmost,
+};
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::Arc;
+use std::time::Instant;
+
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND,
+};
+use windows::Win32::System::SystemInformation::{
+    GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessGroup {
+    App,
+    Background,
+    System,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessSample {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub group: ProcessGroup,
+    pub cpu_percent: f32,
+    pub private_working_set: u64,
+    pub disk_bytes_per_sec: u64,
+    pub net_bps: u64,
+    pub threads: u32,
+    pub handles: u32,
+    pub priority_base: i32,
+    pub is_suspended: bool,
+    pub session_id: u32,
+    pub commit_bytes: u64,
+    pub kernel_percent: f32,
+    pub user_percent: f32,
+    pub read_total_bytes: u64,
+    pub write_total_bytes: u64,
+    pub create_time: i64,
+    pub exe_path: Arc<str>,
+    pub file_description: Arc<str>,
+    pub window_title: String,
+    pub subprocess_role: String,
+    pub user: Arc<str>,
+    pub arch: String,
+    pub integrity: String,
+    pub is_efficiency_mode: bool,
+    pub is_hung: bool,
+    pub gpu_percent: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkAdapterSample {
+    pub luid: u64,
+    pub name: String,
+    pub description: String,
+    pub is_hardware: bool,
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+    pub link_speed_bps: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SystemSummary {
+    pub total_cpu_percent: f32,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub memory_committed_bytes: u64,
+    pub memory_commit_limit_bytes: u64,
+    pub disk_total_bytes_per_sec: u64,
+    pub net_rx_bytes_per_sec: u64,
+    pub net_tx_bytes_per_sec: u64,
+    pub cpu_name: String,
+    pub cpu_mhz: u32,
+    pub net_adapter_name: String,
+    pub net_adapters: Vec<NetworkAdapterSample>,
+    pub active_net_adapter_luid: Option<u64>,
+    pub net_link_speed_bps: u64,
+    pub process_count: u32,
+    pub thread_count: u32,
+    pub handle_count: u32,
+    pub logical_cpus: u32,
+    pub per_core_cpu: Vec<f32>,
+    pub gpu_name: String,
+    pub gpu_vram_total_bytes: u64,
+    pub gpu_utilization_percent: f32,
+    pub self_private_bytes: u64,
+    pub uptime_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemSnapshot {
+    pub timestamp_ms: u64,
+    pub summary: SystemSummary,
+    pub processes: Vec<ProcessSample>,
+    pub ports: Vec<ListeningPort>,
+}
+
+#[derive(Debug)]
+pub enum CoreError {
+    Win32(u32),
+    NtStatus(i32),
+    AccessDenied,
+    NotFound,
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Win32(code) => write!(f, "Windows error {code}"),
+            Self::NtStatus(status) => write!(f, "NTSTATUS 0x{:08X}", *status as u32),
+            Self::AccessDenied => f.write_str("Access denied"),
+            Self::NotFound => f.write_str("Process not found"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+fn win32_error(error: windows::core::Error) -> CoreError {
+    let code = error.code().0 as u32 & 0xffff;
+    match code {
+        code if code == ERROR_ACCESS_DENIED.0 => CoreError::AccessDenied,
+        code if code == ERROR_INVALID_PARAMETER.0 || code == ERROR_NOT_FOUND.0 => {
+            CoreError::NotFound
+        }
+        code => CoreError::Win32(code),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProcessCounters {
+    create_time: i64,
+    kernel_time: u64,
+    user_time: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+}
+
+impl ProcessCounters {
+    fn rates(
+        &self,
+        previous: Option<&Self>,
+        elapsed_secs: f64,
+        logical_cpus: u32,
+    ) -> (f32, f32, f32, u64) {
+        let Some(previous) = previous.filter(|p| p.create_time == self.create_time) else {
+            return (0.0, 0.0, 0.0, 0);
+        };
+        if elapsed_secs <= 0.0 {
+            return (0.0, 0.0, 0.0, 0);
+        }
+        let denom = elapsed_secs * 100_000.0 * logical_cpus as f64;
+        let kernel_delta = self.kernel_time.saturating_sub(previous.kernel_time);
+        let user_delta = self.user_time.saturating_sub(previous.user_time);
+        let kernel_pct = (kernel_delta as f64 / denom).clamp(0.0, 100.0) as f32;
+        let user_pct = (user_delta as f64 / denom).clamp(0.0, 100.0) as f32;
+        let cpu_pct =
+            ((kernel_delta.saturating_add(user_delta)) as f64 / denom).clamp(0.0, 100.0) as f32;
+        let io_bytes = self.read_bytes.saturating_sub(previous.read_bytes) as u128
+            + self.write_bytes.saturating_sub(previous.write_bytes) as u128;
+        (
+            cpu_pct,
+            kernel_pct,
+            user_pct,
+            (io_bytes as f64 / elapsed_secs) as u64,
+        )
+    }
+}
+
+/// Stateful system telemetry collector that reuses its NT/IP Helper scratch buffers across ticks.
+pub struct SystemCollector {
+    buffer: Vec<u8>,
+    port_buffer: Vec<u8>,
+    previous: HashMap<u32, ProcessCounters>,
+    current: HashMap<u32, ProcessCounters>,
+    meta_cache: HashMap<(u32, i64), process::ProcessMeta>,
+    desc_cache: HashMap<Arc<str>, Arc<str>>,
+    user_cache: HashSet<Arc<str>>,
+    last_sample: Option<Instant>,
+    logical_cpus: u32,
+    cpu_name: String,
+    cpu_mhz: u32,
+    previous_cores: Vec<nt::CorePerfCounters>,
+    gpu: gpu::GpuCollector,
+    previous_net_adapters: HashMap<u64, net::NetworkCounters>,
+    selected_net_adapter: Option<u64>,
+    net_tracker: net::ProcessNetTracker,
+}
+
+impl SystemCollector {
+    pub fn new() -> Result<Self, CoreError> {
+        let mut info = SYSTEM_INFO::default();
+        // SAFETY: info is writable storage for SYSTEM_INFO.
+        unsafe { GetSystemInfo(&mut info) };
+        let (cpu_name, cpu_mhz) = cpu::read_info();
+        Ok(Self {
+            buffer: vec![0; 64 * 1024],
+            port_buffer: Vec::new(),
+            previous: HashMap::new(),
+            current: HashMap::new(),
+            meta_cache: HashMap::new(),
+            desc_cache: HashMap::new(),
+            user_cache: HashSet::new(),
+            last_sample: None,
+            logical_cpus: info.dwNumberOfProcessors,
+            cpu_name,
+            cpu_mhz,
+            previous_cores: Vec::new(),
+            gpu: gpu::GpuCollector::new(),
+            previous_net_adapters: HashMap::new(),
+            selected_net_adapter: None,
+            net_tracker: net::ProcessNetTracker::default(),
+        })
+    }
+
+    pub fn set_net_adapter(&mut self, luid: Option<u64>) {
+        self.selected_net_adapter = luid;
+    }
+
+    pub fn collect(&mut self) -> Result<SystemSnapshot, CoreError> {
+        self.collect_with_ports(true)
+    }
+
+    pub fn collect_with_ports(&mut self, include_ports: bool) -> Result<SystemSnapshot, CoreError> {
+        if !include_ports {
+            self.port_buffer = Vec::new();
+        }
+        let length = nt::query_processes(&mut self.buffer)?;
+        let sampled_at = Instant::now();
+        // SAFETY: GetTickCount64 has no pointer arguments or preconditions.
+        let timestamp_ms = unsafe { GetTickCount64() };
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: memory is initialized and dwLength matches its layout.
+        unsafe { GlobalMemoryStatusEx(&mut memory) }.map_err(win32_error)?;
+        let records = nt::parse_processes(&self.buffer[..length])?;
+        nt::shrink_process_buffer(&mut self.buffer, length);
+        let elapsed_secs = self
+            .last_sample
+            .map_or(0.0, |last| sampled_at.duration_since(last).as_secs_f64());
+        let raw_adapters = net::collect_adapters()?;
+        let mut next_net_adapters = HashMap::with_capacity(raw_adapters.len());
+        let mut net_adapters = Vec::with_capacity(raw_adapters.len());
+        for adapter in raw_adapters {
+            let (rx_bytes_per_sec, tx_bytes_per_sec) = adapter
+                .counters
+                .rates(self.previous_net_adapters.get(&adapter.luid), elapsed_secs);
+            next_net_adapters.insert(adapter.luid, adapter.counters);
+            net_adapters.push(NetworkAdapterSample {
+                luid: adapter.luid,
+                name: adapter.name,
+                description: adapter.description,
+                is_hardware: adapter.is_hardware,
+                rx_bytes_per_sec,
+                tx_bytes_per_sec,
+                link_speed_bps: adapter.link_speed_bps,
+            });
+        }
+        let (net_rx_bytes_per_sec, net_tx_bytes_per_sec, net_adapter_name, net_link_speed_bps) =
+            select_network_summary(&net_adapters, self.selected_net_adapter);
+        let curr_cores = nt::query_core_counters(self.logical_cpus);
+        let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
+        self.previous_cores = curr_cores;
+        let (gpu_utilization_percent, gpu_per_pid) = self.gpu.sample_with_processes();
+        let net_per_pid = self.net_tracker.sample(elapsed_secs);
+        let mut summary = SystemSummary {
+            memory_used_bytes: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
+            memory_total_bytes: memory.ullTotalPhys,
+            memory_committed_bytes: memory
+                .ullTotalPageFile
+                .saturating_sub(memory.ullAvailPageFile),
+            memory_commit_limit_bytes: memory.ullTotalPageFile,
+            net_rx_bytes_per_sec,
+            net_tx_bytes_per_sec,
+            cpu_name: self.cpu_name.clone(),
+            cpu_mhz: self.cpu_mhz,
+            net_adapter_name,
+            net_adapters,
+            active_net_adapter_luid: self.selected_net_adapter,
+            net_link_speed_bps,
+            process_count: records.len() as u32,
+            logical_cpus: self.logical_cpus,
+            per_core_cpu,
+            gpu_name: self.gpu.name.clone(),
+            gpu_vram_total_bytes: self.gpu.dedicated_vram_bytes,
+            gpu_utilization_percent,
+            uptime_secs: timestamp_ms / 1000,
+            ..Default::default()
+        };
+        self.current.clear();
+        let mut window_titles = process::collect_window_titles();
+        let mut processes = Vec::with_capacity(records.len());
+        for (mut process, counters) in records {
+            let (cpu, kernel_pct, user_pct, disk) = counters.rates(
+                self.previous.get(&process.pid),
+                elapsed_secs,
+                self.logical_cpus,
+            );
+            // PID 0 accounts for idle time, not CPU usage.
+            if process.pid == 0 {
+                process.cpu_percent = 0.0;
+                process.kernel_percent = 0.0;
+                process.user_percent = 0.0;
+            } else {
+                process.cpu_percent = cpu;
+                process.kernel_percent = kernel_pct;
+                process.user_percent = user_pct;
+            }
+            process.disk_bytes_per_sec = disk;
+            process.net_bps = net_per_pid.get(&process.pid).copied().unwrap_or(0);
+            process.gpu_percent = gpu_per_pid.get(&process.pid).copied().unwrap_or(0.0);
+
+            if process.pid > 4 {
+                let key = (process.pid, process.create_time);
+                let meta = self.meta_cache.entry(key).or_insert_with(|| {
+                    process::query_process_meta(
+                        process.pid,
+                        &mut self.desc_cache,
+                        &mut self.user_cache,
+                    )
+                });
+                process.exe_path = meta.exe_path.clone();
+                process.file_description = meta.file_description.clone();
+                process.subprocess_role = meta.subprocess_role.clone();
+                process.user = meta.user.clone();
+                process.arch = meta.arch.clone();
+                process.integrity = meta.integrity.clone();
+                if let Some((title, hung)) = window_titles.remove(&process.pid) {
+                    process.window_title = title;
+                    process.is_hung = hung;
+                }
+                process.is_efficiency_mode = process::query_efficiency_mode(process.pid);
+            } else {
+                process.user = "SYSTEM".into();
+                process.arch = "x64".to_owned();
+                process.integrity = "系统".to_owned();
+            }
+
+            summary.disk_total_bytes_per_sec =
+                summary.disk_total_bytes_per_sec.saturating_add(disk);
+            summary.total_cpu_percent += process.cpu_percent;
+            summary.thread_count = summary.thread_count.saturating_add(process.threads);
+            summary.handle_count = summary.handle_count.saturating_add(process.handles);
+            if process.pid == std::process::id() {
+                summary.self_private_bytes = process.private_working_set;
+            }
+            self.current.insert(process.pid, counters);
+            process.name.shrink_to_fit();
+            process.window_title.shrink_to_fit();
+            processes.push(process);
+        }
+        self.meta_cache.retain(|&(pid, created), _| {
+            self.current
+                .get(&pid)
+                .is_some_and(|p| p.create_time == created)
+        });
+        self.desc_cache
+            .retain(|path, _| Arc::strong_count(path) > 1);
+        self.user_cache.retain(|user| Arc::strong_count(user) > 1);
+        summary.total_cpu_percent = summary.total_cpu_percent.clamp(0.0, 100.0);
+        let ports = if include_ports {
+            ports::collect(&mut self.port_buffer, &processes)?
+        } else {
+            Vec::new()
+        };
+        std::mem::swap(&mut self.previous, &mut self.current);
+        self.last_sample = Some(sampled_at);
+        self.previous_net_adapters = next_net_adapters;
+        Ok(SystemSnapshot {
+            timestamp_ms,
+            summary,
+            processes,
+            ports,
+        })
+    }
+}
+
+fn select_network_summary(
+    adapters: &[NetworkAdapterSample],
+    selected_luid: Option<u64>,
+) -> (u64, u64, String, u64) {
+    if let Some(luid) = selected_luid {
+        return match adapters.iter().find(|a| a.luid == luid) {
+            Some(a) => (
+                a.rx_bytes_per_sec,
+                a.tx_bytes_per_sec,
+                a.name.clone(),
+                a.link_speed_bps,
+            ),
+            None => (0, 0, "所选网卡已断开".to_owned(), 0),
+        };
+    }
+    let mut rx = 0_u64;
+    let mut tx = 0_u64;
+    let mut max_link = 0_u64;
+    for a in adapters {
+        rx = rx.saturating_add(a.rx_bytes_per_sec);
+        tx = tx.saturating_add(a.tx_bytes_per_sec);
+        max_link = max_link.max(a.link_speed_bps);
+    }
+    let label = match adapters {
+        [] => String::new(),
+        [only] => only.name.clone(),
+        many => format!("全部网卡 ({})", many.len()),
+    };
+    (rx, tx, label, max_link)
+}
+
+pub fn list_listening_ports(processes: &[ProcessSample]) -> Result<Vec<ListeningPort>, CoreError> {
+    ports::collect(&mut Vec::new(), processes)
+}
+
+fn decode_utf16_nul(value: &[u16]) -> String {
+    let end = value
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(value.len());
+    String::from_utf16_lossy(&value[..end])
+}
+
+pub fn terminate_process(pid: u32) -> Result<(), CoreError> {
+    if pid == 0 || pid == 4 || pid == std::process::id() {
+        return Err(CoreError::AccessDenied);
+    }
+    // SAFETY: OpenProcess validates the PID and requests only termination rights.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }.map_err(win32_error)?;
+    // SAFETY: handle is an open process handle with PROCESS_TERMINATE access.
+    let result = unsafe { TerminateProcess(handle, 1) }.map_err(win32_error);
+    // SAFETY: this function owns handle and closes it exactly once.
+    let _ = unsafe { CloseHandle(handle) };
+    result
+}
+
+#[cfg(test)]
+mod tests;

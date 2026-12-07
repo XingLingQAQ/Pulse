@@ -9,13 +9,13 @@ export RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=n
 cargo +nightly build --release --target "${TARGET}" \
   -Z build-std=std,panic_abort \
   -Z build-std-features=optimize_for_size \
-  -p pulse-app
+  -p velt-app
 
-PULSE_EXE="${ROOT_DIR}/target/${TARGET}/release/pulse.exe"
-PULSE_PAYLOAD_PATH="${PULSE_EXE}" \
+VELT_EXE="${ROOT_DIR}/target/${TARGET}/release/velt.exe"
+VELT_PAYLOAD_PATH="${VELT_EXE}" \
   cargo +nightly build --release --target "${TARGET}" \
   -Z build-std=std,panic_abort \
   -Z build-std-features=optimize_for_size \
-  -p pulse-setup
+  -p velt-setup
 
-ls -lh "${PULSE_EXE}" "${ROOT_DIR}/target/${TARGET}/release/pulse-setup.exe"
+ls -lh "${VELT_EXE}" "${ROOT_DIR}/target/${TARGET}/release/velt-setup.exe"
