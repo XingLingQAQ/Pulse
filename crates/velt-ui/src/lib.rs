@@ -18,7 +18,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use painter::{ChartColors, FontStyle, Painter, Rect, RenderPreference, TextAlign};
+use painter::{ChartColors, FontStyle, Painter, Rect, RenderPreference, SidebarIcon, TextAlign};
 use taffy::prelude::*;
 use theme::{AccentColor, MetricKind, Theme, ThemeMode};
 use velt_core::{
@@ -547,6 +547,8 @@ pub struct VeltUi {
     search_text_overflow: Cell<f32>,
     #[cfg(test)]
     header_control_rects: Vec<Rect>,
+    #[cfg(test)]
+    sidebar_nav_rects: Vec<(ActiveTab, Rect, Rect)>,
     list_viewport: Rect,
     list_content_h: f32,
     col_widths: [[Option<f32>; 8]; 5],
@@ -872,6 +874,8 @@ impl VeltUi {
             search_text_overflow: Cell::new(0.0),
             #[cfg(test)]
             header_control_rects: Vec::new(),
+            #[cfg(test)]
+            sidebar_nav_rects: Vec::with_capacity(9),
             list_viewport: Rect::default(),
             list_content_h: 0.0,
             col_widths: [[None; 8]; 5],
@@ -2950,17 +2954,35 @@ impl VeltUi {
             t.text_1,
         );
 
+        #[cfg(test)]
+        self.sidebar_nav_rects.clear();
+
         let user_count = (!self.sessions.is_empty()).then_some(self.sessions.len());
         let svc_count = (!self.services.is_empty()).then_some(self.services.len());
         let port_count = state.latest.as_ref().map(|s| s.ports.len());
 
         let primary_nav = [
-            (ActiveTab::Processes, "≡", "进程", Some(proc_count)),
-            (ActiveTab::Performance, "∿", "性能", None),
-            (ActiveTab::Startup, "⏻", "启动应用", None),
-            (ActiveTab::Users, "☺", "用户", user_count),
-            (ActiveTab::Details, "▤", "详细信息", None),
-            (ActiveTab::Services, "❖", "服务", svc_count),
+            (
+                ActiveTab::Processes,
+                SidebarIcon::Processes,
+                "进程",
+                Some(proc_count),
+            ),
+            (
+                ActiveTab::Performance,
+                SidebarIcon::Performance,
+                "性能",
+                None,
+            ),
+            (ActiveTab::Startup, SidebarIcon::Startup, "启动应用", None),
+            (ActiveTab::Users, SidebarIcon::Users, "用户", user_count),
+            (ActiveTab::Details, SidebarIcon::Details, "详细信息", None),
+            (
+                ActiveTab::Services,
+                SidebarIcon::Services,
+                "服务",
+                svc_count,
+            ),
         ];
 
         let mut active_indicator_y = None;
@@ -3011,7 +3033,7 @@ impl VeltUi {
         self.draw_nav_button(
             hunter_btn,
             ActiveTab::Hunter,
-            "◈",
+            SidebarIcon::Hunter,
             "占用与端口",
             hunter_badge,
         );
@@ -3021,7 +3043,13 @@ impl VeltUi {
         if self.active_tab == ActiveTab::MemoryCleaner {
             active_indicator_y = Some(cleaner_btn.y + 7.5);
         }
-        self.draw_nav_button(cleaner_btn, ActiveTab::MemoryCleaner, "✦", "内存清理", None);
+        self.draw_nav_button(
+            cleaner_btn,
+            ActiveTab::MemoryCleaner,
+            SidebarIcon::MemoryCleaner,
+            "内存清理",
+            None,
+        );
 
         let footer_y = (r.y + r.h - 68.0).round() + 0.5;
         self.painter
@@ -3030,7 +3058,13 @@ impl VeltUi {
         if self.active_tab == ActiveTab::Settings {
             active_indicator_y = Some(settings_btn.y + 7.5);
         }
-        self.draw_nav_button(settings_btn, ActiveTab::Settings, "⚙", "设置", None);
+        self.draw_nav_button(
+            settings_btn,
+            ActiveTab::Settings,
+            SidebarIcon::Settings,
+            "设置",
+            None,
+        );
         self.painter.draw_text(
             concat!("Velt v", env!("CARGO_PKG_VERSION")),
             Rect::new(r.x + 18.0, r.y + r.h - 22.0, r.w - 36.0, 14.0),
@@ -3068,7 +3102,7 @@ impl VeltUi {
         &mut self,
         btn: Rect,
         tab: ActiveTab,
-        icon: &str,
+        icon: SidebarIcon,
         label: &str,
         badge: Option<usize>,
     ) {
@@ -3082,23 +3116,26 @@ impl VeltUi {
             self.painter.fill_rounded_rect(btn, 8.0, t.hover);
         }
 
-        self.painter.draw_text(
-            icon,
-            Rect::new(btn.x + 12.0, btn.y, 16.0, btn.h),
-            FontStyle::Small,
-            TextAlign::Center,
-            if active { t.text_1 } else { t.text_2 },
-        );
+        let icon_rect = sidebar_icon_rect(btn, self.painter.font_scale());
+        let fg = if active { t.text_1 } else { t.text_2 };
+        self.painter.draw_sidebar_icon(icon, icon_rect, fg);
+
+        let label_x = icon_rect.x + icon_rect.w + 8.0;
+        let label_right = if badge.is_some() {
+            btn.x + btn.w - 44.0
+        } else {
+            btn.x + btn.w - 10.0
+        };
         self.painter.draw_text(
             label,
-            Rect::new(btn.x + 34.0, btn.y, btn.w - 72.0, btn.h),
+            Rect::new(label_x, btn.y, (label_right - label_x).max(0.0), btn.h),
             if active {
                 FontStyle::BodyMedium
             } else {
                 FontStyle::Body
             },
             TextAlign::Left,
-            if active { t.text_1 } else { t.text_2 },
+            fg,
         );
 
         if let Some(cnt) = badge {
@@ -3110,6 +3147,9 @@ impl VeltUi {
                 t.text_3,
             );
         }
+
+        #[cfg(test)]
+        self.sidebar_nav_rects.push((tab, btn, icon_rect));
 
         self.hit_regions.push(HitRegion {
             rect: btn,
@@ -12049,6 +12089,13 @@ fn format_text<'a>(buf: &'a mut String, args: fmt::Arguments<'_>) -> &'a str {
     buf
 }
 
+fn sidebar_icon_rect(btn: Rect, font_scale: f32) -> Rect {
+    let side = (16.0 * font_scale.clamp(0.9, 1.2)).round();
+    let x = btn.x + 12.0;
+    let y = (btn.y + (btn.h - side) * 0.5).round();
+    Rect::new(x, y, side, side)
+}
+
 fn format_mem_into(buf: &mut String, bytes: u64) -> &str {
     buf.clear();
     write_mem(buf, bytes);
@@ -13681,5 +13728,87 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
         result
+    }
+
+    #[test]
+    fn sidebar_icons_have_consistent_centered_non_overlapping_layout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+        // SAFETY: CreateWindowExW creates a temporary hidden STATIC popup window for offscreen UI testing.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("VeltUiSidebarIconTest"),
+                WS_POPUP,
+                0,
+                0,
+                1200,
+                760,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize(1200, 760, 96);
+            let state = AppState::new();
+            ui.paint(hwnd, &state);
+
+            let expected_tabs = [
+                ActiveTab::Processes,
+                ActiveTab::Performance,
+                ActiveTab::Startup,
+                ActiveTab::Users,
+                ActiveTab::Details,
+                ActiveTab::Services,
+                ActiveTab::Hunter,
+                ActiveTab::MemoryCleaner,
+                ActiveTab::Settings,
+            ];
+            assert_eq!(ui.sidebar_nav_rects.len(), expected_tabs.len());
+            for (idx, &tab) in expected_tabs.iter().enumerate() {
+                let (recorded_tab, btn, icon) = ui.sidebar_nav_rects[idx];
+                assert_eq!(recorded_tab, tab);
+                assert_eq!(icon.w, 16.0);
+                assert_eq!(icon.h, 16.0);
+                assert!(icon.x >= btn.x + 10.0);
+                assert!(icon.y >= btn.y + 4.0);
+                assert!(icon.x + icon.w < btn.x + 36.0);
+                assert!(icon.y + icon.h <= btn.y + btn.h - 4.0);
+                let btn_cy = btn.y + btn.h * 0.5;
+                let icon_cy = icon.y + icon.h * 0.5;
+                assert!((btn_cy - icon_cy).abs() <= 0.5);
+            }
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn sidebar_icon_rect_scales_harmoniously_with_font_scale() {
+        let btn = Rect::new(10.0, 68.0, 176.0, 33.0);
+        let r95 = sidebar_icon_rect(btn, 0.95);
+        let r100 = sidebar_icon_rect(btn, 1.0);
+        let r110 = sidebar_icon_rect(btn, 1.1);
+        assert_eq!(r95.w, 15.0);
+        assert_eq!(r95.h, 15.0);
+        assert_eq!(r100.w, 16.0);
+        assert_eq!(r100.h, 16.0);
+        assert_eq!(r110.w, 18.0);
+        assert_eq!(r110.h, 18.0);
+        for r in [r95, r100, r110] {
+            assert!(r.y >= btn.y);
+            assert!(r.y + r.h <= btn.y + btn.h);
+            assert!((btn.y + btn.h * 0.5 - (r.y + r.h * 0.5)).abs() <= 0.5);
+        }
     }
 }

@@ -12,13 +12,14 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DASH_STYLE_CUSTOM,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_HARDWARE,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
-    ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
+    D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_HARDWARE, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory,
+    ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -62,6 +63,19 @@ pub struct ChartColors {
     pub stroke: D2D1_COLOR_F,
     pub fill: D2D1_COLOR_F,
     pub grid: D2D1_COLOR_F,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarIcon {
+    Processes,
+    Performance,
+    Startup,
+    Users,
+    Details,
+    Services,
+    Hunter,
+    MemoryCleaner,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +150,7 @@ pub struct Painter {
     target: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     dashed_style: Option<ID2D1StrokeStyle>,
+    round_style: Option<ID2D1StrokeStyle>,
     bitmap_cache: HashMap<String, Option<ID2D1Bitmap>>,
     bitmap_order: VecDeque<String>,
     text_width_cache: RefCell<[HashMap<String, f32>; 8]>,
@@ -276,6 +291,15 @@ impl Painter {
             let dashed_style = factory
                 .CreateStrokeStyle(&dashed_props, Some(&[5.0, 4.0]))
                 .ok();
+            let round_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 10.0,
+                ..Default::default()
+            };
+            let round_style = factory.CreateStrokeStyle(&round_props, None).ok();
             Ok(Self {
                 charts: RefCell::new(std::array::from_fn(|_| None)),
                 pixel_size: (0, 0),
@@ -284,6 +308,7 @@ impl Painter {
                 target: None,
                 brush: None,
                 dashed_style,
+                round_style,
                 bitmap_cache: HashMap::new(),
                 bitmap_order: VecDeque::new(),
                 text_width_cache: RefCell::new(std::array::from_fn(|_| HashMap::new())),
@@ -302,6 +327,10 @@ impl Painter {
                 fmt_mono,
             })
         }
+    }
+
+    pub fn font_scale(&self) -> f32 {
+        self.font_scale_pct as f32 / 100.0
     }
 
     pub fn set_font_scale(&mut self, scale_pct: u8) {
@@ -747,6 +776,193 @@ impl Painter {
             unsafe {
                 target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 target.FillEllipse(&ellipse, brush);
+            }
+        }
+    }
+
+    pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, width: f32, color: D2D1_COLOR_F) {
+        if let Some((target, brush)) = self.set_color(color) {
+            let ellipse = D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: r,
+                radiusY: r,
+            };
+            // SAFETY: target and brush are live; ellipse contains UI coordinates.
+            unsafe {
+                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                target.DrawEllipse(&ellipse, brush, width, self.round_style.as_ref());
+            }
+        }
+    }
+
+    fn draw_round_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: D2D1_COLOR_F) {
+        if let Some((target, brush)) = self.set_color(color) {
+            // SAFETY: target, brush, and optional round_style are live resources from the same factory.
+            unsafe {
+                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                target.DrawLine(
+                    Vector2 { X: x0, Y: y0 },
+                    Vector2 { X: x1, Y: y1 },
+                    brush,
+                    width,
+                    self.round_style.as_ref(),
+                );
+            }
+        }
+    }
+
+    fn draw_round_polyline(&self, pts: &[(f32, f32)], width: f32, color: D2D1_COLOR_F) {
+        if pts.len() < 2 {
+            return;
+        }
+        if let Some((target, brush)) = self.set_color(color) {
+            // SAFETY: target, brush, and optional round_style are live resources from the same factory.
+            unsafe {
+                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                for win in pts.windows(2) {
+                    target.DrawLine(
+                        Vector2 {
+                            X: win[0].0,
+                            Y: win[0].1,
+                        },
+                        Vector2 {
+                            X: win[1].0,
+                            Y: win[1].1,
+                        },
+                        brush,
+                        width,
+                        self.round_style.as_ref(),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn draw_sidebar_icon(&self, icon: SidebarIcon, rect: Rect, color: D2D1_COLOR_F) {
+        let side = rect.w.min(rect.h).max(1.0);
+        let s = side / 16.0;
+        let ox = rect.x + (rect.w - side) * 0.5;
+        let oy = rect.y + (rect.h - side) * 0.5;
+        let px = |x: f32| ox + x * s;
+        let py = |y: f32| oy + y * s;
+        let stroke = (1.4 * s).max(1.1);
+
+        match icon {
+            SidebarIcon::Processes => {
+                self.stroke_rounded_rect(
+                    Rect::new(px(2.0), py(5.0), 9.0 * s, 9.0 * s),
+                    1.6 * s,
+                    stroke,
+                    color,
+                );
+                self.draw_round_line(px(2.4), py(7.6), px(10.6), py(7.6), stroke * 0.85, color);
+                let back = [
+                    (px(5.0), py(4.6)),
+                    (px(5.0), py(2.4)),
+                    (px(13.6), py(2.4)),
+                    (px(13.6), py(11.0)),
+                    (px(11.4), py(11.0)),
+                ];
+                self.draw_round_polyline(&back, stroke, color);
+            }
+            SidebarIcon::Performance => {
+                let pulse = [
+                    (px(1.5), py(9.0)),
+                    (px(4.2), py(9.0)),
+                    (px(6.2), py(3.2)),
+                    (px(8.8), py(12.8)),
+                    (px(10.8), py(6.2)),
+                    (px(12.2), py(9.0)),
+                    (px(14.5), py(9.0)),
+                ];
+                self.draw_round_polyline(&pulse, stroke, color);
+            }
+            SidebarIcon::Startup => {
+                self.draw_round_line(px(8.0), py(11.0), px(8.0), py(2.4), stroke, color);
+                let head = [(px(4.6), py(5.8)), (px(8.0), py(2.4)), (px(11.4), py(5.8))];
+                self.draw_round_polyline(&head, stroke, color);
+                self.draw_round_line(px(3.2), py(13.4), px(12.8), py(13.4), stroke, color);
+            }
+            SidebarIcon::Users => {
+                self.stroke_circle(px(8.0), py(5.2), 2.5 * s, stroke, color);
+                let shoulders = [
+                    (px(2.8), py(13.4)),
+                    (px(3.6), py(11.1)),
+                    (px(5.5), py(10.0)),
+                    (px(10.5), py(10.0)),
+                    (px(12.4), py(11.1)),
+                    (px(13.2), py(13.4)),
+                ];
+                self.draw_round_polyline(&shoulders, stroke, color);
+            }
+            SidebarIcon::Details => {
+                for (y, end_x) in [(4.0, 13.5), (8.0, 13.5), (12.0, 11.5)] {
+                    self.fill_circle(px(3.0), py(y), 1.0 * s, color);
+                    self.draw_round_line(px(5.8), py(y), px(end_x), py(y), stroke, color);
+                }
+            }
+            SidebarIcon::Services => {
+                self.stroke_rounded_rect(
+                    Rect::new(px(2.4), py(2.4), 4.6 * s, 4.6 * s),
+                    1.1 * s,
+                    stroke,
+                    color,
+                );
+                self.stroke_rounded_rect(
+                    Rect::new(px(2.4), py(9.0), 4.6 * s, 4.6 * s),
+                    1.1 * s,
+                    stroke,
+                    color,
+                );
+                self.stroke_rounded_rect(
+                    Rect::new(px(9.0), py(9.0), 4.6 * s, 4.6 * s),
+                    1.1 * s,
+                    stroke,
+                    color,
+                );
+                self.stroke_rounded_rect(
+                    Rect::new(px(9.5), py(1.9), 4.6 * s, 4.6 * s),
+                    1.1 * s,
+                    stroke,
+                    color,
+                );
+            }
+            SidebarIcon::Hunter => {
+                self.stroke_circle(px(6.8), py(6.8), 4.2 * s, stroke, color);
+                self.draw_round_line(px(9.9), py(9.9), px(13.8), py(13.8), stroke * 1.1, color);
+                self.fill_circle(px(6.8), py(6.8), 1.2 * s, color);
+            }
+            SidebarIcon::MemoryCleaner => {
+                self.stroke_rounded_rect(
+                    Rect::new(px(2.0), py(4.8), 11.6 * s, 6.0 * s),
+                    1.2 * s,
+                    stroke,
+                    color,
+                );
+                for x in [5.0, 7.8, 10.6] {
+                    self.draw_round_line(px(x), py(6.6), px(x), py(9.0), stroke * 0.9, color);
+                }
+                for x in [3.8, 6.4, 9.2, 11.8] {
+                    self.draw_round_line(px(x), py(10.8), px(x), py(12.8), stroke * 0.9, color);
+                }
+                self.draw_round_line(px(12.0), py(2.6), px(14.2), py(2.6), stroke * 0.85, color);
+                self.draw_round_line(px(13.1), py(1.5), px(13.1), py(3.7), stroke * 0.85, color);
+            }
+            SidebarIcon::Settings => {
+                self.stroke_circle(px(8.0), py(8.0), 4.0 * s, stroke, color);
+                self.stroke_circle(px(8.0), py(8.0), 1.6 * s, stroke, color);
+                for i in 0..8 {
+                    let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    self.draw_round_line(
+                        px(8.0 + cos_a * 4.4),
+                        py(8.0 + sin_a * 4.4),
+                        px(8.0 + cos_a * 6.1),
+                        py(8.0 + sin_a * 6.1),
+                        stroke,
+                        color,
+                    );
+                }
             }
         }
     }
