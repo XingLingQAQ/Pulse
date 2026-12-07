@@ -3186,6 +3186,21 @@ impl WindowHandler for VeltApp {
                 }
                 self.ensure_animating(hwnd);
             }
+            UiAction::SelectGpu(luid) => {
+                self.state.select_gpu(luid);
+                self.ensure_animating(hwnd);
+            }
+            UiAction::SelectDisk(disk_idx) => {
+                let instance = disk_idx.and_then(|idx| {
+                    self.state
+                        .latest
+                        .as_ref()
+                        .and_then(|s| s.summary.disks.get(idx))
+                        .map(|d| d.instance.clone())
+                });
+                self.state.select_disk(instance);
+                self.ensure_animating(hwnd);
+            }
             UiAction::SetCloseBehavior(behavior) => {
                 {
                     let mut st = self.pill_shared.borrow_mut();

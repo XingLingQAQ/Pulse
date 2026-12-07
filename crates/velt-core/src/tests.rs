@@ -412,3 +412,33 @@ fn process_disk_rate_uses_read_plus_write_delta_only() {
     let (_, _, _, disk_bps) = curr.rates(Some(&prev), 2.0, 8);
     assert_eq!(disk_bps, (2_000 + 4_000) / 2);
 }
+
+#[test]
+fn merges_multi_disk_active_and_throughput_samples() {
+    let idle = vec![
+        ("_Total".to_owned(), 50.0),
+        ("0 C:".to_owned(), 80.0),
+        ("1 D:".to_owned(), 40.0),
+    ];
+    let read = vec![
+        ("_Total".to_owned(), 300.0),
+        ("0 C:".to_owned(), 100.0),
+        ("1 D:".to_owned(), 200.0),
+    ];
+    let write = vec![
+        ("_Total".to_owned(), 90.0),
+        ("0 C:".to_owned(), 40.0),
+        ("1 D:".to_owned(), 50.0),
+    ];
+    let (max_active, disks) = disk::merge_disk_samples(&idle, &read, &write);
+    assert!((max_active - 60.0).abs() < 1e-4);
+    assert_eq!(disks.len(), 2);
+    assert_eq!(disks[0].instance, "0 C:");
+    assert!((disks[0].active_percent - 20.0).abs() < 1e-4);
+    assert_eq!(disks[0].read_bytes_per_sec, 100);
+    assert_eq!(disks[0].write_bytes_per_sec, 40);
+    assert_eq!(disks[1].instance, "1 D:");
+    assert!((disks[1].active_percent - 60.0).abs() < 1e-4);
+    assert_eq!(disks[1].read_bytes_per_sec, 200);
+    assert_eq!(disks[1].write_bytes_per_sec, 50);
+}

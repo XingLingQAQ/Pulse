@@ -143,6 +143,31 @@ pub struct ProcessSample {
     pub gpu_percent: f32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuAdapterSample {
+    pub luid: u64,
+    pub name: String,
+    pub vendor_id: u32,
+    pub utilization_percent: f32,
+    pub vram_used_bytes: u64,
+    pub vram_total_bytes: u64,
+    pub shared_vram_used_bytes: u64,
+    pub engine_3d: f32,
+    pub engine_copy: f32,
+    pub engine_video_encode: f32,
+    pub engine_video_decode: f32,
+    pub temp_celsius: Option<u32>,
+    pub power_watts: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiskSample {
+    pub instance: String,
+    pub active_percent: f32,
+    pub read_bytes_per_sec: u64,
+    pub write_bytes_per_sec: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkAdapterSample {
     pub luid: u64,
@@ -163,6 +188,7 @@ pub struct SystemSummary {
     pub memory_commit_limit_bytes: u64,
     pub disk_active_percent: f32,
     pub disk_total_bytes_per_sec: u64,
+    pub disks: Vec<DiskSample>,
     pub net_rx_bytes_per_sec: u64,
     pub net_tx_bytes_per_sec: u64,
     pub cpu_name: String,
@@ -181,6 +207,7 @@ pub struct SystemSummary {
     pub gpu_vram_used_bytes: u64,
     pub gpu_shared_vram_used_bytes: u64,
     pub gpu_utilization_percent: f32,
+    pub gpus: Vec<GpuAdapterSample>,
     pub self_private_bytes: u64,
     pub uptime_secs: u64,
 }
@@ -366,7 +393,7 @@ impl SystemCollector {
         let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
         self.previous_cores = curr_cores;
         let (total_cpu_percent, live_cpu_mhz) = self.cpu.sample(self.cpu_mhz);
-        let disk_active_percent = self.disk.sample_active_percent();
+        let (disk_active_percent, disks) = self.disk.sample_disks();
         let gpu_sample = self.gpu.sample();
         let net_per_pid = self.net_tracker.sample(elapsed_secs);
         let mut summary = SystemSummary {
@@ -378,6 +405,7 @@ impl SystemCollector {
                 .saturating_sub(memory.ullAvailPageFile),
             memory_commit_limit_bytes: memory.ullTotalPageFile,
             disk_active_percent,
+            disks,
             net_rx_bytes_per_sec,
             net_tx_bytes_per_sec,
             cpu_name: self.cpu_name.clone(),
@@ -394,6 +422,7 @@ impl SystemCollector {
             gpu_vram_used_bytes: gpu_sample.dedicated_vram_used_bytes,
             gpu_shared_vram_used_bytes: gpu_sample.shared_vram_used_bytes,
             gpu_utilization_percent: gpu_sample.utilization_percent,
+            gpus: gpu_sample.adapters,
             uptime_secs: timestamp_ms / 1000,
             ..Default::default()
         };

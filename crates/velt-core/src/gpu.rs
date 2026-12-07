@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{PCWSTR, s, w};
 
-use crate::decode_utf16_nul;
+use crate::{GpuAdapterSample, decode_utf16_nul};
 
 const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
@@ -18,9 +18,16 @@ const PDH_CSTATUS_NEW_DATA: u32 = 0x0000_0001;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GpuAdapterInfo {
     pub name: String,
+    pub vendor_id: u32,
     pub dedicated_vram_bytes: u64,
     pub luid_high: u32,
     pub luid_low: u32,
+}
+
+impl GpuAdapterInfo {
+    pub fn luid_u64(&self) -> u64 {
+        ((self.luid_high as u64) << 32) | (self.luid_low as u64)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +52,32 @@ pub(crate) struct GpuSample {
     pub utilization_percent: f32,
     pub dedicated_vram_used_bytes: u64,
     pub shared_vram_used_bytes: u64,
+    pub adapters: Vec<GpuAdapterSample>,
     pub per_pid: HashMap<u32, f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum EngineBucket {
+    ThreeD,
+    Copy,
+    VideoEncode,
+    VideoDecode,
+    Other,
+}
+
+fn classify_engine_bucket(engtype: &str) -> EngineBucket {
+    let lower = engtype.to_ascii_lowercase();
+    if lower == "3d" {
+        EngineBucket::ThreeD
+    } else if lower == "copy" {
+        EngineBucket::Copy
+    } else if lower.contains("encode") {
+        EngineBucket::VideoEncode
+    } else if lower.contains("decode") {
+        EngineBucket::VideoDecode
+    } else {
+        EngineBucket::Other
+    }
 }
 
 pub(crate) fn is_software_adapter(flags: u32, vendor_id: u32, device_id: u32, name: &str) -> bool {
@@ -54,6 +86,7 @@ pub(crate) fn is_software_adapter(flags: u32, vendor_id: u32, device_id: u32, na
         || name.eq_ignore_ascii_case("Microsoft Basic Render Driver")
 }
 
+#[cfg(test)]
 pub(crate) fn select_primary_gpu(adapters: &[GpuAdapterInfo]) -> Option<GpuAdapterInfo> {
     adapters
         .iter()
@@ -61,10 +94,10 @@ pub(crate) fn select_primary_gpu(adapters: &[GpuAdapterInfo]) -> Option<GpuAdapt
         .cloned()
 }
 
-pub(crate) fn query_primary_gpu() -> Option<GpuAdapterInfo> {
+pub(crate) fn query_all_hardware_gpus() -> Vec<GpuAdapterInfo> {
     // SAFETY: CreateDXGIFactory1 initializes a standard DXGI 1.1 factory.
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
-        return None;
+        return Vec::new();
     };
     let mut candidates = Vec::new();
     let mut index = 0u32;
@@ -85,12 +118,18 @@ pub(crate) fn query_primary_gpu() -> Option<GpuAdapterInfo> {
         }
         candidates.push(GpuAdapterInfo {
             name,
+            vendor_id: desc.VendorId,
             dedicated_vram_bytes: desc.DedicatedVideoMemory as u64,
             luid_high: desc.AdapterLuid.HighPart as u32,
             luid_low: desc.AdapterLuid.LowPart,
         });
     }
-    select_primary_gpu(&candidates)
+    candidates.sort_by(|a, b| {
+        b.dedicated_vram_bytes
+            .cmp(&a.dedicated_vram_bytes)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    candidates
 }
 
 #[repr(C)]
@@ -128,10 +167,180 @@ type PdhGetFormattedCounterArrayWFn = unsafe extern "system" fn(
 ) -> u32;
 type PdhCloseQueryFn = unsafe extern "system" fn(query: *mut c_void) -> u32;
 
+type NvmlInitV2Fn = unsafe extern "C" fn() -> u32;
+type NvmlShutdownFn = unsafe extern "C" fn() -> u32;
+type NvmlDeviceGetCountV2Fn = unsafe extern "C" fn(count: *mut u32) -> u32;
+type NvmlDeviceGetHandleByIndexV2Fn =
+    unsafe extern "C" fn(index: u32, device: *mut *mut c_void) -> u32;
+type NvmlDeviceGetNameFn =
+    unsafe extern "C" fn(device: *mut c_void, name: *mut u8, length: u32) -> u32;
+type NvmlDeviceGetTemperatureFn =
+    unsafe extern "C" fn(device: *mut c_void, sensor_type: u32, temp: *mut u32) -> u32;
+type NvmlDeviceGetPowerUsageFn =
+    unsafe extern "C" fn(device: *mut c_void, power_mw: *mut u32) -> u32;
+
+struct NvmlDevice {
+    handle: *mut c_void,
+    name: String,
+}
+
+struct NvmlReader {
+    lib: HMODULE,
+    shutdown: NvmlShutdownFn,
+    get_temp: NvmlDeviceGetTemperatureFn,
+    get_power: Option<NvmlDeviceGetPowerUsageFn>,
+    devices: Vec<NvmlDevice>,
+}
+
+impl Drop for NvmlReader {
+    fn drop(&mut self) {
+        // SAFETY: nvmlInit_v2 succeeded during construction, so nvmlShutdown pairs with it once.
+        unsafe {
+            let _ = (self.shutdown)();
+        }
+        if !self.lib.is_invalid() {
+            // SAFETY: self.lib was loaded by LoadLibraryW.
+            unsafe {
+                let _ = FreeLibrary(self.lib);
+            }
+        }
+    }
+}
+
+impl NvmlReader {
+    fn try_load() -> Option<Self> {
+        // SAFETY: LoadLibraryW probes optional nvml.dll; returns Err when NVIDIA driver is absent.
+        let lib = unsafe { LoadLibraryW(w!("nvml.dll")) }.ok()?;
+        // SAFETY: resolving standard NVML C symbols from nvml.dll.
+        let loaded = unsafe {
+            let (
+                Some(init),
+                Some(shutdown),
+                Some(get_count),
+                Some(get_handle),
+                Some(get_name),
+                Some(get_temp),
+            ) = (
+                GetProcAddress(lib, s!("nvmlInit_v2")),
+                GetProcAddress(lib, s!("nvmlShutdown")),
+                GetProcAddress(lib, s!("nvmlDeviceGetCount_v2")),
+                GetProcAddress(lib, s!("nvmlDeviceGetHandleByIndex_v2")),
+                GetProcAddress(lib, s!("nvmlDeviceGetName")),
+                GetProcAddress(lib, s!("nvmlDeviceGetTemperature")),
+            )
+            else {
+                let _ = FreeLibrary(lib);
+                return None;
+            };
+            let init_fn: NvmlInitV2Fn = std::mem::transmute(init);
+            let shutdown_fn: NvmlShutdownFn = std::mem::transmute(shutdown);
+            let get_count_fn: NvmlDeviceGetCountV2Fn = std::mem::transmute(get_count);
+            let get_handle_fn: NvmlDeviceGetHandleByIndexV2Fn = std::mem::transmute(get_handle);
+            let get_name_fn: NvmlDeviceGetNameFn = std::mem::transmute(get_name);
+            let get_temp_fn: NvmlDeviceGetTemperatureFn = std::mem::transmute(get_temp);
+            let get_power_fn: Option<NvmlDeviceGetPowerUsageFn> =
+                GetProcAddress(lib, s!("nvmlDeviceGetPowerUsage")).map(|f| std::mem::transmute(f));
+
+            if init_fn() != 0 {
+                let _ = FreeLibrary(lib);
+                return None;
+            }
+            let mut count = 0u32;
+            if get_count_fn(&mut count) != 0 || count == 0 {
+                let _ = shutdown_fn();
+                let _ = FreeLibrary(lib);
+                return None;
+            }
+            let mut devices = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let mut handle: *mut c_void = std::ptr::null_mut();
+                if get_handle_fn(i, &mut handle) != 0 || handle.is_null() {
+                    continue;
+                }
+                let mut name_buf = [0u8; 96];
+                let name = if get_name_fn(handle, name_buf.as_mut_ptr(), name_buf.len() as u32) == 0
+                {
+                    let end = name_buf
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(name_buf.len());
+                    String::from_utf8_lossy(&name_buf[..end]).into_owned()
+                } else {
+                    String::new()
+                };
+                devices.push(NvmlDevice { handle, name });
+            }
+            if devices.is_empty() {
+                let _ = shutdown_fn();
+                let _ = FreeLibrary(lib);
+                return None;
+            }
+            Self {
+                lib,
+                shutdown: shutdown_fn,
+                get_temp: get_temp_fn,
+                get_power: get_power_fn,
+                devices,
+            }
+        };
+        Some(loaded)
+    }
+
+    fn query_for_adapter(
+        &self,
+        adapter_name: &str,
+        nvidia_adapter_count: usize,
+    ) -> (Option<u32>, Option<f32>) {
+        let dev = match_nvml_device(&self.devices, adapter_name, nvidia_adapter_count);
+        let Some(dev) = dev else {
+            return (None, None);
+        };
+        const NVML_TEMPERATURE_GPU: u32 = 0;
+        let mut temp = 0u32;
+        // SAFETY: dev.handle is a valid NVML device handle returned by nvmlDeviceGetHandleByIndex_v2.
+        let temp_celsius =
+            (unsafe { (self.get_temp)(dev.handle, NVML_TEMPERATURE_GPU, &mut temp) } == 0)
+                .then_some(temp);
+        let power_watts = self.get_power.and_then(|get_power| {
+            let mut mw = 0u32;
+            // SAFETY: dev.handle is a valid NVML device handle.
+            (unsafe { get_power(dev.handle, &mut mw) } == 0).then(|| mw as f32 / 1000.0)
+        });
+        (temp_celsius, power_watts)
+    }
+}
+
+fn match_nvml_device<'a>(
+    devices: &'a [NvmlDevice],
+    adapter_name: &str,
+    nvidia_adapter_count: usize,
+) -> Option<&'a NvmlDevice> {
+    let norm = |s: &str| {
+        s.trim()
+            .to_ascii_lowercase()
+            .replace("nvidia ", "")
+            .replace("geforce ", "")
+    };
+    let target = norm(adapter_name);
+    if !target.is_empty()
+        && let Some(found) = devices.iter().find(|d| {
+            let dn = norm(&d.name);
+            !dn.is_empty() && (dn == target || dn.contains(&target) || target.contains(&dn))
+        })
+    {
+        return Some(found);
+    }
+    if nvidia_adapter_count == 1 && devices.len() == 1 {
+        return devices.first();
+    }
+    None
+}
+
 pub(crate) struct GpuCollector {
     pub name: String,
     pub dedicated_vram_bytes: u64,
-    luid: Option<(u32, u32)>,
+    adapters: Vec<GpuAdapterInfo>,
+    nvml: Option<NvmlReader>,
     pdh_lib: HMODULE,
     query: *mut c_void,
     engine_counter: *mut c_void,
@@ -169,19 +378,21 @@ impl Drop for GpuCollector {
 
 impl GpuCollector {
     pub fn new() -> Self {
-        let primary = query_primary_gpu();
-        let (name, dedicated_vram_bytes, luid) = match primary {
-            Some(info) => (
-                info.name,
-                info.dedicated_vram_bytes,
-                Some((info.luid_high, info.luid_low)),
-            ),
-            None => (String::new(), 0, None),
+        let adapters = query_all_hardware_gpus();
+        let (name, dedicated_vram_bytes) = match adapters.first() {
+            Some(info) => (info.name.clone(), info.dedicated_vram_bytes),
+            None => (String::new(), 0),
+        };
+        let nvml = if adapters.iter().any(|a| a.vendor_id == 0x10DE) {
+            NvmlReader::try_load()
+        } else {
+            None
         };
         let mut collector = Self {
             name,
             dedicated_vram_bytes,
-            luid,
+            adapters,
+            nvml,
             pdh_lib: HMODULE::default(),
             query: std::ptr::null_mut(),
             engine_counter: std::ptr::null_mut(),
@@ -199,7 +410,7 @@ impl GpuCollector {
     }
 
     fn init_pdh(&mut self) {
-        if self.luid.is_none() {
+        if self.adapters.is_empty() {
             return;
         }
         // SAFETY: dynamically loading pdh.dll for optional GPU utilization and VRAM telemetry.
@@ -318,9 +529,9 @@ impl GpuCollector {
     }
 
     pub fn sample(&mut self) -> GpuSample {
-        let Some(target_luid) = self.luid else {
+        if self.adapters.is_empty() {
             return GpuSample::default();
-        };
+        }
         let Some(collect) = self.collect_fn else {
             return GpuSample::default();
         };
@@ -336,7 +547,7 @@ impl GpuCollector {
             return GpuSample::default();
         }
 
-        let mut engine_totals: HashMap<(u32, u32, String), f64> = HashMap::new();
+        let mut engine_totals: HashMap<((u32, u32), u32, u32, EngineBucket), f64> = HashMap::new();
         let mut per_pid: HashMap<u32, f32> = HashMap::new();
 
         let engine_len = self.read_counter_array(self.engine_counter);
@@ -365,37 +576,94 @@ impl GpuCollector {
                         let entry = per_pid.entry(inst.pid).or_insert(0.0);
                         *entry = (*entry).max(pct);
                     }
-                    if (inst.luid_high, inst.luid_low) == target_luid && val > 0.0 {
-                        let key = (inst.phys, inst.eng, inst.engtype.to_owned());
+                    if val > 0.0 {
+                        let bucket = classify_engine_bucket(inst.engtype);
+                        let key = ((inst.luid_high, inst.luid_low), inst.phys, inst.eng, bucket);
                         *engine_totals.entry(key).or_insert(0.0) += val;
                     }
                 }
             }
         }
 
-        let utilization_percent = engine_totals
-            .values()
-            .copied()
-            .fold(0.0_f64, f64::max)
-            .clamp(0.0, 100.0) as f32;
+        let dedicated_by_luid = self.sample_memory_counter_map(self.dedicated_mem_counter);
+        let shared_by_luid = self.sample_memory_counter_map(self.shared_mem_counter);
+        let nvidia_count = self
+            .adapters
+            .iter()
+            .filter(|a| a.vendor_id == 0x10DE)
+            .count();
 
-        let dedicated_vram_used_bytes =
-            self.sample_memory_counter(self.dedicated_mem_counter, target_luid);
-        let shared_vram_used_bytes =
-            self.sample_memory_counter(self.shared_mem_counter, target_luid);
+        let mut adapters = Vec::with_capacity(self.adapters.len());
+        for info in &self.adapters {
+            let luid_pair = (info.luid_high, info.luid_low);
+            let mut util = 0.0_f64;
+            let mut e_3d = 0.0_f64;
+            let mut e_copy = 0.0_f64;
+            let mut e_enc = 0.0_f64;
+            let mut e_dec = 0.0_f64;
+
+            for (&(luid, _phys, _eng, bucket), &sum) in &engine_totals {
+                if luid != luid_pair {
+                    continue;
+                }
+                util = util.max(sum);
+                match bucket {
+                    EngineBucket::ThreeD => e_3d = e_3d.max(sum),
+                    EngineBucket::Copy => e_copy = e_copy.max(sum),
+                    EngineBucket::VideoEncode => e_enc = e_enc.max(sum),
+                    EngineBucket::VideoDecode => e_dec = e_dec.max(sum),
+                    EngineBucket::Other => {}
+                }
+            }
+
+            let (temp_celsius, power_watts) = if info.vendor_id == 0x10DE
+                && let Some(nvml) = &self.nvml
+            {
+                nvml.query_for_adapter(&info.name, nvidia_count)
+            } else {
+                (None, None)
+            };
+
+            adapters.push(GpuAdapterSample {
+                luid: info.luid_u64(),
+                name: info.name.clone(),
+                vendor_id: info.vendor_id,
+                utilization_percent: util.clamp(0.0, 100.0) as f32,
+                vram_used_bytes: dedicated_by_luid.get(&luid_pair).copied().unwrap_or(0),
+                vram_total_bytes: info.dedicated_vram_bytes,
+                shared_vram_used_bytes: shared_by_luid.get(&luid_pair).copied().unwrap_or(0),
+                engine_3d: e_3d.clamp(0.0, 100.0) as f32,
+                engine_copy: e_copy.clamp(0.0, 100.0) as f32,
+                engine_video_encode: e_enc.clamp(0.0, 100.0) as f32,
+                engine_video_decode: e_dec.clamp(0.0, 100.0) as f32,
+                temp_celsius,
+                power_watts,
+            });
+        }
+
+        let (utilization_percent, dedicated_vram_used_bytes, shared_vram_used_bytes) =
+            adapters.first().map_or((0.0, 0, 0), |primary| {
+                (
+                    primary.utilization_percent,
+                    primary.vram_used_bytes,
+                    primary.shared_vram_used_bytes,
+                )
+            });
 
         GpuSample {
             utilization_percent,
             dedicated_vram_used_bytes,
             shared_vram_used_bytes,
+            adapters,
             per_pid,
         }
     }
 
-    fn sample_memory_counter(&mut self, counter: *mut c_void, target_luid: (u32, u32)) -> u64 {
+    fn sample_memory_counter_map(&mut self, counter: *mut c_void) -> HashMap<(u32, u32), u64> {
+        let mut totals = HashMap::new();
         let len = self.read_counter_array(counter);
         if len == 0 {
-            return 0;
+            return totals;
         }
         // SAFETY: read_counter_array verified len * size_of::<PdhFmtCounterValueItemW>() <= array_buf.len().
         let items = unsafe {
@@ -404,7 +672,6 @@ impl GpuCollector {
                 len,
             )
         };
-        let mut total = 0u64;
         for item in items {
             if !is_valid_pdh_status(item.fmt_value.status) {
                 continue;
@@ -416,13 +683,14 @@ impl GpuCollector {
             if !decode_utf16_ptr_into(item.name, &mut self.name_buf) {
                 continue;
             }
-            if let Some(inst) = parse_gpu_memory_instance(&self.name_buf)
-                && (inst.luid_high, inst.luid_low) == target_luid
-            {
-                total = total.saturating_add(val as u64);
+            if let Some(inst) = parse_gpu_memory_instance(&self.name_buf) {
+                let entry = totals
+                    .entry((inst.luid_high, inst.luid_low))
+                    .or_insert(0u64);
+                *entry = entry.saturating_add(val as u64);
             }
         }
-        total
+        totals
     }
 }
 
@@ -700,12 +968,14 @@ mod tests {
         let adapters = [
             GpuAdapterInfo {
                 name: "AMD Radeon(TM) Graphics".to_owned(),
+                vendor_id: 0x1002,
                 dedicated_vram_bytes: 512 * 1024 * 1024,
                 luid_high: 0,
                 luid_low: 0x9999,
             },
             GpuAdapterInfo {
                 name: "NVIDIA GeForce RTX 5070 Laptop GPU".to_owned(),
+                vendor_id: 0x10DE,
                 dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
                 luid_high: 0,
                 luid_low: 0x1_A2B3,
@@ -714,5 +984,26 @@ mod tests {
         let picked = select_primary_gpu(&adapters).unwrap();
         assert_eq!(picked.name, "NVIDIA GeForce RTX 5070 Laptop GPU");
         assert_eq!((picked.luid_high, picked.luid_low), (0, 0x1_A2B3));
+    }
+
+    #[test]
+    fn classifies_four_gpu_engines_and_matches_nvml_name() {
+        assert_eq!(classify_engine_bucket("3D"), EngineBucket::ThreeD);
+        assert_eq!(classify_engine_bucket("Copy"), EngineBucket::Copy);
+        assert_eq!(
+            classify_engine_bucket("VideoEncode"),
+            EngineBucket::VideoEncode
+        );
+        assert_eq!(
+            classify_engine_bucket("Video_Decode"),
+            EngineBucket::VideoDecode
+        );
+
+        let devices = [NvmlDevice {
+            handle: std::ptr::null_mut(),
+            name: "NVIDIA GeForce RTX 4090".to_owned(),
+        }];
+        assert!(match_nvml_device(&devices, "NVIDIA GeForce RTX 4090", 1).is_some());
+        assert!(match_nvml_device(&devices, "RTX 4090", 1).is_some());
     }
 }

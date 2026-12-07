@@ -1070,3 +1070,59 @@ fn pro_tree_sorts_roots_and_siblings_in_both_directions() {
         vec![(10, 0), (12, 1), (11, 1), (20, 0)]
     );
 }
+
+#[test]
+fn multi_gpu_and_multi_disk_selection_keep_independent_histories() {
+    let mut app = AppState::new();
+    let mut snap = snapshot(vec![process(10, "a.exe", 100, 1.0)]);
+    snap.summary.gpus = vec![
+        velt_core::GpuAdapterSample {
+            luid: 1001,
+            name: "NVIDIA RTX".to_owned(),
+            utilization_percent: 42.0,
+            ..Default::default()
+        },
+        velt_core::GpuAdapterSample {
+            luid: 2002,
+            name: "Intel UHD".to_owned(),
+            utilization_percent: 12.0,
+            ..Default::default()
+        },
+    ];
+    snap.summary.disks = vec![
+        velt_core::DiskSample {
+            instance: "0 C:".to_owned(),
+            active_percent: 15.0,
+            read_bytes_per_sec: 10 * 1024 * 1024,
+            write_bytes_per_sec: 5 * 1024 * 1024,
+        },
+        velt_core::DiskSample {
+            instance: "1 D:".to_owned(),
+            active_percent: 65.0,
+            read_bytes_per_sec: 40 * 1024 * 1024,
+            write_bytes_per_sec: 20 * 1024 * 1024,
+        },
+    ];
+    snap.summary.disk_total_bytes_per_sec = 75 * 1024 * 1024;
+    app.apply_snapshot(Arc::new(snap));
+
+    assert_eq!(app.active_gpu_history().latest(), 42.0);
+    app.select_gpu(Some(2002));
+    assert_eq!(app.active_gpu_history().latest(), 12.0);
+    assert_eq!(
+        app.active_gpu(&app.latest.as_ref().unwrap().summary)
+            .unwrap()
+            .name,
+        "Intel UHD"
+    );
+
+    assert_eq!(app.active_disk_history().latest(), 75.0);
+    app.select_disk(Some("1 D:".to_owned()));
+    assert_eq!(app.active_disk_history().latest(), 60.0);
+    assert_eq!(
+        app.active_disk(&app.latest.as_ref().unwrap().summary)
+            .unwrap()
+            .instance,
+        "1 D:"
+    );
+}

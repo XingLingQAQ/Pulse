@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{PCWSTR, s, w};
+
+use crate::DiskSample;
 
 #[repr(C)]
 #[derive(Default)]
@@ -44,6 +47,8 @@ pub(crate) struct DiskCollector {
     pdh_lib: HMODULE,
     query: *mut c_void,
     counter: *mut c_void,
+    read_counter: *mut c_void,
+    write_counter: *mut c_void,
     collect_fn: Option<PdhCollectQueryDataFn>,
     get_array_fn: Option<PdhGetFormattedCounterArrayWFn>,
     close_fn: Option<PdhCloseQueryFn>,
@@ -60,6 +65,8 @@ impl DiskCollector {
             pdh_lib: HMODULE::default(),
             query: std::ptr::null_mut(),
             counter: std::ptr::null_mut(),
+            read_counter: std::ptr::null_mut(),
+            write_counter: std::ptr::null_mut(),
             collect_fn: None,
             get_array_fn: None,
             close_fn: None,
@@ -104,28 +111,42 @@ impl DiskCollector {
                 let _ = close_fn(query);
                 return;
             }
+            let mut read_counter: *mut c_void = std::ptr::null_mut();
+            if add_fn(
+                query,
+                w!("\\PhysicalDisk(*)\\Disk Read Bytes/sec"),
+                0,
+                &mut read_counter,
+            ) != 0
+            {
+                read_counter = std::ptr::null_mut();
+            }
+            let mut write_counter: *mut c_void = std::ptr::null_mut();
+            if add_fn(
+                query,
+                w!("\\PhysicalDisk(*)\\Disk Write Bytes/sec"),
+                0,
+                &mut write_counter,
+            ) != 0
+            {
+                write_counter = std::ptr::null_mut();
+            }
             self.query = query;
             self.counter = counter;
+            self.read_counter = read_counter;
+            self.write_counter = write_counter;
             self.collect_fn = Some(collect_fn);
             self.get_array_fn = Some(get_array_fn);
             self.close_fn = Some(close_fn);
         }
     }
 
-    pub fn sample_active_percent(&mut self) -> f32 {
-        let (Some(collect), Some(get_array)) = (self.collect_fn, self.get_array_fn) else {
-            return 0.0;
+    fn read_counter_values(&mut self, counter: *mut c_void) -> Vec<(String, f64)> {
+        let Some(get_array) = self.get_array_fn else {
+            return Vec::new();
         };
-        if self.query.is_null() || self.counter.is_null() {
-            return 0.0;
-        }
-        // SAFETY: query and counter are open PDH handles.
-        if unsafe { collect(self.query) } != 0 {
-            return 0.0;
-        }
-        if !self.primed {
-            self.primed = true;
-            return 0.0;
+        if counter.is_null() {
+            return Vec::new();
         }
         const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
         const PDH_MORE_DATA: u32 = 0x8000_07D2;
@@ -135,7 +156,7 @@ impl DiskCollector {
         // SAFETY: querying required buffer size for PdhGetFormattedCounterArrayW.
         let probe = unsafe {
             get_array(
-                self.counter,
+                counter,
                 PDH_FMT_DOUBLE,
                 &mut buf_bytes,
                 &mut item_count,
@@ -143,7 +164,7 @@ impl DiskCollector {
             )
         };
         if (probe != PDH_MORE_DATA && probe != 0) || buf_bytes == 0 || item_count == 0 {
-            return 0.0;
+            return Vec::new();
         }
         let needed_words = (buf_bytes as usize).div_ceil(size_of::<u64>());
         if self.array_buf.len() < needed_words {
@@ -154,7 +175,7 @@ impl DiskCollector {
         // SAFETY: array_buf is 8-byte aligned and has at least buf_bytes writable bytes.
         let status = unsafe {
             get_array(
-                self.counter,
+                counter,
                 PDH_FMT_DOUBLE,
                 &mut buf_bytes,
                 &mut item_count,
@@ -162,13 +183,13 @@ impl DiskCollector {
             )
         };
         if status != 0 || item_count == 0 {
-            return 0.0;
+            return Vec::new();
         }
         let byte_cap = self.array_buf.len() * size_of::<u64>();
         let items_bytes =
             (item_count as usize).saturating_mul(size_of::<PdhFmtCounterValueItemW>());
         if items_bytes > byte_cap {
-            return 0.0;
+            return Vec::new();
         }
         let buf_start = self.array_buf.as_ptr() as usize;
         let buf_end = buf_start + byte_cap;
@@ -179,15 +200,102 @@ impl DiskCollector {
                 item_count as usize,
             )
         };
-
-        aggregate_physical_disk_active_percent(items.iter().filter_map(|item| {
-            if !is_valid_pdh_status(item.fmt_value.status) {
-                return None;
-            }
-            let name = read_pdh_item_name(item.sz_name, buf_start, buf_end);
-            Some((name, item.fmt_value.double_value))
-        }))
+        items
+            .iter()
+            .filter_map(|item| {
+                if !is_valid_pdh_status(item.fmt_value.status) {
+                    return None;
+                }
+                let name = read_pdh_item_name(item.sz_name, buf_start, buf_end);
+                if name.is_empty() {
+                    return None;
+                }
+                Some((name, item.fmt_value.double_value))
+            })
+            .collect()
     }
+
+    pub fn sample_disks(&mut self) -> (f32, Vec<DiskSample>) {
+        let Some(collect) = self.collect_fn else {
+            return (0.0, Vec::new());
+        };
+        if self.query.is_null() || self.counter.is_null() {
+            return (0.0, Vec::new());
+        }
+        // SAFETY: query and counter are open PDH handles.
+        if unsafe { collect(self.query) } != 0 {
+            return (0.0, Vec::new());
+        }
+        if !self.primed {
+            self.primed = true;
+            return (0.0, Vec::new());
+        }
+
+        let idle_vals = self.read_counter_values(self.counter);
+        let read_vals = self.read_counter_values(self.read_counter);
+        let write_vals = self.read_counter_values(self.write_counter);
+        merge_disk_samples(&idle_vals, &read_vals, &write_vals)
+    }
+}
+
+pub(crate) fn merge_disk_samples(
+    idle_vals: &[(String, f64)],
+    read_vals: &[(String, f64)],
+    write_vals: &[(String, f64)],
+) -> (f32, Vec<DiskSample>) {
+    let mut by_instance: BTreeMap<String, DiskSample> = BTreeMap::new();
+    let mut max_active = 0.0_f32;
+
+    for (name, idle_pct) in idle_vals {
+        if name.eq_ignore_ascii_case("_Total") {
+            continue;
+        }
+        let active = active_percent_from_idle(*idle_pct);
+        max_active = max_active.max(active);
+        by_instance
+            .entry(name.clone())
+            .or_insert_with(|| DiskSample {
+                instance: name.clone(),
+                ..Default::default()
+            })
+            .active_percent = active;
+    }
+    for (name, bps) in read_vals {
+        if name.eq_ignore_ascii_case("_Total") {
+            continue;
+        }
+        let val = if bps.is_finite() && *bps > 0.0 {
+            *bps as u64
+        } else {
+            0
+        };
+        by_instance
+            .entry(name.clone())
+            .or_insert_with(|| DiskSample {
+                instance: name.clone(),
+                ..Default::default()
+            })
+            .read_bytes_per_sec = val;
+    }
+    for (name, bps) in write_vals {
+        if name.eq_ignore_ascii_case("_Total") {
+            continue;
+        }
+        let val = if bps.is_finite() && *bps > 0.0 {
+            *bps as u64
+        } else {
+            0
+        };
+        by_instance
+            .entry(name.clone())
+            .or_insert_with(|| DiskSample {
+                instance: name.clone(),
+                ..Default::default()
+            })
+            .write_bytes_per_sec = val;
+    }
+
+    (max_active, by_instance.into_values().collect())
 }
 
 fn read_pdh_item_name(ptr: *const u16, buf_start: usize, buf_end: usize) -> String {
@@ -225,6 +333,7 @@ pub(crate) const fn is_valid_pdh_status(status: u32) -> bool {
 }
 
 /// Aggregates physical disk active time across instances, excluding `_Total`.
+#[cfg(test)]
 pub(crate) fn aggregate_physical_disk_active_percent<S: AsRef<str>>(
     instances: impl IntoIterator<Item = (S, f64)>,
 ) -> f32 {

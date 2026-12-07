@@ -156,6 +156,8 @@ pub enum UiAction {
     SelectTab(ActiveTab),
     SelectMetric(PerfMetric),
     SelectNetAdapter(Option<u64>),
+    SelectGpu(Option<u64>),
+    SelectDisk(Option<usize>),
     SetMode(ViewMode),
     SetFilter(ProcessFilter),
     ToggleTreeView,
@@ -5909,32 +5911,61 @@ impl VeltUi {
                     (title, big, vals, 100.0, stats)
                 }
                 PerfMetric::Disk => {
-                    let vals = state.disk_history.copy_values(&mut series_buf);
+                    let vals = state.active_disk_history().copy_values(&mut series_buf);
                     let peak = vals.iter().copied().fold(1.0_f32, f32::max);
                     let s = state.latest.as_ref().map(|x| &x.summary);
-                    let big = format!("{:.1} MB/s", state.disk_history.latest());
-                    let stats = if let Some(x) = s {
+                    let active_disk = s.and_then(|x| state.active_disk(x));
+                    let big = format!("{:.1} MB/s", state.active_disk_history().latest());
+                    let title = if let Some(d) = active_disk {
+                        format!("磁盘 · {}", d.instance)
+                    } else if let Some(x) = s
+                        && x.disks.len() == 1
+                    {
+                        format!("磁盘 · {}", x.disks[0].instance)
+                    } else {
+                        "磁盘 · 系统总吞吐".to_owned()
+                    };
+                    let stats = if let Some(d) = active_disk {
+                        let read_mb = d.read_bytes_per_sec as f64 / (1024.0 * 1024.0);
+                        let write_mb = d.write_bytes_per_sec as f64 / (1024.0 * 1024.0);
+                        [
+                            ("活动时间", format!("{:.1}%", d.active_percent)),
+                            ("读取", format!("{read_mb:.1} MB/s")),
+                            ("写入", format!("{write_mb:.1} MB/s")),
+                            ("总吞吐", format!("{:.1} MB/s", read_mb + write_mb)),
+                        ]
+                    } else if let Some(x) = s {
+                        let (read_sum, write_sum) = x.disks.iter().fold((0u64, 0u64), |acc, d| {
+                            (
+                                acc.0.saturating_add(d.read_bytes_per_sec),
+                                acc.1.saturating_add(d.write_bytes_per_sec),
+                            )
+                        });
+                        let read_str = if x.disks.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            format!("{:.1} MB/s", read_sum as f64 / (1024.0 * 1024.0))
+                        };
+                        let write_str = if x.disks.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            format!("{:.1} MB/s", write_sum as f64 / (1024.0 * 1024.0))
+                        };
                         [
                             ("活动时间", format!("{:.1}%", x.disk_active_percent)),
-                            ("当前速率", big.clone()),
-                            ("60s 峰值", format!("{peak:.1} MB/s")),
-                            ("运行时间", format_uptime(x.uptime_secs)),
+                            ("读取", read_str),
+                            ("写入", write_str),
+                            ("总吞吐", big.clone()),
                         ]
                     } else {
                         [
                             ("活动时间", "—".into()),
-                            ("当前速率", "—".into()),
-                            ("60s 峰值", "—".into()),
-                            ("运行时间", "—".into()),
+                            ("读取", "—".into()),
+                            ("写入", "—".into()),
+                            ("总吞吐", "—".into()),
                         ]
                     };
-                    (
-                        "磁盘 · 系统总吞吐".to_owned(),
-                        big,
-                        vals,
-                        (peak * 1.2).max(4.0),
-                        stats,
-                    )
+                    (title, big, vals, (peak * 1.2).max(4.0), stats)
                 }
                 PerfMetric::Network => {
                     let vals = state.net_history.copy_values(&mut series_buf);
@@ -5985,27 +6016,56 @@ impl VeltUi {
                     (title, big, vals, (peak * 1.2).max(2.0), stats)
                 }
                 PerfMetric::Gpu => {
-                    let vals = state.gpu_history.copy_values(&mut series_buf);
+                    let vals = state.active_gpu_history().copy_values(&mut series_buf);
                     let s = state.latest.as_ref().map(|x| &x.summary);
-                    let title = s
-                        .map(|x| {
-                            if x.gpu_name.is_empty() {
-                                "GPU · 未检测到独立适配器".to_owned()
-                            } else {
-                                format!("GPU · {}", x.gpu_name)
-                            }
-                        })
-                        .unwrap_or_else(|| "GPU".to_owned());
-                    let big = s
-                        .map(|x| {
-                            if x.gpu_name.is_empty() {
-                                "—".to_owned()
-                            } else {
-                                format!("{:.1}%", x.gpu_utilization_percent)
-                            }
-                        })
-                        .unwrap_or_else(|| "—".to_owned());
-                    let stats = if let Some(x) = s {
+                    let active_gpu = s.and_then(|x| state.active_gpu(x));
+                    let title = if let Some(g) = active_gpu {
+                        format!("GPU · {}", g.name)
+                    } else if let Some(x) = s
+                        && !x.gpu_name.is_empty()
+                    {
+                        format!("GPU · {}", x.gpu_name)
+                    } else {
+                        "GPU · 未检测到独立适配器".to_owned()
+                    };
+                    let big = if let Some(g) = active_gpu {
+                        format!("{:.1}%", g.utilization_percent)
+                    } else if let Some(x) = s
+                        && !x.gpu_name.is_empty()
+                    {
+                        format!("{:.1}%", x.gpu_utilization_percent)
+                    } else {
+                        "—".to_owned()
+                    };
+                    let stats = if let Some(g) = active_gpu {
+                        let vram_str = if g.vram_total_bytes > 0 {
+                            format!(
+                                "{} / {}",
+                                format_mem(g.vram_used_bytes),
+                                format_mem(g.vram_total_bytes)
+                            )
+                        } else {
+                            format_mem(g.vram_used_bytes)
+                        };
+                        let shared_str = format_mem(g.shared_vram_used_bytes);
+                        let nvml_str = match (g.temp_celsius, g.power_watts) {
+                            (Some(temp), Some(w)) => format!("{temp}°C · {w:.0}W"),
+                            (Some(temp), None) => format!("{temp}°C"),
+                            (None, Some(w)) => format!("{w:.0}W"),
+                            (None, None) => "—".to_owned(),
+                        };
+                        let engine_peak = g
+                            .engine_3d
+                            .max(g.engine_copy)
+                            .max(g.engine_video_encode)
+                            .max(g.engine_video_decode);
+                        [
+                            ("专用显存", vram_str),
+                            ("共享显存", shared_str),
+                            ("温度 / 功耗", nvml_str),
+                            ("当前引擎峰值", format!("{engine_peak:.1}%")),
+                        ]
+                    } else if let Some(x) = s {
                         let vram_str = if x.gpu_vram_total_bytes > 0 {
                             format!(
                                 "{} / {}",
@@ -6017,16 +6077,16 @@ impl VeltUi {
                         };
                         [
                             ("专用显存", vram_str),
-                            ("当前占用", big.clone()),
-                            ("枚举方式", "DXGI 1.1 + PDH".to_owned()),
-                            ("采样间隔", format!("{} ms", self.sample_interval_ms)),
+                            ("共享显存", format_mem(x.gpu_shared_vram_used_bytes)),
+                            ("温度 / 功耗", "—".to_owned()),
+                            ("当前引擎峰值", big.clone()),
                         ]
                     } else {
                         [
                             ("专用显存", "—".into()),
-                            ("当前占用", "—".into()),
-                            ("枚举方式", "—".into()),
-                            ("采样间隔", "—".into()),
+                            ("共享显存", "—".into()),
+                            ("温度 / 功耗", "—".into()),
+                            ("当前引擎峰值", "—".into()),
                         ]
                     };
                     (title, big, vals, 100.0, stats)
@@ -6044,9 +6104,9 @@ impl VeltUi {
         let series = match self.active_metric {
             PerfMetric::Cpu => &state.cpu_history,
             PerfMetric::Memory => &state.mem_history,
-            PerfMetric::Disk => &state.disk_history,
+            PerfMetric::Disk => state.active_disk_history(),
             PerfMetric::Network => &state.net_history,
-            _ => &state.gpu_history,
+            _ => state.active_gpu_history(),
         }
         .copy_values(&mut series_buf);
         if self.active_metric == PerfMetric::Cpu {
@@ -6213,27 +6273,192 @@ impl VeltUi {
             );
             self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
         } else {
-            self.painter.draw_text(
-                &title,
-                Rect::new(px, right_r.y + 22.0, pw - 150.0, 22.0),
-                FontStyle::Brand,
-                TextAlign::Left,
-                t.text_1,
-            );
-            self.painter.draw_text(
-                "60 秒定长环形缓冲 · 按需局部重绘",
-                Rect::new(px, right_r.y + 44.0, pw - 150.0, 16.0),
-                FontStyle::Small,
-                TextAlign::Left,
-                t.text_3,
-            );
-            self.painter.draw_text(
-                &big_val,
-                Rect::new(px + pw - 134.0, right_r.y + 22.0, 134.0, 28.0),
-                FontStyle::KpiValue,
-                TextAlign::Right,
-                t.text_1,
-            );
+            let gpu_count = if self.active_metric == PerfMetric::Gpu {
+                state
+                    .latest
+                    .as_ref()
+                    .map(|x| x.summary.gpus.len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let disk_count = if self.active_metric == PerfMetric::Disk {
+                state
+                    .latest
+                    .as_ref()
+                    .map(|x| x.summary.disks.len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+
+            if gpu_count > 1 {
+                let gpus = &state.latest.as_ref().unwrap().summary.gpus;
+                let shown = gpus.len().min(4);
+                let seg_w = 56.0;
+                let track_w = shown as f32 * seg_w + 4.0;
+                let track_r = Rect::new(
+                    (px + pw - track_w).round(),
+                    (right_r.y + 20.0).round(),
+                    track_w,
+                    28.0,
+                );
+                let big_w = 82.0;
+                let title_w = (pw - track_w - big_w - 20.0).max(80.0);
+                self.painter.draw_text(
+                    &title,
+                    Rect::new(px, right_r.y + 22.0, title_w, 22.0),
+                    FontStyle::Brand,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    "60 秒定长环形缓冲 · 按需局部重绘",
+                    Rect::new(px, right_r.y + 44.0, title_w, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                self.painter.draw_text(
+                    &big_val,
+                    Rect::new(track_r.x - big_w - 10.0, right_r.y + 20.0, big_w, 28.0),
+                    FontStyle::KpiValue,
+                    TextAlign::Right,
+                    t.text_1,
+                );
+                self.painter.fill_rounded_rect(track_r, 8.0, t.subtle);
+                self.painter
+                    .stroke_rounded_rect(track_r, 8.0, 1.0, t.border);
+                let active_luid = state
+                    .selected_gpu_luid
+                    .or_else(|| gpus.first().map(|g| g.luid));
+                for (idx, gpu) in gpus.iter().take(shown).enumerate() {
+                    let sr = Rect::new(
+                        track_r.x + 2.0 + idx as f32 * seg_w,
+                        track_r.y + 2.0,
+                        seg_w,
+                        track_r.h - 4.0,
+                    );
+                    let active = Some(gpu.luid) == active_luid;
+                    if active {
+                        self.painter.fill_rounded_rect(sr, 6.0, t.panel);
+                        self.painter.stroke_rounded_rect(sr, 6.0, 1.0, t.border);
+                    }
+                    self.painter.draw_text(
+                        format_text(&mut self.fmt_buf, format_args!("GPU {idx}")),
+                        sr,
+                        FontStyle::Small,
+                        TextAlign::Center,
+                        if active { t.text_1 } else { t.text_3 },
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: sr,
+                        action: UiAction::SelectGpu(Some(gpu.luid)),
+                    });
+                }
+            } else if disk_count > 1 {
+                let disks = &state.latest.as_ref().unwrap().summary.disks;
+                let shown = disks.len().min(3);
+                let all_w = 64.0;
+                let seg_w = 54.0;
+                let track_w = all_w + shown as f32 * seg_w + 4.0;
+                let track_r = Rect::new(
+                    (px + pw - track_w).round(),
+                    (right_r.y + 20.0).round(),
+                    track_w,
+                    28.0,
+                );
+                let big_w = 96.0;
+                let title_w = (pw - track_w - big_w - 20.0).max(80.0);
+                self.painter.draw_text(
+                    &title,
+                    Rect::new(px, right_r.y + 22.0, title_w, 22.0),
+                    FontStyle::Brand,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    "60 秒定长环形缓冲 · 按需局部重绘",
+                    Rect::new(px, right_r.y + 44.0, title_w, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                self.painter.draw_text(
+                    &big_val,
+                    Rect::new(track_r.x - big_w - 10.0, right_r.y + 20.0, big_w, 28.0),
+                    FontStyle::KpiValue,
+                    TextAlign::Right,
+                    t.text_1,
+                );
+                self.painter.fill_rounded_rect(track_r, 8.0, t.subtle);
+                self.painter
+                    .stroke_rounded_rect(track_r, 8.0, 1.0, t.border);
+                let all_r = Rect::new(track_r.x + 2.0, track_r.y + 2.0, all_w, track_r.h - 4.0);
+                let all_active = state.selected_disk_instance.is_none();
+                if all_active {
+                    self.painter.fill_rounded_rect(all_r, 6.0, t.panel);
+                    self.painter.stroke_rounded_rect(all_r, 6.0, 1.0, t.border);
+                }
+                self.painter.draw_text(
+                    "全部磁盘",
+                    all_r,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    if all_active { t.text_1 } else { t.text_3 },
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: all_r,
+                    action: UiAction::SelectDisk(None),
+                });
+                for (idx, disk) in disks.iter().take(shown).enumerate() {
+                    let sr = Rect::new(
+                        all_r.x + all_w + idx as f32 * seg_w,
+                        track_r.y + 2.0,
+                        seg_w,
+                        track_r.h - 4.0,
+                    );
+                    let active =
+                        state.selected_disk_instance.as_deref() == Some(disk.instance.as_str());
+                    if active {
+                        self.painter.fill_rounded_rect(sr, 6.0, t.panel);
+                        self.painter.stroke_rounded_rect(sr, 6.0, 1.0, t.border);
+                    }
+                    self.painter.draw_text(
+                        format_text(&mut self.fmt_buf, format_args!("磁盘 {idx}")),
+                        sr,
+                        FontStyle::Small,
+                        TextAlign::Center,
+                        if active { t.text_1 } else { t.text_3 },
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: sr,
+                        action: UiAction::SelectDisk(Some(idx)),
+                    });
+                }
+            } else {
+                self.painter.draw_text(
+                    &title,
+                    Rect::new(px, right_r.y + 22.0, pw - 150.0, 22.0),
+                    FontStyle::Brand,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    "60 秒定长环形缓冲 · 按需局部重绘",
+                    Rect::new(px, right_r.y + 44.0, pw - 150.0, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                self.painter.draw_text(
+                    &big_val,
+                    Rect::new(px + pw - 134.0, right_r.y + 22.0, 134.0, 28.0),
+                    FontStyle::KpiValue,
+                    TextAlign::Right,
+                    t.text_1,
+                );
+            }
         }
 
         let chart_y = if self.active_metric == PerfMetric::Memory {
@@ -6338,7 +6563,11 @@ impl VeltUi {
             right_r.y + 78.0
         };
 
-        let chart_h = if self.active_metric == PerfMetric::Memory {
+        let gpu_layout = (self.active_metric == PerfMetric::Gpu)
+            .then(|| layout_gpu_perf_regions(right_r, px, pw));
+        let chart_h = if let Some(gl) = gpu_layout {
+            gl.chart_r.h
+        } else if self.active_metric == PerfMetric::Memory {
             (right_r.h - 124.0 - 98.0).clamp(160.0, 320.0)
         } else if self.active_metric == PerfMetric::Network {
             (right_r.h - 78.0 - 208.0).clamp(150.0, 240.0)
@@ -6493,7 +6722,72 @@ impl VeltUi {
             }
         }
 
-        let stats_y = chart_r.y + chart_r.h + 14.0;
+        let stats_y = if let Some(gl) = gpu_layout {
+            let active_gpu = state
+                .latest
+                .as_ref()
+                .and_then(|s| state.active_gpu(&s.summary));
+            let engines = [
+                ("3D", active_gpu.map_or(0.0, |g| g.engine_3d)),
+                ("Copy", active_gpu.map_or(0.0, |g| g.engine_copy)),
+                (
+                    "视频编码",
+                    active_gpu.map_or(0.0, |g| g.engine_video_encode),
+                ),
+                (
+                    "视频解码",
+                    active_gpu.map_or(0.0, |g| g.engine_video_decode),
+                ),
+            ];
+            let eng_col = t.metric_color(MetricKind::Gpu);
+            let ew = ((pw - 30.0) / 4.0).max(40.0);
+            for (i, (label, pct)) in engines.iter().enumerate() {
+                let er = Rect::new(
+                    px + i as f32 * (ew + 10.0),
+                    gl.engines_r.y,
+                    ew,
+                    gl.engines_r.h,
+                );
+                self.painter.fill_rounded_rect(er, 8.0, t.panel);
+                self.painter.stroke_rounded_rect(er, 8.0, 1.0, t.border);
+                self.painter.draw_text(
+                    label,
+                    Rect::new(er.x + 10.0, er.y + 6.0, (er.w * 0.6).max(36.0), 14.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                self.painter.draw_text(
+                    format_text(&mut self.fmt_buf, format_args!("{pct:.0}%")),
+                    Rect::new(
+                        er.x + er.w * 0.5,
+                        er.y + 6.0,
+                        (er.w * 0.5 - 10.0).max(24.0),
+                        14.0,
+                    ),
+                    FontStyle::SmallMono,
+                    TextAlign::Right,
+                    t.text_1,
+                );
+                let bar_r = Rect::new(er.x + 10.0, er.y + er.h - 11.0, (er.w - 20.0).max(8.0), 5.0);
+                self.painter.fill_rounded_rect(bar_r, 2.5, t.track);
+                let fill_w = (bar_r.w * (pct / 100.0).clamp(0.0, 1.0)).max(if *pct > 0.5 {
+                    2.0
+                } else {
+                    0.0
+                });
+                if fill_w > 0.0 {
+                    self.painter.fill_rounded_rect(
+                        Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h),
+                        2.5,
+                        eng_col,
+                    );
+                }
+            }
+            gl.stats_y
+        } else {
+            chart_r.y + chart_r.h + 14.0
+        };
         let stat_h = if self.active_metric == PerfMetric::Memory {
             64.0
         } else {
@@ -12126,6 +12420,32 @@ fn format_text<'a>(buf: &'a mut String, args: fmt::Arguments<'_>) -> &'a str {
     buf
 }
 
+#[derive(Debug, Clone, Copy)]
+struct GpuPerfLayout {
+    chart_r: Rect,
+    engines_r: Rect,
+    stats_y: f32,
+}
+
+fn layout_gpu_perf_regions(right_r: Rect, px: f32, pw: f32) -> GpuPerfLayout {
+    let chart_y = right_r.y + 78.0;
+    let engine_h = 44.0;
+    let gap_above_engines = 12.0;
+    let gap_below_engines = 14.0;
+    let stat_h = 58.0;
+    let bottom_pad = 16.0;
+    let reserved = 78.0 + gap_above_engines + engine_h + gap_below_engines + stat_h + bottom_pad;
+    let chart_h = (right_r.h - reserved).clamp(110.0, 290.0);
+    let chart_r = Rect::new(px, chart_y, pw, chart_h);
+    let engines_r = Rect::new(px, chart_r.y + chart_r.h + gap_above_engines, pw, engine_h);
+    let stats_y = engines_r.y + engines_r.h + gap_below_engines;
+    GpuPerfLayout {
+        chart_r,
+        engines_r,
+        stats_y,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct NameCellLayout {
     primary_rect_w: f32,
@@ -13924,5 +14244,18 @@ mod tests {
         assert_eq!(ultra_narrow.primary_rect_w, 40.0);
         assert!(ultra_narrow.tag_rect.is_none());
         assert!(ultra_narrow.secondary_rect.is_none());
+    }
+
+    #[test]
+    fn gpu_perf_layout_enforces_spacing_and_zero_overlap() {
+        for (w, h) in [(900.0, 540.0), (1200.0, 760.0), (1440.0, 900.0)] {
+            let right_r = Rect::new(220.0, 44.0, w - 220.0, h - 44.0);
+            let px = right_r.x + 26.0;
+            let pw = right_r.w - 52.0;
+            let gl = layout_gpu_perf_regions(right_r, px, pw);
+            assert!(gl.engines_r.y >= gl.chart_r.y + gl.chart_r.h + 12.0);
+            assert!(gl.stats_y >= gl.engines_r.y + gl.engines_r.h + 12.0);
+            assert!(gl.stats_y + 58.0 <= right_r.y + right_r.h);
+        }
     }
 }

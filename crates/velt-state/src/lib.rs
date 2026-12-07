@@ -8,8 +8,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use velt_core::{
-    CoreError, ListeningPort, ProcessGroup, ProcessSample, ServiceInfo, SessionState,
-    SystemCollector, SystemSnapshot, UserSession,
+    CoreError, DiskSample, GpuAdapterSample, ListeningPort, ProcessGroup, ProcessSample,
+    ServiceInfo, SessionState, SystemCollector, SystemSnapshot, SystemSummary, UserSession,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,6 +437,8 @@ pub struct AppState {
     pub paused: bool,
     pub selected_pid: Option<u32>,
     pub drawer_tab: DrawerTab,
+    pub selected_gpu_luid: Option<u64>,
+    pub selected_disk_instance: Option<String>,
     pub expanded_groups: HashSet<String>,
     pub collapsed_tree_pids: HashSet<u32>,
     pub cpu_history: RingBuffer<60>,
@@ -444,6 +446,8 @@ pub struct AppState {
     pub disk_history: RingBuffer<60>,
     pub net_history: RingBuffer<60>,
     pub gpu_history: RingBuffer<60>,
+    pub gpu_histories: HashMap<u64, RingBuffer<60>>,
+    pub disk_histories: HashMap<String, RingBuffer<60>>,
     pub new_pids: HashMap<u32, u64>,
     pub exited_rows: Vec<(ProcessRow, u64)>,
     initialized_lifecycle: bool,
@@ -469,6 +473,8 @@ impl AppState {
             paused: false,
             selected_pid: None,
             drawer_tab: DrawerTab::Overview,
+            selected_gpu_luid: None,
+            selected_disk_instance: None,
             expanded_groups: HashSet::new(),
             collapsed_tree_pids: HashSet::new(),
             cpu_history: RingBuffer::new(),
@@ -476,6 +482,8 @@ impl AppState {
             disk_history: RingBuffer::new(),
             net_history: RingBuffer::new(),
             gpu_history: RingBuffer::new(),
+            gpu_histories: HashMap::new(),
+            disk_histories: HashMap::new(),
             new_pids: HashMap::new(),
             exited_rows: Vec::new(),
             initialized_lifecycle: false,
@@ -516,6 +524,61 @@ impl AppState {
         self.view_rev = self.view_rev.wrapping_add(1);
     }
 
+    pub fn select_gpu(&mut self, luid: Option<u64>) {
+        if self.selected_gpu_luid != luid {
+            self.selected_gpu_luid = luid;
+            self.view_rev = self.view_rev.wrapping_add(1);
+        }
+    }
+
+    pub fn select_disk(&mut self, instance: Option<String>) {
+        if self.selected_disk_instance != instance {
+            self.selected_disk_instance = instance;
+            self.view_rev = self.view_rev.wrapping_add(1);
+        }
+    }
+
+    pub fn active_gpu<'a>(&self, summary: &'a SystemSummary) -> Option<&'a GpuAdapterSample> {
+        if let Some(luid) = self.selected_gpu_luid
+            && let Some(found) = summary.gpus.iter().find(|g| g.luid == luid)
+        {
+            return Some(found);
+        }
+        summary.gpus.first()
+    }
+
+    pub fn active_disk<'a>(&self, summary: &'a SystemSummary) -> Option<&'a DiskSample> {
+        let inst = self.selected_disk_instance.as_deref()?;
+        summary.disks.iter().find(|d| d.instance == inst)
+    }
+
+    pub fn active_gpu_history(&self) -> &RingBuffer<60> {
+        if let Some(luid) = self.selected_gpu_luid
+            && let Some(ring) = self.gpu_histories.get(&luid)
+        {
+            return ring;
+        }
+        if let Some(primary_luid) = self
+            .latest
+            .as_ref()
+            .and_then(|s| s.summary.gpus.first())
+            .map(|g| g.luid)
+            && let Some(ring) = self.gpu_histories.get(&primary_luid)
+        {
+            return ring;
+        }
+        &self.gpu_history
+    }
+
+    pub fn active_disk_history(&self) -> &RingBuffer<60> {
+        if let Some(inst) = self.selected_disk_instance.as_deref()
+            && let Some(ring) = self.disk_histories.get(inst)
+        {
+            return ring;
+        }
+        &self.disk_history
+    }
+
     pub fn apply_snapshot(&mut self, snapshot: Arc<SystemSnapshot>) {
         if self.paused {
             return;
@@ -538,6 +601,22 @@ impl AppState {
                 / (1024.0 * 1024.0),
         );
         self.gpu_history.push(summary.gpu_utilization_percent);
+        for gpu in &summary.gpus {
+            self.gpu_histories
+                .entry(gpu.luid)
+                .or_default()
+                .push(gpu.utilization_percent);
+        }
+        for disk in &summary.disks {
+            let mb_per_sec = disk
+                .read_bytes_per_sec
+                .saturating_add(disk.write_bytes_per_sec) as f32
+                / (1024.0 * 1024.0);
+            self.disk_histories
+                .entry(disk.instance.clone())
+                .or_default()
+                .push(mb_per_sec);
+        }
 
         let now = snapshot.timestamp_ms;
         self.new_pids
