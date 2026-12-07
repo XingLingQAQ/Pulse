@@ -7032,7 +7032,7 @@ impl VeltUi {
         let list_y = body.y + COLHDR_H;
         self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
         let stride = self.row_height() + 1.0;
-        self.list_content_h = self.startups.len() as f32 * stride + 8.0;
+        self.list_content_h = startups.len() as f32 * stride + 8.0;
         self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
         let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
         let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
@@ -12894,6 +12894,79 @@ mod tests {
                     "category {idx} should render {expected_action:?}"
                 );
             }
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn startup_tab_scrolls_smoothly_when_items_exceed_viewport_without_bounce()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        // SAFETY: STATIC is built in; the test owns this hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Velt startup scroll test"),
+                WS_POPUP,
+                0,
+                0,
+                960,
+                560,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let state = AppState::new();
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.set_active_tab(ActiveTab::Startup);
+            ui.resize(960, 560, 96);
+
+            let items: Vec<StartupItem> = (0..32)
+                .map(|i| StartupItem {
+                    id: format!("hkcu:{i}"),
+                    name: format!("App {i}"),
+                    command: format!(r#""C:\Program Files\App{i}\app.exe""#),
+                    source: StartupSource::RegistryCurrentUser,
+                    enabled: i % 2 == 0,
+                })
+                .collect();
+            ui.set_startups(items);
+            ui.paint(hwnd, &state);
+
+            assert!(ui.list_content_h > ui.list_viewport.h);
+            assert!(ui.scrollbar_thumb.h > 0.0);
+
+            let vp = ui.list_viewport;
+            let cx = vp.x + vp.w * 0.5;
+            let cy = vp.y + vp.h * 0.5;
+            assert!(ui.scroll_at(cx, cy, -2.0, 0));
+            let after_down = ui.scroll_offset;
+            assert!(after_down > 0.0);
+
+            // Repaint must not bounce scroll_offset back to 0.
+            ui.paint(hwnd, &state);
+            assert!((ui.scroll_offset - after_down).abs() < 0.01);
+
+            // Scroll to bottom and verify clamping at max_scroll without bounce.
+            let max_scroll = (ui.list_content_h - ui.list_viewport.h).max(0.0);
+            assert!(ui.scroll_at(cx, cy, -100.0, 0));
+            assert!((ui.scroll_offset - max_scroll).abs() < 0.01);
+            ui.paint(hwnd, &state);
+            assert!((ui.scroll_offset - max_scroll).abs() < 0.01);
+
+            // Scroll back up to top.
+            assert!(ui.scroll_at(cx, cy, 100.0, 0));
+            assert_eq!(ui.scroll_offset, 0.0);
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.
