@@ -23,15 +23,16 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-use windows_core::{PCWSTR, w};
+use windows_core::{BOOL, PCWSTR, w};
 use windows_numerics::Vector2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -939,6 +940,50 @@ impl Painter {
         }
         cache[style_id].insert(text.to_owned(), width);
         width
+    }
+
+    pub fn hit_test_text_offset(&self, text: &str, style: FontStyle, rel_x: f32) -> usize {
+        if text.is_empty() || rel_x <= 0.0 {
+            return 0;
+        }
+        let fmt = match style {
+            FontStyle::Body => &self.fmt_body,
+            FontStyle::BodyMedium => &self.fmt_body_med,
+            FontStyle::Small => &self.fmt_small,
+            FontStyle::SmallMono => &self.fmt_small_mono,
+            FontStyle::SmallMonoWrap => &self.fmt_small_mono_wrap,
+            FontStyle::KpiValue => &self.fmt_kpi,
+            FontStyle::Brand => &self.fmt_brand,
+            FontStyle::Mono => &self.fmt_mono,
+        };
+        let mut wide = self.utf16_buf.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
+        // SAFETY: wide and fmt are valid; output structs are stack-allocated.
+        let u16_pos = unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, fmt, 4096.0, 64.0) else {
+                return text.len();
+            };
+            let mut is_trailing = BOOL(0);
+            let mut is_inside = BOOL(0);
+            let mut hit = DWRITE_HIT_TEST_METRICS::default();
+            if layout
+                .HitTestPoint(rel_x, 8.0, &mut is_trailing, &mut is_inside, &mut hit)
+                .is_ok()
+            {
+                hit.textPosition as usize + usize::from(is_trailing.as_bool())
+            } else {
+                wide.len()
+            }
+        };
+        let mut seen_u16 = 0usize;
+        for (byte_idx, ch) in text.char_indices() {
+            if seen_u16 >= u16_pos {
+                return byte_idx;
+            }
+            seen_u16 += ch.len_utf16();
+        }
+        text.len()
     }
 
     pub fn draw_icon(

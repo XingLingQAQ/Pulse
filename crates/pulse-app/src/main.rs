@@ -44,13 +44,13 @@ use pulse_win32::{
     TrayMenuState, WindowBounds, WindowConfig, WindowHandler, activate_existing_instance,
     begin_window_spy, close_and_wait_takeover, close_window, copy_to_clipboard, create_pill_window,
     end_window_spy_at_cursor, force_close_window, get_window_bounds, hide_to_tray, invalidate,
-    is_foreground_fullscreen, launch_native_taskmgr, open_file_location, pick_files_dialog,
-    pick_folder_dialog, post_icon_ready, post_snapshot_ready, read_from_clipboard,
-    relaunch_elevated, relaunch_elevated_with_args, release_capture, resize_pill_window,
-    restore_and_focus_window, run_window, set_animation_timer, set_capture, set_caret_timer,
-    set_pill_opacity, set_pill_visible, set_window_topmost, show_message_box, show_popup_menu,
-    sync_pill_dock_position, toggle_main_window_visibility, toggle_maximize_window,
-    try_acquire_single_instance, update_tray_icon_metrics,
+    is_foreground_fullscreen, is_shift_down, launch_native_taskmgr, open_file_location,
+    pick_files_dialog, pick_folder_dialog, post_icon_ready, post_snapshot_ready,
+    read_from_clipboard, relaunch_elevated, relaunch_elevated_with_args, release_capture,
+    resize_pill_window, restore_and_focus_window, run_window, set_animation_timer, set_capture,
+    set_caret_timer, set_pill_opacity, set_pill_visible, set_window_topmost, show_message_box,
+    show_popup_menu, sync_pill_dock_position, toggle_main_window_visibility,
+    toggle_maximize_window, try_acquire_single_instance, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_MINIMIZE, ShowWindow};
@@ -1554,6 +1554,8 @@ impl PulseApp {
             true
         } else if ui.search_focused {
             self.state.search_query.clear();
+            ui.search_caret = 0;
+            ui.search_sel_anchor = None;
             ui.reset_scroll();
             true
         } else {
@@ -1561,7 +1563,29 @@ impl PulseApp {
         }
     }
 
+    fn delete_search_selection(&mut self) -> bool {
+        let Some(ui) = &mut self.ui else {
+            return false;
+        };
+        if !ui.search_focused {
+            return false;
+        }
+        ui.sync_search_caret_bounds(&self.state.search_query);
+        let Some((s0, s1)) = ui.search_selection_range(self.state.search_query.len()) else {
+            return false;
+        };
+        self.state.search_query.replace_range(s0..s1, "");
+        ui.search_caret = s0;
+        ui.search_sel_anchor = None;
+        ui.text_selected_all = false;
+        ui.reset_scroll();
+        true
+    }
+
     fn pop_char_focused_text(&mut self) -> bool {
+        if self.delete_search_selection() {
+            return true;
+        }
         let Some(ui) = &mut self.ui else {
             return false;
         };
@@ -1589,8 +1613,16 @@ impl PulseApp {
             ui.reset_scroll();
             true
         } else if ui.search_focused {
-            self.state.search_query.pop();
-            ui.reset_scroll();
+            ui.sync_search_caret_bounds(&self.state.search_query);
+            if ui.search_caret > 0 {
+                let prev = prev_char_boundary(&self.state.search_query, ui.search_caret);
+                self.state
+                    .search_query
+                    .replace_range(prev..ui.search_caret, "");
+                ui.search_caret = prev;
+                ui.search_sel_anchor = None;
+                ui.reset_scroll();
+            }
             true
         } else {
             false
@@ -1598,6 +1630,9 @@ impl PulseApp {
     }
 
     fn pop_word_focused_text(&mut self) -> bool {
+        if self.delete_search_selection() {
+            return true;
+        }
         let Some(ui) = &mut self.ui else {
             return false;
         };
@@ -1625,8 +1660,16 @@ impl PulseApp {
             ui.reset_scroll();
             true
         } else if ui.search_focused {
-            pop_word_segment(&mut self.state.search_query);
-            ui.reset_scroll();
+            ui.sync_search_caret_bounds(&self.state.search_query);
+            let prev = prev_word_boundary(&self.state.search_query, ui.search_caret);
+            if prev < ui.search_caret {
+                self.state
+                    .search_query
+                    .replace_range(prev..ui.search_caret, "");
+                ui.search_caret = prev;
+                ui.search_sel_anchor = None;
+                ui.reset_scroll();
+            }
             true
         } else {
             false
@@ -1682,10 +1725,16 @@ impl PulseApp {
             ui.reset_scroll();
             true
         } else if ui.search_focused {
-            if replace {
-                self.state.search_query.clear();
-            }
-            self.state.search_query.push_str(text);
+            ui.sync_search_caret_bounds(&self.state.search_query);
+            let (s0, s1) = if replace {
+                (0, self.state.search_query.len())
+            } else {
+                ui.search_selection_range(self.state.search_query.len())
+                    .unwrap_or((ui.search_caret, ui.search_caret))
+            };
+            self.state.search_query.replace_range(s0..s1, text);
+            ui.search_caret = s0 + text.len();
+            ui.search_sel_anchor = None;
             ui.reset_scroll();
             true
         } else {
@@ -1742,10 +1791,18 @@ impl PulseApp {
             ui.reset_scroll();
             true
         } else if ui.search_focused {
-            if replace {
-                self.state.search_query.clear();
-            }
-            self.state.search_query.push(ch);
+            ui.sync_search_caret_bounds(&self.state.search_query);
+            let (s0, s1) = if replace {
+                (0, self.state.search_query.len())
+            } else {
+                ui.search_selection_range(self.state.search_query.len())
+                    .unwrap_or((ui.search_caret, ui.search_caret))
+            };
+            let mut enc = [0u8; 4];
+            let s = ch.encode_utf8(&mut enc);
+            self.state.search_query.replace_range(s0..s1, s);
+            ui.search_caret = s0 + s.len();
+            ui.search_sel_anchor = None;
             ui.reset_scroll();
             true
         } else {
@@ -1921,6 +1978,14 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_mouse_move(&mut self, hwnd: HWND, x: f32, y: f32) {
+        if self
+            .ui
+            .as_mut()
+            .is_some_and(|ui| ui.update_search_drag(&self.state.search_query, x))
+        {
+            invalidate(hwnd);
+            return;
+        }
         if self.ui.as_mut().is_some_and(|ui| ui.update_resize_drag(x)) {
             invalidate(hwnd);
             return;
@@ -1962,6 +2027,7 @@ impl WindowHandler for PulseApp {
         }
         if let Some(ui) = &mut self.ui {
             ui.mouse_down = false;
+            ui.stop_search_drag();
             ui.stop_scrollbar_drag();
             ui.stop_resize_drag();
         }
@@ -1973,6 +2039,7 @@ impl WindowHandler for PulseApp {
         self.window_spy_active = false;
         if let Some(ui) = &mut self.ui {
             ui.mouse_down = false;
+            ui.stop_search_drag();
             ui.stop_scrollbar_drag();
             ui.stop_resize_drag();
         }
@@ -2009,6 +2076,12 @@ impl WindowHandler for PulseApp {
             ui.mouse_down = true;
             if ui.start_scrollbar_drag(x, y) || ui.start_resize_drag(x, y) {
                 set_capture(hwnd);
+                invalidate(hwnd);
+                return;
+            }
+            if ui.start_search_drag(&self.state.search_query, x, y) {
+                set_capture(hwnd);
+                self.sync_caret_timer(hwnd, true);
                 invalidate(hwnd);
                 return;
             }
@@ -3648,6 +3721,15 @@ impl WindowHandler for PulseApp {
     }
 
     fn on_mouse_double_click(&mut self, hwnd: HWND, x: f32, y: f32) {
+        if let Some(ui) = &mut self.ui
+            && ui.start_search_drag(&self.state.search_query, x, y)
+        {
+            ui.stop_search_drag();
+            ui.select_all_search(&self.state.search_query);
+            self.sync_caret_timer(hwnd, true);
+            invalidate(hwnd);
+            return;
+        }
         if self.ui.as_mut().is_some_and(|ui| ui.reset_divider_at(x, y)) {
             invalidate(hwnd);
             return;
@@ -3719,12 +3801,39 @@ impl WindowHandler for PulseApp {
                 if !self.focused_text_is_empty()
                     && let Some(ui) = &mut self.ui
                 {
-                    ui.text_selected_all = true;
+                    if ui.search_focused {
+                        ui.select_all_search(&self.state.search_query);
+                    } else {
+                        ui.text_selected_all = true;
+                    }
                 }
                 self.sync_caret_timer(hwnd, true);
                 invalidate(hwnd);
             }
             return;
+        }
+
+        if ctrl && (vk == b'C' as u16 || vk == b'X' as u16) {
+            let cut = vk == b'X' as u16;
+            if let Some(ui) = &mut self.ui
+                && ui.search_focused
+            {
+                ui.sync_search_caret_bounds(&self.state.search_query);
+                if let Some((s0, s1)) = ui.search_selection_range(self.state.search_query.len()) {
+                    let copied = self.state.search_query[s0..s1].to_owned();
+                    let _ = copy_to_clipboard(hwnd, &copied);
+                    if cut {
+                        self.state.search_query.replace_range(s0..s1, "");
+                        ui.search_caret = s0;
+                        ui.search_sel_anchor = None;
+                        ui.text_selected_all = false;
+                        ui.reset_scroll();
+                    }
+                    self.sync_caret_timer(hwnd, true);
+                    invalidate(hwnd);
+                }
+                return;
+            }
         }
 
         if ctrl && (vk == b'V' as u16) {
@@ -3935,8 +4044,7 @@ impl WindowHandler for PulseApp {
             if let Some(ui) = &mut self.ui {
                 ui.close_context_menu();
                 ui.clear_text_focus();
-                ui.search_focused = true;
-                ui.text_selected_all = !self.state.search_query.is_empty();
+                ui.select_all_search(&self.state.search_query);
             }
             self.sync_caret_timer(hwnd, true);
             invalidate(hwnd);
@@ -4131,15 +4239,68 @@ impl WindowHandler for PulseApp {
                 self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
                 invalidate(hwnd);
-            } else if vk == 0x2E && self.ui.as_ref().is_some_and(|u| u.text_selected_all) {
-                self.clear_focused_text();
+            } else if vk == 0x2E {
+                if !self.delete_search_selection()
+                    && let Some(ui) = &mut self.ui
+                {
+                    ui.sync_search_caret_bounds(&self.state.search_query);
+                    if ui.search_caret < self.state.search_query.len() {
+                        let next = next_char_boundary(&self.state.search_query, ui.search_caret);
+                        self.state
+                            .search_query
+                            .replace_range(ui.search_caret..next, "");
+                        ui.search_sel_anchor = None;
+                        ui.reset_scroll();
+                    }
+                }
                 self.sync_caret_timer(hwnd, true);
                 invalidate(hwnd);
-            } else if matches!(vk, 0x23..=0x28)
+            } else if matches!(vk, 0x23 | 0x24 | 0x25 | 0x27)
                 && let Some(ui) = &mut self.ui
-                && ui.text_selected_all
             {
+                let shift = is_shift_down();
+                ui.sync_search_caret_bounds(&self.state.search_query);
+                let len = self.state.search_query.len();
+                let had_sel = ui.search_selection_range(len);
+                if shift && ui.search_sel_anchor.is_none() {
+                    ui.search_sel_anchor = Some(if ui.text_selected_all {
+                        0
+                    } else {
+                        ui.search_caret
+                    });
+                }
                 ui.text_selected_all = false;
+                let next_pos = match vk {
+                    // Home
+                    0x24 => 0,
+                    // End
+                    0x23 => len,
+                    // Left
+                    0x25 => {
+                        if !shift && let Some((s0, _)) = had_sel {
+                            s0
+                        } else if ctrl {
+                            prev_word_boundary(&self.state.search_query, ui.search_caret)
+                        } else {
+                            prev_char_boundary(&self.state.search_query, ui.search_caret)
+                        }
+                    }
+                    // Right
+                    0x27 => {
+                        if !shift && let Some((_, s1)) = had_sel {
+                            s1
+                        } else if ctrl {
+                            next_word_boundary(&self.state.search_query, ui.search_caret)
+                        } else {
+                            next_char_boundary(&self.state.search_query, ui.search_caret)
+                        }
+                    }
+                    _ => ui.search_caret,
+                };
+                ui.search_caret = next_pos;
+                if !shift || ui.search_sel_anchor == Some(ui.search_caret) {
+                    ui.search_sel_anchor = None;
+                }
                 self.sync_caret_timer(hwnd, true);
                 invalidate(hwnd);
             }
@@ -4909,6 +5070,93 @@ fn resolve_process_path(pid: u32, cached_path: String) -> String {
     }
 }
 
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    if i == 0 {
+        return 0;
+    }
+    i -= 1;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let i = idx.min(s.len());
+    if i >= s.len() {
+        return s.len();
+    }
+    let mut j = i + 1;
+    while j < s.len() && !s.is_char_boundary(j) {
+        j += 1;
+    }
+    j
+}
+
+fn prev_word_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 {
+        let p = prev_char_boundary(s, i);
+        if s[p..i].chars().next().is_some_and(char::is_whitespace) {
+            i = p;
+        } else {
+            break;
+        }
+    }
+    if i == 0 {
+        return 0;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let p0 = prev_char_boundary(s, i);
+    let last_word = s[p0..i].chars().next().is_some_and(is_word);
+    while i > 0 {
+        let p = prev_char_boundary(s, i);
+        let ch = s[p..i].chars().next();
+        let match_cls = ch.is_some_and(|c| !c.is_whitespace() && is_word(c) == last_word);
+        if match_cls {
+            i = p;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn next_word_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    if i < s.len() {
+        let n0 = next_char_boundary(s, i);
+        if let Some(first) = s[i..n0].chars().next()
+            && !first.is_whitespace()
+        {
+            let first_word = is_word(first);
+            while i < s.len() {
+                let n = next_char_boundary(s, i);
+                let match_cls = s[i..n]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace() && is_word(c) == first_word);
+                if match_cls {
+                    i = n;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    while i < s.len() {
+        let n = next_char_boundary(s, i);
+        if s[i..n].chars().next().is_some_and(char::is_whitespace) {
+            i = n;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
 fn pop_word_segment(s: &mut String) {
     while s.chars().next_back().is_some_and(char::is_whitespace) {
         s.pop();
@@ -5303,6 +5551,51 @@ mod tests {
         app.on_key_down(hwnd, 0x25, false);
         assert_eq!(app.state.search_query, "p");
         assert!(app.ui.as_ref().is_some_and(|u| !u.text_selected_all));
+        Ok(())
+    }
+
+    #[test]
+    fn search_box_caret_navigation_partial_selection_and_mouse_hit_test()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = PulseApp::new(None, None, None);
+        app.ui = Some(PulseUi::new(96)?);
+        let hwnd = HWND::default();
+
+        app.on_key_down(hwnd, b'F' as u16, true);
+        for ch in "hello world".chars() {
+            app.on_char(hwnd, ch);
+        }
+        assert_eq!(app.state.search_query, "hello world");
+        assert_eq!(app.ui.as_ref().map(|u| u.search_caret), Some(11));
+
+        // Home -> Right x2 -> insert 'X' at index 2
+        app.on_key_down(hwnd, 0x24, false);
+        assert_eq!(app.ui.as_ref().map(|u| u.search_caret), Some(0));
+        app.on_key_down(hwnd, 0x27, false);
+        app.on_key_down(hwnd, 0x27, false);
+        app.on_char(hwnd, 'X');
+        assert_eq!(app.state.search_query, "heXllo world");
+        assert_eq!(app.ui.as_ref().map(|u| u.search_caret), Some(3));
+
+        // Backspace removes 'X', Delete removes 'l'
+        app.on_char(hwnd, '\u{8}');
+        assert_eq!(app.state.search_query, "hello world");
+        app.on_key_down(hwnd, 0x2E, false);
+        assert_eq!(app.state.search_query, "helo world");
+
+        // Programmatic partial selection replacement
+        if let Some(ui) = &mut app.ui {
+            ui.search_sel_anchor = Some(0);
+            ui.search_caret = 4;
+            assert_eq!(
+                ui.search_selection_range(app.state.search_query.len()),
+                Some((0, 4))
+            );
+        }
+        app.on_char(hwnd, 'H');
+        app.on_char(hwnd, 'i');
+        assert_eq!(app.state.search_query, "Hi world");
+        assert_eq!(app.ui.as_ref().map(|u| u.search_caret), Some(2));
         Ok(())
     }
 
