@@ -167,6 +167,8 @@ pub enum UiAction {
     ClearHunterFile,
     PickHunterFiles,
     PickHunterFolder,
+    AddStartupItem,
+    DeleteStartupItem(usize),
     RunHunterPortQuery,
     SelectQuickPort(u16),
     ClearHunterPort,
@@ -314,6 +316,7 @@ enum ContextTarget {
         index: usize,
         enabled: bool,
         has_cmd: bool,
+        can_delete: bool,
     },
     UserSession {
         session_id: u32,
@@ -2560,36 +2563,50 @@ impl VeltUi {
                 index,
                 enabled,
                 has_cmd,
-            } => vec![
-                ContextMenuItem {
-                    label: if enabled {
-                        "禁用启动项"
-                    } else {
-                        "启用启动项"
+                can_delete,
+            } => {
+                let mut items = vec![
+                    ContextMenuItem {
+                        label: if enabled {
+                            "禁用启动项"
+                        } else {
+                            "启用启动项"
+                        },
+                        hint: "",
+                        enabled: true,
+                        danger: false,
+                        separator_before: false,
+                        action: UiAction::ToggleStartup(index),
                     },
-                    hint: "",
-                    enabled: true,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::ToggleStartup(index),
-                },
-                ContextMenuItem {
-                    label: "打开文件所在位置",
-                    hint: "",
-                    enabled: has_cmd,
-                    danger: false,
-                    separator_before: true,
-                    action: UiAction::OpenStartupLocation(index),
-                },
-                ContextMenuItem {
-                    label: "复制命令",
-                    hint: "",
-                    enabled: has_cmd,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::CopyStartupCommand(index),
-                },
-            ],
+                    ContextMenuItem {
+                        label: "打开文件所在位置",
+                        hint: "",
+                        enabled: has_cmd,
+                        danger: false,
+                        separator_before: true,
+                        action: UiAction::OpenStartupLocation(index),
+                    },
+                    ContextMenuItem {
+                        label: "复制命令",
+                        hint: "",
+                        enabled: has_cmd,
+                        danger: false,
+                        separator_before: false,
+                        action: UiAction::CopyStartupCommand(index),
+                    },
+                ];
+                if can_delete {
+                    items.push(ContextMenuItem {
+                        label: "删除启动项",
+                        hint: "",
+                        enabled: true,
+                        danger: true,
+                        separator_before: true,
+                        action: UiAction::DeleteStartupItem(index),
+                    });
+                }
+                items
+            }
             ContextTarget::UserSession { session_id } => vec![
                 ContextMenuItem {
                     label: "断开会话",
@@ -6963,10 +6980,25 @@ impl VeltUi {
             r,
             "启动应用",
             "统一管理注册表 Run 与启动目录（非破坏性开关）",
+            "",
+        );
+        let add_btn = Rect::new(r.x + r.w - 126.0, r.y + 13.0, 104.0, 28.0);
+        self.painter.draw_text(
             format_text(
                 &mut label_buf,
                 format_args!("{enabled_cnt} / {} 已启用", startups.len()),
             ),
+            Rect::new(add_btn.x - 132.0, r.y + 18.0, 120.0, 20.0),
+            FontStyle::SmallMono,
+            TextAlign::Right,
+            t.text_3,
+        );
+        self.draw_outline_btn(
+            add_btn,
+            "+ 添加启动项",
+            false,
+            false,
+            UiAction::AddStartupItem,
         );
 
         let hdr = Rect::new(
@@ -7112,6 +7144,7 @@ impl VeltUi {
                     index: idx,
                     enabled: item.enabled,
                     has_cmd: !item.command.is_empty(),
+                    can_delete: item.source == StartupSource::RegistryCurrentUser,
                 },
             });
         }
@@ -12967,6 +13000,90 @@ mod tests {
             // Scroll back up to top.
             assert!(ui.scroll_at(cx, cy, 100.0, 0));
             assert_eq!(ui.scroll_offset, 0.0);
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn startup_tab_add_button_hit_test_and_hkcu_context_menu_delete()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        // SAFETY: STATIC is built in; the test owns this hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Velt startup add/delete test"),
+                WS_POPUP,
+                0,
+                0,
+                960,
+                560,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let state = AppState::new();
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.set_active_tab(ActiveTab::Startup);
+            ui.resize(960, 560, 96);
+            ui.set_startups(vec![
+                StartupItem {
+                    id: "hkcu".to_owned(),
+                    name: "UserApp".to_owned(),
+                    command: r"C:\Tools\user.exe".to_owned(),
+                    source: StartupSource::RegistryCurrentUser,
+                    enabled: true,
+                },
+                StartupItem {
+                    id: "hklm".to_owned(),
+                    name: "SystemApp".to_owned(),
+                    command: r"C:\Windows\sys.exe".to_owned(),
+                    source: StartupSource::RegistryLocalMachine,
+                    enabled: true,
+                },
+            ]);
+            ui.paint(hwnd, &state);
+
+            let add_rect = ui
+                .hit_regions
+                .iter()
+                .find(|h| h.action == UiAction::AddStartupItem)
+                .map(|h| h.rect)
+                .ok_or("missing + 添加启动项 button hit region")?;
+            assert_eq!(
+                ui.hit_test(add_rect.x + add_rect.w * 0.5, add_rect.y + add_rect.h * 0.5),
+                UiAction::AddStartupItem
+            );
+
+            assert_eq!(ui.rclick_regions.len(), 2);
+            let r0 = ui.rclick_regions[0].rect;
+            assert!(ui.open_context_menu_at(r0.x + 12.0, r0.y + 12.0));
+            assert!(
+                ui.context_menu
+                    .items
+                    .iter()
+                    .any(|item| item.action == UiAction::DeleteStartupItem(0))
+            );
+            ui.close_context_menu();
+
+            let r1 = ui.rclick_regions[1].rect;
+            assert!(ui.open_context_menu_at(r1.x + 12.0, r1.y + 12.0));
+            assert!(
+                !ui.context_menu
+                    .items
+                    .iter()
+                    .any(|item| matches!(item.action, UiAction::DeleteStartupItem(_)))
+            );
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.

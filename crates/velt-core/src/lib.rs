@@ -69,7 +69,10 @@ pub use settings::{
     CloseBehavior, VeltSettings, is_run_at_startup, load_settings, save_settings,
     set_run_at_startup,
 };
-pub use startup::{StartupItem, StartupSource, list_startup_items, set_startup_enabled};
+pub use startup::{
+    StartupItem, StartupSource, add_startup_item, format_startup_command, list_startup_items,
+    remove_startup_item, set_startup_enabled, startup_name_from_path,
+};
 pub use trust::{SignatureStatus, TrustReport, verify_process_trust};
 pub use updater::{
     ReleaseInfo, SemVer, check_latest_release, download_and_apply_update, is_newer_version,

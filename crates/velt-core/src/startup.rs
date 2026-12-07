@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS};
+use windows::Win32::Foundation::{
+    ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
+};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_BINARY, REG_EXPAND_SZ,
-    REG_SZ, REG_VALUE_TYPE, RegEnumValueW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY,
+    REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegDeleteValueW, RegEnumValueW,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -166,6 +168,78 @@ fn approval_location(source: StartupSource) -> (HKEY, PCWSTR) {
 pub fn set_startup_enabled(item: &StartupItem, enabled: bool) -> Result<(), CoreError> {
     let (root, path) = approval_location(item.source);
     write_approval(root, path, &item.name, enabled)
+}
+
+/// Formats a startup executable or script path, quoting it if it contains spaces.
+pub fn format_startup_command(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return trimmed.to_owned();
+    }
+    if trimmed.contains(' ') {
+        format!("\"{trimmed}\"")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Derives a default startup entry name from a file path (file name without extension).
+pub fn startup_name_from_path(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"');
+    let p = Path::new(trimmed);
+    p.file_stem()
+        .or_else(|| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("StartupApp")
+        .to_owned()
+}
+
+/// Adds or updates a current-user startup entry under `HKCU\...\Run`.
+pub fn add_startup_item(path: &str, name: Option<&str>) -> Result<String, CoreError> {
+    let trimmed_path = path.trim();
+    if trimmed_path.is_empty() {
+        return Err(CoreError::Win32(ERROR_INVALID_PARAMETER.0));
+    }
+    let item_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| startup_name_from_path(trimmed_path));
+    let cmd = format_startup_command(trimmed_path);
+    let data: Vec<u8> = cmd
+        .encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let key = RegistryKey::create(HKEY_CURRENT_USER, RUN)?;
+    key.set_value(&item_name, REG_SZ, &data)?;
+    write_approval(HKEY_CURRENT_USER, APPROVED_RUN, &item_name, true)?;
+    Ok(item_name)
+}
+
+/// Removes a current-user `HKCU\...\Run` startup entry and its approval state.
+pub fn remove_startup_item(item: &StartupItem) -> Result<(), CoreError> {
+    if item.source != StartupSource::RegistryCurrentUser {
+        return Err(CoreError::Win32(ERROR_INVALID_PARAMETER.0));
+    }
+    let wide = registry::wide_name(&item.name)?;
+    if let Some(key) = RegistryKey::open(HKEY_CURRENT_USER, RUN, KEY_SET_VALUE)? {
+        // SAFETY: key has KEY_SET_VALUE access and wide is NUL-terminated UTF-16.
+        let status = unsafe { RegDeleteValueW(key.0, PCWSTR(wide.as_ptr())) };
+        if !registry::is_missing(status) {
+            status.ok().map_err(|_| registry::error(status))?;
+        }
+    }
+    if let Some(approved) = RegistryKey::open(HKEY_CURRENT_USER, APPROVED_RUN, KEY_SET_VALUE)? {
+        // SAFETY: approved has KEY_SET_VALUE access and wide is NUL-terminated UTF-16.
+        let status = unsafe { RegDeleteValueW(approved.0, PCWSTR(wide.as_ptr())) };
+        if !registry::is_missing(status) {
+            status.ok().map_err(|_| registry::error(status))?;
+        }
+    }
+    Ok(())
 }
 
 fn write_approval(root: HKEY, path: PCWSTR, name: &str, enabled: bool) -> Result<(), CoreError> {

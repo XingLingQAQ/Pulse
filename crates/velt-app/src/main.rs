@@ -14,8 +14,8 @@ use velt_core::{
     CloseBehavior, CoreError, HistoryPoint, HistoryStore, IconPixels, MAX_CLEAN_LOG_ENTRIES,
     MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets, ONE_DAY_SECS,
     PaletteCommand, ReleaseInfo, RuleEvaluator, SEVEN_DAYS_SECS, ServiceInfo, ServiceOp,
-    TrustReport, VeltSettings, WaitChainReport, WatchdogRule, analyze_process_wait_chain,
-    center_process_window, check_latest_release, clean_system_memory,
+    TrustReport, VeltSettings, WaitChainReport, WatchdogRule, add_startup_item,
+    analyze_process_wait_chain, center_process_window, check_latest_release, clean_system_memory,
     clean_system_memory_with_targets, default_minidump_path, disconnect_session,
     disconnect_tcp_port_connections, download_and_apply_update, empty_working_set,
     extract_exe_icon, find_lockers_for_paths, flush_dns_cache, inspect_process,
@@ -23,12 +23,12 @@ use velt_core::{
     is_elevated, is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
     list_startup_items, list_user_sessions, load_clean_history, load_rules, load_settings,
     logoff_session, normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
-    query_memory_overview, restart_service, resume_process, run_new_task, save_clean_history,
-    save_rules, save_settings, set_efficiency_mode, set_process_affinity, set_process_priority,
-    set_run_at_startup, set_startup_enabled, set_taskmgr_replacement, start_service, stop_service,
-    suspend_process, sync_taskmgr_replacement_if_needed, terminate_process, terminate_process_tree,
-    toggle_window_topmost, top5_from_processes, trim_current_working_set, verify_process_trust,
-    write_minidump,
+    query_memory_overview, remove_startup_item, restart_service, resume_process, run_new_task,
+    save_clean_history, save_rules, save_settings, set_efficiency_mode, set_process_affinity,
+    set_process_priority, set_run_at_startup, set_startup_enabled, set_taskmgr_replacement,
+    start_service, stop_service, suspend_process, sync_taskmgr_replacement_if_needed,
+    terminate_process, terminate_process_tree, toggle_window_topmost, top5_from_processes,
+    trim_current_working_set, verify_process_trust, write_minidump,
 };
 use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use velt_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
@@ -45,12 +45,13 @@ use velt_win32::{
     apply_pill_region, begin_window_spy, close_and_wait_takeover, close_window, copy_to_clipboard,
     create_pill_window, end_window_spy_at_cursor, force_close_window, get_window_bounds,
     hide_to_tray, invalidate, is_foreground_fullscreen, is_shift_down, launch_native_taskmgr,
-    open_file_location, pick_files_dialog, pick_folder_dialog, post_icon_ready,
-    post_snapshot_ready, read_from_clipboard, relaunch_elevated, relaunch_elevated_with_args,
-    release_capture, resize_pill_window, restore_and_focus_window, run_window, set_animation_timer,
-    set_capture, set_caret_timer, set_pill_opacity, set_pill_visible, set_window_topmost,
-    show_message_box, show_popup_menu, sync_pill_dock_position, toggle_main_window_visibility,
-    toggle_maximize_window, try_acquire_single_instance, update_tray_icon_metrics,
+    open_file_location, pick_files_dialog, pick_folder_dialog, pick_startup_file_dialog,
+    post_icon_ready, post_snapshot_ready, read_from_clipboard, relaunch_elevated,
+    relaunch_elevated_with_args, release_capture, resize_pill_window, restore_and_focus_window,
+    run_window, set_animation_timer, set_capture, set_caret_timer, set_pill_opacity,
+    set_pill_visible, set_window_topmost, show_message_box, show_popup_menu,
+    sync_pill_dock_position, toggle_main_window_visibility, toggle_maximize_window,
+    try_acquire_single_instance, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_MINIMIZE, ShowWindow};
@@ -2761,6 +2762,35 @@ impl WindowHandler for VeltApp {
                             }
                         }
                         Err(e) => format!("修改启动项失败: {e}"),
+                    });
+                }
+            }
+            UiAction::AddStartupItem => {
+                if let Some(path) = pick_startup_file_dialog(hwnd) {
+                    let slot = self.pending_services.clone();
+                    self.run_task(move || match add_startup_item(&path, None) {
+                        Ok(name) => {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(());
+                            }
+                            format!("已添加启动项: {name}")
+                        }
+                        Err(e) => format!("添加启动项失败: {e}"),
+                    });
+                }
+            }
+            UiAction::DeleteStartupItem(idx) => {
+                let item = self.ui.as_ref().and_then(|u| u.startups.get(idx)).cloned();
+                if let Some(item) = item {
+                    let slot = self.pending_services.clone();
+                    self.run_task(move || match remove_startup_item(&item) {
+                        Ok(()) => {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(());
+                            }
+                            format!("已删除启动项: {}", item.name)
+                        }
+                        Err(e) => format!("删除启动项失败: {e}"),
                     });
                 }
             }

@@ -289,6 +289,32 @@ pub fn pick_files_dialog(hwnd: HWND) -> Vec<String> {
     }
 }
 
+pub fn pick_startup_file_dialog(hwnd: HWND) -> Option<String> {
+    let mut buf = vec![0u16; 32768];
+    let filter = to_wide(
+        "可执行与脚本文件 (*.exe;*.lnk;*.bat;*.cmd;*.vbs;*.ps1)\0*.exe;*.lnk;*.bat;*.cmd;*.vbs;*.ps1\0所有文件 (*.*)\0*.*\0",
+    );
+    let title = to_wide("选择要添加到开机启动的程序或脚本");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: ofn points to valid NUL-terminated strings and a writable 32K UTF-16 buffer.
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..len]);
+    (!path.is_empty()).then_some(path)
+}
+
 pub fn pick_folder_dialog(hwnd: HWND) -> Option<String> {
     // SAFETY: Standard STA COM FileOpenDialog with FOS_PICKFOLDERS; paired CoUninitialize on exit.
     unsafe {
