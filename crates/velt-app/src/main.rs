@@ -2392,11 +2392,8 @@ impl WindowHandler for VeltApp {
             }
             UiAction::FocusCustomAccentInput => {}
             UiAction::JumpSettingsSection(idx) => {
-                if let Some(ui) = &mut self.ui
-                    && let Some(&target_y) = ui.settings_section_ys.get(idx)
-                {
-                    ui.scroll_target = target_y.max(0.0);
-                    ui.scroll_offset = ui.scroll_target;
+                if let Some(ui) = &mut self.ui {
+                    ui.set_settings_category(idx);
                 }
             }
             UiAction::ApplyCustomAccent => {

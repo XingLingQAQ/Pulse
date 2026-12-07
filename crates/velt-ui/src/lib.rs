@@ -442,7 +442,7 @@ pub struct VeltUi {
     pub custom_accent_hex: Option<u32>,
     pub custom_accent_input: String,
     pub custom_accent_focused: bool,
-    pub settings_section_ys: [f32; 6],
+    pub settings_category: usize,
     pub row_density: u8,
     pub font_scale_pct: u8,
     pub sample_interval_ms: u64,
@@ -769,7 +769,7 @@ impl VeltUi {
             custom_accent_hex: None,
             custom_accent_input: "#2563EB".to_owned(),
             custom_accent_focused: false,
-            settings_section_ys: [0.0; 6],
+            settings_category: 0,
             row_density: 1,
             font_scale_pct: 100,
             sample_interval_ms: 1000,
@@ -1262,6 +1262,11 @@ impl VeltUi {
     pub fn reset_scroll(&mut self) {
         self.scroll_offset = 0.0;
         self.scroll_target = 0.0;
+    }
+
+    pub fn set_settings_category(&mut self, idx: usize) {
+        self.settings_category = idx.min(5);
+        self.reset_scroll();
     }
 
     pub fn scroll_to_pid(&mut self, state: &AppState, pid: u32) {
@@ -9317,12 +9322,7 @@ impl VeltUi {
             t.border,
         );
         let sections = ["外观", "浮窗", "系统", "渲染", "更新", "规则"];
-        let mut active_sec = 0usize;
-        for (i, &sy) in self.settings_section_ys.iter().enumerate() {
-            if i == 0 || (sy > 0.0 && self.scroll_offset + 28.0 >= sy) {
-                active_sec = i;
-            }
-        }
+        let active_sec = self.settings_category.min(sections.len() - 1);
         let mut ax = px;
         let anchor_w = ((pw - 5.0 * 6.0) / 6.0).clamp(40.0, 64.0).floor();
         let ay = anchor_bar.y + 6.0;
@@ -9378,1149 +9378,1162 @@ impl VeltUi {
         let rclick_start = self.rclick_regions.len();
         self.painter.push_clip(scroll_body);
 
-        self.settings_section_ys[0] = (y + self.scroll_offset - content_top).max(0.0);
-        self.painter.draw_text(
-            "外观与样式",
-            Rect::new(px, y, pw, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        y += 22.0;
+        match active_sec {
+            0 => {
+                self.painter.draw_text(
+                    "外观与样式",
+                    Rect::new(px, y, pw, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                y += 22.0;
 
-        let c1_r0_h = Self::setting_seg_row_h(pw, 152.0, 240.0);
-        let c1_r1_h = Self::accent_pills_row_h(pw);
-        let c1_r2_h = Self::setting_seg_row_h(pw, 234.0, 240.0);
-        let c1_r3_h = Self::setting_seg_row_h(pw, 168.0, 240.0);
-        let c1_r4_h = Self::setting_seg_row_h(pw, 162.0, 200.0);
-        let c1_r5_h = Self::setting_seg_row_h(pw, 226.0, 220.0);
-        let c1_r6_h = Self::setting_seg_row_h(pw, 100.0, 220.0);
-        let c1_r7_h = Self::setting_seg_row_h(pw, 258.0, 340.0);
-        let c1_r8_h = 58.0;
-        let c1_r1_custom_h = 54.0;
-        let card1_h = c1_r0_h
-            + c1_r1_h
-            + c1_r1_custom_h
-            + c1_r2_h
-            + c1_r3_h
-            + c1_r4_h
-            + c1_r5_h
-            + c1_r6_h
-            + c1_r7_h
-            + c1_r8_h;
-        let card1 = Rect::new(px, y, pw, card1_h);
-        self.painter.fill_rounded_rect(card1, 10.0, t.panel);
-        self.painter.stroke_rounded_rect(card1, 10.0, 1.0, t.border);
+                let c1_r0_h = Self::setting_seg_row_h(pw, 152.0, 240.0);
+                let c1_r1_h = Self::accent_pills_row_h(pw);
+                let c1_r2_h = Self::setting_seg_row_h(pw, 234.0, 240.0);
+                let c1_r3_h = Self::setting_seg_row_h(pw, 168.0, 240.0);
+                let c1_r4_h = Self::setting_seg_row_h(pw, 162.0, 200.0);
+                let c1_r5_h = Self::setting_seg_row_h(pw, 226.0, 220.0);
+                let c1_r6_h = Self::setting_seg_row_h(pw, 100.0, 220.0);
+                let c1_r7_h = Self::setting_seg_row_h(pw, 258.0, 340.0);
+                let c1_r8_h = 58.0;
+                let c1_r1_custom_h = 54.0;
+                let card1_h = c1_r0_h
+                    + c1_r1_h
+                    + c1_r1_custom_h
+                    + c1_r2_h
+                    + c1_r3_h
+                    + c1_r4_h
+                    + c1_r5_h
+                    + c1_r6_h
+                    + c1_r7_h
+                    + c1_r8_h;
+                let card1 = Rect::new(px, y, pw, card1_h);
+                self.painter.fill_rounded_rect(card1, 10.0, t.panel);
+                self.painter.stroke_rounded_rect(card1, 10.0, 1.0, t.border);
 
-        let mut cy = y;
-        self.draw_setting_row_seg(
-            Rect::new(px, cy, pw, c1_r0_h),
-            "主题模式",
-            "极简纯白 (Light) 或曜石深黑 (Dark) 主题",
-            &[
-                (
-                    "极简纯白",
-                    t.mode == ThemeMode::Light,
-                    UiAction::SetThemeDark(false),
-                ),
-                (
-                    "曜石深黑",
-                    t.mode == ThemeMode::Dark,
-                    UiAction::SetThemeDark(true),
-                ),
-            ],
-            152.0,
-        );
-        cy += c1_r0_h;
-        self.painter
-            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+                let mut cy = y;
+                self.draw_setting_row_seg(
+                    Rect::new(px, cy, pw, c1_r0_h),
+                    "主题模式",
+                    "极简纯白 (Light) 或曜石深黑 (Dark) 主题",
+                    &[
+                        (
+                            "极简纯白",
+                            t.mode == ThemeMode::Light,
+                            UiAction::SetThemeDark(false),
+                        ),
+                        (
+                            "曜石深黑",
+                            t.mode == ThemeMode::Dark,
+                            UiAction::SetThemeDark(true),
+                        ),
+                    ],
+                    152.0,
+                );
+                cy += c1_r0_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
 
-        self.draw_accent_pills_row(Rect::new(px, cy, pw, c1_r1_h));
-        cy += c1_r1_h;
-        self.painter
-            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+                self.draw_accent_pills_row(Rect::new(px, cy, pw, c1_r1_h));
+                cy += c1_r1_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
 
-        // Compact custom HEX accent color row
-        let cust_r = Rect::new(px, cy, pw, c1_r1_custom_h);
-        self.painter.draw_text(
-            "自定义 HEX 色值",
-            Rect::new(cust_r.x + 16.0, cust_r.y + 9.0, 160.0, 18.0),
-            FontStyle::BodyMedium,
-            TextAlign::Left,
-            t.text_1,
-        );
-        self.painter.draw_text(
-            "输入 6 位十六进制颜色，例如 #3B82F6",
-            Rect::new(
-                cust_r.x + 16.0,
-                cust_r.y + 28.0,
-                (pw - 220.0).max(80.0),
-                16.0,
-            ),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        let apply_r = Rect::new(cust_r.x + pw - 16.0 - 52.0, cust_r.y + 13.0, 52.0, 28.0);
-        let hex_inp_r = Rect::new(apply_r.x - 8.0 - 94.0, cust_r.y + 13.0, 94.0, 28.0);
-        let preview_cx = hex_inp_r.x - 16.0;
-        let preview_cy = cust_r.y + 27.0;
-        self.painter
-            .fill_circle(preview_cx, preview_cy, 7.0, t.accent);
-        self.painter.fill_rounded_rect(
-            hex_inp_r,
-            7.0,
-            if self.custom_accent_focused {
-                t.surface
-            } else {
-                t.subtle
-            },
-        );
-        self.painter.stroke_rounded_rect(
-            hex_inp_r,
-            7.0,
-            1.0,
-            if self.custom_accent_focused {
-                t.accent
-            } else {
-                t.border
-            },
-        );
-        self.draw_text_with_caret(
-            &self.custom_accent_input,
-            "#2563EB",
-            Rect::new(
-                hex_inp_r.x + 8.0,
-                hex_inp_r.y,
-                hex_inp_r.w - 16.0,
-                hex_inp_r.h,
-            ),
-            FontStyle::SmallMono,
-            self.custom_accent_focused,
-            1.0,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: hex_inp_r,
-            action: UiAction::FocusCustomAccentInput,
-        });
-        self.text_input_rects.push(hex_inp_r);
-        self.draw_outline_btn(
-            apply_r,
-            "应用",
-            self.accent_color == AccentColor::Custom,
-            false,
-            UiAction::ApplyCustomAccent,
-        );
-        cy += c1_r1_custom_h;
-        self.painter
-            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_seg(
-            Rect::new(px, cy, pw, c1_r2_h),
-            "列表行密度",
-            "调整进程、服务、启动项等列表的行高间距",
-            &[
-                (
-                    "紧凑 28px",
-                    self.row_density == 0,
-                    UiAction::SetRowDensity(0),
-                ),
-                (
-                    "标准 34px",
-                    self.row_density == 1,
-                    UiAction::SetRowDensity(1),
-                ),
-                (
-                    "舒适 40px",
-                    self.row_density == 2,
-                    UiAction::SetRowDensity(2),
-                ),
-            ],
-            234.0,
-        );
-        cy += c1_r2_h;
-        self.painter
-            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_seg(
-            Rect::new(px, cy, pw, c1_r3_h),
-            "界面字号缩放",
-            "即时重建 DirectWrite 文本格式，清晰无模糊",
-            &[
-                (
-                    "95%",
-                    self.font_scale_pct == 95,
-                    UiAction::SetFontScalePct(95),
-                ),
-                (
-                    "100%",
-                    self.font_scale_pct == 100,
-                    UiAction::SetFontScalePct(100),
-                ),
-                (
-                    "110%",
-                    self.font_scale_pct == 110,
-                    UiAction::SetFontScalePct(110),
-                ),
-            ],
-            168.0,
-        );
-        cy += c1_r3_h;
-        self.painter
-            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_seg(
-            Rect::new(px, cy, pw, c1_r4_h),
-            "刷新频率",
-            "系统快照采样间隔",
-            &[
-                (
-                    "0.5 秒",
-                    self.sample_interval_ms == 500,
-                    UiAction::SetSampleInterval(500),
-                ),
-                (
-                    "1 秒",
-                    self.sample_interval_ms == 1000,
-                    UiAction::SetSampleInterval(1000),
-                ),
-                (
-                    "2 秒",
-                    self.sample_interval_ms == 2000,
-                    UiAction::SetSampleInterval(2000),
-                ),
-            ],
-            162.0,
-        );
-        cy += c1_r4_h;
-        self.painter
-            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_seg(
-            Rect::new(px, cy, pw, c1_r5_h),
-            "托盘图标样式",
-            "纯白瑞士极简托盘图标风格",
-            &[
-                (
-                    "应用图标",
-                    self.tray_icon_style == 0,
-                    UiAction::SetTrayIconStyle(0),
-                ),
-                (
-                    "极简实时柱",
-                    self.tray_icon_style == 1,
-                    UiAction::SetTrayIconStyle(1),
-                ),
-                (
-                    "极简数字",
-                    self.tray_icon_style == 2,
-                    UiAction::SetTrayIconStyle(2),
-                ),
-            ],
-            226.0,
-        );
-        cy += c1_r5_h;
-        self.painter
-            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
-
-        let def_tab_name = match self.default_tab {
-            1 => "性能",
-            2 => "启动应用",
-            3 => "用户",
-            4 => "详细信息",
-            5 => "服务",
-            6 => "占用与端口",
-            7 => "内存清理",
-            8 => "个性化设置",
-            _ => "进程",
-        };
-        let dt_row = Rect::new(px, cy, pw, c1_r6_h);
-        let dt_stacked = c1_r6_h > 60.0;
-        let dt_text_w = if dt_stacked {
-            dt_row.w - 32.0
-        } else {
-            dt_row.w - 148.0
-        };
-        self.painter.draw_text(
-            "默认启动页面",
-            Rect::new(dt_row.x + 16.0, dt_row.y + 10.0, dt_text_w, 18.0),
-            FontStyle::BodyMedium,
-            TextAlign::Left,
-            t.text_1,
-        );
-        self.painter.draw_text(
-            "打开 Velt 时默认进入的标签页",
-            Rect::new(dt_row.x + 16.0, dt_row.y + 30.0, dt_text_w, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        let dt_btn_r = if dt_stacked {
-            Rect::new(dt_row.x + 16.0, dt_row.y + 50.0, 100.0, 28.0)
-        } else {
-            Rect::new(dt_row.x + dt_row.w - 116.0, dt_row.y + 14.0, 100.0, 30.0)
-        };
-        self.draw_outline_btn(
-            dt_btn_r,
-            def_tab_name,
-            false,
-            false,
-            UiAction::CycleDefaultTab,
-        );
-        cy += c1_r6_h;
-        self.painter
-            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_seg(
-            Rect::new(px, cy, pw, c1_r7_h),
-            "关闭主窗口时",
-            "每次询问，或直接最小化到系统托盘（释放画布省内存）/ 直接退出",
-            &[
-                (
-                    "每次询问",
-                    self.close_behavior == CloseBehavior::Ask,
-                    UiAction::SetCloseBehavior(CloseBehavior::Ask),
-                ),
-                (
-                    "最小化到托盘",
-                    self.close_behavior == CloseBehavior::MinimizeToTray,
-                    UiAction::SetCloseBehavior(CloseBehavior::MinimizeToTray),
-                ),
-                (
-                    "直接退出",
-                    self.close_behavior == CloseBehavior::Exit,
-                    UiAction::SetCloseBehavior(CloseBehavior::Exit),
-                ),
-            ],
-            258.0,
-        );
-        cy += c1_r7_h;
-        self.painter
-            .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_switch(
-            Rect::new(px, cy, pw, c1_r8_h),
-            "主窗口始终置顶",
-            "保持 Velt 主窗口位于其他普通窗口之上",
-            self.always_on_top,
-            UiAction::ToggleAlwaysOnTop,
-        );
-        y += card1_h + 18.0;
-
-        self.settings_section_ys[1] = (y + self.scroll_offset - content_top).max(0.0);
-        self.painter.draw_text(
-            "桌面浮窗",
-            Rect::new(px, y, pw, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        y += 22.0;
-        let item_pills = [
-            (
-                "CPU",
-                self.floating_pill_show_cpu,
-                UiAction::ToggleFloatingPillShowCpu,
-                46.0,
-            ),
-            (
-                "内存",
-                self.floating_pill_show_mem,
-                UiAction::ToggleFloatingPillShowMem,
-                46.0,
-            ),
-            (
-                "网速",
-                self.floating_pill_show_net,
-                UiAction::ToggleFloatingPillShowNet,
-                46.0,
-            ),
-            (
-                "GPU",
-                self.floating_pill_show_gpu,
-                UiAction::ToggleFloatingPillShowGpu,
-                46.0,
-            ),
-            (
-                "进度条",
-                self.floating_pill_show_bars,
-                UiAction::ToggleFloatingPillShowBars,
-                56.0,
-            ),
-        ];
-        let total_pills_w: f32 = item_pills.iter().map(|p| p.3).sum::<f32>() + 4.0 * 6.0;
-        let p_r0_h = 58.0;
-        let p_r1_h = Self::setting_seg_row_h(pw, 222.0, 260.0);
-        let p_r2_h = Self::setting_seg_row_h(pw, 212.0, 250.0);
-        let p_r3_h = Self::setting_seg_row_h(pw, total_pills_w, 250.0);
-        let p_r4_h = 58.0;
-        let p_r5_h = 58.0;
-        let p_r6_h = 58.0;
-        let p_r7_h = 58.0;
-        let pill_card_h = p_r0_h + p_r1_h + p_r2_h + p_r3_h + p_r4_h + p_r5_h + p_r6_h + p_r7_h;
-        let pill_card = Rect::new(px, y, pw, pill_card_h);
-        self.painter.fill_rounded_rect(pill_card, 10.0, t.panel);
-        self.painter
-            .stroke_rounded_rect(pill_card, 10.0, 1.0, t.border);
-
-        let mut py = y;
-        self.draw_setting_row_switch(
-            Rect::new(px, py, pw, p_r0_h),
-            "开启桌面浮窗",
-            "独立置顶监控浮窗，支持双击呼出主窗口与右键自定义菜单",
-            self.floating_pill_enabled,
-            UiAction::ToggleFloatingPill,
-        );
-        py += p_r0_h;
-        self.painter
-            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_seg(
-            Rect::new(px, py, pw, p_r1_h),
-            "浮窗样式",
-            "极简胶囊 / 双行卡片（含快捷清理）/ 24px 微标条",
-            &[
-                (
-                    "极简胶囊",
-                    self.floating_pill_style == 0,
-                    UiAction::SetFloatingPillStyle(0),
-                ),
-                (
-                    "双行卡片",
-                    self.floating_pill_style == 1,
-                    UiAction::SetFloatingPillStyle(1),
-                ),
-                (
-                    "微标条",
-                    self.floating_pill_style == 2,
-                    UiAction::SetFloatingPillStyle(2),
-                ),
-            ],
-            222.0,
-        );
-        py += p_r1_h;
-        self.painter
-            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_seg(
-            Rect::new(px, py, pw, p_r2_h),
-            "浮窗透明度",
-            "通过 WS_EX_LAYERED 调节浮窗整体不透明度",
-            &[
-                (
-                    "100%",
-                    self.floating_pill_opacity == 100,
-                    UiAction::SetFloatingPillOpacity(100),
-                ),
-                (
-                    "92%",
-                    self.floating_pill_opacity == 92,
-                    UiAction::SetFloatingPillOpacity(92),
-                ),
-                (
-                    "82%",
-                    self.floating_pill_opacity == 82,
-                    UiAction::SetFloatingPillOpacity(82),
-                ),
-                (
-                    "72%",
-                    self.floating_pill_opacity == 72,
-                    UiAction::SetFloatingPillOpacity(72),
-                ),
-            ],
-            212.0,
-        );
-        py += p_r2_h;
-        self.painter
-            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
-
-        // Display items row (CPU / MEM / NET / GPU / BARS)
-        let items_row = Rect::new(px, py, pw, p_r3_h);
-        let items_stacked = p_r3_h > 60.0;
-        let items_text_w = if items_stacked {
-            items_row.w - 32.0
-        } else {
-            items_row.w - total_pills_w - 48.0
-        };
-        self.painter.draw_text(
-            "显示指标项",
-            Rect::new(items_row.x + 16.0, items_row.y + 10.0, items_text_w, 18.0),
-            FontStyle::BodyMedium,
-            TextAlign::Left,
-            t.text_1,
-        );
-        self.painter.draw_text(
-            "自由开关浮窗内显示的指标与迷你进度条",
-            Rect::new(items_row.x + 16.0, items_row.y + 30.0, items_text_w, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        let (mut ipx, ipy) = if items_stacked {
-            (items_row.x + 16.0, items_row.y + 50.0)
-        } else {
-            (
-                items_row.x + items_row.w - 16.0 - total_pills_w,
-                items_row.y + 15.0,
-            )
-        };
-        for (lbl, on, act, bw) in item_pills {
-            self.draw_outline_btn(Rect::new(ipx, ipy, bw, 28.0), lbl, on, false, act);
-            ipx += bw + 6.0;
-        }
-        py += p_r3_h;
-        self.painter
-            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_switch(
-            Rect::new(px, py, pw, p_r4_h),
-            "锁定浮窗位置",
-            "开启后禁止左键拖拽移动浮窗，防止误触",
-            self.floating_pill_locked,
-            UiAction::ToggleFloatingPillLocked,
-        );
-        py += p_r4_h;
-        self.painter
-            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_switch(
-            Rect::new(px, py, pw, p_r5_h),
-            "拖拽贴边吸附",
-            "拖动浮窗靠近屏幕边缘时自动对齐吸附",
-            self.floating_pill_snap_edge,
-            UiAction::ToggleFloatingPillSnapEdge,
-        );
-        py += p_r5_h;
-        self.painter
-            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_switch(
-            Rect::new(px, py, pw, p_r6_h),
-            "前台全屏应用时自动隐藏",
-            "检测到全屏游戏或视频时自动隐藏浮窗，退出全屏后恢复",
-            self.floating_pill_auto_hide_fullscreen,
-            UiAction::ToggleFloatingPillAutoHide,
-        );
-        py += p_r6_h;
-        self.painter
-            .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_switch(
-            Rect::new(px, py, pw, p_r7_h),
-            "固定到任务栏显示",
-            "停靠在系统托盘区左侧的任务栏内部，关闭后恢复自由悬浮坐标",
-            self.dock_to_taskbar,
-            UiAction::ToggleDockToTaskbar,
-        );
-        y += pill_card_h + 18.0;
-
-        self.settings_section_ys[2] = (y + self.scroll_offset - content_top).max(0.0);
-        self.painter.draw_text(
-            "系统集成",
-            Rect::new(px, y, pw, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        y += 22.0;
-        let uac_ctrl_w = if self.is_elevated { 174.0 } else { 118.0 };
-        let uac_h = Self::setting_seg_row_h(pw, uac_ctrl_w, 280.0);
-        let card2_h = 58.0 + 58.0 + uac_h;
-        let card2 = Rect::new(px, y, pw, card2_h);
-        self.painter.fill_rounded_rect(card2, 10.0, t.panel);
-        self.painter.stroke_rounded_rect(card2, 10.0, 1.0, t.border);
-
-        let mut c2y = y;
-        self.draw_setting_row_switch(
-            Rect::new(px, c2y, pw, 58.0),
-            "开机自启动",
-            "通过 HKCU\\...\\Run 注册表项随当前用户登录自动启动",
-            self.launch_at_startup,
-            UiAction::ToggleLaunchAtStartup,
-        );
-        c2y += 58.0;
-        self.painter
-            .draw_line(px, c2y + 0.5, px + pw, c2y + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_switch(
-            Rect::new(px, c2y, pw, 58.0),
-            "接管 Windows 任务管理器 (IFEO)",
-            "按 Ctrl+Shift+Esc 时启动 Velt；支持命令行 velt.exe --recover-taskmgr 安全恢复",
-            self.ifeo_enabled,
-            UiAction::ToggleIfeo,
-        );
-        c2y += 58.0;
-        self.painter
-            .draw_line(px, c2y + 0.5, px + pw, c2y + 0.5, 1.0, t.border);
-
-        let uac_row = Rect::new(px, c2y, pw, uac_h);
-        let uac_stacked = uac_h > 60.0;
-        let uac_text_w = if uac_stacked {
-            uac_row.w - 32.0
-        } else {
-            uac_row.w - uac_ctrl_w - 48.0
-        };
-        self.painter.draw_text(
-            "管理员权限",
-            Rect::new(uac_row.x + 16.0, uac_row.y + 10.0, uac_text_w, 18.0),
-            FontStyle::BodyMedium,
-            TextAlign::Left,
-            t.text_1,
-        );
-        self.painter.draw_text(
-            "读取完整系统进程命令行、内核句柄与修改服务/启动项需要提权",
-            Rect::new(uac_row.x + 16.0, uac_row.y + 30.0, uac_text_w, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        if self.is_elevated {
-            let badge_r = if uac_stacked {
-                Rect::new(uac_row.x + 16.0, uac_row.y + 52.0, 174.0, 24.0)
-            } else {
-                Rect::new(uac_row.x + uac_row.w - 190.0, uac_row.y + 17.0, 174.0, 24.0)
-            };
-            self.painter.fill_rounded_rect(badge_r, 6.0, t.accent_soft);
-            self.painter.draw_text(
-                "当前权限：管理员（已提权）",
-                badge_r,
-                FontStyle::Small,
-                TextAlign::Center,
-                t.text_1,
-            );
-        } else {
-            let uac_btn_r = if uac_stacked {
-                Rect::new(uac_row.x + 16.0, uac_row.y + 50.0, 118.0, 28.0)
-            } else {
-                Rect::new(uac_row.x + uac_row.w - 134.0, uac_row.y + 14.0, 118.0, 30.0)
-            };
-            self.draw_outline_btn(
-                uac_btn_r,
-                "以管理员身份重启",
-                false,
-                false,
-                UiAction::RequestElevation,
-            );
-        }
-        y += card2_h + 18.0;
-
-        self.settings_section_ys[3] = (y + self.scroll_offset - content_top).max(0.0);
-        self.painter.draw_text(
-            "渲染与诊断",
-            Rect::new(px, y, pw, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        y += 22.0;
-        let c3_r0_h = Self::setting_seg_row_h(pw, 204.0, 260.0);
-        let c3_r1_h = 58.0;
-        let card3_h = c3_r0_h + c3_r1_h;
-        let card3 = Rect::new(px, y, pw, card3_h);
-        self.painter.fill_rounded_rect(card3, 10.0, t.panel);
-        self.painter.stroke_rounded_rect(card3, 10.0, 1.0, t.border);
-
-        let pref = self.painter.render_preference();
-        self.draw_setting_row_seg(
-            Rect::new(px, y, pw, c3_r0_h),
-            "渲染引擎",
-            format_text(
-                &mut label_buf,
-                format_args!(
-                    "当前: {} · 无独显 Server/RDP 自动回退软件光栅",
-                    self.painter.backend().label()
-                ),
-            ),
-            &[
-                (
-                    "自动",
-                    pref == RenderPreference::Auto,
-                    UiAction::SetRenderPref(RenderPreference::Auto),
-                ),
-                (
-                    "Direct2D",
-                    pref == RenderPreference::Hardware,
-                    UiAction::SetRenderPref(RenderPreference::Hardware),
-                ),
-                (
-                    "D2D 软光栅",
-                    pref == RenderPreference::Software,
-                    UiAction::SetRenderPref(RenderPreference::Software),
-                ),
-            ],
-            204.0,
-        );
-        self.painter.draw_line(
-            px,
-            y + c3_r0_h + 0.5,
-            px + pw,
-            y + c3_r0_h + 0.5,
-            1.0,
-            t.border,
-        );
-
-        let about_row = Rect::new(px, y + c3_r0_h, pw, c3_r1_h);
-        let self_mem = state
-            .latest
-            .as_ref()
-            .map(|s| format_mem_into(&mut self.fmt_buf, s.summary.self_private_bytes))
-            .unwrap_or("—");
-        self.painter.draw_text(
-            "关于 Velt",
-            Rect::new(
-                about_row.x + 16.0,
-                about_row.y + 10.0,
-                about_row.w - 88.0,
-                18.0,
-            ),
-            FontStyle::BodyMedium,
-            TextAlign::Left,
-            t.text_1,
-        );
-        self.painter.draw_text(
-            format_text(
-                &mut label_buf,
-                format_args!(
-                    "v{} · 自身专用工作集 {self_mem} · 原生 Direct2D / DirectWrite",
-                    env!("CARGO_PKG_VERSION")
-                ),
-            ),
-            Rect::new(
-                about_row.x + 16.0,
-                about_row.y + 30.0,
-                about_row.w - 88.0,
-                16.0,
-            ),
-            FontStyle::SmallMono,
-            TextAlign::Left,
-            t.text_3,
-        );
-        let arch_label = if cfg!(target_arch = "aarch64") {
-            "ARM64"
-        } else {
-            "x64"
-        };
-        self.painter.draw_text(
-            arch_label,
-            Rect::new(
-                about_row.x + about_row.w - 64.0,
-                about_row.y + 18.0,
-                48.0,
-                22.0,
-            ),
-            FontStyle::SmallMono,
-            TextAlign::Right,
-            t.text_3,
-        );
-        y += card3_h + 18.0;
-
-        // Group: 版本与更新
-        self.settings_section_ys[4] = (y + self.scroll_offset - content_top).max(0.0);
-        self.painter.draw_text(
-            "版本与更新",
-            Rect::new(px, y, pw, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        y += 22.0;
-
-        let (upd_desc, upd_ctrl_w): (&str, f32) = match &self.update_status {
-            UpdateStatus::Idle => (
-                concat!("当前版本 v", env!("CARGO_PKG_VERSION"), " · 尚未检查更新"),
-                104.0,
-            ),
-            UpdateStatus::Checking => (
-                concat!(
-                    "当前版本 v",
-                    env!("CARGO_PKG_VERSION"),
-                    " · 正在检查更新..."
-                ),
-                84.0,
-            ),
-            UpdateStatus::UpToDate { latest_tag } => (
-                format_text(
-                    &mut label_buf,
-                    format_args!(
-                        "当前版本 v{} · 已是最新版本 ({latest_tag})",
-                        env!("CARGO_PKG_VERSION")
+                // Compact custom HEX accent color row
+                let cust_r = Rect::new(px, cy, pw, c1_r1_custom_h);
+                self.painter.draw_text(
+                    "自定义 HEX 色值",
+                    Rect::new(cust_r.x + 16.0, cust_r.y + 9.0, 160.0, 18.0),
+                    FontStyle::BodyMedium,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    "输入 6 位十六进制颜色，例如 #3B82F6",
+                    Rect::new(
+                        cust_r.x + 16.0,
+                        cust_r.y + 28.0,
+                        (pw - 220.0).max(80.0),
+                        16.0,
                     ),
-                ),
-                104.0,
-            ),
-            UpdateStatus::Available {
-                latest_tag,
-                download_url: _,
-                summary,
-                ..
-            } => {
-                let desc = if summary.is_empty() {
-                    format_text(&mut label_buf, format_args!("发现新版本 {latest_tag}"))
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                let apply_r = Rect::new(cust_r.x + pw - 16.0 - 52.0, cust_r.y + 13.0, 52.0, 28.0);
+                let hex_inp_r = Rect::new(apply_r.x - 8.0 - 94.0, cust_r.y + 13.0, 94.0, 28.0);
+                let preview_cx = hex_inp_r.x - 16.0;
+                let preview_cy = cust_r.y + 27.0;
+                self.painter
+                    .fill_circle(preview_cx, preview_cy, 7.0, t.accent);
+                self.painter.fill_rounded_rect(
+                    hex_inp_r,
+                    7.0,
+                    if self.custom_accent_focused {
+                        t.surface
+                    } else {
+                        t.subtle
+                    },
+                );
+                self.painter.stroke_rounded_rect(
+                    hex_inp_r,
+                    7.0,
+                    1.0,
+                    if self.custom_accent_focused {
+                        t.accent
+                    } else {
+                        t.border
+                    },
+                );
+                self.draw_text_with_caret(
+                    &self.custom_accent_input,
+                    "#2563EB",
+                    Rect::new(
+                        hex_inp_r.x + 8.0,
+                        hex_inp_r.y,
+                        hex_inp_r.w - 16.0,
+                        hex_inp_r.h,
+                    ),
+                    FontStyle::SmallMono,
+                    self.custom_accent_focused,
+                    1.0,
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: hex_inp_r,
+                    action: UiAction::FocusCustomAccentInput,
+                });
+                self.text_input_rects.push(hex_inp_r);
+                self.draw_outline_btn(
+                    apply_r,
+                    "应用",
+                    self.accent_color == AccentColor::Custom,
+                    false,
+                    UiAction::ApplyCustomAccent,
+                );
+                cy += c1_r1_custom_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_seg(
+                    Rect::new(px, cy, pw, c1_r2_h),
+                    "列表行密度",
+                    "调整进程、服务、启动项等列表的行高间距",
+                    &[
+                        (
+                            "紧凑 28px",
+                            self.row_density == 0,
+                            UiAction::SetRowDensity(0),
+                        ),
+                        (
+                            "标准 34px",
+                            self.row_density == 1,
+                            UiAction::SetRowDensity(1),
+                        ),
+                        (
+                            "舒适 40px",
+                            self.row_density == 2,
+                            UiAction::SetRowDensity(2),
+                        ),
+                    ],
+                    234.0,
+                );
+                cy += c1_r2_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_seg(
+                    Rect::new(px, cy, pw, c1_r3_h),
+                    "界面字号缩放",
+                    "即时重建 DirectWrite 文本格式，清晰无模糊",
+                    &[
+                        (
+                            "95%",
+                            self.font_scale_pct == 95,
+                            UiAction::SetFontScalePct(95),
+                        ),
+                        (
+                            "100%",
+                            self.font_scale_pct == 100,
+                            UiAction::SetFontScalePct(100),
+                        ),
+                        (
+                            "110%",
+                            self.font_scale_pct == 110,
+                            UiAction::SetFontScalePct(110),
+                        ),
+                    ],
+                    168.0,
+                );
+                cy += c1_r3_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_seg(
+                    Rect::new(px, cy, pw, c1_r4_h),
+                    "刷新频率",
+                    "系统快照采样间隔",
+                    &[
+                        (
+                            "0.5 秒",
+                            self.sample_interval_ms == 500,
+                            UiAction::SetSampleInterval(500),
+                        ),
+                        (
+                            "1 秒",
+                            self.sample_interval_ms == 1000,
+                            UiAction::SetSampleInterval(1000),
+                        ),
+                        (
+                            "2 秒",
+                            self.sample_interval_ms == 2000,
+                            UiAction::SetSampleInterval(2000),
+                        ),
+                    ],
+                    162.0,
+                );
+                cy += c1_r4_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_seg(
+                    Rect::new(px, cy, pw, c1_r5_h),
+                    "托盘图标样式",
+                    "纯白瑞士极简托盘图标风格",
+                    &[
+                        (
+                            "应用图标",
+                            self.tray_icon_style == 0,
+                            UiAction::SetTrayIconStyle(0),
+                        ),
+                        (
+                            "极简实时柱",
+                            self.tray_icon_style == 1,
+                            UiAction::SetTrayIconStyle(1),
+                        ),
+                        (
+                            "极简数字",
+                            self.tray_icon_style == 2,
+                            UiAction::SetTrayIconStyle(2),
+                        ),
+                    ],
+                    226.0,
+                );
+                cy += c1_r5_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+
+                let def_tab_name = match self.default_tab {
+                    1 => "性能",
+                    2 => "启动应用",
+                    3 => "用户",
+                    4 => "详细信息",
+                    5 => "服务",
+                    6 => "占用与端口",
+                    7 => "内存清理",
+                    8 => "个性化设置",
+                    _ => "进程",
+                };
+                let dt_row = Rect::new(px, cy, pw, c1_r6_h);
+                let dt_stacked = c1_r6_h > 60.0;
+                let dt_text_w = if dt_stacked {
+                    dt_row.w - 32.0
                 } else {
-                    format_text(
-                        &mut label_buf,
-                        format_args!("发现新版本 {latest_tag} · {summary}"),
+                    dt_row.w - 148.0
+                };
+                self.painter.draw_text(
+                    "默认启动页面",
+                    Rect::new(dt_row.x + 16.0, dt_row.y + 10.0, dt_text_w, 18.0),
+                    FontStyle::BodyMedium,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    "打开 Velt 时默认进入的标签页",
+                    Rect::new(dt_row.x + 16.0, dt_row.y + 30.0, dt_text_w, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                let dt_btn_r = if dt_stacked {
+                    Rect::new(dt_row.x + 16.0, dt_row.y + 50.0, 100.0, 28.0)
+                } else {
+                    Rect::new(dt_row.x + dt_row.w - 116.0, dt_row.y + 14.0, 100.0, 30.0)
+                };
+                self.draw_outline_btn(
+                    dt_btn_r,
+                    def_tab_name,
+                    false,
+                    false,
+                    UiAction::CycleDefaultTab,
+                );
+                cy += c1_r6_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_seg(
+                    Rect::new(px, cy, pw, c1_r7_h),
+                    "关闭主窗口时",
+                    "每次询问，或直接最小化到系统托盘（释放画布省内存）/ 直接退出",
+                    &[
+                        (
+                            "每次询问",
+                            self.close_behavior == CloseBehavior::Ask,
+                            UiAction::SetCloseBehavior(CloseBehavior::Ask),
+                        ),
+                        (
+                            "最小化到托盘",
+                            self.close_behavior == CloseBehavior::MinimizeToTray,
+                            UiAction::SetCloseBehavior(CloseBehavior::MinimizeToTray),
+                        ),
+                        (
+                            "直接退出",
+                            self.close_behavior == CloseBehavior::Exit,
+                            UiAction::SetCloseBehavior(CloseBehavior::Exit),
+                        ),
+                    ],
+                    258.0,
+                );
+                cy += c1_r7_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, cy, pw, c1_r8_h),
+                    "主窗口始终置顶",
+                    "保持 Velt 主窗口位于其他普通窗口之上",
+                    self.always_on_top,
+                    UiAction::ToggleAlwaysOnTop,
+                );
+                y += card1_h;
+            }
+            1 => {
+                self.painter.draw_text(
+                    "桌面浮窗",
+                    Rect::new(px, y, pw, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                y += 22.0;
+                let item_pills = [
+                    (
+                        "CPU",
+                        self.floating_pill_show_cpu,
+                        UiAction::ToggleFloatingPillShowCpu,
+                        46.0,
+                    ),
+                    (
+                        "内存",
+                        self.floating_pill_show_mem,
+                        UiAction::ToggleFloatingPillShowMem,
+                        46.0,
+                    ),
+                    (
+                        "网速",
+                        self.floating_pill_show_net,
+                        UiAction::ToggleFloatingPillShowNet,
+                        46.0,
+                    ),
+                    (
+                        "GPU",
+                        self.floating_pill_show_gpu,
+                        UiAction::ToggleFloatingPillShowGpu,
+                        46.0,
+                    ),
+                    (
+                        "进度条",
+                        self.floating_pill_show_bars,
+                        UiAction::ToggleFloatingPillShowBars,
+                        56.0,
+                    ),
+                ];
+                let total_pills_w: f32 = item_pills.iter().map(|p| p.3).sum::<f32>() + 4.0 * 6.0;
+                let p_r0_h = 58.0;
+                let p_r1_h = Self::setting_seg_row_h(pw, 222.0, 260.0);
+                let p_r2_h = Self::setting_seg_row_h(pw, 212.0, 250.0);
+                let p_r3_h = Self::setting_seg_row_h(pw, total_pills_w, 250.0);
+                let p_r4_h = 58.0;
+                let p_r5_h = 58.0;
+                let p_r6_h = 58.0;
+                let p_r7_h = 58.0;
+                let pill_card_h =
+                    p_r0_h + p_r1_h + p_r2_h + p_r3_h + p_r4_h + p_r5_h + p_r6_h + p_r7_h;
+                let pill_card = Rect::new(px, y, pw, pill_card_h);
+                self.painter.fill_rounded_rect(pill_card, 10.0, t.panel);
+                self.painter
+                    .stroke_rounded_rect(pill_card, 10.0, 1.0, t.border);
+
+                let mut py = y;
+                self.draw_setting_row_switch(
+                    Rect::new(px, py, pw, p_r0_h),
+                    "开启桌面浮窗",
+                    "独立置顶监控浮窗，支持双击呼出主窗口与右键自定义菜单",
+                    self.floating_pill_enabled,
+                    UiAction::ToggleFloatingPill,
+                );
+                py += p_r0_h;
+                self.painter
+                    .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_seg(
+                    Rect::new(px, py, pw, p_r1_h),
+                    "浮窗样式",
+                    "极简胶囊 / 双行卡片（含快捷清理）/ 24px 微标条",
+                    &[
+                        (
+                            "极简胶囊",
+                            self.floating_pill_style == 0,
+                            UiAction::SetFloatingPillStyle(0),
+                        ),
+                        (
+                            "双行卡片",
+                            self.floating_pill_style == 1,
+                            UiAction::SetFloatingPillStyle(1),
+                        ),
+                        (
+                            "微标条",
+                            self.floating_pill_style == 2,
+                            UiAction::SetFloatingPillStyle(2),
+                        ),
+                    ],
+                    222.0,
+                );
+                py += p_r1_h;
+                self.painter
+                    .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_seg(
+                    Rect::new(px, py, pw, p_r2_h),
+                    "浮窗透明度",
+                    "通过 WS_EX_LAYERED 调节浮窗整体不透明度",
+                    &[
+                        (
+                            "100%",
+                            self.floating_pill_opacity == 100,
+                            UiAction::SetFloatingPillOpacity(100),
+                        ),
+                        (
+                            "92%",
+                            self.floating_pill_opacity == 92,
+                            UiAction::SetFloatingPillOpacity(92),
+                        ),
+                        (
+                            "82%",
+                            self.floating_pill_opacity == 82,
+                            UiAction::SetFloatingPillOpacity(82),
+                        ),
+                        (
+                            "72%",
+                            self.floating_pill_opacity == 72,
+                            UiAction::SetFloatingPillOpacity(72),
+                        ),
+                    ],
+                    212.0,
+                );
+                py += p_r2_h;
+                self.painter
+                    .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
+
+                // Display items row (CPU / MEM / NET / GPU / BARS)
+                let items_row = Rect::new(px, py, pw, p_r3_h);
+                let items_stacked = p_r3_h > 60.0;
+                let items_text_w = if items_stacked {
+                    items_row.w - 32.0
+                } else {
+                    items_row.w - total_pills_w - 48.0
+                };
+                self.painter.draw_text(
+                    "显示指标项",
+                    Rect::new(items_row.x + 16.0, items_row.y + 10.0, items_text_w, 18.0),
+                    FontStyle::BodyMedium,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    "自由开关浮窗内显示的指标与迷你进度条",
+                    Rect::new(items_row.x + 16.0, items_row.y + 30.0, items_text_w, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                let (mut ipx, ipy) = if items_stacked {
+                    (items_row.x + 16.0, items_row.y + 50.0)
+                } else {
+                    (
+                        items_row.x + items_row.w - 16.0 - total_pills_w,
+                        items_row.y + 15.0,
                     )
                 };
-                (desc, 84.0 + 8.0 + 92.0)
-            }
-            UpdateStatus::Downloading { latest_tag } => (
-                format_text(&mut label_buf, format_args!("正在下载更新 {latest_tag}...")),
-                84.0,
-            ),
-            UpdateStatus::ReadyToRestart { latest_tag } => (
-                format_text(
-                    &mut label_buf,
-                    format_args!("更新 {latest_tag} 已就绪，正在重启..."),
-                ),
-                84.0,
-            ),
-            UpdateStatus::Error(err) => (
-                format_text(&mut label_buf, format_args!("检查或更新失败：{err}")),
-                104.0,
-            ),
-        };
-        let upd_r0_h = Self::setting_seg_row_h(pw, upd_ctrl_w, 240.0);
-        let upd_card_h = upd_r0_h + 58.0 + 58.0;
-        let upd_card = Rect::new(px, y, pw, upd_card_h);
-        self.painter.fill_rounded_rect(upd_card, 10.0, t.panel);
-        self.painter
-            .stroke_rounded_rect(upd_card, 10.0, 1.0, t.border);
-
-        let mut uy = y;
-        let upd_row = Rect::new(px, uy, pw, upd_r0_h);
-        let upd_stacked = upd_r0_h > 60.0;
-        let upd_text_w = if upd_stacked {
-            upd_row.w - 32.0
-        } else {
-            upd_row.w - upd_ctrl_w - 48.0
-        };
-        self.painter.draw_text(
-            "Velt 版本更新",
-            Rect::new(upd_row.x + 16.0, upd_row.y + 10.0, upd_text_w, 18.0),
-            FontStyle::BodyMedium,
-            TextAlign::Left,
-            t.text_1,
-        );
-        self.painter.draw_text(
-            upd_desc,
-            Rect::new(upd_row.x + 16.0, upd_row.y + 30.0, upd_text_w, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        let (mut ubx, uby) = if upd_stacked {
-            (upd_row.x + 16.0, upd_row.y + 50.0)
-        } else {
-            (upd_row.x + upd_row.w - 16.0 - upd_ctrl_w, upd_row.y + 15.0)
-        };
-        let upd_btn_kind = match &self.update_status {
-            UpdateStatus::Checking => 1,
-            UpdateStatus::Downloading { .. } => 2,
-            UpdateStatus::ReadyToRestart { .. } => 3,
-            UpdateStatus::Available { download_url, .. } => {
-                if download_url.is_some() {
-                    4
-                } else {
-                    5
+                for (lbl, on, act, bw) in item_pills {
+                    self.draw_outline_btn(Rect::new(ipx, ipy, bw, 28.0), lbl, on, false, act);
+                    ipx += bw + 6.0;
                 }
-            }
-            UpdateStatus::Idle | UpdateStatus::UpToDate { .. } | UpdateStatus::Error(_) => 0,
-        };
-        match upd_btn_kind {
-            1 => {
-                let br = Rect::new(ubx, uby, 84.0, 28.0);
-                self.painter.fill_rounded_rect(br, 7.0, t.subtle);
-                self.painter.stroke_rounded_rect(br, 7.0, 1.0, t.border);
-                self.painter.draw_text(
-                    "检查中...",
-                    br,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    t.text_3,
+                py += p_r3_h;
+                self.painter
+                    .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, py, pw, p_r4_h),
+                    "锁定浮窗位置",
+                    "开启后禁止左键拖拽移动浮窗，防止误触",
+                    self.floating_pill_locked,
+                    UiAction::ToggleFloatingPillLocked,
                 );
+                py += p_r4_h;
+                self.painter
+                    .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, py, pw, p_r5_h),
+                    "拖拽贴边吸附",
+                    "拖动浮窗靠近屏幕边缘时自动对齐吸附",
+                    self.floating_pill_snap_edge,
+                    UiAction::ToggleFloatingPillSnapEdge,
+                );
+                py += p_r5_h;
+                self.painter
+                    .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, py, pw, p_r6_h),
+                    "前台全屏应用时自动隐藏",
+                    "检测到全屏游戏或视频时自动隐藏浮窗，退出全屏后恢复",
+                    self.floating_pill_auto_hide_fullscreen,
+                    UiAction::ToggleFloatingPillAutoHide,
+                );
+                py += p_r6_h;
+                self.painter
+                    .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, py, pw, p_r7_h),
+                    "固定到任务栏显示",
+                    "停靠在系统托盘区左侧的任务栏内部，关闭后恢复自由悬浮坐标",
+                    self.dock_to_taskbar,
+                    UiAction::ToggleDockToTaskbar,
+                );
+                y += pill_card_h;
             }
             2 => {
-                let br = Rect::new(ubx, uby, 84.0, 28.0);
-                self.painter.fill_rounded_rect(br, 7.0, t.subtle);
-                self.painter.stroke_rounded_rect(br, 7.0, 1.0, t.border);
                 self.painter.draw_text(
-                    "下载中...",
-                    br,
+                    "系统集成",
+                    Rect::new(px, y, pw, 16.0),
                     FontStyle::Small,
-                    TextAlign::Center,
+                    TextAlign::Left,
                     t.text_3,
                 );
-            }
-            3 => {
-                let br = Rect::new(ubx, uby, 84.0, 28.0);
-                self.painter.fill_rounded_rect(br, 7.0, t.accent_soft);
+                y += 22.0;
+                let uac_ctrl_w = if self.is_elevated { 174.0 } else { 118.0 };
+                let uac_h = Self::setting_seg_row_h(pw, uac_ctrl_w, 280.0);
+                let card2_h = 58.0 + 58.0 + uac_h;
+                let card2 = Rect::new(px, y, pw, card2_h);
+                self.painter.fill_rounded_rect(card2, 10.0, t.panel);
+                self.painter.stroke_rounded_rect(card2, 10.0, 1.0, t.border);
+
+                let mut c2y = y;
+                self.draw_setting_row_switch(
+                    Rect::new(px, c2y, pw, 58.0),
+                    "开机自启动",
+                    "通过 HKCU\\...\\Run 注册表项随当前用户登录自动启动",
+                    self.launch_at_startup,
+                    UiAction::ToggleLaunchAtStartup,
+                );
+                c2y += 58.0;
+                self.painter
+                    .draw_line(px, c2y + 0.5, px + pw, c2y + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, c2y, pw, 58.0),
+                    "接管 Windows 任务管理器 (IFEO)",
+                    "按 Ctrl+Shift+Esc 时启动 Velt；支持命令行 velt.exe --recover-taskmgr 安全恢复",
+                    self.ifeo_enabled,
+                    UiAction::ToggleIfeo,
+                );
+                c2y += 58.0;
+                self.painter
+                    .draw_line(px, c2y + 0.5, px + pw, c2y + 0.5, 1.0, t.border);
+
+                let uac_row = Rect::new(px, c2y, pw, uac_h);
+                let uac_stacked = uac_h > 60.0;
+                let uac_text_w = if uac_stacked {
+                    uac_row.w - 32.0
+                } else {
+                    uac_row.w - uac_ctrl_w - 48.0
+                };
                 self.painter.draw_text(
-                    "即将重启",
-                    br,
+                    "管理员权限",
+                    Rect::new(uac_row.x + 16.0, uac_row.y + 10.0, uac_text_w, 18.0),
+                    FontStyle::BodyMedium,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    "读取完整系统进程命令行、内核句柄与修改服务/启动项需要提权",
+                    Rect::new(uac_row.x + 16.0, uac_row.y + 30.0, uac_text_w, 16.0),
                     FontStyle::Small,
-                    TextAlign::Center,
-                    t.accent,
+                    TextAlign::Left,
+                    t.text_3,
                 );
-            }
-            4 => {
-                self.draw_outline_btn(
-                    Rect::new(ubx, uby, 84.0, 28.0),
-                    "立即更新",
-                    true,
-                    false,
-                    UiAction::InstallUpdate,
-                );
-                ubx += 92.0;
-                self.draw_outline_btn(
-                    Rect::new(ubx, uby, 92.0, 28.0),
-                    "打开发布页",
-                    false,
-                    false,
-                    UiAction::OpenReleasePage,
-                );
-            }
-            5 => {
-                self.draw_outline_btn(
-                    Rect::new(ubx, uby, 92.0, 28.0),
-                    "打开发布页",
-                    false,
-                    false,
-                    UiAction::OpenReleasePage,
-                );
-                ubx += 100.0;
-                self.draw_outline_btn(
-                    Rect::new(ubx, uby, 84.0, 28.0),
-                    "重新检查",
-                    false,
-                    false,
-                    UiAction::CheckForUpdates,
-                );
-            }
-            _ => {
-                self.draw_outline_btn(
-                    Rect::new(ubx, uby, 104.0, 28.0),
-                    "立即检查更新",
-                    false,
-                    false,
-                    UiAction::CheckForUpdates,
-                );
-            }
-        }
-        uy += upd_r0_h;
-        self.painter
-            .draw_line(px, uy + 0.5, px + pw, uy + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_switch(
-            Rect::new(px, uy, pw, 58.0),
-            "启动时自动检查更新",
-            "启动后延迟几秒在后台静默检查一次，绝不拖慢启动",
-            self.auto_check_update,
-            UiAction::ToggleAutoCheckUpdate,
-        );
-        uy += 58.0;
-        self.painter
-            .draw_line(px, uy + 0.5, px + pw, uy + 0.5, 1.0, t.border);
-
-        self.draw_setting_row_switch(
-            Rect::new(px, uy, pw, 58.0),
-            "发现新版本时自动更新",
-            "开启后检测到对应架构新版本时自动下载并重启更新",
-            self.auto_update,
-            UiAction::ToggleAutoUpdate,
-        );
-        y += upd_card_h + 18.0;
-
-        // Group 4: 自动规则 (Watchdog)
-        self.settings_section_ys[5] = (y + self.scroll_offset - content_top).max(0.0);
-        self.painter.draw_text(
-            "自动规则 (Watchdog)",
-            Rect::new(px, y, pw, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        y += 22.0;
-
-        let btn_w = 46.0;
-        let gap = 6.0;
-        let total_btns_w = 5.0 * btn_w + 4.0 * gap;
-        let mem_card_h = Self::setting_seg_row_h(pw, total_btns_w, 250.0);
-        let mem_stacked = mem_card_h > 60.0;
-        let mem_card = Rect::new(px, y, pw, mem_card_h);
-        self.painter.fill_rounded_rect(mem_card, 10.0, t.panel);
-        self.painter
-            .stroke_rounded_rect(mem_card, 10.0, 1.0, t.border);
-        let mem_text_w = if mem_stacked {
-            pw - 32.0
-        } else {
-            pw - total_btns_w - 48.0
-        };
-        self.painter.draw_text(
-            "物理内存自动温和清理阈值",
-            Rect::new(px + 16.0, y + 10.0, mem_text_w, 20.0),
-            FontStyle::Body,
-            TextAlign::Left,
-            t.text_1,
-        );
-        self.painter.draw_text(
-            "达到阈值时自动执行温和清理（5 分钟冷却）",
-            Rect::new(px + 16.0, y + 30.0, mem_text_w, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        let opts: [(Option<u8>, &str); 5] = [
-            (None, "关闭"),
-            (Some(75), "75%"),
-            (Some(80), "80%"),
-            (Some(85), "85%"),
-            (Some(90), "90%"),
-        ];
-        let (mut bx, by) = if mem_stacked {
-            (px + 16.0, y + 50.0)
-        } else {
-            (px + pw - 16.0 - total_btns_w, y + 15.0)
-        };
-        for (val, lbl) in opts {
-            let br = Rect::new(bx, by, btn_w, 28.0);
-            self.draw_outline_btn(
-                br,
-                lbl,
-                self.auto_clean_mem_threshold == val,
-                false,
-                UiAction::SetAutoCleanThreshold(val),
-            );
-            bx += btn_w + gap;
-        }
-        y += mem_card_h + 16.0;
-
-        let rule_rows_h = (self.rules.len() as f32 * 46.0).max(46.0);
-        let add_bar_stacked = pw < 460.0;
-        let add_bar_h = if add_bar_stacked { 92.0 } else { 56.0 };
-        let card4_h = add_bar_h + rule_rows_h;
-        let card4 = Rect::new(px, y, pw, card4_h);
-        self.painter.fill_rounded_rect(card4, 10.0, t.panel);
-        self.painter.stroke_rounded_rect(card4, 10.0, 1.0, t.border);
-
-        // Add rule bar
-        let add_bar = Rect::new(px, y, pw, add_bar_h);
-        let inp_r = if add_bar_stacked {
-            Rect::new(add_bar.x + 14.0, add_bar.y + 12.0, pw - 28.0, 30.0)
-        } else {
-            Rect::new(add_bar.x + 14.0, add_bar.y + 13.0, pw - 270.0, 30.0)
-        };
-        self.painter.fill_rounded_rect(inp_r, 7.0, t.subtle);
-        self.painter.stroke_rounded_rect(
-            inp_r,
-            7.0,
-            1.0,
-            if self.rule_input_focused {
-                t.ink
-            } else {
-                t.border
-            },
-        );
-        self.draw_text_with_caret(
-            &self.rule_input,
-            "进程名 (如 chrome.exe)",
-            Rect::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 20.0, inp_r.h),
-            FontStyle::SmallMono,
-            self.rule_input_focused,
-            1.0,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: inp_r,
-            action: UiAction::FocusRuleInput,
-        });
-        self.text_input_rects.push(inp_r);
-
-        let act_label = match self.rule_action_idx % 3 {
-            0 => "开启 EcoQoS",
-            1 => "优先级: 低于正常",
-            _ => "内存 ≥ 1024 MB",
-        };
-        let (act_btn, add_btn) = if add_bar_stacked {
-            let ab = Rect::new(add_bar.x + 14.0, add_bar.y + 50.0, 152.0, 30.0);
-            let db = Rect::new(ab.x + ab.w + 8.0, add_bar.y + 50.0, 74.0, 30.0);
-            (ab, db)
-        } else {
-            let ab = Rect::new(inp_r.x + inp_r.w + 8.0, add_bar.y + 13.0, 152.0, 30.0);
-            let db = Rect::new(ab.x + ab.w + 8.0, add_bar.y + 13.0, 74.0, 30.0);
-            (ab, db)
-        };
-        self.draw_outline_btn(act_btn, act_label, false, false, UiAction::CycleRuleAction);
-        self.draw_outline_btn(add_btn, "+ 添加", false, false, UiAction::AddRule);
-
-        self.painter.draw_line(
-            px,
-            y + add_bar_h + 0.5,
-            px + pw,
-            y + add_bar_h + 0.5,
-            1.0,
-            t.border,
-        );
-
-        let mut ry = y + add_bar_h;
-        if self.rules.is_empty() {
-            self.painter.draw_text(
-                "暂无自动规则 · 添加后将在每次采样时轻量评估",
-                Rect::new(px, ry, pw, 46.0),
-                FontStyle::Small,
-                TextAlign::Center,
-                t.text_3,
-            );
-            ry += 46.0;
-        } else {
-            let rules = std::mem::take(&mut self.rules);
-            let rows_y = ry;
-            let first = ((body.y - rows_y) / 46.0).floor().max(0.0) as usize;
-            let count = (body.h / 46.0).ceil().max(0.0) as usize + 2;
-            for (idx, rule) in rules.iter().enumerate().skip(first).take(count) {
-                ry = rows_y + idx as f32 * 46.0;
-                if ry + 46.0 >= body.y && ry <= body.y + body.h {
-                    if idx > 0 {
-                        self.painter
-                            .draw_line(px, ry + 0.5, px + pw, ry + 0.5, 1.0, t.border);
-                    }
+                if self.is_elevated {
+                    let badge_r = if uac_stacked {
+                        Rect::new(uac_row.x + 16.0, uac_row.y + 52.0, 174.0, 24.0)
+                    } else {
+                        Rect::new(uac_row.x + uac_row.w - 190.0, uac_row.y + 17.0, 174.0, 24.0)
+                    };
+                    self.painter.fill_rounded_rect(badge_r, 6.0, t.accent_soft);
                     self.painter.draw_text(
-                        &rule.process_pattern,
-                        Rect::new(px + 16.0, ry, 180.0, 46.0),
-                        FontStyle::Mono,
-                        TextAlign::Left,
+                        "当前权限：管理员（已提权）",
+                        badge_r,
+                        FontStyle::Small,
+                        TextAlign::Center,
                         t.text_1,
                     );
-                    rule.action.write_label(&mut label_buf);
-                    self.painter.draw_text(
-                        &label_buf,
-                        Rect::new(px + 200.0, ry, pw - 310.0, 46.0),
-                        FontStyle::Small,
-                        TextAlign::Left,
-                        t.text_2,
+                } else {
+                    let uac_btn_r = if uac_stacked {
+                        Rect::new(uac_row.x + 16.0, uac_row.y + 50.0, 118.0, 28.0)
+                    } else {
+                        Rect::new(uac_row.x + uac_row.w - 134.0, uac_row.y + 14.0, 118.0, 30.0)
+                    };
+                    self.draw_outline_btn(
+                        uac_btn_r,
+                        "以管理员身份重启",
+                        false,
+                        false,
+                        UiAction::RequestElevation,
                     );
-                    self.draw_pill_switch(
-                        Rect::new(px + pw - 92.0, ry + 14.0, 32.0, 18.0),
-                        rule.enabled,
-                        UiAction::ToggleRule(idx),
-                    );
-                    let del_r = Rect::new(px + pw - 52.0, ry, 36.0, 46.0);
-                    self.painter.draw_text(
-                        "删除",
-                        del_r,
-                        FontStyle::Small,
-                        TextAlign::Right,
-                        t.danger,
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: del_r,
-                        action: UiAction::DeleteRule(idx),
-                    });
                 }
+                y += card2_h;
             }
-            ry = rows_y + rules.len() as f32 * 46.0;
-            self.rules = rules;
+            3 => {
+                self.painter.draw_text(
+                    "渲染与诊断",
+                    Rect::new(px, y, pw, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                y += 22.0;
+                let c3_r0_h = Self::setting_seg_row_h(pw, 204.0, 260.0);
+                let c3_r1_h = 58.0;
+                let card3_h = c3_r0_h + c3_r1_h;
+                let card3 = Rect::new(px, y, pw, card3_h);
+                self.painter.fill_rounded_rect(card3, 10.0, t.panel);
+                self.painter.stroke_rounded_rect(card3, 10.0, 1.0, t.border);
+
+                let pref = self.painter.render_preference();
+                self.draw_setting_row_seg(
+                    Rect::new(px, y, pw, c3_r0_h),
+                    "渲染引擎",
+                    format_text(
+                        &mut label_buf,
+                        format_args!(
+                            "当前: {} · 无独显 Server/RDP 自动回退软件光栅",
+                            self.painter.backend().label()
+                        ),
+                    ),
+                    &[
+                        (
+                            "自动",
+                            pref == RenderPreference::Auto,
+                            UiAction::SetRenderPref(RenderPreference::Auto),
+                        ),
+                        (
+                            "Direct2D",
+                            pref == RenderPreference::Hardware,
+                            UiAction::SetRenderPref(RenderPreference::Hardware),
+                        ),
+                        (
+                            "D2D 软光栅",
+                            pref == RenderPreference::Software,
+                            UiAction::SetRenderPref(RenderPreference::Software),
+                        ),
+                    ],
+                    204.0,
+                );
+                self.painter.draw_line(
+                    px,
+                    y + c3_r0_h + 0.5,
+                    px + pw,
+                    y + c3_r0_h + 0.5,
+                    1.0,
+                    t.border,
+                );
+
+                let about_row = Rect::new(px, y + c3_r0_h, pw, c3_r1_h);
+                let self_mem = state
+                    .latest
+                    .as_ref()
+                    .map(|s| format_mem_into(&mut self.fmt_buf, s.summary.self_private_bytes))
+                    .unwrap_or("—");
+                self.painter.draw_text(
+                    "关于 Velt",
+                    Rect::new(
+                        about_row.x + 16.0,
+                        about_row.y + 10.0,
+                        about_row.w - 88.0,
+                        18.0,
+                    ),
+                    FontStyle::BodyMedium,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    format_text(
+                        &mut label_buf,
+                        format_args!(
+                            "v{} · 自身专用工作集 {self_mem} · 原生 Direct2D / DirectWrite",
+                            env!("CARGO_PKG_VERSION")
+                        ),
+                    ),
+                    Rect::new(
+                        about_row.x + 16.0,
+                        about_row.y + 30.0,
+                        about_row.w - 88.0,
+                        16.0,
+                    ),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                let arch_label = if cfg!(target_arch = "aarch64") {
+                    "ARM64"
+                } else {
+                    "x64"
+                };
+                self.painter.draw_text(
+                    arch_label,
+                    Rect::new(
+                        about_row.x + about_row.w - 64.0,
+                        about_row.y + 18.0,
+                        48.0,
+                        22.0,
+                    ),
+                    FontStyle::SmallMono,
+                    TextAlign::Right,
+                    t.text_3,
+                );
+                y += card3_h;
+            }
+            4 => {
+                // Group: 版本与更新
+                self.painter.draw_text(
+                    "版本与更新",
+                    Rect::new(px, y, pw, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                y += 22.0;
+
+                let (upd_desc, upd_ctrl_w): (&str, f32) = match &self.update_status {
+                    UpdateStatus::Idle => (
+                        concat!("当前版本 v", env!("CARGO_PKG_VERSION"), " · 尚未检查更新"),
+                        104.0,
+                    ),
+                    UpdateStatus::Checking => (
+                        concat!(
+                            "当前版本 v",
+                            env!("CARGO_PKG_VERSION"),
+                            " · 正在检查更新..."
+                        ),
+                        84.0,
+                    ),
+                    UpdateStatus::UpToDate { latest_tag } => (
+                        format_text(
+                            &mut label_buf,
+                            format_args!(
+                                "当前版本 v{} · 已是最新版本 ({latest_tag})",
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                        ),
+                        104.0,
+                    ),
+                    UpdateStatus::Available {
+                        latest_tag,
+                        download_url: _,
+                        summary,
+                        ..
+                    } => {
+                        let desc = if summary.is_empty() {
+                            format_text(&mut label_buf, format_args!("发现新版本 {latest_tag}"))
+                        } else {
+                            format_text(
+                                &mut label_buf,
+                                format_args!("发现新版本 {latest_tag} · {summary}"),
+                            )
+                        };
+                        (desc, 84.0 + 8.0 + 92.0)
+                    }
+                    UpdateStatus::Downloading { latest_tag } => (
+                        format_text(&mut label_buf, format_args!("正在下载更新 {latest_tag}...")),
+                        84.0,
+                    ),
+                    UpdateStatus::ReadyToRestart { latest_tag } => (
+                        format_text(
+                            &mut label_buf,
+                            format_args!("更新 {latest_tag} 已就绪，正在重启..."),
+                        ),
+                        84.0,
+                    ),
+                    UpdateStatus::Error(err) => (
+                        format_text(&mut label_buf, format_args!("检查或更新失败：{err}")),
+                        104.0,
+                    ),
+                };
+                let upd_r0_h = Self::setting_seg_row_h(pw, upd_ctrl_w, 240.0);
+                let upd_card_h = upd_r0_h + 58.0 + 58.0;
+                let upd_card = Rect::new(px, y, pw, upd_card_h);
+                self.painter.fill_rounded_rect(upd_card, 10.0, t.panel);
+                self.painter
+                    .stroke_rounded_rect(upd_card, 10.0, 1.0, t.border);
+
+                let mut uy = y;
+                let upd_row = Rect::new(px, uy, pw, upd_r0_h);
+                let upd_stacked = upd_r0_h > 60.0;
+                let upd_text_w = if upd_stacked {
+                    upd_row.w - 32.0
+                } else {
+                    upd_row.w - upd_ctrl_w - 48.0
+                };
+                self.painter.draw_text(
+                    "Velt 版本更新",
+                    Rect::new(upd_row.x + 16.0, upd_row.y + 10.0, upd_text_w, 18.0),
+                    FontStyle::BodyMedium,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    upd_desc,
+                    Rect::new(upd_row.x + 16.0, upd_row.y + 30.0, upd_text_w, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                let (mut ubx, uby) = if upd_stacked {
+                    (upd_row.x + 16.0, upd_row.y + 50.0)
+                } else {
+                    (upd_row.x + upd_row.w - 16.0 - upd_ctrl_w, upd_row.y + 15.0)
+                };
+                let upd_btn_kind = match &self.update_status {
+                    UpdateStatus::Checking => 1,
+                    UpdateStatus::Downloading { .. } => 2,
+                    UpdateStatus::ReadyToRestart { .. } => 3,
+                    UpdateStatus::Available { download_url, .. } => {
+                        if download_url.is_some() {
+                            4
+                        } else {
+                            5
+                        }
+                    }
+                    UpdateStatus::Idle | UpdateStatus::UpToDate { .. } | UpdateStatus::Error(_) => {
+                        0
+                    }
+                };
+                match upd_btn_kind {
+                    1 => {
+                        let br = Rect::new(ubx, uby, 84.0, 28.0);
+                        self.painter.fill_rounded_rect(br, 7.0, t.subtle);
+                        self.painter.stroke_rounded_rect(br, 7.0, 1.0, t.border);
+                        self.painter.draw_text(
+                            "检查中...",
+                            br,
+                            FontStyle::Small,
+                            TextAlign::Center,
+                            t.text_3,
+                        );
+                    }
+                    2 => {
+                        let br = Rect::new(ubx, uby, 84.0, 28.0);
+                        self.painter.fill_rounded_rect(br, 7.0, t.subtle);
+                        self.painter.stroke_rounded_rect(br, 7.0, 1.0, t.border);
+                        self.painter.draw_text(
+                            "下载中...",
+                            br,
+                            FontStyle::Small,
+                            TextAlign::Center,
+                            t.text_3,
+                        );
+                    }
+                    3 => {
+                        let br = Rect::new(ubx, uby, 84.0, 28.0);
+                        self.painter.fill_rounded_rect(br, 7.0, t.accent_soft);
+                        self.painter.draw_text(
+                            "即将重启",
+                            br,
+                            FontStyle::Small,
+                            TextAlign::Center,
+                            t.accent,
+                        );
+                    }
+                    4 => {
+                        self.draw_outline_btn(
+                            Rect::new(ubx, uby, 84.0, 28.0),
+                            "立即更新",
+                            true,
+                            false,
+                            UiAction::InstallUpdate,
+                        );
+                        ubx += 92.0;
+                        self.draw_outline_btn(
+                            Rect::new(ubx, uby, 92.0, 28.0),
+                            "打开发布页",
+                            false,
+                            false,
+                            UiAction::OpenReleasePage,
+                        );
+                    }
+                    5 => {
+                        self.draw_outline_btn(
+                            Rect::new(ubx, uby, 92.0, 28.0),
+                            "打开发布页",
+                            false,
+                            false,
+                            UiAction::OpenReleasePage,
+                        );
+                        ubx += 100.0;
+                        self.draw_outline_btn(
+                            Rect::new(ubx, uby, 84.0, 28.0),
+                            "重新检查",
+                            false,
+                            false,
+                            UiAction::CheckForUpdates,
+                        );
+                    }
+                    _ => {
+                        self.draw_outline_btn(
+                            Rect::new(ubx, uby, 104.0, 28.0),
+                            "立即检查更新",
+                            false,
+                            false,
+                            UiAction::CheckForUpdates,
+                        );
+                    }
+                }
+                uy += upd_r0_h;
+                self.painter
+                    .draw_line(px, uy + 0.5, px + pw, uy + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, uy, pw, 58.0),
+                    "启动时自动检查更新",
+                    "启动后延迟几秒在后台静默检查一次，绝不拖慢启动",
+                    self.auto_check_update,
+                    UiAction::ToggleAutoCheckUpdate,
+                );
+                uy += 58.0;
+                self.painter
+                    .draw_line(px, uy + 0.5, px + pw, uy + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, uy, pw, 58.0),
+                    "发现新版本时自动更新",
+                    "开启后检测到对应架构新版本时自动下载并重启更新",
+                    self.auto_update,
+                    UiAction::ToggleAutoUpdate,
+                );
+                y += upd_card_h;
+            }
+            _ => {
+                // Group 4: 自动规则 (Watchdog)
+                self.painter.draw_text(
+                    "自动规则 (Watchdog)",
+                    Rect::new(px, y, pw, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                y += 22.0;
+
+                let btn_w = 46.0;
+                let gap = 6.0;
+                let total_btns_w = 5.0 * btn_w + 4.0 * gap;
+                let mem_card_h = Self::setting_seg_row_h(pw, total_btns_w, 250.0);
+                let mem_stacked = mem_card_h > 60.0;
+                let mem_card = Rect::new(px, y, pw, mem_card_h);
+                self.painter.fill_rounded_rect(mem_card, 10.0, t.panel);
+                self.painter
+                    .stroke_rounded_rect(mem_card, 10.0, 1.0, t.border);
+                let mem_text_w = if mem_stacked {
+                    pw - 32.0
+                } else {
+                    pw - total_btns_w - 48.0
+                };
+                self.painter.draw_text(
+                    "物理内存自动温和清理阈值",
+                    Rect::new(px + 16.0, y + 10.0, mem_text_w, 20.0),
+                    FontStyle::Body,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    "达到阈值时自动执行温和清理（5 分钟冷却）",
+                    Rect::new(px + 16.0, y + 30.0, mem_text_w, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                let opts: [(Option<u8>, &str); 5] = [
+                    (None, "关闭"),
+                    (Some(75), "75%"),
+                    (Some(80), "80%"),
+                    (Some(85), "85%"),
+                    (Some(90), "90%"),
+                ];
+                let (mut bx, by) = if mem_stacked {
+                    (px + 16.0, y + 50.0)
+                } else {
+                    (px + pw - 16.0 - total_btns_w, y + 15.0)
+                };
+                for (val, lbl) in opts {
+                    let br = Rect::new(bx, by, btn_w, 28.0);
+                    self.draw_outline_btn(
+                        br,
+                        lbl,
+                        self.auto_clean_mem_threshold == val,
+                        false,
+                        UiAction::SetAutoCleanThreshold(val),
+                    );
+                    bx += btn_w + gap;
+                }
+                y += mem_card_h + 16.0;
+
+                let rule_rows_h = (self.rules.len() as f32 * 46.0).max(46.0);
+                let add_bar_stacked = pw < 460.0;
+                let add_bar_h = if add_bar_stacked { 92.0 } else { 56.0 };
+                let card4_h = add_bar_h + rule_rows_h;
+                let card4 = Rect::new(px, y, pw, card4_h);
+                self.painter.fill_rounded_rect(card4, 10.0, t.panel);
+                self.painter.stroke_rounded_rect(card4, 10.0, 1.0, t.border);
+
+                // Add rule bar
+                let add_bar = Rect::new(px, y, pw, add_bar_h);
+                let inp_r = if add_bar_stacked {
+                    Rect::new(add_bar.x + 14.0, add_bar.y + 12.0, pw - 28.0, 30.0)
+                } else {
+                    Rect::new(add_bar.x + 14.0, add_bar.y + 13.0, pw - 270.0, 30.0)
+                };
+                self.painter.fill_rounded_rect(inp_r, 7.0, t.subtle);
+                self.painter.stroke_rounded_rect(
+                    inp_r,
+                    7.0,
+                    1.0,
+                    if self.rule_input_focused {
+                        t.ink
+                    } else {
+                        t.border
+                    },
+                );
+                self.draw_text_with_caret(
+                    &self.rule_input,
+                    "进程名 (如 chrome.exe)",
+                    Rect::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 20.0, inp_r.h),
+                    FontStyle::SmallMono,
+                    self.rule_input_focused,
+                    1.0,
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: inp_r,
+                    action: UiAction::FocusRuleInput,
+                });
+                self.text_input_rects.push(inp_r);
+
+                let act_label = match self.rule_action_idx % 3 {
+                    0 => "开启 EcoQoS",
+                    1 => "优先级: 低于正常",
+                    _ => "内存 ≥ 1024 MB",
+                };
+                let (act_btn, add_btn) = if add_bar_stacked {
+                    let ab = Rect::new(add_bar.x + 14.0, add_bar.y + 50.0, 152.0, 30.0);
+                    let db = Rect::new(ab.x + ab.w + 8.0, add_bar.y + 50.0, 74.0, 30.0);
+                    (ab, db)
+                } else {
+                    let ab = Rect::new(inp_r.x + inp_r.w + 8.0, add_bar.y + 13.0, 152.0, 30.0);
+                    let db = Rect::new(ab.x + ab.w + 8.0, add_bar.y + 13.0, 74.0, 30.0);
+                    (ab, db)
+                };
+                self.draw_outline_btn(act_btn, act_label, false, false, UiAction::CycleRuleAction);
+                self.draw_outline_btn(add_btn, "+ 添加", false, false, UiAction::AddRule);
+
+                self.painter.draw_line(
+                    px,
+                    y + add_bar_h + 0.5,
+                    px + pw,
+                    y + add_bar_h + 0.5,
+                    1.0,
+                    t.border,
+                );
+
+                let mut ry = y + add_bar_h;
+                if self.rules.is_empty() {
+                    self.painter.draw_text(
+                        "暂无自动规则 · 添加后将在每次采样时轻量评估",
+                        Rect::new(px, ry, pw, 46.0),
+                        FontStyle::Small,
+                        TextAlign::Center,
+                        t.text_3,
+                    );
+                    ry += 46.0;
+                } else {
+                    let rules = std::mem::take(&mut self.rules);
+                    let rows_y = ry;
+                    let first = ((body.y - rows_y) / 46.0).floor().max(0.0) as usize;
+                    let count = (body.h / 46.0).ceil().max(0.0) as usize + 2;
+                    for (idx, rule) in rules.iter().enumerate().skip(first).take(count) {
+                        ry = rows_y + idx as f32 * 46.0;
+                        if ry + 46.0 >= body.y && ry <= body.y + body.h {
+                            if idx > 0 {
+                                self.painter.draw_line(
+                                    px,
+                                    ry + 0.5,
+                                    px + pw,
+                                    ry + 0.5,
+                                    1.0,
+                                    t.border,
+                                );
+                            }
+                            self.painter.draw_text(
+                                &rule.process_pattern,
+                                Rect::new(px + 16.0, ry, 180.0, 46.0),
+                                FontStyle::Mono,
+                                TextAlign::Left,
+                                t.text_1,
+                            );
+                            rule.action.write_label(&mut label_buf);
+                            self.painter.draw_text(
+                                &label_buf,
+                                Rect::new(px + 200.0, ry, pw - 310.0, 46.0),
+                                FontStyle::Small,
+                                TextAlign::Left,
+                                t.text_2,
+                            );
+                            self.draw_pill_switch(
+                                Rect::new(px + pw - 92.0, ry + 14.0, 32.0, 18.0),
+                                rule.enabled,
+                                UiAction::ToggleRule(idx),
+                            );
+                            let del_r = Rect::new(px + pw - 52.0, ry, 36.0, 46.0);
+                            self.painter.draw_text(
+                                "删除",
+                                del_r,
+                                FontStyle::Small,
+                                TextAlign::Right,
+                                t.danger,
+                            );
+                            self.hit_regions.push(HitRegion {
+                                rect: del_r,
+                                action: UiAction::DeleteRule(idx),
+                            });
+                        }
+                    }
+                    ry = rows_y + rules.len() as f32 * 46.0;
+                    self.rules = rules;
+                }
+                y = ry;
+            }
         }
-        self.list_content_h = (ry + 24.0) - (scroll_body.y - self.scroll_offset);
+        self.list_content_h = (y + 24.0) - (scroll_body.y - self.scroll_offset);
         self.clamp_list_scroll(scroll_body.h, self.list_content_h);
         self.painter.pop_clip();
         self.clip_regions_since(hit_start, dbl_start, rclick_start, scroll_body);
@@ -12809,6 +12822,77 @@ mod tests {
                         );
                     }
                 }
+            }
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn settings_category_pages_switch_cleanly_and_reset_scroll()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        // SAFETY: STATIC is built in; the test owns this hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Velt settings category test"),
+                WS_POPUP,
+                0,
+                0,
+                960,
+                560,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let state = AppState::new();
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.set_active_tab(ActiveTab::Settings);
+            ui.resize(960, 560, 96);
+            ui.paint(hwnd, &state);
+
+            // Appearance page exceeds 560px height and can scroll smoothly.
+            assert!(ui.scroll(-2.0, 0));
+            assert!(ui.scroll_offset > 0.0);
+
+            for (idx, expected_action) in [
+                (4usize, UiAction::CheckForUpdates),
+                (5, UiAction::AddRule),
+                (1, UiAction::ToggleFloatingPill),
+                (2, UiAction::ToggleIfeo),
+                (3, UiAction::SetRenderPref(RenderPreference::Auto)),
+                (0, UiAction::SetThemeDark(true)),
+            ] {
+                let hr = ui
+                    .hit_regions
+                    .iter()
+                    .find(|h| h.action == UiAction::JumpSettingsSection(idx))
+                    .map(|h| h.rect)
+                    .ok_or_else(|| format!("missing settings category button {idx}"))?;
+                let cx = hr.x + hr.w * 0.5;
+                let cy = hr.y + hr.h * 0.5;
+                assert_eq!(ui.hit_test(cx, cy), UiAction::JumpSettingsSection(idx));
+
+                ui.set_settings_category(idx);
+                assert_eq!(ui.settings_category, idx);
+                assert_eq!(ui.scroll_offset, 0.0);
+                assert_eq!(ui.scroll_target, 0.0);
+
+                ui.paint(hwnd, &state);
+                assert!(
+                    ui.hit_regions.iter().any(|h| h.action == expected_action),
+                    "category {idx} should render {expected_action:?}"
+                );
             }
             Ok(())
         })();
