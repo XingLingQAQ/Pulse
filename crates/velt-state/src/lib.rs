@@ -8,8 +8,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use velt_core::{
-    CoreError, DiskSample, GpuAdapterSample, ListeningPort, ProcessGroup, ProcessSample,
-    ServiceInfo, SessionState, SystemCollector, SystemSnapshot, SystemSummary, UserSession,
+    CoreError, DiskSample, GpuAdapterSample, ListeningPort, ProcessCategory, ProcessGroup,
+    ProcessSample, ServiceInfo, SessionState, SystemCollector, SystemSnapshot, SystemSummary,
+    UserSession,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,12 +107,53 @@ pub struct ProcessRow {
     pub is_suspended: bool,
     pub is_efficiency_mode: bool,
     pub is_hung: bool,
+    pub has_visible_window: bool,
+    pub category: ProcessCategory,
     pub primary_port: Option<u16>,
     pub create_time: i64,
     pub gpu_percent: f32,
 }
 
 impl ProcessRow {
+    fn empty_header() -> Self {
+        Self {
+            pid: 0,
+            ppid: 0,
+            name: String::new(),
+            desc: Arc::from(""),
+            window_title: String::new(),
+            subprocess_role: String::new(),
+            semantic_tag: String::new(),
+            exe_path: Arc::from(""),
+            user: Arc::from(""),
+            session_id: 0,
+            arch: String::new(),
+            integrity: String::new(),
+            group: ProcessGroup::System,
+            child_count: 0,
+            depth: 0,
+            cpu_percent: 0.0,
+            kernel_percent: 0.0,
+            user_percent: 0.0,
+            memory_bytes: 0,
+            commit_bytes: 0,
+            disk_bytes_per_sec: 0,
+            net_bps: 0,
+            read_total_bytes: 0,
+            write_total_bytes: 0,
+            threads: 0,
+            handles: 0,
+            is_suspended: false,
+            is_efficiency_mode: false,
+            is_hung: false,
+            has_visible_window: false,
+            category: ProcessCategory::Windows,
+            primary_port: None,
+            create_time: 0,
+            gpu_percent: 0.0,
+        }
+    }
+
     pub fn display_name(&self) -> (&str, Option<&str>) {
         let primary = if !self.window_title.is_empty() {
             self.window_title.as_str()
@@ -139,9 +181,17 @@ impl ProcessRow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CategoryHeader {
+    pub category: ProcessCategory,
+    pub count: usize,
+    pub collapsed: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessListItem {
     pub row: ProcessRow,
+    pub category_header: Option<CategoryHeader>,
     pub is_group_child: bool,
     pub has_children: bool,
     pub is_expanded: bool,
@@ -192,6 +242,8 @@ impl From<&ProcessSample> for ProcessRow {
             is_suspended: process.is_suspended,
             is_efficiency_mode: process.is_efficiency_mode,
             is_hung: process.is_hung,
+            has_visible_window: process.has_visible_window,
+            category: process.category,
             primary_port: None,
             create_time: process.create_time,
             gpu_percent: process.gpu_percent,
@@ -442,6 +494,8 @@ impl Drop for CollectorLoop {
 pub struct AppState {
     pub mode: ViewMode,
     pub tree_view: bool,
+    pub group_by_category: bool,
+    pub collapsed_categories: [bool; 3],
     pub filter: ProcessFilter,
     pub sort: SortColumn,
     pub sort_asc: bool,
@@ -478,6 +532,8 @@ impl AppState {
         Self {
             mode: ViewMode::Normal,
             tree_view: false,
+            group_by_category: true,
+            collapsed_categories: [false; 3],
             filter: ProcessFilter::All,
             sort: SortColumn::Memory,
             sort_asc: SortColumn::Memory.default_asc(),
@@ -529,6 +585,21 @@ impl AppState {
             self.collapsed_tree_pids.insert(pid);
         }
         self.view_rev = self.view_rev.wrapping_add(1);
+    }
+
+    pub fn toggle_group_by_category(&mut self) {
+        self.group_by_category = !self.group_by_category;
+        self.view_rev = self.view_rev.wrapping_add(1);
+    }
+
+    pub fn toggle_category_collapsed(&mut self, category: ProcessCategory) {
+        let idx = category.index();
+        self.collapsed_categories[idx] = !self.collapsed_categories[idx];
+        self.view_rev = self.view_rev.wrapping_add(1);
+    }
+
+    pub const fn is_category_collapsed(&self, category: ProcessCategory) -> bool {
+        self.collapsed_categories[category.index()]
     }
 
     pub fn clear_net_history(&mut self) {
@@ -748,6 +819,7 @@ impl AppState {
                         LifecycleState::Normal
                     },
                     row,
+                    category_header: None,
                     is_group_child: false,
                     has_children,
                     is_expanded: has_children && !is_collapsed,
@@ -757,99 +829,111 @@ impl AppState {
         }
 
         let rows = self.visible_rows();
-        if self.mode == ViewMode::Pro || self.expanded_groups.is_empty() {
-            let mut items: Vec<ProcessListItem> = rows
-                .into_iter()
-                .map(|row| {
-                    let has_children = self.mode == ViewMode::Normal && row.child_count > 1;
-                    let lifecycle = if self.new_pids.contains_key(&row.pid) {
-                        LifecycleState::New
-                    } else {
-                        LifecycleState::Normal
-                    };
-                    ProcessListItem {
-                        row,
-                        is_group_child: false,
-                        has_children,
-                        is_expanded: false,
-                        lifecycle,
-                    }
-                })
-                .collect();
-            for (exited, _) in &self.exited_rows {
+        let mut primary_ports: HashMap<u32, u16> = HashMap::new();
+        let mut expanded_children: HashMap<String, Vec<&ProcessSample>> = HashMap::new();
+        if self.mode == ViewMode::Normal && !self.expanded_groups.is_empty() {
+            for port in &snapshot.ports {
+                primary_ports
+                    .entry(port.pid)
+                    .and_modify(|current| *current = (*current).min(port.local_port))
+                    .or_insert(port.local_port);
+            }
+            for process in &snapshot.processes {
+                let key = process.name.to_lowercase();
+                if self.expanded_groups.contains(&key) {
+                    expanded_children.entry(key).or_default().push(process);
+                }
+            }
+        }
+
+        let push_process_row =
+            |items: &mut Vec<ProcessListItem>,
+             row: ProcessRow,
+             expanded_children: &mut HashMap<String, Vec<&ProcessSample>>| {
+                let has_children = self.mode == ViewMode::Normal && row.child_count > 1;
+                let key = row.name.to_lowercase();
+                let is_expanded = has_children && self.expanded_groups.contains(&key);
+                let lifecycle = if self.new_pids.contains_key(&row.pid) {
+                    LifecycleState::New
+                } else {
+                    LifecycleState::Normal
+                };
                 items.push(ProcessListItem {
-                    row: exited.clone(),
+                    row,
+                    category_header: None,
+                    is_group_child: false,
+                    has_children,
+                    is_expanded,
+                    lifecycle,
+                });
+                if is_expanded {
+                    let mut children: Vec<ProcessRow> = expanded_children
+                        .remove(&key)
+                        .into_iter()
+                        .flatten()
+                        .map(|p| {
+                            let mut child = ProcessRow::from(p);
+                            child.primary_port = primary_ports.get(&p.pid).copied();
+                            child
+                        })
+                        .collect();
+                    sort_rows(&mut children, self.sort, self.sort_asc);
+                    for child in children {
+                        let child_life = if self.new_pids.contains_key(&child.pid) {
+                            LifecycleState::New
+                        } else {
+                            LifecycleState::Normal
+                        };
+                        items.push(ProcessListItem {
+                            row: child,
+                            category_header: None,
+                            is_group_child: true,
+                            has_children: false,
+                            is_expanded: false,
+                            lifecycle: child_life,
+                        });
+                    }
+                }
+            };
+
+        let mut items = Vec::with_capacity(rows.len() + 3);
+        if self.group_by_category {
+            let mut buckets: [Vec<ProcessRow>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            for row in rows {
+                buckets[row.category.index()].push(row);
+            }
+            for (cat, bucket) in ProcessCategory::ALL.into_iter().zip(buckets) {
+                if bucket.is_empty() {
+                    continue;
+                }
+                let collapsed = self.is_category_collapsed(cat);
+                items.push(ProcessListItem {
+                    row: ProcessRow::empty_header(),
+                    category_header: Some(CategoryHeader {
+                        category: cat,
+                        count: bucket.len(),
+                        collapsed,
+                    }),
                     is_group_child: false,
                     has_children: false,
                     is_expanded: false,
-                    lifecycle: LifecycleState::Exited,
+                    lifecycle: LifecycleState::Normal,
                 });
-            }
-            return items;
-        }
-
-        let mut primary_ports: HashMap<u32, u16> = HashMap::new();
-        for port in &snapshot.ports {
-            primary_ports
-                .entry(port.pid)
-                .and_modify(|current| *current = (*current).min(port.local_port))
-                .or_insert(port.local_port);
-        }
-        let mut items = Vec::with_capacity(rows.len());
-        let mut expanded_children: HashMap<String, Vec<&ProcessSample>> = HashMap::new();
-        for process in &snapshot.processes {
-            let key = process.name.to_lowercase();
-            if self.expanded_groups.contains(&key) {
-                expanded_children.entry(key).or_default().push(process);
-            }
-        }
-        for row in rows {
-            let has_children = row.child_count > 1;
-            let key = row.name.to_lowercase();
-            let is_expanded = has_children && self.expanded_groups.contains(&key);
-            let lifecycle = if self.new_pids.contains_key(&row.pid) {
-                LifecycleState::New
-            } else {
-                LifecycleState::Normal
-            };
-            items.push(ProcessListItem {
-                row,
-                is_group_child: false,
-                has_children,
-                is_expanded,
-                lifecycle,
-            });
-            if is_expanded {
-                let mut children: Vec<ProcessRow> = expanded_children
-                    .remove(&key)
-                    .into_iter()
-                    .flatten()
-                    .map(|p| {
-                        let mut child = ProcessRow::from(p);
-                        child.primary_port = primary_ports.get(&p.pid).copied();
-                        child
-                    })
-                    .collect();
-                sort_rows(&mut children, self.sort, self.sort_asc);
-                for child in children {
-                    let child_life = if self.new_pids.contains_key(&child.pid) {
-                        LifecycleState::New
-                    } else {
-                        LifecycleState::Normal
-                    };
-                    items.push(ProcessListItem {
-                        row: child,
-                        is_group_child: true,
-                        has_children: false,
-                        is_expanded: false,
-                        lifecycle: child_life,
-                    });
+                if !collapsed {
+                    for row in bucket {
+                        push_process_row(&mut items, row, &mut expanded_children);
+                    }
                 }
+            }
+        } else {
+            for row in rows {
+                push_process_row(&mut items, row, &mut expanded_children);
             }
         }
         for (exited, _) in &self.exited_rows {
             items.push(ProcessListItem {
                 row: exited.clone(),
+                category_header: None,
                 is_group_child: false,
                 has_children: false,
                 is_expanded: false,
@@ -1302,6 +1386,10 @@ fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> 
                 row.is_suspended &= process.is_suspended;
                 row.is_efficiency_mode &= process.is_efficiency_mode;
                 row.is_hung |= process.is_hung;
+                row.has_visible_window |= process.has_visible_window;
+                if process.category.index() < row.category.index() {
+                    row.category = process.category;
+                }
                 row.primary_port = row
                     .primary_port
                     .into_iter()

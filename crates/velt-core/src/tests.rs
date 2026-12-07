@@ -510,3 +510,68 @@ fn disk_throughput_aggregation_excludes_total_and_invalid_values() {
         0
     );
 }
+
+#[test]
+fn process_category_classifies_apps_background_and_windows() {
+    assert_eq!(
+        classify_process_category(0, "System Idle Process", "", false),
+        ProcessCategory::Windows
+    );
+    assert_eq!(
+        classify_process_category(4, "System", "", false),
+        ProcessCategory::Windows
+    );
+    assert_eq!(
+        classify_process_category(
+            800,
+            "svchost.exe",
+            r"C:\Windows\System32\svchost.exe",
+            false
+        ),
+        ProcessCategory::Windows
+    );
+    assert_eq!(
+        classify_process_category(
+            900,
+            "SearchHost.exe",
+            r"C:\Windows\SystemApps\SearchHost.exe",
+            true
+        ),
+        ProcessCategory::Windows
+    );
+    assert_eq!(
+        classify_process_category(
+            1200,
+            "wlanext.exe",
+            r"C:\Windows\System32\wlanext.exe",
+            false
+        ),
+        ProcessCategory::Windows
+    );
+    assert_eq!(
+        classify_process_category(
+            1300,
+            "notepad.exe",
+            r"C:\Windows\System32\notepad.exe",
+            true
+        ),
+        ProcessCategory::App
+    );
+    assert_eq!(
+        classify_process_category(
+            2100,
+            "chrome.exe",
+            r"C:\Program Files\Google\Chrome\chrome.exe",
+            true
+        ),
+        ProcessCategory::App
+    );
+    assert_eq!(
+        classify_process_category(2200, "node.exe", r"C:\Program Files\nodejs\node.exe", false),
+        ProcessCategory::Background
+    );
+    assert_eq!(
+        classify_process_category(2300, "claude.exe", r"C:\Users\me\bin\claude.exe", false),
+        ProcessCategory::Background
+    );
+}

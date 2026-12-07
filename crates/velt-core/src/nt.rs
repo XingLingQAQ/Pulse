@@ -13,8 +13,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
 
 use crate::{
-    CoreError, ProcessCounters, ProcessGroup, ProcessHandleItem, ProcessSample, ThreadInfo,
-    ThreadState,
+    CoreError, ProcessCategory, ProcessCounters, ProcessGroup, ProcessHandleItem, ProcessSample,
+    ThreadInfo, ThreadState,
 };
 
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xc0000004_u32 as i32;
@@ -294,6 +294,12 @@ pub(super) fn parse_processes(
                 integrity: String::new(),
                 is_efficiency_mode: false,
                 is_hung: false,
+                has_visible_window: false,
+                category: if pid == 0 || pid == 4 {
+                    ProcessCategory::Windows
+                } else {
+                    ProcessCategory::Background
+                },
                 gpu_percent: 0.0,
             },
             ProcessCounters {

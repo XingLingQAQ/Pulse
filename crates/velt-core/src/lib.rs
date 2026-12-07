@@ -110,6 +110,94 @@ pub enum ProcessGroup {
     System,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProcessCategory {
+    App,
+    Background,
+    Windows,
+}
+
+impl ProcessCategory {
+    pub const ALL: [Self; 3] = [Self::App, Self::Background, Self::Windows];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::App => 0,
+            Self::Background => 1,
+            Self::Windows => 2,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::App => "应用",
+            Self::Background => "后台进程",
+            Self::Windows => "Windows 进程",
+        }
+    }
+}
+
+fn is_core_windows_process_name(name: &str) -> bool {
+    let base = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .unwrap_or(name);
+    [
+        "system",
+        "system idle process",
+        "secure system",
+        "registry",
+        "memory compression",
+        "smss",
+        "csrss",
+        "wininit",
+        "winlogon",
+        "services",
+        "lsass",
+        "svchost",
+        "dwm",
+        "fontdrvhost",
+        "sihost",
+        "taskhostw",
+        "runtimebroker",
+        "searchhost",
+        "shellexperiencehost",
+        "startmenuexperiencehost",
+        "conhost",
+        "ctfmon",
+        "audiodg",
+        "spoolsv",
+        "wmiprvse",
+        "msmpeng",
+        "applicationframehost",
+    ]
+    .iter()
+    .any(|known| base.eq_ignore_ascii_case(known))
+}
+
+fn is_system32_or_syswow64_path(exe_path: &str) -> bool {
+    let lower = exe_path.to_ascii_lowercase();
+    lower.contains("\\windows\\system32\\") || lower.contains("\\windows\\syswow64\\")
+}
+
+/// Classifies a process into `App`, `Background`, or `Windows`.
+pub fn classify_process_category(
+    pid: u32,
+    name: &str,
+    exe_path: &str,
+    has_visible_window: bool,
+) -> ProcessCategory {
+    if pid == 0 || pid == 4 || is_core_windows_process_name(name) {
+        ProcessCategory::Windows
+    } else if has_visible_window {
+        ProcessCategory::App
+    } else if is_system32_or_syswow64_path(exe_path) {
+        ProcessCategory::Windows
+    } else {
+        ProcessCategory::Background
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessSample {
     pub pid: u32,
@@ -141,6 +229,8 @@ pub struct ProcessSample {
     pub integrity: String,
     pub is_efficiency_mode: bool,
     pub is_hung: bool,
+    pub has_visible_window: bool,
+    pub category: ProcessCategory,
     pub gpu_percent: f32,
 }
 
@@ -447,7 +537,7 @@ impl SystemCollector {
             ..Default::default()
         };
         self.current.clear();
-        let mut window_titles = process::collect_window_titles();
+        let mut window_info = process::collect_window_info();
         let mut processes = Vec::with_capacity(records.len());
         for (mut process, counters) in records {
             let (cpu, kernel_pct, user_pct, disk) = counters.rates(
@@ -497,7 +587,8 @@ impl SystemCollector {
                 process.user = meta.user.clone();
                 process.arch = meta.arch.clone();
                 process.integrity = meta.integrity.clone();
-                if let Some((title, hung)) = window_titles.remove(&process.pid) {
+                process.has_visible_window = window_info.visible_pids.contains(&process.pid);
+                if let Some((title, hung)) = window_info.titles.remove(&process.pid) {
                     process.window_title = title;
                     process.is_hung = hung;
                 }
@@ -509,6 +600,12 @@ impl SystemCollector {
                 process.arch = "x64".to_owned();
                 process.integrity = "系统".to_owned();
             }
+            process.category = classify_process_category(
+                process.pid,
+                &process.name,
+                &process.exe_path,
+                process.has_visible_window,
+            );
 
             summary.thread_count = summary.thread_count.saturating_add(process.threads);
             summary.handle_count = summary.handle_count.saturating_add(process.handles);

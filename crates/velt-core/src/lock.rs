@@ -486,6 +486,8 @@ mod tests {
                 integrity: String::new(),
                 is_efficiency_mode: false,
                 is_hung: false,
+                has_visible_window: false,
+                category: crate::ProcessCategory::Background,
                 gpu_percent: 0.0,
             }];
             let res = find_lockers_for_paths(&[cwd.to_string_lossy().into_owned()], &proc_list);

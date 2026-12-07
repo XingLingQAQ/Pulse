@@ -131,6 +131,8 @@ fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSample {
         integrity: "中".to_owned(),
         is_efficiency_mode: false,
         is_hung: false,
+        has_visible_window: false,
+        category: ProcessCategory::Background,
         gpu_percent: 0.0,
     }
 }
@@ -727,6 +729,7 @@ fn normal_mode_group_expansion_inserts_sorted_children_and_collapses() {
         process(20, "chrome.exe", 300, 3.0),
         process(30, "notepad.exe", 50, 0.5),
     ]);
+    app.group_by_category = false;
     assert!(matches!(app.drawer_tab, DrawerTab::Overview));
     let collapsed = app.visible_process_items();
     assert_eq!(collapsed.len(), 2);
@@ -853,6 +856,7 @@ fn lifecycle_flash_tracks_new_and_exited_processes_for_two_seconds() {
 
     let mut s3 = snapshot(vec![process(20, "b.exe", 200, 2.0)]);
     s3.timestamp_ms = 5000;
+    app.group_by_category = false;
     app.apply_snapshot(Arc::new(s3));
     let later = app.visible_process_items();
     assert_eq!(later.len(), 1);
@@ -1124,5 +1128,118 @@ fn multi_gpu_and_multi_disk_selection_keep_independent_histories() {
             .unwrap()
             .instance,
         "1 D:"
+    );
+}
+
+#[test]
+fn category_grouping_orders_sorts_collapses_and_hides_empty_groups() {
+    let mut app = AppState::new();
+    assert!(app.group_by_category);
+
+    let mut chrome = process(100, "chrome.exe", 500, 10.0);
+    chrome.category = ProcessCategory::App;
+    chrome.has_visible_window = true;
+
+    let mut code = process(101, "Code.exe", 900, 5.0);
+    code.category = ProcessCategory::App;
+    code.has_visible_window = true;
+
+    let mut node = process(200, "node.exe", 300, 2.0);
+    node.category = ProcessCategory::Background;
+
+    let mut claude = process(201, "claude.exe", 700, 4.0);
+    claude.category = ProcessCategory::Background;
+
+    let mut svchost = process(300, "svchost.exe", 150, 1.0);
+    svchost.category = ProcessCategory::Windows;
+
+    app.apply_snapshot(Arc::new(snapshot(vec![
+        svchost, node, chrome, claude, code,
+    ])));
+
+    let items = app.visible_process_items();
+    assert_eq!(items.len(), 8);
+    assert_eq!(
+        items[0].category_header,
+        Some(CategoryHeader {
+            category: ProcessCategory::App,
+            count: 2,
+            collapsed: false,
+        })
+    );
+    assert_eq!(items[1].row.pid, 101);
+    assert_eq!(items[2].row.pid, 100);
+    assert_eq!(
+        items[3].category_header,
+        Some(CategoryHeader {
+            category: ProcessCategory::Background,
+            count: 2,
+            collapsed: false,
+        })
+    );
+    assert_eq!(items[4].row.pid, 201);
+    assert_eq!(items[5].row.pid, 200);
+    assert_eq!(
+        items[6].category_header,
+        Some(CategoryHeader {
+            category: ProcessCategory::Windows,
+            count: 1,
+            collapsed: false,
+        })
+    );
+    assert_eq!(items[7].row.pid, 300);
+
+    // Flipping sort direction reverses within each group without changing category order.
+    app.toggle_sort(SortColumn::Memory);
+    let asc_items = app.visible_process_items();
+    assert_eq!(asc_items[1].row.pid, 100);
+    assert_eq!(asc_items[2].row.pid, 101);
+    assert_eq!(asc_items[4].row.pid, 200);
+    assert_eq!(asc_items[5].row.pid, 201);
+
+    // Collapsing Background hides only its rows while keeping its header.
+    app.toggle_category_collapsed(ProcessCategory::Background);
+    let collapsed_items = app.visible_process_items();
+    assert_eq!(collapsed_items.len(), 6);
+    assert!(collapsed_items[3].category_header.unwrap().collapsed);
+    assert_eq!(
+        collapsed_items[4].category_header.unwrap().category,
+        ProcessCategory::Windows
+    );
+
+    // Search filtering hides empty groups automatically.
+    app.search_query = "claude".to_owned();
+    let filtered_items = app.visible_process_items();
+    assert_eq!(filtered_items.len(), 1);
+    assert_eq!(
+        filtered_items[0].category_header,
+        Some(CategoryHeader {
+            category: ProcessCategory::Background,
+            count: 1,
+            collapsed: true,
+        })
+    );
+    app.toggle_category_collapsed(ProcessCategory::Background);
+    let expanded_filtered = app.visible_process_items();
+    assert_eq!(expanded_filtered.len(), 2);
+    assert_eq!(expanded_filtered[1].row.pid, 201);
+
+    // Turning off group_by_category or switching to Pro+tree_view returns a flat/tree list.
+    app.search_query.clear();
+    app.toggle_group_by_category();
+    assert!(!app.group_by_category);
+    assert!(
+        app.visible_process_items()
+            .iter()
+            .all(|i| i.category_header.is_none())
+    );
+
+    app.toggle_group_by_category();
+    app.mode = ViewMode::Pro;
+    app.tree_view = true;
+    assert!(
+        app.visible_process_items()
+            .iter()
+            .all(|i| i.category_header.is_none())
     );
 }

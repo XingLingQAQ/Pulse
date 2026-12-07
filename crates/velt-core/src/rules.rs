@@ -406,6 +406,8 @@ mod tests {
             integrity: String::new(),
             is_efficiency_mode: false,
             is_hung: false,
+            has_visible_window: false,
+            category: crate::ProcessCategory::Background,
             gpu_percent: 0.0,
         };
         let first = eval.evaluate(&rules, std::slice::from_ref(&sample));

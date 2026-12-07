@@ -169,6 +169,8 @@ pub enum UiAction {
     SetMode(ViewMode),
     SetFilter(ProcessFilter),
     ToggleTreeView,
+    ToggleGroupByCategory,
+    ToggleCategory(velt_core::ProcessCategory),
     ToggleCpuGrid,
     SetCpuGrid(bool),
     SetHunterMode(HunterMode),
@@ -1107,23 +1109,52 @@ impl VeltUi {
             ))
         } else {
             self.prepare_process_items(state);
+            let len = self.cached_proc_items.len();
+            if len == 0 {
+                return None;
+            }
             let position = self
                 .cached_proc_items
                 .iter()
-                .position(|item| Some(item.row.pid) == state.selected_pid)
+                .position(|item| {
+                    item.category_header.is_none() && Some(item.row.pid) == state.selected_pid
+                })
                 .unwrap_or(0);
-            let next = if previous {
+            let mut next = if previous {
                 position.saturating_sub(1)
             } else {
-                (position + 1).min(self.cached_proc_items.len().saturating_sub(1))
+                (position + 1).min(len - 1)
             };
-            Some((next, self.cached_proc_items.get(next)?.row.pid))
+            if self
+                .cached_proc_items
+                .get(next)
+                .is_some_and(|i| i.category_header.is_some())
+            {
+                if previous {
+                    while next > 0 && self.cached_proc_items[next].category_header.is_some() {
+                        next -= 1;
+                    }
+                    if self.cached_proc_items[next].category_header.is_some() {
+                        next = position;
+                    }
+                } else {
+                    while next + 1 < len && self.cached_proc_items[next].category_header.is_some() {
+                        next += 1;
+                    }
+                }
+            }
+            let item = self.cached_proc_items.get(next)?;
+            if item.category_header.is_some() {
+                return None;
+            }
+            Some((next, item.row.pid))
         }
     }
 
     pub fn first_process_pid(&mut self, state: &AppState) -> Option<u32> {
         self.cached_proc_items
-            .first()
+            .iter()
+            .find(|item| item.category_header.is_none())
             .map(|item| item.row.pid)
             .or_else(|| {
                 state
@@ -3492,9 +3523,11 @@ impl VeltUi {
 
         let anim_drawer_w = (self.drawer_width * self.drawer_progress).round();
         let list_w = (r.w - anim_drawer_w).max(200.0);
-        let selected_idx = state
-            .selected_pid
-            .and_then(|pid| items.iter().position(|i| i.row.pid == pid));
+        let selected_idx = state.selected_pid.and_then(|pid| {
+            items
+                .iter()
+                .position(|i| i.category_header.is_none() && i.row.pid == pid)
+        });
         let dock_target = if selected_idx.is_some() && work_h > 140.0 {
             40.0
         } else {
@@ -3955,6 +3988,18 @@ impl VeltUi {
         }
 
         let seg_r = Rect::new(cols_r.x - 8.0 - 96.0, ctrl_y, 96.0, 26.0);
+        let group_r = Rect::new(seg_r.x - 8.0 - 48.0, ctrl_y, 48.0, 26.0);
+        if group_r.x >= x + 8.0 {
+            let group_active =
+                state.group_by_category && !(state.mode == ViewMode::Pro && state.tree_view);
+            self.draw_outline_btn(
+                group_r,
+                "分组",
+                group_active,
+                false,
+                UiAction::ToggleGroupByCategory,
+            );
+        }
         self.painter.fill_rounded_rect(seg_r, 7.0, t.track);
         let n_r = Rect::new(seg_r.x + 2.0, seg_r.y + 2.0, 45.0, 22.0);
         let p_r = Rect::new(seg_r.x + 49.0, seg_r.y + 2.0, 45.0, 22.0);
@@ -4250,11 +4295,52 @@ impl VeltUi {
         self.painter.push_clip(self.list_viewport);
 
         for (offset_i, item) in items.iter().enumerate().skip(first_idx).take(visible_cnt) {
-            let row = &item.row;
             let ry = (list_y + 2.0 + (offset_i as f32) * stride - self.scroll_offset).round();
             if ry + self.row_height() < list_y || ry > r.y + r.h {
                 continue;
             }
+            if let Some(header) = item.category_header {
+                let rr = Rect::new(r.x + 10.0, ry, r.w - 22.0, self.row_height());
+                let hovered = !self.any_overlay_open()
+                    && !self.col_menu_open
+                    && rr.contains(self.hover_pos.0, self.hover_pos.1);
+                self.hit_regions.push(HitRegion {
+                    rect: rr,
+                    action: UiAction::ToggleCategory(header.category),
+                });
+                if hovered {
+                    self.painter.fill_rounded_rect(rr, 8.0, t.hover);
+                }
+                self.painter.draw_text(
+                    if header.collapsed { "▸" } else { "▾" },
+                    Rect::new(rr.x + 10.0, rr.y, 16.0, rr.h),
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.text_3,
+                );
+                let label = format_text(
+                    &mut self.fmt_buf,
+                    format_args!("{} ({})", header.category.label(), header.count),
+                );
+                self.painter.draw_text(
+                    label,
+                    Rect::new(rr.x + 28.0, rr.y, (rr.w - 40.0).max(60.0), rr.h),
+                    FontStyle::BodyMedium,
+                    TextAlign::Left,
+                    t.text_2,
+                );
+                let line_y = (rr.y + rr.h).round() - 0.5;
+                self.painter.draw_line(
+                    rr.x + 10.0,
+                    line_y,
+                    rr.x + rr.w - 10.0,
+                    line_y,
+                    1.0,
+                    t.border,
+                );
+                continue;
+            }
+            let row = &item.row;
             let rr = Rect::new(r.x + 10.0, ry, r.w - 22.0, self.row_height());
             self.hit_regions.push(HitRegion {
                 rect: rr,
@@ -4757,9 +4843,11 @@ impl VeltUi {
 
         let key = (state.view_rev, state.selected_pid);
         if self.selected_row_key != Some(key) {
-            self.selected_row_index = state
-                .selected_pid
-                .and_then(|pid| items.iter().position(|i| i.row.pid == pid));
+            self.selected_row_index = state.selected_pid.and_then(|pid| {
+                items
+                    .iter()
+                    .position(|i| i.category_header.is_none() && i.row.pid == pid)
+            });
             self.selected_row_key = Some(key);
         }
         let selected_row = self
@@ -13655,6 +13743,8 @@ mod tests {
                 integrity: "中".to_owned(),
                 is_efficiency_mode: false,
                 is_hung: false,
+                has_visible_window: false,
+                category: velt_core::ProcessCategory::Background,
                 gpu_percent: 0.0,
             }
         }
@@ -13756,7 +13846,7 @@ mod tests {
             state.mode = ViewMode::Normal;
             state.tree_view = false;
             ui.paint(hwnd, &state);
-            assert_eq!(state.visible_process_items().len(), 1);
+            assert_eq!(state.visible_process_items().len(), 2);
             let group_chev = ui
                 .hit_regions
                 .iter()
@@ -13776,7 +13866,7 @@ mod tests {
                     .any(|r| r.action == DoubleClickAction::ToggleExpandGroup(100))
             );
             state.toggle_group_expanded("worker.exe");
-            assert_eq!(state.visible_process_items().len(), 4);
+            assert_eq!(state.visible_process_items().len(), 5);
 
             // Closing the drawer drives drawer_progress toward 0.
             ui.drawer_open = false;
@@ -14383,6 +14473,8 @@ mod tests {
                 integrity: "中".to_owned(),
                 is_efficiency_mode: false,
                 is_hung: false,
+                has_visible_window: false,
+                category: velt_core::ProcessCategory::Background,
                 gpu_percent: 0.0,
             });
             state.apply_snapshot(Arc::new(snap));
@@ -14417,6 +14509,125 @@ mod tests {
             ui.reset_drawer_scroll();
             assert_eq!(ui.drawer_scroll_offset, 0.0);
             assert_eq!(ui.drawer_scroll_target, 0.0);
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn category_header_hit_regions_and_group_toggle_work() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        // SAFETY: STATIC is built in; this test owns this hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("VeltUiCategoryHitTest"),
+                WS_POPUP,
+                0,
+                0,
+                1200,
+                760,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut state = AppState::new();
+            let mut snap = velt_core::SystemSnapshot {
+                timestamp_ms: 1_000,
+                summary: velt_core::SystemSummary::default(),
+                processes: Vec::new(),
+                ports: Vec::new(),
+            };
+            let mut app_proc = velt_core::ProcessSample {
+                pid: 1001,
+                ppid: 4,
+                name: "Code.exe".to_owned(),
+                group: velt_core::ProcessGroup::App,
+                cpu_percent: 2.0,
+                private_working_set: 200 * 1024 * 1024,
+                disk_bytes_per_sec: 0,
+                net_bps: 0,
+                threads: 4,
+                handles: 32,
+                priority_base: 8,
+                is_suspended: false,
+                session_id: 1,
+                commit_bytes: 200 * 1024 * 1024,
+                kernel_percent: 0.2,
+                user_percent: 1.8,
+                read_total_bytes: 0,
+                write_total_bytes: 0,
+                create_time: 100,
+                exe_path: Arc::from(r"C:\Program Files\Code.exe"),
+                file_description: Arc::from("Visual Studio Code"),
+                window_title: "Code".to_owned(),
+                subprocess_role: String::new(),
+                semantic_tag: String::new(),
+                user: Arc::from("User"),
+                arch: "x64".to_owned(),
+                integrity: "中".to_owned(),
+                is_efficiency_mode: false,
+                is_hung: false,
+                has_visible_window: true,
+                category: velt_core::ProcessCategory::App,
+                gpu_percent: 0.0,
+            };
+            let bg_proc = velt_core::ProcessSample {
+                pid: 1002,
+                name: "node.exe".to_owned(),
+                group: velt_core::ProcessGroup::Background,
+                window_title: String::new(),
+                has_visible_window: false,
+                category: velt_core::ProcessCategory::Background,
+                ..app_proc.clone()
+            };
+            app_proc.private_working_set = 300 * 1024 * 1024;
+            snap.processes.push(app_proc);
+            snap.processes.push(bg_proc);
+            state.apply_snapshot(Arc::new(snap));
+
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize(1200, 760, 96);
+            ui.set_active_tab(ActiveTab::Processes);
+            ui.paint(hwnd, &state);
+
+            let group_btn = ui
+                .hit_regions
+                .iter()
+                .find(|h| h.action == UiAction::ToggleGroupByCategory)
+                .map(|h| h.rect)
+                .ok_or("missing ToggleGroupByCategory hit region")?;
+            assert_eq!(
+                ui.hit_test(
+                    group_btn.x + group_btn.w * 0.5,
+                    group_btn.y + group_btn.h * 0.5
+                ),
+                UiAction::ToggleGroupByCategory
+            );
+
+            let app_hdr = ui
+                .hit_regions
+                .iter()
+                .find(|h| h.action == UiAction::ToggleCategory(velt_core::ProcessCategory::App))
+                .map(|h| h.rect)
+                .ok_or("missing App category header hit region")?;
+            assert_eq!(
+                ui.hit_test(app_hdr.x + 20.0, app_hdr.y + app_hdr.h * 0.5),
+                UiAction::ToggleCategory(velt_core::ProcessCategory::App)
+            );
+            state.toggle_category_collapsed(velt_core::ProcessCategory::App);
+            ui.paint(hwnd, &state);
+            assert!(ui.cached_proc_items.iter().all(|i| i.row.pid != 1001));
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.

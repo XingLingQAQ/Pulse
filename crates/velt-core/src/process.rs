@@ -7,6 +7,7 @@ use std::sync::Arc;
 use windows::Win32::Foundation::{
     ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM, RECT,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LookupAccountSidW,
     SID_NAME_USE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
@@ -923,10 +924,27 @@ pub(crate) fn select_best_window_title(candidates: &[(i32, String)]) -> String {
     }
 }
 
-pub(crate) fn collect_window_titles() -> HashMap<u32, (String, bool)> {
+pub(crate) struct WindowCollection {
+    pub titles: HashMap<u32, (String, bool)>,
+    pub visible_pids: HashSet<u32>,
+}
+
+fn is_shell_host_window_class(cls_name: &str) -> bool {
+    matches!(
+        cls_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+    )
+}
+
+pub(crate) fn collect_window_info() -> WindowCollection {
     struct EnumState {
         candidates: HashMap<u32, Vec<(i32, String)>>,
         hung: HashMap<u32, bool>,
+        visible_pids: HashSet<u32>,
     }
 
     struct UwpChildCtx {
@@ -948,6 +966,7 @@ pub(crate) fn collect_window_titles() -> HashMap<u32, (String, bool)> {
                 let cls_name = String::from_utf16_lossy(&cls[..clen.min(cls.len())]);
                 if cls_name == "Windows.UI.Core.CoreWindow" {
                     let st = &mut *ctx.state;
+                    st.visible_pids.insert(pid);
                     st.candidates
                         .entry(pid)
                         .or_default()
@@ -960,7 +979,7 @@ pub(crate) fn collect_window_titles() -> HashMap<u32, (String, bool)> {
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: lparam is a valid pointer to EnumState owned by collect_window_titles.
+        // SAFETY: lparam is a valid pointer to EnumState owned by collect_window_info.
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() {
                 return BOOL(1);
@@ -968,6 +987,18 @@ pub(crate) fn collect_window_titles() -> HashMap<u32, (String, bool)> {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid <= 4 || pid == std::process::id() {
+                return BOOL(1);
+            }
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
                 return BOOL(1);
             }
             let mut buf = [0u16; 256];
@@ -1013,21 +1044,30 @@ pub(crate) fn collect_window_titles() -> HashMap<u32, (String, bool)> {
 
             let mut cls = [0u16; 64];
             let clen = GetClassNameW(hwnd, &mut cls) as usize;
-            if clen > 0 {
-                let cls_name = String::from_utf16_lossy(&cls[..clen.min(cls.len())]);
-                if cls_name == "ApplicationFrameWindow" {
-                    let ctx = UwpChildCtx {
-                        parent_pid: pid,
-                        title,
-                        score,
-                        state: st as *mut EnumState,
-                    };
-                    let _ = EnumChildWindows(
-                        Some(hwnd),
-                        Some(enum_child_cb),
-                        LPARAM(&ctx as *const _ as isize),
-                    );
-                }
+            let cls_name = if clen > 0 {
+                String::from_utf16_lossy(&cls[..clen.min(cls.len())])
+            } else {
+                String::new()
+            };
+            let is_app_frame = cls_name == "ApplicationFrameWindow";
+            if (ex_style & WS_EX_TOOLWINDOW.0) == 0
+                && !is_shell_host_window_class(&cls_name)
+                && !is_app_frame
+            {
+                st.visible_pids.insert(pid);
+            }
+            if is_app_frame {
+                let ctx = UwpChildCtx {
+                    parent_pid: pid,
+                    title,
+                    score,
+                    state: st as *mut EnumState,
+                };
+                let _ = EnumChildWindows(
+                    Some(hwnd),
+                    Some(enum_child_cb),
+                    LPARAM(&ctx as *const _ as isize),
+                );
             }
             BOOL(1)
         }
@@ -1036,26 +1076,30 @@ pub(crate) fn collect_window_titles() -> HashMap<u32, (String, bool)> {
     let mut state = EnumState {
         candidates: HashMap::new(),
         hung: HashMap::new(),
+        visible_pids: HashSet::new(),
     };
     // SAFETY: enum_cb only writes to `state` during the synchronous EnumWindows call.
     unsafe {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut state as *mut _ as isize));
     }
 
-    let mut result = HashMap::new();
+    let mut titles = HashMap::new();
     for (pid, list) in state.candidates {
         let best = select_best_window_title(&list);
         let hung = state.hung.remove(&pid).unwrap_or(false);
         if !best.is_empty() || hung {
-            result.insert(pid, (best, hung));
+            titles.insert(pid, (best, hung));
         }
     }
     for (pid, hung) in state.hung {
         if hung {
-            result.entry(pid).or_insert((String::new(), true));
+            titles.entry(pid).or_insert((String::new(), true));
         }
     }
-    result
+    WindowCollection {
+        titles,
+        visible_pids: state.visible_pids,
+    }
 }
 
 #[cfg(test)]
