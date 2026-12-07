@@ -3440,36 +3440,39 @@ impl VeltUi {
             .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, t.border);
 
         if self.kpi_key != Some(state.view_rev) {
-            let (cpu_v, cpu_s, mem_v, mem_s, dsk_v, net_v) = if let Some(snap) = &state.latest {
-                let s = &snap.summary;
-                let mem_used_gb = s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                let mem_tot_gb = s.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                let dsk_mb = s.disk_total_bytes_per_sec as f64 / (1024.0 * 1024.0);
-                let net_mb =
-                    (s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f64 / (1024.0 * 1024.0);
-                (
-                    format!("{:.1}%", s.total_cpu_percent),
-                    format!("{:.2} GHz", s.cpu_mhz as f64 / 1000.0),
-                    format!("{mem_used_gb:.1} GB"),
-                    format!("/ {mem_tot_gb:.1} GB"),
-                    format!("{dsk_mb:.1} MB/s"),
-                    format!("{net_mb:.1} MB/s"),
-                )
-            } else {
-                (
-                    "—".to_owned(),
-                    "—".to_owned(),
-                    "—".to_owned(),
-                    "—".to_owned(),
-                    "—".to_owned(),
-                    "—".to_owned(),
-                )
-            };
+            let (cpu_v, cpu_s, mem_v, mem_s, dsk_v, dsk_s, net_v) =
+                if let Some(snap) = &state.latest {
+                    let s = &snap.summary;
+                    let mem_used_gb = s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let mem_tot_gb = s.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let dsk_mb = s.disk_total_bytes_per_sec as f64 / (1024.0 * 1024.0);
+                    let net_mb = (s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f64
+                        / (1024.0 * 1024.0);
+                    (
+                        format!("{:.1}%", s.total_cpu_percent),
+                        format!("{:.2} GHz", s.cpu_mhz as f64 / 1000.0),
+                        format!("{mem_used_gb:.1} GB"),
+                        format!("/ {mem_tot_gb:.1} GB"),
+                        format!("{:.1}%", s.disk_active_percent),
+                        format!("{dsk_mb:.1} MB/s"),
+                        format!("{net_mb:.1} MB/s"),
+                    )
+                } else {
+                    (
+                        "—".to_owned(),
+                        "—".to_owned(),
+                        "—".to_owned(),
+                        "—".to_owned(),
+                        "—".to_owned(),
+                        "—".to_owned(),
+                        "—".to_owned(),
+                    )
+                };
 
             self.kpi_text = [
                 (cpu_v, cpu_s),
                 (mem_v, mem_s),
-                (dsk_v, "总吞吐".to_owned()),
+                (dsk_v, dsk_s),
                 (net_v, "实时".to_owned()),
             ];
 
@@ -3482,8 +3485,7 @@ impl VeltUi {
             } else {
                 0.0
             };
-            let dp = (s.disk_total_bytes_per_sec as f32 / (100.0 * 1024.0 * 1024.0) * 100.0)
-                .clamp(0.0, 100.0);
+            let dp = s.disk_active_percent.clamp(0.0, 100.0);
             let np = ((s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f32
                 / (20.0 * 1024.0 * 1024.0)
                 * 100.0)
@@ -5824,16 +5826,16 @@ impl VeltUi {
                     let big = format!("{:.1} MB/s", state.disk_history.latest());
                     let stats = if let Some(x) = s {
                         [
+                            ("活动时间", format!("{:.1}%", x.disk_active_percent)),
                             ("当前速率", big.clone()),
                             ("60s 峰值", format!("{peak:.1} MB/s")),
-                            ("活跃进程", format!("{}", x.process_count)),
                             ("运行时间", format_uptime(x.uptime_secs)),
                         ]
                     } else {
                         [
+                            ("活动时间", "—".into()),
                             ("当前速率", "—".into()),
                             ("60s 峰值", "—".into()),
-                            ("活跃进程", "—".into()),
                             ("运行时间", "—".into()),
                         ]
                     };

@@ -324,3 +324,34 @@ fn select_network_summary_aggregates_all_or_filters_single_adapter() {
     );
     assert_eq!(select_network_summary(&[], None), (0, 0, String::new(), 0));
 }
+
+#[test]
+fn disk_active_percent_clamps_idle_time_and_handles_non_finite() {
+    assert_eq!(disk::active_percent_from_idle(0.0), 100.0);
+    assert_eq!(disk::active_percent_from_idle(100.0), 0.0);
+    assert_eq!(disk::active_percent_from_idle(108.5), 0.0);
+    assert_eq!(disk::active_percent_from_idle(-4.0), 100.0);
+    assert!((disk::active_percent_from_idle(72.5) - 27.5).abs() < 0.001);
+    assert_eq!(disk::active_percent_from_idle(f64::NAN), 0.0);
+    assert_eq!(disk::active_percent_from_idle(f64::INFINITY), 0.0);
+}
+
+#[test]
+fn process_disk_rate_uses_read_plus_write_delta_only() {
+    let prev = ProcessCounters {
+        create_time: 10,
+        kernel_time: 0,
+        user_time: 0,
+        read_bytes: 1_000,
+        write_bytes: 2_500,
+    };
+    let curr = ProcessCounters {
+        create_time: 10,
+        kernel_time: 0,
+        user_time: 0,
+        read_bytes: 3_000,
+        write_bytes: 6_500,
+    };
+    let (_, _, _, disk_bps) = curr.rates(Some(&prev), 2.0, 8);
+    assert_eq!(disk_bps, (2_000 + 4_000) / 2);
+}

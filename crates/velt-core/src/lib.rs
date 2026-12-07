@@ -4,6 +4,7 @@
 //! kernel/Win32 buffers are bounds-checked and mapped to [`CoreError`].
 
 mod cpu;
+mod disk;
 mod gpu;
 mod history;
 mod icon;
@@ -156,6 +157,7 @@ pub struct SystemSummary {
     pub memory_total_bytes: u64,
     pub memory_committed_bytes: u64,
     pub memory_commit_limit_bytes: u64,
+    pub disk_active_percent: f32,
     pub disk_total_bytes_per_sec: u64,
     pub net_rx_bytes_per_sec: u64,
     pub net_tx_bytes_per_sec: u64,
@@ -271,6 +273,7 @@ pub struct SystemCollector {
     cpu_name: String,
     cpu_mhz: u32,
     previous_cores: Vec<nt::CorePerfCounters>,
+    disk: disk::DiskCollector,
     gpu: gpu::GpuCollector,
     previous_net_adapters: HashMap<u64, net::NetworkCounters>,
     selected_net_adapter: Option<u64>,
@@ -296,6 +299,7 @@ impl SystemCollector {
             cpu_name,
             cpu_mhz,
             previous_cores: Vec::new(),
+            disk: disk::DiskCollector::new(),
             gpu: gpu::GpuCollector::new(),
             previous_net_adapters: HashMap::new(),
             selected_net_adapter: None,
@@ -353,6 +357,7 @@ impl SystemCollector {
         let curr_cores = nt::query_core_counters(self.logical_cpus);
         let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
         self.previous_cores = curr_cores;
+        let disk_active_percent = self.disk.sample_active_percent();
         let (gpu_utilization_percent, gpu_per_pid) = self.gpu.sample_with_processes();
         let net_per_pid = self.net_tracker.sample(elapsed_secs);
         let mut summary = SystemSummary {
@@ -362,6 +367,7 @@ impl SystemCollector {
                 .ullTotalPageFile
                 .saturating_sub(memory.ullAvailPageFile),
             memory_commit_limit_bytes: memory.ullTotalPageFile,
+            disk_active_percent,
             net_rx_bytes_per_sec,
             net_tx_bytes_per_sec,
             cpu_name: self.cpu_name.clone(),
