@@ -98,7 +98,7 @@ impl VeltUi {
                 let c1_r2_h = Self::setting_seg_row_h(pw, 234.0, 240.0);
                 let c1_r3_h = Self::setting_seg_row_h(pw, 168.0, 240.0);
                 let c1_r4_h = Self::setting_seg_row_h(pw, 162.0, 200.0);
-                let c1_r5_h = Self::setting_seg_row_h(pw, 226.0, 220.0);
+                let c1_r5_h = Self::setting_seg_row_h(pw, 288.0, 220.0);
                 let c1_r6_h = Self::setting_seg_row_h(pw, 100.0, 220.0);
                 let c1_r7_h = Self::setting_seg_row_h(pw, 258.0, 340.0);
                 let c1_r8_h = 58.0;
@@ -313,25 +313,30 @@ impl VeltUi {
                 self.draw_setting_row_seg(
                     Rect::new(px, cy, pw, c1_r5_h),
                     "托盘图标样式",
-                    "选择系统托盘图标显示样式",
+                    "选择系统托盘实时动态图标样式（CPU ≥ 80% 自动切换琥珀警示色）",
                     &[
                         (
                             "应用图标",
-                            self.tray_icon_style == 0,
-                            UiAction::SetTrayIconStyle(0),
+                            self.tray_icon_style == velt_core::TrayIconStyle::AppIcon,
+                            UiAction::SetTrayIconStyle(velt_core::TrayIconStyle::AppIcon),
                         ),
                         (
-                            "实时柱状",
-                            self.tray_icon_style == 1,
-                            UiAction::SetTrayIconStyle(1),
+                            "实时走势",
+                            self.tray_icon_style == velt_core::TrayIconStyle::Sparkline,
+                            UiAction::SetTrayIconStyle(velt_core::TrayIconStyle::Sparkline),
                         ),
                         (
-                            "占用数字",
-                            self.tray_icon_style == 2,
-                            UiAction::SetTrayIconStyle(2),
+                            "占比柱",
+                            self.tray_icon_style == velt_core::TrayIconStyle::Bar,
+                            UiAction::SetTrayIconStyle(velt_core::TrayIconStyle::Bar),
+                        ),
+                        (
+                            "实时数字",
+                            self.tray_icon_style == velt_core::TrayIconStyle::Number,
+                            UiAction::SetTrayIconStyle(velt_core::TrayIconStyle::Number),
                         ),
                     ],
-                    226.0,
+                    288.0,
                 );
                 cy += c1_r5_h;
                 self.painter
@@ -540,8 +545,17 @@ impl VeltUi {
                 let p_r6_h = 58.0;
                 let p_r7_h = 58.0;
                 let p_r8_h = Self::setting_seg_row_h(pw, 176.0, 220.0);
-                let pill_card_h =
-                    p_r0_h + p_r1_h + p_r2_h + p_r3_h + p_r4_h + p_r5_h + p_r6_h + p_r7_h + p_r8_h;
+                let p_r9_h = 58.0;
+                let pill_card_h = p_r0_h
+                    + p_r1_h
+                    + p_r2_h
+                    + p_r3_h
+                    + p_r4_h
+                    + p_r5_h
+                    + p_r6_h
+                    + p_r7_h
+                    + p_r8_h
+                    + p_r9_h;
                 let pill_card = Rect::new(px, y, pw, pill_card_h);
                 self.painter.fill_rounded_rect(pill_card, 10.0, t.panel);
                 self.painter
@@ -664,6 +678,17 @@ impl VeltUi {
                     UiAction::ToggleFloatingPillLocked,
                 );
                 py += p_r4_h;
+                self.painter
+                    .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, py, pw, p_r9_h),
+                    "浮窗鼠标穿透",
+                    "在桌面浮窗模式下不拦截鼠标点击，操作直接穿透至下方窗口",
+                    self.pill_click_through,
+                    UiAction::TogglePillClickThrough,
+                );
+                py += p_r9_h;
                 self.painter
                     .draw_line(px, py + 0.5, px + pw, py + 0.5, 1.0, t.border);
 

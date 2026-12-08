@@ -76,6 +76,48 @@ impl ByteUnit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrayIconStyle {
+    #[default]
+    AppIcon = 0,
+    Sparkline = 1,
+    Bar = 2,
+    Number = 3,
+}
+
+impl TrayIconStyle {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Sparkline,
+            2 => Self::Bar,
+            3 => Self::Number,
+            _ => Self::AppIcon,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AppIcon => "app_icon",
+            Self::Sparkline => "sparkline",
+            Self::Bar => "bar",
+            Self::Number => "number",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "sparkline" => Self::Sparkline,
+            "bar" | "1" => Self::Bar,
+            "number" | "2" | "3" => Self::Number,
+            _ => Self::AppIcon,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TaskbarDockSide {
     #[default]
     Left,
@@ -144,11 +186,12 @@ pub struct VeltSettings {
     pub floating_pill_auto_hide_fullscreen: bool,
     pub dock_to_taskbar: bool,
     pub pill_taskbar_side: TaskbarDockSide,
+    pub pill_click_through: bool,
     pub launch_at_startup: bool,
     pub close_behavior: CloseBehavior,
     pub always_on_top: bool,
     pub default_tab: u8,
-    pub tray_icon_style: u8,
+    pub tray_icon_style: TrayIconStyle,
     pub theme_dark: bool,
     pub accent_color: u8,
     pub custom_accent_hex: Option<u32>,
@@ -193,11 +236,12 @@ impl Default for VeltSettings {
             floating_pill_auto_hide_fullscreen: true,
             dock_to_taskbar: false,
             pill_taskbar_side: TaskbarDockSide::Left,
+            pill_click_through: false,
             launch_at_startup: false,
             close_behavior: CloseBehavior::Ask,
             always_on_top: false,
             default_tab: 0,
-            tray_icon_style: 1,
+            tray_icon_style: TrayIconStyle::AppIcon,
             theme_dark: false,
             accent_color: 0,
             custom_accent_hex: None,
@@ -331,7 +375,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
     let ignored_json = serialize_string_array(&s.leak_ignored_processes);
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {},\n  \"byte_unit\": \"{}\",\n  \"trim_on_tray_hide\": {},\n  \"hardware_acceleration\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"pill_click_through\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": \"{}\",\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {},\n  \"byte_unit\": \"{}\",\n  \"trim_on_tray_hide\": {},\n  \"hardware_acceleration\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -355,11 +399,12 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         s.floating_pill_auto_hide_fullscreen,
         s.dock_to_taskbar,
         s.pill_taskbar_side.as_str(),
+        s.pill_click_through,
         s.launch_at_startup,
         s.close_behavior.as_str(),
         s.always_on_top,
         s.default_tab,
-        s.tray_icon_style,
+        s.tray_icon_style.as_str(),
         s.theme_dark,
         s.accent_color,
         custom_hex,
@@ -506,6 +551,8 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         extract_token(content, "dock_to_taskbar").map_or(def.dock_to_taskbar, |v| v == "true");
     let pill_taskbar_side = extract_token(content, "pill_taskbar_side")
         .map_or(def.pill_taskbar_side, TaskbarDockSide::parse);
+    let pill_click_through = extract_token(content, "pill_click_through")
+        .map_or(def.pill_click_through, |v| v == "true");
     let launch_at_startup =
         extract_token(content, "launch_at_startup").map_or(def.launch_at_startup, |v| v == "true");
     let close_behavior = extract_token(content, "close_behavior")
@@ -517,10 +564,8 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         .and_then(|v| v.parse::<u8>().ok())
         .filter(|&v| v <= 7)
         .unwrap_or(def.default_tab);
-    let tray_icon_style = extract_token(content, "tray_icon_style")
-        .and_then(|v| v.parse::<u8>().ok())
-        .filter(|&v| v <= 2)
-        .unwrap_or(def.tray_icon_style);
+    let tray_icon_style =
+        extract_token(content, "tray_icon_style").map_or(def.tray_icon_style, TrayIconStyle::parse);
     let theme_dark = extract_token(content, "theme_dark").map_or(def.theme_dark, |v| v == "true");
     let accent_color = extract_token(content, "accent_color")
         .and_then(|v| v.parse::<u8>().ok())
@@ -592,6 +637,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         floating_pill_auto_hide_fullscreen,
         dock_to_taskbar,
         pill_taskbar_side,
+        pill_click_through,
         launch_at_startup,
         close_behavior,
         always_on_top,
@@ -678,11 +724,12 @@ mod tests {
             floating_pill_auto_hide_fullscreen: false,
             dock_to_taskbar: true,
             pill_taskbar_side: TaskbarDockSide::Right,
+            pill_click_through: true,
             launch_at_startup: true,
             close_behavior: CloseBehavior::Exit,
             always_on_top: true,
             default_tab: 7,
-            tray_icon_style: 2,
+            tray_icon_style: TrayIconStyle::Number,
             theme_dark: true,
             accent_color: 6,
             custom_accent_hex: Some(0x3B82F6),
@@ -747,11 +794,12 @@ mod tests {
             floating_pill_auto_hide_fullscreen: false,
             dock_to_taskbar: true,
             pill_taskbar_side: TaskbarDockSide::Right,
+            pill_click_through: true,
             launch_at_startup: true,
             close_behavior: CloseBehavior::MinimizeToTray,
             always_on_top: true,
             default_tab: 7,
-            tray_icon_style: 0,
+            tray_icon_style: TrayIconStyle::Sparkline,
             theme_dark: true,
             accent_color: 2,
             custom_accent_hex: None,
@@ -857,5 +905,37 @@ mod tests {
         assert!(!s.proc_col_net);
         assert!(!s.proc_col_threads);
         assert_eq!(s.proc_extra_cols, 0);
+    }
+
+    #[test]
+    fn tray_icon_style_and_pill_click_through_persist_across_round_trip() {
+        for style in [
+            TrayIconStyle::AppIcon,
+            TrayIconStyle::Sparkline,
+            TrayIconStyle::Bar,
+            TrayIconStyle::Number,
+        ] {
+            let s = VeltSettings {
+                tray_icon_style: style,
+                pill_click_through: style != TrayIconStyle::AppIcon,
+                ..VeltSettings::default()
+            };
+            let raw = serialize_settings(&s);
+            let parsed = parse_settings(&raw);
+            assert_eq!(parsed.tray_icon_style, style);
+            assert_eq!(parsed.pill_click_through, s.pill_click_through);
+        }
+        assert_eq!(
+            parse_settings(r#"{"tray_icon_style": 0}"#).tray_icon_style,
+            TrayIconStyle::AppIcon
+        );
+        assert_eq!(
+            parse_settings(r#"{"tray_icon_style": 1}"#).tray_icon_style,
+            TrayIconStyle::Bar
+        );
+        assert_eq!(
+            parse_settings(r#"{"tray_icon_style": 2}"#).tray_icon_style,
+            TrayIconStyle::Number
+        );
     }
 }

@@ -34,17 +34,20 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
+use windows::Win32::UI::Shell::{
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS, APPBARDATA, SHAppBarMessage,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, FindWindowExW, FindWindowW, GWLP_USERDATA, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
-    IsIconic, IsWindowVisible, LWA_ALPHA, LoadCursorW, RegisterClassW, SIZE_MINIMIZED, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CANCELMODE,
-    WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DestroyWindow, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
+    HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindowVisible, LWA_ALPHA, LoadCursorW, RegisterClassW,
+    SIZE_MINIMIZED, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::{PCWSTR, w};
 
@@ -279,6 +282,31 @@ pub fn set_pill_opacity(hwnd: HWND, opacity_pct: u8) {
     }
 }
 
+pub fn set_pill_click_through(hwnd: HWND, click_through: bool) {
+    // SAFETY: hwnd is a valid pill window handle; toggles WS_EX_TRANSPARENT on GWL_EXSTYLE.
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let transparent_bit = WS_EX_TRANSPARENT.0 as isize;
+        let next_style = if click_through {
+            ex_style | transparent_bit
+        } else {
+            ex_style & !transparent_bit
+        };
+        if next_style != ex_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
 pub fn set_pill_visible(hwnd: HWND, visible: bool) {
     // SAFETY: hwnd is a valid pill window handle on the UI thread.
     unsafe {
@@ -325,6 +353,55 @@ pub enum TaskbarDockSide {
     #[default]
     Left,
     Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskbarEdge {
+    Left,
+    Top,
+    Right,
+    #[default]
+    Bottom,
+}
+
+impl TaskbarEdge {
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub const fn from_appbar_edge(edge: u32) -> Self {
+        match edge {
+            ABE_LEFT => Self::Left,
+            ABE_TOP => Self::Top,
+            ABE_RIGHT => Self::Right,
+            ABE_BOTTOM => Self::Bottom,
+            _ => Self::Bottom,
+        }
+    }
+}
+
+pub fn query_taskbar_edge() -> TaskbarEdge {
+    let mut abd = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: abd has cbSize initialized for SHAppBarMessage(ABM_GETTASKBARPOS).
+    let ok = unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) } != 0;
+    if ok {
+        return TaskbarEdge::from_appbar_edge(abd.uEdge);
+    }
+    if let Some(geom) = query_taskbar_geometry() {
+        let w = geom.tray_rect.right - geom.tray_rect.left;
+        let h = geom.tray_rect.bottom - geom.tray_rect.top;
+        if w < h {
+            return if geom.tray_rect.left <= 0 {
+                TaskbarEdge::Left
+            } else {
+                TaskbarEdge::Right
+            };
+        }
+    }
+    TaskbarEdge::Bottom
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -448,8 +525,9 @@ pub fn compute_taskbar_dock_layout(
         }
         None
     } else {
-        let w = full_w.min((tray_w - 8).max(48));
-        let h = full_h.min((tray_h / 4).max(24));
+        let w = full_w.min((tray_w - 6).max(44));
+        let max_h = (geom.notify_rect.top - geom.tray_rect.top - 12).max(44);
+        let h = full_h.min(max_h);
         let x = geom.tray_rect.left + (tray_w - w) / 2;
         let y = (geom.notify_rect.top - h - 8).max(geom.tray_rect.top + 8);
         Some(TaskbarDockLayout::Single { rect: (x, y, w, h) })
@@ -650,11 +728,20 @@ pub fn query_taskbar_geometry() -> Option<TaskbarGeometry> {
         if tray_w <= 0 || tray_h <= 0 {
             return None;
         }
-        let mut notify_rc = RECT {
-            left: tray_rc.right - 120,
-            top: tray_rc.top,
-            right: tray_rc.right,
-            bottom: tray_rc.bottom,
+        let mut notify_rc = if tray_w >= tray_h {
+            RECT {
+                left: tray_rc.right - 120,
+                top: tray_rc.top,
+                right: tray_rc.right,
+                bottom: tray_rc.bottom,
+            }
+        } else {
+            RECT {
+                left: tray_rc.left,
+                top: tray_rc.bottom - 120,
+                right: tray_rc.right,
+                bottom: tray_rc.bottom,
+            }
         };
         if let Ok(notify) = FindWindowExW(Some(tray), None, w!("TrayNotifyWnd"), None) {
             let mut rc = RECT::default();
@@ -1326,5 +1413,41 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn taskbar_edge_detects_vertical_vs_horizontal_orientation() {
+        assert!(TaskbarEdge::from_appbar_edge(ABE_LEFT).is_vertical());
+        assert!(TaskbarEdge::from_appbar_edge(ABE_RIGHT).is_vertical());
+        assert!(!TaskbarEdge::from_appbar_edge(ABE_TOP).is_vertical());
+        assert!(!TaskbarEdge::from_appbar_edge(ABE_BOTTOM).is_vertical());
+    }
+
+    #[test]
+    fn vertical_taskbar_dock_places_compact_pill_above_notify_area() {
+        let left_bar = TaskbarGeometry {
+            tray_rect: RECT {
+                left: 0,
+                top: 0,
+                right: 68,
+                bottom: 1080,
+            },
+            notify_rect: RECT {
+                left: 0,
+                top: 900,
+                right: 68,
+                bottom: 1080,
+            },
+            icon_rect: None,
+        };
+        match compute_taskbar_dock_layout(left_bar, 54, 132, None, TaskbarDockSide::Left).unwrap() {
+            TaskbarDockLayout::Single { rect: (x, y, w, h) } => {
+                assert!(x >= 0 && x + w <= 68);
+                assert_eq!(w, 54);
+                assert_eq!(h, 132);
+                assert!(y + h <= 900 - 8);
+            }
+            TaskbarDockLayout::Split { .. } => panic!("expected single vertical pill"),
+        }
     }
 }

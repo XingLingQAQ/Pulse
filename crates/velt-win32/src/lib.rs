@@ -4,10 +4,11 @@
 mod pill;
 mod popup_menu;
 pub use pill::{
-    PillHandler, TaskbarDockLayout, TaskbarDockSide, apply_pill_region, compute_taskbar_dock_plan,
-    compute_taskbar_dock_rect, create_pill_window, destroy_pill_window, is_foreground_fullscreen,
-    resize_pill_window, set_pill_opacity, set_pill_visible, sync_pill_dock_position,
-    sync_pill_exact_rect, toggle_main_window_visibility,
+    PillHandler, TaskbarDockLayout, TaskbarDockSide, TaskbarEdge, apply_pill_region,
+    compute_taskbar_dock_plan, compute_taskbar_dock_rect, create_pill_window, destroy_pill_window,
+    is_foreground_fullscreen, query_taskbar_edge, resize_pill_window, set_pill_click_through,
+    set_pill_opacity, set_pill_visible, sync_pill_dock_position, sync_pill_exact_rect,
+    toggle_main_window_visibility,
 };
 pub use popup_menu::{PopupMenuHandler, show_popup_menu};
 
@@ -24,9 +25,10 @@ use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateBitmap, DEVMODEW, DeleteObject, ENUM_CURRENT_SETTINGS, EndPaint,
-    EnumDisplaySettingsW, GetMonitorInfoW, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateBitmap, CreateDIBSection, DEVMODEW,
+    DIB_RGB_COLORS, DeleteObject, ENUM_CURRENT_SETTINGS, EndPaint, EnumDisplaySettingsW,
+    GetMonitorInfoW, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
     ScreenToClient,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
@@ -107,16 +109,18 @@ const TRAY_ICON_ID: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayIconStyle {
     AppIcon = 0,
-    MinimalBars = 1,
-    MinimalNumber = 2,
+    Sparkline = 1,
+    Bar = 2,
+    Number = 3,
 }
 
 impl TrayIconStyle {
     pub fn from_u8(v: u8) -> Self {
         match v {
-            0 => Self::AppIcon,
-            2 => Self::MinimalNumber,
-            _ => Self::MinimalBars,
+            1 => Self::Sparkline,
+            2 => Self::Bar,
+            3 => Self::Number,
+            _ => Self::AppIcon,
         }
     }
 }
@@ -945,19 +949,206 @@ pub fn set_window_topmost(hwnd: HWND, topmost: bool) {
     }
 }
 
-pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32, style: TrayIconStyle) {
-    type TrayIconKey = (isize, TrayIconStyle, u32, u32, u32, u32, bool);
+const TRAY_AMBER_COLOR: u32 = 0xFFD9_7706;
+const TRAY_AMBER_SOFT_COLOR: u32 = 0xFFFE_F3C7;
+const TRAY_COBALT_COLOR: u32 = 0xFF25_63EB;
+const TRAY_COBALT_SOFT_COLOR: u32 = 0xFFDB_EAFE;
+
+/// Renders 32bpp BGRA pixels for a `size x size` (`16` or `32`) dynamic tray icon.
+pub fn render_tray_icon_pixels(
+    size: usize,
+    style: TrayIconStyle,
+    cpu_pct: f32,
+    mem_pct: f32,
+    spark_history: &[f32],
+) -> Vec<u32> {
+    let s = size.max(16);
+    let scale = (s / 16).max(1);
+    let mut pixels = vec![0u32; s * s];
+
+    let is_corner = |x: usize, y: usize| -> bool {
+        (x < scale || x >= s - scale) && (y < scale || y >= s - scale)
+    };
+
+    for y in 0..s {
+        for x in 0..s {
+            if is_corner(x, y) {
+                pixels[y * s + x] = 0x0000_0000;
+                continue;
+            }
+            let rim = x < scale
+                || x >= s - scale
+                || y < scale
+                || y >= s - scale
+                || ((x < 2 * scale || x >= s - 2 * scale) && (y < 2 * scale || y >= s - 2 * scale));
+            pixels[y * s + x] = if rim {
+                0xFFD4_D8E1
+            } else if y < (s * 10) / 16 {
+                0xFFFF_FFFF
+            } else {
+                0xFFF2_F4F8
+            };
+        }
+    }
+
+    let high_load = cpu_pct >= 80.0;
+    let primary_col = if high_load {
+        TRAY_AMBER_COLOR
+    } else {
+        TRAY_COBALT_COLOR
+    };
+    let fill_tint = if high_load {
+        TRAY_AMBER_SOFT_COLOR
+    } else {
+        TRAY_COBALT_SOFT_COLOR
+    };
+
+    match style {
+        TrayIconStyle::AppIcon => {}
+        TrayIconStyle::Sparkline => {
+            let pad = 2 * scale;
+            let inner_w = s.saturating_sub(pad * 2);
+            let inner_h = s.saturating_sub(pad * 2);
+            let bottom_y = s - pad;
+            let fallback = [cpu_pct];
+            let samples = if spark_history.is_empty() {
+                &fallback[..]
+            } else {
+                spark_history
+            };
+            for col in 0..inner_w {
+                let x = pad + col;
+                let sample_idx = if inner_w <= samples.len() {
+                    samples.len() - inner_w + col
+                } else {
+                    let offset = inner_w - samples.len();
+                    col.saturating_sub(offset)
+                };
+                let val = samples[sample_idx].clamp(0.0, 100.0);
+                let h_px = ((val / 100.0) * inner_h as f32).round() as usize;
+                let clamped_h = h_px.max(scale).min(inner_h);
+                let line_y = bottom_y.saturating_sub(clamped_h);
+                for y in line_y..bottom_y {
+                    pixels[y * s + x] = if y < line_y + scale {
+                        primary_col
+                    } else {
+                        fill_tint
+                    };
+                }
+            }
+        }
+        TrayIconStyle::Bar => {
+            let bar_top = 3 * scale;
+            let bar_bottom = s - 3 * scale;
+            let bar_span = bar_bottom.saturating_sub(bar_top);
+            let cpu_rows = ((cpu_pct.clamp(0.0, 100.0) / 100.0) * bar_span as f32).round() as usize;
+            let mem_rows = ((mem_pct.clamp(0.0, 100.0) / 100.0) * bar_span as f32).round() as usize;
+            let cpu_filled = cpu_rows.max(scale);
+            let mem_filled = mem_rows.max(scale);
+            for y in bar_top..bar_bottom {
+                let from_bottom = (bar_bottom - 1).saturating_sub(y);
+                for x in (3 * scale)..(7 * scale) {
+                    pixels[y * s + x] = if from_bottom < cpu_filled {
+                        primary_col
+                    } else {
+                        0xFFE5_E7EB
+                    };
+                }
+                for x in (9 * scale)..(13 * scale) {
+                    pixels[y * s + x] = if from_bottom < mem_filled {
+                        0xFF18_181B
+                    } else {
+                        0xFFE5_E7EB
+                    };
+                }
+            }
+        }
+        TrayIconStyle::Number => {
+            let cpu_val = (cpu_pct.round().clamp(0.0, 99.0)) as u8;
+            let d1 = cpu_val / 10;
+            let d2 = cpu_val % 10;
+            if high_load {
+                for y in scale..(s - scale) {
+                    for x in scale..(s - scale) {
+                        if !((x < 2 * scale || x >= s - 2 * scale)
+                            && (y < 2 * scale || y >= s - 2 * scale))
+                        {
+                            pixels[y * s + x] = TRAY_AMBER_COLOR;
+                        }
+                    }
+                }
+            }
+            let fg = if high_load { 0xFFFF_FFFF } else { 0xFF11_1827 };
+            const DIGITS: [[u8; 5]; 10] = [
+                [0b111, 0b101, 0b101, 0b101, 0b111],
+                [0b010, 0b110, 0b010, 0b010, 0b111],
+                [0b111, 0b001, 0b111, 0b100, 0b111],
+                [0b111, 0b001, 0b111, 0b001, 0b111],
+                [0b101, 0b101, 0b111, 0b001, 0b001],
+                [0b111, 0b100, 0b111, 0b001, 0b111],
+                [0b111, 0b100, 0b111, 0b101, 0b111],
+                [0b111, 0b001, 0b001, 0b010, 0b010],
+                [0b111, 0b101, 0b111, 0b101, 0b111],
+                [0b111, 0b101, 0b111, 0b001, 0b111],
+            ];
+            let mut draw_digit = |digit: u8, ox: usize, oy: usize| {
+                let rows = DIGITS[(digit as usize).min(9)];
+                for (dy, &bits) in rows.iter().enumerate() {
+                    for dx in 0..3 {
+                        if (bits & (1 << (2 - dx))) != 0 {
+                            for sy in 0..scale {
+                                for sx in 0..scale {
+                                    let px = ox + dx * scale + sx;
+                                    let py = oy + dy * scale + sy;
+                                    if px < s && py < s {
+                                        pixels[py * s + px] = fg;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            draw_digit(d1, 4 * scale, 5 * scale);
+            draw_digit(d2, 9 * scale, 5 * scale);
+        }
+    }
+
+    pixels
+}
+
+pub fn update_tray_icon_metrics(
+    hwnd: HWND,
+    cpu_pct: f32,
+    mem_pct: f32,
+    style: TrayIconStyle,
+    spark_history: &[f32],
+) {
+    type TrayIconKey = (isize, TrayIconStyle, usize, u32, u32, u32, u32, bool, u64);
     thread_local! {
         static LAST: Cell<Option<TrayIconKey>> = const { Cell::new(None) };
+    }
+    // SAFETY: GetDpiForWindow reads DPI for the live main window handle.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let icon_size: usize = if dpi >= 144 { 32 } else { 16 };
+    let mut spark_hash: u64 = 0;
+    if style == TrayIconStyle::Sparkline {
+        let start = spark_history.len().saturating_sub(16);
+        for &v in &spark_history[start..] {
+            let q = (v.clamp(0.0, 100.0) / 8.0).round() as u64;
+            spark_hash = spark_hash.wrapping_mul(31).wrapping_add(q + 1);
+        }
     }
     let key = (
         hwnd.0 as isize,
         style,
+        icon_size,
         cpu_pct.round() as u32,
         mem_pct.round() as u32,
         (cpu_pct.clamp(0.0, 100.0) / 10.0).round() as u32,
         (mem_pct.clamp(0.0, 100.0) / 10.0).round() as u32,
-        cpu_pct >= 85.0,
+        cpu_pct >= 80.0,
+        spark_hash,
     );
     let previous = LAST.with(Cell::get);
     if previous == Some(key) {
@@ -966,12 +1157,14 @@ pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32, style: T
     let icon_changed = previous.is_none_or(|old| {
         old.0 != key.0
             || old.1 != key.1
+            || old.2 != key.2
             || match style {
                 TrayIconStyle::AppIcon => false,
-                TrayIconStyle::MinimalBars => {
-                    (old.4.max(1), old.5.max(1)) != (key.4.max(1), key.5.max(1))
+                TrayIconStyle::Sparkline => (old.7, old.8) != (key.7, key.8),
+                TrayIconStyle::Bar => {
+                    (old.5.max(1), old.6.max(1), old.7) != (key.5.max(1), key.6.max(1), key.7)
                 }
-                TrayIconStyle::MinimalNumber => (old.2.min(99), old.6) != (key.2.min(99), key.6),
+                TrayIconStyle::Number => (old.3.min(99), old.7) != (key.3.min(99), key.7),
             }
     });
     let tip_str = format!("Velt · CPU {cpu_pct:.0}% · 内存 {mem_pct:.0}%");
@@ -1006,136 +1199,59 @@ pub fn update_tray_icon_metrics(hwnd: HWND, cpu_pct: f32, mem_pct: f32, style: T
     }
 
     if style == TrayIconStyle::AppIcon {
-        set_icon_and_tip(load_app_icon(16));
+        set_icon_and_tip(load_app_icon(icon_size as i32));
         return;
     }
 
-    const W: usize = 16;
-    const H: usize = 16;
-    let mut pixels = [0u32; W * H];
-
-    let is_corner = |x: usize, y: usize| -> bool { (x == 0 || x == 15) && (y == 0 || y == 15) };
-
-    for y in 0..H {
-        for x in 0..W {
-            if is_corner(x, y) {
-                pixels[y * W + x] = 0x0000_0000;
-                continue;
-            }
-            let rim = x == 0
-                || x == 15
-                || y == 0
-                || y == 15
-                || ((x == 1 || x == 14) && (y == 1 || y == 14));
-            pixels[y * W + x] = if rim {
-                0xFFD4_D8E1
-            } else if y < 10 {
-                0xFFFF_FFFF
-            } else {
-                0xFFF2_F4F8
-            };
-        }
-    }
-
-    match style {
-        TrayIconStyle::AppIcon => unreachable!(),
-        TrayIconStyle::MinimalBars => {
-            let cpu_rows = ((cpu_pct.clamp(0.0, 100.0) / 100.0) * 10.0).round() as usize;
-            let mem_rows = ((mem_pct.clamp(0.0, 100.0) / 100.0) * 10.0).round() as usize;
-            for y in 3..=12 {
-                let from_bottom = 12usize.saturating_sub(y);
-                for x in 3..=6 {
-                    pixels[y * W + x] = if from_bottom < cpu_rows.max(1) {
-                        0xFF25_63EB
-                    } else {
-                        0xFFE5_E7EB
-                    };
-                }
-                for x in 9..=12 {
-                    pixels[y * W + x] = if from_bottom < mem_rows.max(1) {
-                        0xFF18_181B
-                    } else {
-                        0xFFE5_E7EB
-                    };
-                }
-            }
-        }
-        TrayIconStyle::MinimalNumber => {
-            let cpu_val = (cpu_pct.round().clamp(0.0, 99.0)) as u8;
-            let d1 = cpu_val / 10;
-            let d2 = cpu_val % 10;
-            let high_load = cpu_pct >= 85.0;
-            if high_load {
-                for y in 1..15 {
-                    for x in 1..15 {
-                        if !((x == 1 || x == 14) && (y == 1 || y == 14)) {
-                            pixels[y * W + x] = 0xFF25_63EB;
-                        }
-                    }
-                }
-            }
-            let fg = if high_load { 0xFFFF_FFFF } else { 0xFF11_1827 };
-            const DIGITS: [[u8; 5]; 10] = [
-                [0b111, 0b101, 0b101, 0b101, 0b111],
-                [0b010, 0b110, 0b010, 0b010, 0b111],
-                [0b111, 0b001, 0b111, 0b100, 0b111],
-                [0b111, 0b001, 0b111, 0b001, 0b111],
-                [0b101, 0b101, 0b111, 0b001, 0b001],
-                [0b111, 0b100, 0b111, 0b001, 0b111],
-                [0b111, 0b100, 0b111, 0b101, 0b111],
-                [0b111, 0b001, 0b001, 0b010, 0b010],
-                [0b111, 0b101, 0b111, 0b101, 0b111],
-                [0b111, 0b101, 0b111, 0b001, 0b111],
-            ];
-            let mut draw_digit = |digit: u8, ox: usize, oy: usize| {
-                let rows = DIGITS[(digit as usize).min(9)];
-                for (dy, &bits) in rows.iter().enumerate() {
-                    for dx in 0..3 {
-                        if (bits & (1 << (2 - dx))) != 0 {
-                            pixels[(oy + dy) * W + (ox + dx)] = fg;
-                        }
-                    }
-                }
-            };
-            draw_digit(d1, 4, 5);
-            draw_digit(d2, 9, 5);
-        }
-    }
-
-    let mask = [0u16; H];
-    // SAFETY: pixels is 16x16 32bpp BGRA; mask is 16x16 1bpp; all GDI handles are freed below.
+    let pixels = render_tray_icon_pixels(icon_size, style, cpu_pct, mem_pct, spark_history);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: icon_size as i32,
+            biHeight: -(icon_size as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mask = [0u32; 32];
+    // SAFETY: CreateDIBSection allocates a top-down 32bpp BGRA DIB of icon_size x icon_size;
+    // pixels has icon_size * icon_size elements; mask is 1bpp; all GDI handles are freed below.
     unsafe {
-        let hbm_color = CreateBitmap(
-            W as i32,
-            H as i32,
-            1,
-            32,
-            Some(pixels.as_ptr().cast::<c_void>()),
-        );
-        let hbm_mask = CreateBitmap(
-            W as i32,
-            H as i32,
-            1,
-            1,
-            Some(mask.as_ptr().cast::<c_void>()),
-        );
-        if !hbm_color.is_invalid() && !hbm_mask.is_invalid() {
-            let ii = ICONINFO {
-                fIcon: true.into(),
-                xHotspot: 0,
-                yHotspot: 0,
-                hbmMask: hbm_mask,
-                hbmColor: hbm_color,
-            };
-            if let Ok(hicon) = CreateIconIndirect(&ii) {
-                set_icon_and_tip(hicon);
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        if let Ok(hbm_color) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+            && !hbm_color.is_invalid()
+        {
+            if !bits_ptr.is_null() {
+                std::ptr::copy_nonoverlapping(
+                    pixels.as_ptr(),
+                    bits_ptr.cast::<u32>(),
+                    pixels.len(),
+                );
             }
-        }
-        if !hbm_color.is_invalid() {
+            let hbm_mask = CreateBitmap(
+                icon_size as i32,
+                icon_size as i32,
+                1,
+                1,
+                Some(mask.as_ptr().cast::<c_void>()),
+            );
+            if !hbm_mask.is_invalid() {
+                let ii = ICONINFO {
+                    fIcon: true.into(),
+                    xHotspot: 0,
+                    yHotspot: 0,
+                    hbmMask: hbm_mask,
+                    hbmColor: hbm_color,
+                };
+                if let Ok(hicon) = CreateIconIndirect(&ii) {
+                    set_icon_and_tip(hicon);
+                }
+                let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
+            }
             let _ = DeleteObject(HGDIOBJ(hbm_color.0));
-        }
-        if !hbm_mask.is_invalid() {
-            let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
         }
     }
 }
@@ -2212,5 +2328,25 @@ mod tests {
         assert!((physical_to_dip(144, 144) - 96.0).abs() < 0.01);
         assert!((physical_to_dip(192, 192) - 96.0).abs() < 0.01);
         assert!((physical_to_dip(120, 120) - 96.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn tray_icon_pixels_render_all_styles_and_amber_high_load() {
+        let spark = [12.0, 25.0, 40.0, 62.0, 84.0];
+        let p16 = render_tray_icon_pixels(16, TrayIconStyle::Sparkline, 84.0, 50.0, &spark);
+        assert_eq!(p16.len(), 16 * 16);
+        assert!(p16.contains(&TRAY_AMBER_COLOR));
+
+        let p32 = render_tray_icon_pixels(32, TrayIconStyle::Sparkline, 35.0, 50.0, &[20.0, 35.0]);
+        assert_eq!(p32.len(), 32 * 32);
+        assert!(p32.contains(&TRAY_COBALT_COLOR));
+        assert!(!p32.contains(&TRAY_AMBER_COLOR));
+
+        let bar_hi = render_tray_icon_pixels(16, TrayIconStyle::Bar, 80.0, 40.0, &[]);
+        assert!(bar_hi.contains(&TRAY_AMBER_COLOR));
+
+        let num_hi = render_tray_icon_pixels(16, TrayIconStyle::Number, 92.0, 40.0, &[]);
+        assert!(num_hi.contains(&TRAY_AMBER_COLOR));
+        assert!(num_hi.contains(&0xFFFF_FFFF));
     }
 }

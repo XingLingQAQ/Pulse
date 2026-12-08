@@ -44,6 +44,7 @@ pub struct PillDisplayConfig {
     pub show_gpu: bool,
     pub show_bars: bool,
     pub dock_to_taskbar: bool,
+    pub vertical: bool,
 }
 
 impl Default for PillDisplayConfig {
@@ -56,12 +57,39 @@ impl Default for PillDisplayConfig {
             show_gpu: true,
             show_bars: true,
             dock_to_taskbar: false,
+            vertical: false,
         }
     }
 }
 
 pub fn pill_dimensions(cfg: &PillDisplayConfig, has_gpu_sample: bool) -> (f32, f32) {
     let show_gpu = cfg.show_gpu && has_gpu_sample;
+    if cfg.vertical {
+        let mut h = 18.0;
+        let mut segs = 0;
+        if cfg.show_cpu {
+            h += 28.0;
+            segs += 1;
+        }
+        if cfg.show_mem {
+            h += 28.0;
+            segs += 1;
+        }
+        if cfg.show_net {
+            h += 32.0;
+            segs += 1;
+        }
+        if show_gpu {
+            h += 26.0;
+            segs += 1;
+        }
+        if segs == 0 {
+            h += 28.0;
+        } else {
+            h += (segs - 1) as f32 * 6.0 + 6.0;
+        }
+        return (54.0, h.max(48.0));
+    }
     let style = if cfg.dock_to_taskbar && cfg.style == PillStyle::Card {
         PillStyle::Compact
     } else {
@@ -133,6 +161,9 @@ pub fn split_pill_configs(
     cfg: &PillDisplayConfig,
     has_gpu_sample: bool,
 ) -> Option<(PillDisplayConfig, PillDisplayConfig)> {
+    if cfg.vertical {
+        return None;
+    }
     let has_left = cfg.show_cpu || cfg.show_mem;
     let has_right = cfg.show_net || (cfg.show_gpu && has_gpu_sample);
     if !has_left || !has_right {
@@ -151,6 +182,7 @@ pub fn split_pill_configs(
         show_gpu: false,
         show_bars: cfg.show_bars,
         dock_to_taskbar: true,
+        vertical: false,
     };
     let right = PillDisplayConfig {
         style,
@@ -160,6 +192,7 @@ pub fn split_pill_configs(
         show_gpu: cfg.show_gpu,
         show_bars: cfg.show_bars,
         dock_to_taskbar: true,
+        vertical: false,
     };
     Some((left, right))
 }
@@ -268,10 +301,14 @@ impl FloatingPillView {
         } else {
             cfg.style
         };
-        let radius = match effective_style {
-            PillStyle::Compact => h * 0.5,
-            PillStyle::Card => 13.0,
-            PillStyle::Micro => 7.0,
+        let radius = if cfg.vertical {
+            10.0
+        } else {
+            match effective_style {
+                PillStyle::Compact => h * 0.5,
+                PillStyle::Card => 13.0,
+                PillStyle::Micro => 7.0,
+            }
         };
         let r = Rect::new(0.5, 0.5, w - 1.0, h - 1.0);
         self.painter.fill_rounded_rect(r, radius, t.panel);
@@ -292,6 +329,114 @@ impl FloatingPillView {
         let gpu_col = t.metric_color(MetricKind::Gpu);
         let cpu = disp_cpu.round().clamp(0.0, 100.0) as u8;
         let mem = disp_mem.round().clamp(0.0, 100.0) as u8;
+
+        if cfg.vertical {
+            self.painter.fill_circle(w * 0.5, 10.0, halo_r, dot_halo);
+            self.painter.fill_circle(w * 0.5, 10.0, 2.6, dot_color);
+            let mut y = 18.0;
+            let mut first = true;
+            let draw_hsep = |p: &mut Painter, sy: f32| {
+                p.draw_line(7.0, sy + 2.5, w - 7.0, sy + 2.5, 1.0, t.border_strong);
+            };
+            if cfg.show_cpu {
+                self.painter.draw_text(
+                    "CPU",
+                    Rect::new(4.0, y, w - 8.0, 11.0),
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.text_3,
+                );
+                let val = format!("{cpu:>2}%");
+                self.painter.draw_text(
+                    &val,
+                    Rect::new(4.0, y + 10.0, w - 8.0, 13.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Center,
+                    t.text_1,
+                );
+                if cfg.show_bars {
+                    self.draw_mini_bar(7.0, y + 24.5, w - 14.0, 2.0, disp_cpu, cpu_col);
+                }
+                y += 28.0;
+                first = false;
+            }
+            if cfg.show_mem {
+                if !first {
+                    draw_hsep(&mut self.painter, y);
+                    y += 6.0;
+                }
+                self.painter.draw_text(
+                    "MEM",
+                    Rect::new(4.0, y, w - 8.0, 11.0),
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    t.text_3,
+                );
+                let val = format!("{mem:>2}%");
+                self.painter.draw_text(
+                    &val,
+                    Rect::new(4.0, y + 10.0, w - 8.0, 13.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Center,
+                    t.text_1,
+                );
+                if cfg.show_bars {
+                    self.draw_mini_bar(7.0, y + 24.5, w - 14.0, 2.0, disp_mem, mem_col);
+                }
+                y += 28.0;
+                first = false;
+            }
+            if cfg.show_net {
+                if !first {
+                    draw_hsep(&mut self.painter, y);
+                    y += 6.0;
+                }
+                let rx_s = format!("↓{}", format_pill_rate(rx_bps));
+                let tx_s = format!("↑{}", format_pill_rate(tx_bps));
+                self.painter.draw_text(
+                    &rx_s,
+                    Rect::new(2.0, y + 1.0, w - 4.0, 14.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Center,
+                    t.text_2,
+                );
+                self.painter.draw_text(
+                    &tx_s,
+                    Rect::new(2.0, y + 15.0, w - 4.0, 14.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Center,
+                    t.text_2,
+                );
+                y += 32.0;
+                first = false;
+            }
+            if cfg.show_gpu
+                && let Some(g) = gpu_pct
+            {
+                if !first {
+                    draw_hsep(&mut self.painter, y);
+                    y += 6.0;
+                }
+                let gpu = g.round().clamp(0.0, 100.0) as u8;
+                self.painter.draw_text(
+                    "GPU",
+                    Rect::new(4.0, y, w - 8.0, 11.0),
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    gpu_col,
+                );
+                let val = format!("{gpu:>2}%");
+                self.painter.draw_text(
+                    &val,
+                    Rect::new(4.0, y + 10.0, w - 8.0, 13.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Center,
+                    t.text_2,
+                );
+            }
+            self.painter.end();
+            return;
+        }
 
         match effective_style {
             PillStyle::Compact => {
@@ -721,5 +866,18 @@ mod tests {
             ..cfg
         };
         assert!(split_pill_configs(&only_left, true).is_none());
+    }
+
+    #[test]
+    fn vertical_pill_dimensions_are_narrow_and_disable_split() {
+        let cfg = PillDisplayConfig {
+            dock_to_taskbar: true,
+            vertical: true,
+            ..PillDisplayConfig::default()
+        };
+        let (vw, vh) = pill_dimensions(&cfg, true);
+        assert_eq!(vw, 54.0);
+        assert!(vh > vw);
+        assert!(split_pill_configs(&cfg, true).is_none());
     }
 }

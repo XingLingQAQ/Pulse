@@ -9,9 +9,9 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
 
 use super::DispatchFlow;
 use crate::{
-    Maintenance, TrayIconStyle, VeltApp, close_window, force_close_window, hide_to_tray,
-    invalidate, set_pill_opacity, set_window_topmost, sync_pills_layout, toggle_maximize_window,
-    update_tray_icon_metrics,
+    Maintenance, VeltApp, close_window, force_close_window, hide_to_tray, invalidate,
+    set_pill_opacity, set_window_topmost, sync_pills_layout, to_win32_tray_style,
+    toggle_maximize_window, update_tray_icon_metrics,
 };
 
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
@@ -315,11 +315,28 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.tray_icon_style = style;
             }
-            let (cpu, mem) = {
+            let (cpu, mem, spark) = {
                 let st = app.pill_shared.borrow();
-                (st.cpu_pct, st.mem_pct)
+                (st.cpu_pct, st.mem_pct, st.cpu_spark)
             };
-            update_tray_icon_metrics(hwnd, cpu, mem, TrayIconStyle::from_u8(style));
+            update_tray_icon_metrics(hwnd, cpu, mem, to_win32_tray_style(style), &spark);
+        }
+        UiAction::TogglePillClickThrough => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.pill_click_through = !st.settings.pill_click_through;
+                let _ = save_settings(&st.settings);
+                st.settings.pill_click_through
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.pill_click_through = next;
+                ui.show_toast(if next {
+                    "已开启浮窗鼠标穿透（桌面浮窗模式生效）"
+                } else {
+                    "已关闭浮窗鼠标穿透"
+                });
+            }
+            sync_pills_layout(&app.pill_shared);
         }
         UiAction::SetFloatingPillStyle(style) => {
             {

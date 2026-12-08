@@ -51,12 +51,13 @@ use velt_win32::{
     hide_to_tray, init_dpi_awareness, invalidate, is_foreground_fullscreen, is_shift_down,
     is_window_maximized, launch_native_taskmgr, open_file_location, pick_files_dialog,
     pick_folder_dialog, pick_save_csv_dialog, pick_startup_file_dialog, post_deferred_init,
-    post_icon_ready, post_snapshot_ready, read_from_clipboard, relaunch_elevated,
-    relaunch_elevated_with_args, release_capture, resize_pill_window, restore_and_focus_window,
-    run_window, set_animation_timer, set_capture, set_caret_timer, set_pill_opacity,
-    set_pill_visible, set_window_topmost, show_message_box, show_popup_menu,
-    sync_pill_dock_position, sync_pill_exact_rect, toggle_main_window_visibility,
-    toggle_maximize_window, try_acquire_single_instance, update_tray_icon_metrics,
+    post_icon_ready, post_snapshot_ready, query_taskbar_edge, read_from_clipboard,
+    relaunch_elevated, relaunch_elevated_with_args, release_capture, resize_pill_window,
+    restore_and_focus_window, run_window, set_animation_timer, set_capture, set_caret_timer,
+    set_pill_click_through, set_pill_opacity, set_pill_visible, set_window_topmost,
+    show_message_box, show_popup_menu, sync_pill_dock_position, sync_pill_exact_rect,
+    toggle_main_window_visibility, toggle_maximize_window, try_acquire_single_instance,
+    update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -92,6 +93,10 @@ impl PopupMenuHandler for AppPopupMenuHandler {
     }
 }
 
+pub(crate) fn to_win32_tray_style(style: velt_core::TrayIconStyle) -> TrayIconStyle {
+    TrayIconStyle::from_u8(style.as_u8())
+}
+
 fn pill_cfg_from_settings(s: &VeltSettings) -> PillDisplayConfig {
     PillDisplayConfig {
         style: PillStyle::from_u8(s.floating_pill_style),
@@ -101,6 +106,7 @@ fn pill_cfg_from_settings(s: &VeltSettings) -> PillDisplayConfig {
         show_gpu: s.floating_pill_show_gpu,
         show_bars: s.floating_pill_show_bars,
         dock_to_taskbar: s.dock_to_taskbar,
+        vertical: false,
     }
 }
 
@@ -135,6 +141,7 @@ struct PillShared {
     pill_hwnd: Option<HWND>,
     pill_hwnd_secondary: Option<HWND>,
     pill_split_active: bool,
+    pill_vertical: bool,
     main_hwnd: Option<HWND>,
     pending_clean: PendingCleanQueue,
     clean_in_flight: Arc<AtomicBool>,
@@ -184,8 +191,9 @@ fn sync_pills_layout(shared: &Rc<RefCell<PillShared>>) {
         auto_hide,
         dock,
         dock_side,
+        click_through,
         saved_pos,
-        cfg,
+        mut cfg,
         has_gpu,
         main_hwnd,
         primary_hwnd,
@@ -197,6 +205,7 @@ fn sync_pills_layout(shared: &Rc<RefCell<PillShared>>) {
             st.settings.floating_pill_auto_hide_fullscreen,
             st.settings.dock_to_taskbar,
             st.settings.pill_taskbar_side,
+            st.settings.pill_click_through,
             st.settings.floating_pill_pos,
             pill_cfg_from_settings(&st.settings),
             st.gpu_pct.is_some(),
@@ -209,12 +218,22 @@ fn sync_pills_layout(shared: &Rc<RefCell<PillShared>>) {
         return;
     };
     if !enabled {
-        shared.borrow_mut().pill_split_active = false;
+        let mut st = shared.borrow_mut();
+        st.pill_split_active = false;
+        st.pill_vertical = false;
+        drop(st);
         set_pill_visible(ph, false);
         if let Some(sh) = secondary_hwnd {
             set_pill_visible(sh, false);
         }
         return;
+    }
+    let is_vertical = dock && query_taskbar_edge().is_vertical();
+    shared.borrow_mut().pill_vertical = is_vertical;
+    cfg.vertical = is_vertical;
+    set_pill_click_through(ph, click_through && !dock);
+    if let Some(sh) = secondary_hwnd {
+        set_pill_click_through(sh, click_through && !dock);
     }
     let hide_fs = auto_hide && main_hwnd.is_some_and(|mh| is_foreground_fullscreen(mh, ph));
     let scale = window_scale(ph);
@@ -288,6 +307,9 @@ fn sync_pills_layout(shared: &Rc<RefCell<PillShared>>) {
 }
 
 fn pill_radius_px(cfg: &PillDisplayConfig, ph: i32, scale: f32) -> i32 {
+    if cfg.vertical {
+        return (10.0 * scale).round() as i32;
+    }
     let effective_style = if cfg.dock_to_taskbar && cfg.style == PillStyle::Card {
         PillStyle::Compact
     } else {
@@ -309,7 +331,21 @@ struct AppPillHandler {
 
 impl PillHandler for AppPillHandler {
     fn on_pill_paint(&mut self, hwnd: HWND) {
-        let (cfg, has_gpu, theme, cpu, mem, rx, tx, gpu, cpu_spark, dock, split_active, saved_pos) = {
+        let (
+            mut cfg,
+            has_gpu,
+            theme,
+            cpu,
+            mem,
+            rx,
+            tx,
+            gpu,
+            cpu_spark,
+            dock,
+            split_active,
+            pill_vertical,
+            saved_pos,
+        ) = {
             let st = self.shared.borrow();
             (
                 pill_cfg_from_settings(&st.settings),
@@ -323,9 +359,11 @@ impl PillHandler for AppPillHandler {
                 st.cpu_spark,
                 st.settings.dock_to_taskbar,
                 st.pill_split_active,
+                st.pill_vertical,
                 st.settings.floating_pill_pos,
             )
         };
+        cfg.vertical = pill_vertical;
         let effective_cfg = if dock && split_active {
             match (self.role, split_pill_configs(&cfg, has_gpu)) {
                 (PillRole::Primary, Some((left_cfg, _))) => left_cfg,
@@ -1122,6 +1160,7 @@ impl VeltApp {
                 pill_hwnd: None,
                 pill_hwnd_secondary: None,
                 pill_split_active: false,
+                pill_vertical: false,
                 main_hwnd: None,
                 pending_clean,
                 clean_in_flight,
@@ -2008,6 +2047,7 @@ impl WindowHandler for VeltApp {
                 ui.dock_to_taskbar = settings_copy.dock_to_taskbar;
                 ui.pill_taskbar_side =
                     u8::from(settings_copy.pill_taskbar_side == TaskbarDockSide::Right);
+                ui.pill_click_through = settings_copy.pill_click_through;
                 ui.mem_targets = settings_copy.mem_clean_targets;
                 ui.auto_clean_mem_threshold = settings_copy.auto_clean_mem_threshold;
                 ui.auto_clean_interval_mins = settings_copy.auto_clean_interval_mins;
@@ -3355,8 +3395,22 @@ impl WindowHandler for VeltApp {
                 self.last_watch_save = Some(std::time::Instant::now());
                 self.state.process_watch.save_async();
             }
+            let mut spark_full = [0.0f32; 60];
+            let vals = self.state.cpu_history.copy_values(&mut spark_full);
+            let mut cpu_spark = [0.0f32; 16];
+            let start = vals.len().saturating_sub(16);
+            let slice = &vals[start..];
+            let offset = 16 - slice.len();
+            cpu_spark[offset..].copy_from_slice(slice);
+
             let tray_style = self.pill_shared.borrow().settings.tray_icon_style;
-            update_tray_icon_metrics(hwnd, cpu, mem_pct, TrayIconStyle::from_u8(tray_style));
+            update_tray_icon_metrics(
+                hwnd,
+                cpu,
+                mem_pct,
+                to_win32_tray_style(tray_style),
+                &cpu_spark,
+            );
             if let Some(tx) = &self.maintenance {
                 let _ = tx.send(Maintenance::Snapshot(snap.clone(), self.rules.clone()));
             }
@@ -3400,14 +3454,6 @@ impl WindowHandler for VeltApp {
                 ui.memory_overview = query_memory_overview();
             }
             {
-                let mut spark_full = [0.0f32; 60];
-                let vals = self.state.cpu_history.copy_values(&mut spark_full);
-                let mut cpu_spark = [0.0f32; 16];
-                let start = vals.len().saturating_sub(16);
-                let slice = &vals[start..];
-                let offset = 16 - slice.len();
-                cpu_spark[offset..].copy_from_slice(slice);
-
                 let mut st = self.pill_shared.borrow_mut();
                 st.cpu_pct = cpu;
                 st.mem_pct = mem_pct;
@@ -3555,8 +3601,47 @@ impl WindowHandler for VeltApp {
                 st.settings.always_on_top,
             )
         };
-        let entries = vec![
-            PopupMenuEntry::Header(format!("Velt · CPU {cpu:.0}% · MEM {mem:.0}%")),
+        let top_procs: Vec<(u32, String, f32)> = self
+            .state
+            .latest
+            .as_ref()
+            .map(|snap| {
+                let mut list: Vec<(u32, String, f32)> = snap
+                    .processes
+                    .iter()
+                    .filter(|p| p.pid != 0)
+                    .map(|p| {
+                        let raw = p.name.as_str();
+                        let name = if raw.chars().count() > 14 {
+                            let short: String = raw.chars().take(13).collect();
+                            format!("{short}…")
+                        } else {
+                            raw.to_owned()
+                        };
+                        (p.pid, name, p.cpu_percent)
+                    })
+                    .collect();
+                list.sort_by(|a, b| b.2.total_cmp(&a.2));
+                list.truncate(3);
+                list
+            })
+            .unwrap_or_default();
+
+        let mut entries = vec![PopupMenuEntry::Header(format!(
+            "Velt · CPU {cpu:.0}% · MEM {mem:.0}%"
+        ))];
+        for (idx, (_, name, proc_cpu)) in top_procs.iter().enumerate() {
+            entries.push(PopupMenuEntry::Action {
+                id: 101 + idx,
+                label: format!("{name}  {proc_cpu:.1}%"),
+                checked: false,
+                danger: false,
+            });
+        }
+        if !top_procs.is_empty() {
+            entries.push(PopupMenuEntry::Separator);
+        }
+        entries.extend([
             PopupMenuEntry::Action {
                 id: 1,
                 label: "打开 / 隐藏 Velt".to_owned(),
@@ -3608,7 +3693,7 @@ impl WindowHandler for VeltApp {
                 checked: false,
                 danger: true,
             },
-        ];
+        ]);
         let Ok(view) = PopupMenuView::new(self.dpi, theme, entries, RenderPreference::Auto) else {
             return;
         };
@@ -3618,6 +3703,19 @@ impl WindowHandler for VeltApp {
             return;
         };
         match cmd {
+            101..=103 => {
+                if let Some((pid, _, _)) = top_procs.get(cmd - 101) {
+                    let pid = *pid;
+                    restore_and_focus_window(hwnd);
+                    self.state.reveal_process(pid);
+                    if let Some(ui) = &mut self.ui {
+                        ui.set_active_tab(ActiveTab::Processes);
+                        ui.scroll_to_pid(&self.state, pid);
+                    }
+                    self.refresh_selected_detail();
+                    invalidate(hwnd);
+                }
+            }
             1 => toggle_main_window_visibility(hwnd),
             2 => self.on_tray_menu_cmd(hwnd, TrayMenuCmd::ToggleFloatingPill),
             3 => self.on_tray_menu_cmd(hwnd, TrayMenuCmd::CleanMemoryGentle),
