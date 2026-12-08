@@ -1462,6 +1462,33 @@ impl VeltApp {
         }
     }
 
+    fn is_pid_visible(&self, pid: u32) -> bool {
+        self.state
+            .visible_process_items()
+            .iter()
+            .any(|item| item.category_header.is_none() && item.row.pid == pid)
+    }
+
+    fn clear_selection_if_hidden(&mut self) {
+        let Some(pid) = self.state.selected_pid else {
+            return;
+        };
+        if !self.is_pid_visible(pid) {
+            self.state.selected_pid = None;
+            self.detail_request = None;
+            self.detail_in_flight = false;
+            if let Some(ui) = &mut self.ui {
+                ui.detail_loading = false;
+                ui.selected_detail = None;
+                ui.selected_env = None;
+                ui.selected_threads.clear();
+                ui.selected_handles.clear();
+                ui.selected_modules.clear();
+                ui.selected_trust = None;
+            }
+        }
+    }
+
     fn process_exe_path(&self, pid: u32) -> String {
         if let Some(detail) = self
             .ui
@@ -2422,6 +2449,7 @@ impl WindowHandler for VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.drawer_open = mode == ViewMode::Pro;
                 }
+                self.clear_selection_if_hidden();
                 self.refresh_selected_detail();
             }
             UiAction::SetFilter(filter) => {
@@ -2429,6 +2457,7 @@ impl WindowHandler for VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.reset_scroll();
                 }
+                self.clear_selection_if_hidden();
             }
             UiAction::ToggleTreeView => {
                 self.state.tree_view = !self.state.tree_view;
@@ -2438,6 +2467,7 @@ impl WindowHandler for VeltApp {
             }
             UiAction::ToggleCategory(category) => {
                 self.state.toggle_category_collapsed(category);
+                self.clear_selection_if_hidden();
             }
             UiAction::ToggleCpuGrid => {
                 if let Some(ui) = &mut self.ui {
@@ -2844,7 +2874,11 @@ impl WindowHandler for VeltApp {
             }
             UiAction::EndSelected => {
                 if let Some(pid) = self.state.selected_pid {
-                    self.terminate_pid_with_toast(pid);
+                    if self.is_pid_visible(pid) {
+                        self.terminate_pid_with_toast(pid);
+                    } else {
+                        self.clear_selection_if_hidden();
+                    }
                 }
             }
             UiAction::EndProcessPid(pid) => {
@@ -2854,10 +2888,14 @@ impl WindowHandler for VeltApp {
                 if let (Some(pid), Some(snap)) =
                     (self.state.selected_pid, self.state.latest.clone())
                 {
-                    self.run_task(move || match terminate_process_tree(pid, &snap.processes) {
-                        Ok(n) => format!("已结束进程树 ({n} 个进程)"),
-                        Err(e) => format!("结束进程树失败: {e}"),
-                    });
+                    if self.is_pid_visible(pid) {
+                        self.run_task(move || match terminate_process_tree(pid, &snap.processes) {
+                            Ok(n) => format!("已结束进程树 ({n} 个进程)"),
+                            Err(e) => format!("结束进程树失败: {e}"),
+                        });
+                    } else {
+                        self.clear_selection_if_hidden();
+                    }
                 }
             }
             UiAction::KillProcessTreePid(pid) => {
@@ -4020,6 +4058,7 @@ impl WindowHandler for VeltApp {
             UiAction::FocusSearch | UiAction::FocusRunInput | UiAction::FocusRuleInput => {}
             UiAction::ClearSearch => {
                 self.state.search_query.clear();
+                self.clear_selection_if_hidden();
                 if let Some(ui) = &mut self.ui {
                     ui.search_focused = true;
                     ui.text_selected_all = false;
@@ -4664,6 +4703,7 @@ impl WindowHandler for VeltApp {
                         ui.reset_scroll();
                     }
                 }
+                self.clear_selection_if_hidden();
                 self.sync_caret_timer(hwnd, true);
                 invalidate(hwnd);
             } else if matches!(vk, 0x23 | 0x24 | 0x25 | 0x27)
@@ -4782,7 +4822,11 @@ impl WindowHandler for VeltApp {
                 // Delete: terminate selected process
                 0x2E => {
                     if let Some(pid) = self.state.selected_pid {
-                        self.terminate_pid_with_toast(pid);
+                        if self.is_pid_visible(pid) {
+                            self.terminate_pid_with_toast(pid);
+                        } else {
+                            self.clear_selection_if_hidden();
+                        }
                         self.ensure_animating(hwnd);
                         invalidate(hwnd);
                     }
@@ -4812,6 +4856,9 @@ impl WindowHandler for VeltApp {
             false
         };
         if changed {
+            if self.ui.as_ref().is_some_and(|u| u.search_focused) {
+                self.clear_selection_if_hidden();
+            }
             self.sync_caret_timer(hwnd, true);
             invalidate(hwnd);
         }
@@ -6050,6 +6097,91 @@ mod tests {
         app.on_key_down(hwnd, b'A' as u16, true);
         app.on_char(hwnd, 'e');
         assert_eq!(app.ui.as_ref().map(|u| u.palette_input.as_str()), Some("e"));
+        Ok(())
+    }
+
+    #[test]
+    fn filter_and_search_clear_hidden_selection_and_block_delete()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use velt_core::{
+            ProcessCategory, ProcessGroup, ProcessSample, SystemSnapshot, SystemSummary,
+        };
+        use velt_state::ProcessFilter;
+
+        let mut app = VeltApp::new(None, None, None);
+        app.ui = Some(VeltUi::new(96)?);
+        let hwnd = HWND::default();
+        let make_proc = |pid: u32, name: &str, category: ProcessCategory| ProcessSample {
+            pid,
+            ppid: 4,
+            name: name.to_owned(),
+            group: ProcessGroup::Background,
+            cpu_percent: 1.0,
+            private_working_set: 1024,
+            disk_bytes_per_sec: 0,
+            net_bps: 0,
+            threads: 1,
+            handles: 10,
+            priority_base: 8,
+            is_suspended: false,
+            session_id: 1,
+            commit_bytes: 1024,
+            kernel_percent: 0.5,
+            user_percent: 0.5,
+            read_total_bytes: 0,
+            write_total_bytes: 0,
+            create_time: 100,
+            exe_path: Arc::<str>::from(""),
+            file_description: Arc::<str>::from(""),
+            window_title: String::new(),
+            subprocess_role: String::new(),
+            semantic_tag: String::new(),
+            user: Arc::<str>::from("user"),
+            arch: "x64".to_owned(),
+            integrity: "Medium".to_owned(),
+            is_efficiency_mode: false,
+            is_hung: false,
+            has_visible_window: false,
+            category,
+            gpu_percent: 0.0,
+        };
+        let snap = Arc::new(SystemSnapshot {
+            timestamp_ms: 1,
+            processes: vec![
+                make_proc(1001, "alpha.exe", ProcessCategory::App),
+                make_proc(1002, "svchost.exe", ProcessCategory::Windows),
+            ],
+            summary: SystemSummary::default(),
+            ports: Vec::new(),
+        });
+        app.state.apply_snapshot(snap);
+
+        // Selecting a visible process and switching filter hides it and clears selection.
+        app.state.selected_pid = Some(1001);
+        assert!(app.is_pid_visible(1001));
+        app.state.filter = ProcessFilter::System;
+        app.clear_selection_if_hidden();
+        assert_eq!(app.state.selected_pid, None);
+
+        // Searching for another process hides a stale selected_pid and Del refuses to act on it.
+        app.state.filter = ProcessFilter::All;
+        app.state.selected_pid = Some(1001);
+        app.on_key_down(hwnd, b'F' as u16, true);
+        for ch in "svchost".chars() {
+            app.on_char(hwnd, ch);
+        }
+        assert_eq!(app.state.selected_pid, None);
+
+        // Even if selected_pid were manually set to a hidden PID, pressing Del clears it safely.
+        if let Some(ui) = &mut app.ui {
+            ui.search_focused = false;
+            ui.set_active_tab(ActiveTab::Processes);
+        }
+        app.state.selected_pid = Some(1001);
+        assert!(!app.is_pid_visible(1001));
+        app.on_key_down(hwnd, 0x2E, false);
+        assert_eq!(app.state.selected_pid, None);
         Ok(())
     }
 }
