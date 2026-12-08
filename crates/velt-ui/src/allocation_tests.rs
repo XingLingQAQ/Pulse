@@ -164,3 +164,124 @@ fn warmed_frames_do_not_allocate_rust_heap_storage() -> Result<(), Box<dyn std::
     }
     result
 }
+
+#[test]
+fn scrolled_grouped_process_list_frames_do_not_allocate() -> Result<(), Box<dyn std::error::Error>>
+{
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    // SAFETY: STATIC is built in; this test owns the hidden render window.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            windows::core::w!("STATIC"),
+            windows::core::w!("Velt scroll allocation test"),
+            WS_POPUP,
+            0,
+            0,
+            1240,
+            780,
+            None,
+            None,
+            None,
+            None,
+        )?
+    };
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 780, 96);
+        ui.set_active_tab(ActiveTab::Processes);
+
+        let mut processes = Vec::with_capacity(260);
+        let sample_icon = velt_core::IconPixels {
+            width: 16,
+            height: 16,
+            rgba: vec![200; 16 * 16 * 4],
+        };
+        for i in 0..260u32 {
+            let category = match i % 3 {
+                0 => velt_core::ProcessCategory::App,
+                1 => velt_core::ProcessCategory::Background,
+                _ => velt_core::ProcessCategory::Windows,
+            };
+            let group = match category {
+                velt_core::ProcessCategory::App => velt_core::ProcessGroup::App,
+                velt_core::ProcessCategory::Background => velt_core::ProcessGroup::Background,
+                velt_core::ProcessCategory::Windows => velt_core::ProcessGroup::System,
+            };
+            let exe = format!("C:\\Apps\\proc_{i:03}.exe");
+            ui.accept_icon(&exe, Some(sample_icon.clone()));
+            processes.push(velt_core::ProcessSample {
+                pid: 2000 + i,
+                ppid: 4,
+                name: format!("proc_{i:03}.exe"),
+                group,
+                cpu_percent: (i % 15) as f32 * 0.5,
+                private_working_set: (300 - i) as u64 * 1024 * 1024,
+                disk_bytes_per_sec: (i as u64) * 1024,
+                net_bps: 0,
+                threads: 4,
+                handles: 48,
+                priority_base: 8,
+                is_suspended: false,
+                session_id: 1,
+                commit_bytes: (300 - i) as u64 * 1024 * 1024,
+                kernel_percent: 0.2,
+                user_percent: 0.3,
+                read_total_bytes: 0,
+                write_total_bytes: 0,
+                create_time: 100,
+                exe_path: Arc::from(exe.as_str()),
+                file_description: Arc::from(""),
+                window_title: String::new(),
+                subprocess_role: String::new(),
+                semantic_tag: if i % 4 == 0 {
+                    "Renderer".to_owned()
+                } else {
+                    String::new()
+                },
+                user: Arc::from("User"),
+                arch: "x64".to_owned(),
+                integrity: "中".to_owned(),
+                is_efficiency_mode: i % 5 == 0,
+                is_hung: false,
+                has_visible_window: category == velt_core::ProcessCategory::App,
+                category,
+                gpu_percent: 0.0,
+            });
+        }
+
+        let mut state = AppState::new();
+        state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+            timestamp_ms: 1_000,
+            summary: velt_core::SystemSummary::default(),
+            processes,
+            ports: Vec::new(),
+        }));
+
+        // Warm caches across the full scroll range.
+        ui.paint(hwnd, &state);
+        while ui.scroll(-1.0, 0) {
+            ui.paint(hwnd, &state);
+        }
+        assert!(ui.scroll_to_edge(false, 0));
+        ui.paint(hwnd, &state);
+
+        // Steady-state scroll sweep must incur zero Rust heap allocations per frame.
+        let mut frames = 0usize;
+        while ui.scroll(-1.0, 0) {
+            COUNT.with(|count| count.set(Some(0)));
+            ui.paint(hwnd, &state);
+            let allocations = COUNT.with(|count| count.replace(None)).unwrap_or(0);
+            assert_eq!(allocations, 0, "scroll frame {frames}");
+            frames += 1;
+        }
+        assert!(frames >= 10);
+        Ok(())
+    })();
+    // SAFETY: all paint calls finished and this test owns hwnd.
+    unsafe {
+        DestroyWindow(hwnd)?;
+    }
+    result
+}

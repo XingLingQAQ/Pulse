@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
@@ -28,7 +28,7 @@ pub struct IconCache {
     order: VecDeque<String>,
 }
 
-const ICON_CACHE_LIMIT: usize = 256;
+const ICON_CACHE_LIMIT: usize = 512;
 
 impl IconCache {
     pub fn new() -> Self {
@@ -130,6 +130,16 @@ fn extract_default_exe_hicon() -> Option<OwnedIcon> {
     (ok != 0 && !shfi.hIcon.is_invalid()).then_some(OwnedIcon(shfi.hIcon))
 }
 
+fn default_exe_icon() -> Option<IconPixels> {
+    static DEFAULT_EXE_ICON: OnceLock<Option<IconPixels>> = OnceLock::new();
+    DEFAULT_EXE_ICON
+        .get_or_init(|| {
+            let hicon = extract_default_exe_hicon()?;
+            hicon_to_pixels(hicon.0)
+        })
+        .clone()
+}
+
 pub fn extract_exe_icon(exe_path: &str) -> Option<IconPixels> {
     if exe_path.is_empty() {
         return None;
@@ -155,15 +165,19 @@ pub fn extract_exe_icon(exe_path: &str) -> Option<IconPixels> {
         if ok != 0 && !shfi.hIcon.is_invalid() {
             OwnedIcon(shfi.hIcon)
         } else if std::path::Path::new(exe_path).is_file() {
-            extract_default_exe_hicon()?
+            return default_exe_icon();
         } else {
             return None;
         }
     };
 
+    hicon_to_pixels(hicon.0)
+}
+
+fn hicon_to_pixels(hicon: HICON) -> Option<IconPixels> {
     let mut info = ICONINFO::default();
-    // SAFETY: hicon.0 is a valid icon handle; info is writable.
-    if unsafe { GetIconInfo(hicon.0, &mut info) }.is_err() {
+    // SAFETY: hicon is a valid icon handle; info is writable.
+    if unsafe { GetIconInfo(hicon, &mut info) }.is_err() {
         return None;
     }
     let color = OwnedBitmap(info.hbmColor);

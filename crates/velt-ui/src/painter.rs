@@ -1,7 +1,7 @@
 //! Safe Direct2D/DirectWrite drawing wrapper with hardware-first / software-fallback rendering,
 //! bounded bitmap & text-width caches, and reusable UTF-16 scratch buffers.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 
 use velt_core::IconPixels;
@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_ANTIALIAS_MODE, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
     D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
@@ -155,6 +155,8 @@ pub struct Painter {
     text_width_cache: RefCell<[HashMap<String, f32>; 8]>,
     utf16_buf: RefCell<Vec<u16>>,
     bgra_buf: RefCell<Vec<u8>>,
+    aa_mode: Cell<Option<D2D1_ANTIALIAS_MODE>>,
+    text_aligns: Cell<[u8; 8]>,
     backend: RenderBackend,
     render_pref: RenderPreference,
     dpi: u32,
@@ -314,6 +316,8 @@ impl Painter {
                 text_width_cache: RefCell::new(std::array::from_fn(|_| HashMap::new())),
                 utf16_buf: RefCell::new(Vec::with_capacity(512)),
                 bgra_buf: RefCell::new(Vec::with_capacity(4096)),
+                aa_mode: Cell::new(None),
+                text_aligns: Cell::new([u8::MAX; 8]),
                 backend: RenderBackend::Hardware,
                 render_pref: RenderPreference::Auto,
                 dpi: dpi.max(96),
@@ -356,6 +360,7 @@ impl Painter {
             self.fmt_kpi = kpi;
             self.fmt_brand = br;
             self.fmt_mono = m;
+            self.text_aligns.set([u8::MAX; 8]);
             for map in self.text_width_cache.borrow_mut().iter_mut() {
                 map.clear();
             }
@@ -402,6 +407,7 @@ impl Painter {
         bgra.shrink_to(4096);
         *self.charts.get_mut() = std::array::from_fn(|_| None);
         self.pixel_size = (0, 0);
+        self.aa_mode.set(None);
         self.brush = None;
         self.target = None;
     }
@@ -524,6 +530,7 @@ impl Painter {
 
     pub fn begin(&mut self, hwnd: HWND, clear_color: D2D1_COLOR_F) -> windows_core::Result<()> {
         self.ensure_target(hwnd)?;
+        self.aa_mode.set(None);
         if let Some(target) = &self.target {
             // SAFETY: target is a live ID2D1HwndRenderTarget; BeginDraw/Clear are paired with end().
             unsafe {
@@ -557,11 +564,21 @@ impl Painter {
         Some((target, brush))
     }
 
+    fn set_aa_mode(&self, target: &ID2D1HwndRenderTarget, mode: D2D1_ANTIALIAS_MODE) {
+        if self.aa_mode.get() != Some(mode) {
+            self.aa_mode.set(Some(mode));
+            // SAFETY: target is a live ID2D1HwndRenderTarget owned by self.
+            unsafe {
+                target.SetAntialiasMode(mode);
+            }
+        }
+    }
+
     pub fn fill_rect(&self, rect: Rect, color: D2D1_COLOR_F) {
         if let Some((target, brush)) = self.set_color(color) {
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_ALIASED);
             // SAFETY: target and brush are live resources from the same render target.
             unsafe {
-                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
                 target.FillRectangle(&rect.to_d2d(), brush);
             }
         }
@@ -574,9 +591,9 @@ impl Painter {
                 radiusX: radius,
                 radiusY: radius,
             };
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             // SAFETY: target and brush are live; rr contains finite UI coordinates.
             unsafe {
-                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 target.FillRoundedRectangle(&rr, brush);
             }
         }
@@ -589,9 +606,9 @@ impl Painter {
                 radiusX: radius,
                 radiusY: radius,
             };
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             // SAFETY: target and brush are live; rr contains finite UI coordinates.
             unsafe {
-                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 target.DrawRoundedRectangle(&rr, brush, width, None);
             }
         }
@@ -620,13 +637,16 @@ impl Painter {
 
     pub fn draw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: D2D1_COLOR_F) {
         if let Some((target, brush)) = self.set_color(color) {
-            // SAFETY: target and brush are live resources from the same render target.
-            unsafe {
-                target.SetAntialiasMode(if x0 == x1 || y0 == y1 {
+            self.set_aa_mode(
+                target,
+                if x0 == x1 || y0 == y1 {
                     D2D1_ANTIALIAS_MODE_ALIASED
                 } else {
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
-                });
+                },
+            );
+            // SAFETY: target and brush are live resources from the same render target.
+            unsafe {
                 target.DrawLine(
                     Vector2 { X: x0, Y: y0 },
                     Vector2 { X: x1, Y: y1 },
@@ -652,9 +672,9 @@ impl Painter {
         let max_v = max_val.max(1.0);
         let step_x = rect.w / (values.len() - 1) as f32;
         if let Some((target, brush)) = self.set_color(color) {
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             // SAFETY: target and brush are active render resources from the same target.
             unsafe {
-                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 let mut prev = Vector2 {
                     X: rect.x,
                     Y: rect.y + rect.h - (values[0].clamp(0.0, max_v) / max_v) * rect.h,
@@ -690,9 +710,9 @@ impl Painter {
                 return;
             }
             if let Some((target, brush)) = self.set_color(color) {
+                self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 // SAFETY: target and brush are active render resources from the same target.
                 unsafe {
-                    target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     let mut a = start;
                     let mut prev = Vector2 {
                         X: cx + radius * a.cos(),
@@ -735,9 +755,9 @@ impl Painter {
                 radiusX: 7.0,
                 radiusY: 7.0,
             };
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             // SAFETY: target and brush are active; dashed_style is an immutable factory resource.
             unsafe {
-                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 target.DrawRoundedRectangle(&rr, brush, width, self.dashed_style.as_ref());
             }
         }
@@ -776,9 +796,9 @@ impl Painter {
                 radiusX: r,
                 radiusY: r,
             };
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             // SAFETY: target and brush are live; ellipse contains UI coordinates.
             unsafe {
-                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 target.FillEllipse(&ellipse, brush);
             }
         }
@@ -791,9 +811,9 @@ impl Painter {
                 radiusX: r,
                 radiusY: r,
             };
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             // SAFETY: target and brush are live; ellipse contains UI coordinates.
             unsafe {
-                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 target.DrawEllipse(&ellipse, brush, width, self.round_style.as_ref());
             }
         }
@@ -801,9 +821,9 @@ impl Painter {
 
     fn draw_round_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: D2D1_COLOR_F) {
         if let Some((target, brush)) = self.set_color(color) {
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             // SAFETY: target, brush, and optional round_style are live resources from the same factory.
             unsafe {
-                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 target.DrawLine(
                     Vector2 { X: x0, Y: y0 },
                     Vector2 { X: x1, Y: y1 },
@@ -820,9 +840,9 @@ impl Painter {
             return;
         }
         if let Some((target, brush)) = self.set_color(color) {
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             // SAFETY: target, brush, and optional round_style are live resources from the same factory.
             unsafe {
-                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 for win in pts.windows(2) {
                     target.DrawLine(
                         Vector2 {
@@ -991,12 +1011,22 @@ impl Painter {
             TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
             TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
         };
+        let style_idx = style as usize;
+        let align_code = align as u8;
+        let mut aligns = self.text_aligns.get();
+        if aligns[style_idx] != align_code {
+            aligns[style_idx] = align_code;
+            self.text_aligns.set(aligns);
+            // SAFETY: fmt is a live IDWriteTextFormat owned by self.
+            unsafe {
+                let _ = fmt.SetTextAlignment(dwrite_align);
+            }
+        }
         let mut wide = self.utf16_buf.borrow_mut();
         wide.clear();
         wide.extend(text.encode_utf16());
         // SAFETY: wide remains borrowed through DrawText; target, format and brush are live.
         unsafe {
-            let _ = fmt.SetTextAlignment(dwrite_align);
             target.DrawText(
                 &wide,
                 fmt,
@@ -1096,9 +1126,9 @@ impl Painter {
             *cached = geometry.ok();
         }
         if let Some(chart) = cached {
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             // SAFETY: paths are closed and target/brush belong to this painter.
             unsafe {
-                target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 if fill.a > 0.0 {
                     brush.SetColor(&fill);
                     target.FillGeometry(&chart.area, brush, None);
