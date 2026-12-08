@@ -1,0 +1,632 @@
+use velt_core::{
+    CloseBehavior, CoreError, TaskbarDockSide, WatchdogRule, is_run_at_startup,
+    is_taskmgr_replaced, save_settings, set_run_at_startup, set_taskmgr_replacement,
+};
+use velt_ui::theme::{AccentColor, Theme, ThemeMode};
+use velt_ui::{UiAction, UpdateStatus};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
+
+use super::DispatchFlow;
+use crate::{
+    Maintenance, TrayIconStyle, VeltApp, close_window, force_close_window, hide_to_tray,
+    invalidate, set_pill_opacity, set_window_topmost, sync_pills_layout, toggle_maximize_window,
+    update_tray_icon_metrics,
+};
+
+pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
+    match *action {
+        UiAction::FocusCustomAccentInput => {}
+        UiAction::ApplyCustomAccent => {
+            let raw = app
+                .ui
+                .as_ref()
+                .map(|u| {
+                    u.custom_accent_input
+                        .trim()
+                        .trim_start_matches('#')
+                        .to_owned()
+                })
+                .unwrap_or_default();
+            if raw.len() == 6
+                && let Ok(hex) = u32::from_str_radix(&raw, 16)
+            {
+                let dark = app.pill_shared.borrow().settings.theme_dark;
+                let mode = if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+                let theme = Theme::with_custom_accent(mode, AccentColor::Custom, Some(hex));
+                {
+                    let mut st = app.pill_shared.borrow_mut();
+                    st.theme = theme;
+                    st.settings.accent_color = AccentColor::Custom as u8;
+                    st.settings.custom_accent_hex = Some(hex);
+                    let _ = save_settings(&st.settings);
+                }
+                if let Some(ph) = app.pill_shared.borrow().pill_hwnd {
+                    invalidate(ph);
+                }
+                if let Some(sh) = app.pill_shared.borrow().pill_hwnd_secondary {
+                    invalidate(sh);
+                }
+                if let Some(ui) = &mut app.ui {
+                    ui.set_custom_accent(AccentColor::Custom, Some(hex));
+                    ui.clear_text_focus();
+                    ui.show_toast(format!("已应用自定义主题色 #{hex:06X}"));
+                }
+            } else if let Some(ui) = &mut app.ui {
+                ui.show_toast("请输入 6 位十六进制色值，例如 #3B82F6");
+            }
+        }
+        UiAction::SetThemeDark(dark) => {
+            let accent = AccentColor::from_u8(app.pill_shared.borrow().settings.accent_color);
+            let mode = if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            let theme = Theme::with_accent(mode, accent);
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.theme = theme;
+                st.settings.theme_dark = dark;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ph) = app.pill_shared.borrow().pill_hwnd {
+                invalidate(ph);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.theme = theme;
+            }
+        }
+        UiAction::SetAccentColor(v) => {
+            let accent = AccentColor::from_u8(v);
+            let dark = app.pill_shared.borrow().settings.theme_dark;
+            let mode = if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            let theme = Theme::with_accent(mode, accent);
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.theme = theme;
+                st.settings.accent_color = v;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ph) = app.pill_shared.borrow().pill_hwnd {
+                invalidate(ph);
+            }
+            if let Some(sh) = app.pill_shared.borrow().pill_hwnd_secondary {
+                invalidate(sh);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.set_accent_color(accent);
+            }
+        }
+        UiAction::SetRowDensity(v) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.row_density = v;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.row_density = v;
+            }
+        }
+        UiAction::SetFontScalePct(pct) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.font_scale_pct = pct;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.set_font_scale_pct(pct);
+            }
+        }
+        UiAction::SetSampleInterval(ms) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.sample_interval_ms = ms;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.sample_interval_ms = ms;
+                ui.show_toast(format!("刷新频率已设为 {ms} ms"));
+            }
+            app.restart_collector(ms);
+        }
+        UiAction::SetCloseBehavior(behavior) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.close_behavior = behavior;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.close_behavior = behavior;
+            }
+        }
+        UiAction::CloseModalCancel => {
+            if let Some(ui) = &mut app.ui {
+                ui.dismiss_close_modal();
+            }
+        }
+        UiAction::CloseModalToggleRemember => {
+            if let Some(ui) = &mut app.ui {
+                ui.toggle_close_modal_remember();
+            }
+        }
+        UiAction::CloseModalMinimizeToTray => {
+            let remember = app.ui.as_ref().is_some_and(|u| u.close_modal_remember);
+            if remember {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.close_behavior = CloseBehavior::MinimizeToTray;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ui) = &mut app.ui {
+                if remember {
+                    ui.close_behavior = CloseBehavior::MinimizeToTray;
+                }
+                ui.dismiss_close_modal();
+            }
+            hide_to_tray(hwnd);
+            return Some(DispatchFlow::ReturnEarly);
+        }
+        UiAction::CloseModalExit => {
+            let remember = app.ui.as_ref().is_some_and(|u| u.close_modal_remember);
+            if remember {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.close_behavior = CloseBehavior::Exit;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ui) = &mut app.ui {
+                if remember {
+                    ui.close_behavior = CloseBehavior::Exit;
+                }
+                ui.dismiss_close_modal();
+            }
+            force_close_window(hwnd);
+            return Some(DispatchFlow::ReturnEarly);
+        }
+        UiAction::ToggleAlwaysOnTop => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.always_on_top = !st.settings.always_on_top;
+                let _ = save_settings(&st.settings);
+                st.settings.always_on_top
+            };
+            set_window_topmost(hwnd, next);
+            if let Some(ui) = &mut app.ui {
+                ui.always_on_top = next;
+                ui.show_toast(if next {
+                    "已开启主窗口始终置顶"
+                } else {
+                    "已取消主窗口置顶"
+                });
+            }
+        }
+        UiAction::ToggleAutoCheckUpdate => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.auto_check_update = !st.settings.auto_check_update;
+                let _ = save_settings(&st.settings);
+                st.settings.auto_check_update
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.auto_check_update = next;
+            }
+        }
+        UiAction::ToggleAutoUpdate => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.auto_update = !st.settings.auto_update;
+                let _ = save_settings(&st.settings);
+                st.settings.auto_update
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.auto_update = next;
+            }
+        }
+        UiAction::CheckForUpdates => {
+            app.spawn_update_check(hwnd.0 as isize, 0);
+        }
+        UiAction::InstallUpdate => {
+            let target = app.ui.as_ref().and_then(|ui| match &ui.update_status {
+                UpdateStatus::Available {
+                    latest_tag,
+                    download_url: Some(url),
+                    ..
+                } => Some((latest_tag.clone(), url.clone())),
+                _ => None,
+            });
+            if let Some((tag, url)) = target {
+                app.spawn_update_download(hwnd.0 as isize, tag, url);
+            }
+        }
+        UiAction::OpenReleasePage => {
+            let url = app
+                .ui
+                .as_ref()
+                .and_then(|ui| match &ui.update_status {
+                    UpdateStatus::Available { html_url, .. } => Some(html_url.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "https://github.com/XingLingQAQ/Velt/releases".to_owned());
+            let _ = std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", &url])
+                .spawn();
+        }
+        UiAction::CycleDefaultTab => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.default_tab = (st.settings.default_tab + 1) % 8;
+                let _ = save_settings(&st.settings);
+                st.settings.default_tab
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.default_tab = next;
+            }
+        }
+        UiAction::SetTrayIconStyle(style) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.tray_icon_style = style;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.tray_icon_style = style;
+            }
+            let (cpu, mem) = {
+                let st = app.pill_shared.borrow();
+                (st.cpu_pct, st.mem_pct)
+            };
+            update_tray_icon_metrics(hwnd, cpu, mem, TrayIconStyle::from_u8(style));
+        }
+        UiAction::SetFloatingPillStyle(style) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.floating_pill_style = style;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.floating_pill_style = style;
+            }
+            if app.pill_shared.borrow().settings.dock_to_taskbar {
+                sync_pills_layout(&app.pill_shared);
+            } else if let Some(ph) = app.pill_shared.borrow().pill_hwnd {
+                invalidate(ph);
+            }
+        }
+        UiAction::SetFloatingPillOpacity(op) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.floating_pill_opacity = op;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.floating_pill_opacity = op;
+            }
+            let (ph, sh) = {
+                let st = app.pill_shared.borrow();
+                (st.pill_hwnd, st.pill_hwnd_secondary)
+            };
+            if let Some(p) = ph {
+                set_pill_opacity(p, op);
+            }
+            if let Some(s) = sh {
+                set_pill_opacity(s, op);
+            }
+        }
+        UiAction::ToggleFloatingPillShowCpu => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.floating_pill_show_cpu = !st.settings.floating_pill_show_cpu;
+                let _ = save_settings(&st.settings);
+                st.settings.floating_pill_show_cpu
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.floating_pill_show_cpu = next;
+            }
+            sync_pills_layout(&app.pill_shared);
+        }
+        UiAction::ToggleFloatingPillShowMem => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.floating_pill_show_mem = !st.settings.floating_pill_show_mem;
+                let _ = save_settings(&st.settings);
+                st.settings.floating_pill_show_mem
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.floating_pill_show_mem = next;
+            }
+            sync_pills_layout(&app.pill_shared);
+        }
+        UiAction::ToggleFloatingPillShowNet => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.floating_pill_show_net = !st.settings.floating_pill_show_net;
+                let _ = save_settings(&st.settings);
+                st.settings.floating_pill_show_net
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.floating_pill_show_net = next;
+            }
+            sync_pills_layout(&app.pill_shared);
+        }
+        UiAction::ToggleFloatingPillShowGpu => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.floating_pill_show_gpu = !st.settings.floating_pill_show_gpu;
+                let _ = save_settings(&st.settings);
+                st.settings.floating_pill_show_gpu
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.floating_pill_show_gpu = next;
+            }
+            sync_pills_layout(&app.pill_shared);
+        }
+        UiAction::ToggleFloatingPillShowBars => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.floating_pill_show_bars = !st.settings.floating_pill_show_bars;
+                let _ = save_settings(&st.settings);
+                st.settings.floating_pill_show_bars
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.floating_pill_show_bars = next;
+            }
+            let (ph, sh) = {
+                let st = app.pill_shared.borrow();
+                (st.pill_hwnd, st.pill_hwnd_secondary)
+            };
+            if let Some(p) = ph {
+                invalidate(p);
+            }
+            if let Some(s) = sh {
+                invalidate(s);
+            }
+        }
+        UiAction::ToggleFloatingPillLocked => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.floating_pill_locked = !st.settings.floating_pill_locked;
+                let _ = save_settings(&st.settings);
+                st.settings.floating_pill_locked
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.floating_pill_locked = next;
+            }
+        }
+        UiAction::ToggleFloatingPillSnapEdge => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.floating_pill_snap_edge = !st.settings.floating_pill_snap_edge;
+                let _ = save_settings(&st.settings);
+                st.settings.floating_pill_snap_edge
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.floating_pill_snap_edge = next;
+            }
+        }
+        UiAction::ToggleFloatingPillAutoHide => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.floating_pill_auto_hide_fullscreen =
+                    !st.settings.floating_pill_auto_hide_fullscreen;
+                let _ = save_settings(&st.settings);
+                st.settings.floating_pill_auto_hide_fullscreen
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.floating_pill_auto_hide_fullscreen = next;
+            }
+        }
+        UiAction::SetPillTaskbarSide(side) => {
+            let next_side = if side == 1 {
+                TaskbarDockSide::Right
+            } else {
+                TaskbarDockSide::Left
+            };
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.pill_taskbar_side = next_side;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.pill_taskbar_side = u8::from(next_side == TaskbarDockSide::Right);
+            }
+            sync_pills_layout(&app.pill_shared);
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(if next_side == TaskbarDockSide::Left {
+                    "任务栏浮窗已切换至左侧"
+                } else {
+                    "任务栏浮窗已切换至右侧"
+                });
+            }
+            app.ensure_animating(hwnd);
+        }
+        UiAction::ToggleDockToTaskbar => {
+            let (next_dock, enabled) = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.dock_to_taskbar = !st.settings.dock_to_taskbar;
+                if st.settings.dock_to_taskbar && !st.settings.floating_pill_enabled {
+                    st.settings.floating_pill_enabled = true;
+                }
+                let _ = save_settings(&st.settings);
+                (
+                    st.settings.dock_to_taskbar,
+                    st.settings.floating_pill_enabled,
+                )
+            };
+            if enabled {
+                let _ = app.ensure_pill_created();
+            }
+            sync_pills_layout(&app.pill_shared);
+            if let Some(ui) = &mut app.ui {
+                ui.dock_to_taskbar = next_dock;
+                ui.floating_pill_enabled = enabled;
+                ui.show_toast(if next_dock {
+                    "浮窗已固定到任务栏"
+                } else {
+                    "浮窗已恢复自由悬浮"
+                });
+            }
+        }
+        UiAction::ToggleFloatingPill => {
+            let next = !app.pill_shared.borrow().settings.floating_pill_enabled;
+            app.set_floating_pill_enabled(next);
+        }
+        UiAction::ToggleLaunchAtStartup => {
+            let target = !is_run_at_startup();
+            match set_run_at_startup(target) {
+                Ok(()) => {
+                    let actual = is_run_at_startup();
+                    {
+                        let mut st = app.pill_shared.borrow_mut();
+                        st.settings.launch_at_startup = actual;
+                        let _ = save_settings(&st.settings);
+                    }
+                    if let Some(ui) = &mut app.ui {
+                        ui.launch_at_startup = actual;
+                        ui.show_toast(if actual {
+                            "已开启开机自启动"
+                        } else {
+                            "已关闭开机自启动"
+                        });
+                    }
+                }
+                Err(e) => {
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast(format!("设置开机自启动失败: {e}"));
+                    }
+                }
+            }
+        }
+        UiAction::ToggleCpuUseUtility => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.cpu_use_utility = !st.settings.cpu_use_utility;
+                let _ = save_settings(&st.settings);
+                st.settings.cpu_use_utility
+            };
+            if let Some(collector) = &app.collector {
+                collector.set_cpu_use_utility(next);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.cpu_use_utility = next;
+                ui.show_toast(if next {
+                    "已切换为按处理器效用计算 CPU 占用"
+                } else {
+                    "已切换为标准 CPU 占用计算"
+                });
+            }
+        }
+        UiAction::ToggleIfeo => {
+            let target = app.ui.as_ref().is_some_and(|u| !u.ifeo_enabled);
+            let msg = match set_taskmgr_replacement(target) {
+                Ok(()) => {
+                    if let Some(ui) = &mut app.ui {
+                        ui.ifeo_enabled = is_taskmgr_replaced();
+                    }
+                    if target {
+                        "已设为系统默认任务管理器".to_string()
+                    } else {
+                        "已恢复系统默认任务管理器".to_string()
+                    }
+                }
+                Err(CoreError::AccessDenied) => {
+                    if app.request_elevated_takeover(Some(hwnd)) {
+                        "需要管理员权限，已请求 UAC 提权".to_string()
+                    } else {
+                        "需要管理员权限才能更改默认任务管理器".to_string()
+                    }
+                }
+                Err(e) => format!("更改默认任务管理器失败: {e}"),
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(msg);
+            }
+        }
+        UiAction::RequestElevation => {
+            let ok = app.request_elevated_takeover(Some(hwnd));
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(if ok {
+                    "正在请求 UAC 管理员提权..."
+                } else {
+                    "已取消或未能发起 UAC 提权"
+                });
+            }
+        }
+        UiAction::SetRenderPref(pref) => {
+            if let Some(ui) = &mut app.ui {
+                ui.set_render_preference(pref);
+            }
+        }
+        UiAction::CycleRuleAction => {
+            if let Some(ui) = &mut app.ui {
+                ui.rule_action_idx = (ui.rule_action_idx + 1) % 3;
+            }
+        }
+        UiAction::AddRule => {
+            if let Some(ui) = &mut app.ui {
+                let pat = ui.rule_input.trim().to_owned();
+                if pat.is_empty() {
+                    ui.show_toast("请输入进程名 (如 chrome.exe)");
+                } else {
+                    let next_id = ui.rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+                    let action = ui.current_rule_action();
+                    ui.rules.push(WatchdogRule {
+                        id: next_id,
+                        process_pattern: pat.clone(),
+                        action,
+                        enabled: true,
+                    });
+                    ui.rule_input.clear();
+                    app.rules = ui.rules.clone().into();
+                    if let Some(tx) = &app.maintenance {
+                        let _ = tx.send(Maintenance::Rules(ui.rules.clone()));
+                    }
+                    ui.show_toast(format!("已添加规则: {pat}"));
+                }
+            }
+        }
+        UiAction::ToggleRule(idx) => {
+            if let Some(ui) = &mut app.ui
+                && let Some(rule) = ui.rules.get_mut(idx)
+            {
+                rule.enabled = !rule.enabled;
+                app.rules = ui.rules.clone().into();
+                if let Some(tx) = &app.maintenance {
+                    let _ = tx.send(Maintenance::Rules(ui.rules.clone()));
+                }
+            }
+        }
+        UiAction::DeleteRule(idx) => {
+            if let Some(ui) = &mut app.ui
+                && idx < ui.rules.len()
+            {
+                let removed = ui.rules.remove(idx);
+                app.rules = ui.rules.clone().into();
+                if let Some(tx) = &app.maintenance {
+                    let _ = tx.send(Maintenance::Rules(ui.rules.clone()));
+                }
+                ui.show_toast(format!("已删除规则: {}", removed.process_pattern));
+            }
+        }
+        UiAction::WinMinimize => {
+            // SAFETY: hwnd is the live main window; SW_MINIMIZE preserves its state.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            return Some(DispatchFlow::ReturnEarly);
+        }
+        UiAction::WinMaximize => toggle_maximize_window(hwnd),
+        UiAction::WinClose => {
+            close_window(hwnd);
+            return Some(DispatchFlow::ReturnEarly);
+        }
+        _ => return None,
+    }
+    Some(DispatchFlow::Continue)
+}

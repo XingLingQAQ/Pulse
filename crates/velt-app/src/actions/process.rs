@@ -1,0 +1,407 @@
+use velt_core::{
+    center_process_window, compute_file_sha256, default_minidump_path, empty_working_set,
+    inspect_process, resume_thread, run_new_task, set_efficiency_mode, set_process_affinity,
+    set_process_priority, suspend_thread, terminate_process_tree, toggle_window_topmost,
+    virustotal_file_url, write_minidump,
+};
+use velt_ui::{AffinityPreset, UiAction};
+use windows::Win32::Foundation::HWND;
+
+use super::DispatchFlow;
+use crate::{
+    VeltApp, copy_to_clipboard, open_file_location, post_snapshot_ready, resolve_process_path,
+};
+
+pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
+    match *action {
+        UiAction::SelectProcess(pid) => {
+            app.state.selected_pid = Some(pid);
+            if let Some(ui) = &mut app.ui {
+                ui.reset_drawer_scroll();
+            }
+            app.refresh_selected_detail();
+        }
+        UiAction::ToggleExpandPid(pid) => {
+            if app.state.tree_view {
+                app.state.toggle_tree_node(pid);
+            } else if let Some(name) = app
+                .state
+                .latest
+                .as_ref()
+                .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                .map(|p| p.name.clone())
+            {
+                app.state.toggle_group_expanded(&name);
+            }
+        }
+        UiAction::SetDrawerTab(dt) => {
+            app.state.drawer_tab = dt;
+            if let Some(ui) = &mut app.ui {
+                ui.reset_drawer_scroll();
+            }
+            app.refresh_selected_detail();
+        }
+        UiAction::SuspendThread(tid) => {
+            let msg = match suspend_thread(tid) {
+                Ok(()) => format!("已暂停线程 TID {tid}"),
+                Err(e) => format!("暂停线程失败: {e}"),
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(msg);
+            }
+            app.refresh_selected_detail();
+        }
+        UiAction::ResumeThread(tid) => {
+            let msg = match resume_thread(tid) {
+                Ok(()) => format!("已恢复线程 TID {tid}"),
+                Err(e) => format!("恢复线程失败: {e}"),
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(msg);
+            }
+            app.refresh_selected_detail();
+        }
+        UiAction::ToggleSuspendSelected => {
+            if let Some(pid) = app.state.selected_pid {
+                app.toggle_suspend_pid(pid);
+            }
+        }
+        UiAction::ToggleSuspendPid(pid) => {
+            app.toggle_suspend_pid(pid);
+        }
+        UiAction::OpenSelectedLocation => {
+            if let Some(pid) = app.state.selected_pid {
+                let path = app.process_exe_path(pid);
+                app.run_task(move || {
+                    let path = resolve_process_path(pid, path);
+                    let ok = open_file_location(&path);
+                    (if ok {
+                        "已在资源管理器中定位"
+                    } else {
+                        "无法打开进程目录"
+                    })
+                    .to_owned()
+                });
+            }
+        }
+        UiAction::OpenProcessLocationPid(pid) => {
+            let path = app.process_exe_path(pid);
+            app.run_task(move || {
+                let path = resolve_process_path(pid, path);
+                let ok = open_file_location(&path);
+                (if ok {
+                    "已在资源管理器中定位"
+                } else {
+                    "无法打开进程目录"
+                })
+                .to_owned()
+            });
+        }
+        UiAction::CopyProcessPathPid(pid) => {
+            let path = app.process_exe_path(pid);
+            if path.is_empty() {
+                if let Some(worker) = &app.copy_path_worker {
+                    worker.request(pid);
+                }
+            } else {
+                if let Some(worker) = &app.copy_path_worker {
+                    worker.cancel();
+                }
+                let ok = copy_to_clipboard(hwnd, &path);
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast(if ok {
+                        "已复制进程路径"
+                    } else {
+                        "复制失败"
+                    });
+                }
+            }
+        }
+        UiAction::CopyProcessSha256Pid(pid) => {
+            let path = app.process_exe_path(pid);
+            let clip_slot = app.pending_clipboard.clone();
+            app.run_task(move || {
+                let resolved = if !path.is_empty() {
+                    path
+                } else {
+                    inspect_process(pid).map(|d| d.exe_path).unwrap_or_default()
+                };
+                if resolved.is_empty() {
+                    return "无法获取进程可执行文件路径".to_owned();
+                }
+                match compute_file_sha256(&resolved) {
+                    Ok(sha256) => {
+                        if let Ok(mut slot) = clip_slot.lock() {
+                            *slot = Some(sha256);
+                        }
+                        "已复制文件 SHA-256".to_owned()
+                    }
+                    Err(e) => format!("计算 SHA-256 失败: {e}"),
+                }
+            });
+        }
+        UiAction::LookupProcessFileHashPid(pid) => {
+            let path = app.process_exe_path(pid);
+            app.run_task(move || {
+                let resolved = if !path.is_empty() {
+                    path
+                } else {
+                    inspect_process(pid).map(|d| d.exe_path).unwrap_or_default()
+                };
+                if resolved.is_empty() {
+                    return "无法获取进程可执行文件路径".to_owned();
+                }
+                match compute_file_sha256(&resolved) {
+                    Ok(sha256) => {
+                        let url = virustotal_file_url(&sha256);
+                        match run_new_task(&url, false) {
+                            Ok(()) => "已在浏览器中打开文件哈希查询".to_owned(),
+                            Err(e) => format!("打开浏览器失败: {e}"),
+                        }
+                    }
+                    Err(e) => format!("计算 SHA-256 失败: {e}"),
+                }
+            });
+        }
+        UiAction::CopyProcessPid(pid) => {
+            let ok = copy_to_clipboard(hwnd, &pid.to_string());
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(if ok {
+                    format!("已复制 PID {pid}")
+                } else {
+                    "复制失败".to_owned()
+                });
+            }
+        }
+        UiAction::SetEfficiencyModePid(pid, enabled) => {
+            app.run_task(move || match set_efficiency_mode(pid, enabled) {
+                Ok(()) => format!(
+                    "PID {pid} {}",
+                    if enabled {
+                        "已开启效率模式 (EcoQoS)"
+                    } else {
+                        "已关闭效率模式"
+                    }
+                ),
+                Err(e) => format!("设置效率模式失败: {e}"),
+            });
+        }
+        UiAction::EmptyWorkingSetPid(pid) => {
+            app.run_task(move || match empty_working_set(pid) {
+                Ok(()) => format!("已清理 PID {pid} 闲置工作集"),
+                Err(e) => format!("内存瘦身失败: {e}"),
+            });
+        }
+        UiAction::WriteMinidumpPid(pid) => {
+            let name = app
+                .state
+                .latest
+                .as_ref()
+                .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "process".to_owned());
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(format!("正在为 PID {pid} 生成转储..."));
+            }
+            let toast_slot = app.pending_toast.clone();
+            let raw_hwnd = hwnd.0 as isize;
+            std::thread::spawn(move || {
+                let path = default_minidump_path(&name, pid);
+                let msg = match write_minidump(pid, &path) {
+                    Ok(()) => {
+                        let _ = open_file_location(&path.to_string_lossy());
+                        format!(
+                            "已生成转储: {}",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("dump.dmp")
+                        )
+                    }
+                    Err(e) => format!("创建转储失败: {e}"),
+                };
+                if let Ok(mut g) = toast_slot.lock() {
+                    *g = Some(msg);
+                }
+                post_snapshot_ready(raw_hwnd);
+            });
+        }
+        UiAction::AnalyzeWaitChainPid(pid) => {
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(format!("正在分析 PID {pid} 等待链..."));
+            }
+            if let Some(worker) = &app.wait_worker {
+                worker.request(pid);
+            }
+        }
+        UiAction::EndSelected => {
+            if let Some(pid) = app.state.selected_pid {
+                if app.is_pid_visible(pid) {
+                    app.terminate_pid_with_toast(pid);
+                } else {
+                    app.clear_selection_if_hidden();
+                }
+            }
+        }
+        UiAction::EndProcessPid(pid) => {
+            app.terminate_pid_with_toast(pid);
+        }
+        UiAction::EndTreeSelected => {
+            if let (Some(pid), Some(snap)) = (app.state.selected_pid, app.state.latest.clone()) {
+                if app.is_pid_visible(pid) {
+                    app.run_task(move || match terminate_process_tree(pid, &snap.processes) {
+                        Ok(n) => format!("已结束进程树 ({n} 个进程)"),
+                        Err(e) => format!("结束进程树失败: {e}"),
+                    });
+                } else {
+                    app.clear_selection_if_hidden();
+                }
+            }
+        }
+        UiAction::KillProcessTreePid(pid) => {
+            if let Some(snap) = app.state.latest.clone() {
+                app.run_task(move || match terminate_process_tree(pid, &snap.processes) {
+                    Ok(n) => format!("已结束进程树 ({n} 个进程)"),
+                    Err(e) => format!("结束进程树失败: {e}"),
+                });
+            }
+        }
+        UiAction::JumpToPpid(ppid) => {
+            if app.state.reveal_process(ppid) {
+                if let Some(ui) = &mut app.ui {
+                    ui.scroll_to_pid(&app.state, ppid);
+                }
+                app.refresh_selected_detail();
+            } else if let Some(ui) = &mut app.ui {
+                ui.show_toast(format!("父进程 PID {ppid} 已退出"));
+            }
+        }
+        UiAction::SetPrioritySelected(class) => {
+            if let Some(pid) = app.state.selected_pid {
+                let msg = match set_process_priority(pid, class) {
+                    Ok(()) => {
+                        app.detail_request = None;
+                        app.refresh_selected_detail();
+                        format!("已更新 PID {pid} 优先级")
+                    }
+                    Err(e) => format!("修改优先级失败: {e}"),
+                };
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast(msg);
+                }
+            }
+        }
+        UiAction::SetProcessPriorityPid(pid, class) => {
+            let msg = match set_process_priority(pid, class) {
+                Ok(()) => {
+                    if app.state.selected_pid == Some(pid) {
+                        app.detail_request = None;
+                        app.refresh_selected_detail();
+                    }
+                    format!("已更新 PID {pid} 优先级")
+                }
+                Err(e) => format!("修改优先级失败: {e}"),
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(msg);
+            }
+        }
+        UiAction::ToggleCoreAffinity(core_idx) => {
+            if let Some(pid) = app.state.selected_pid {
+                let cur_mask = app
+                    .ui
+                    .as_ref()
+                    .and_then(|u| u.selected_detail.as_ref())
+                    .filter(|d| d.pid == pid)
+                    .map(|d| d.affinity_mask)
+                    .unwrap_or(0);
+                let new_mask = cur_mask ^ (1usize << core_idx);
+                let msg = if new_mask == 0 {
+                    "至少保留 1 个核心".to_string()
+                } else {
+                    match set_process_affinity(pid, new_mask) {
+                        Ok(()) => {
+                            app.detail_request = None;
+                            app.refresh_selected_detail();
+                            format!("已更新 PID {pid} 亲和性")
+                        }
+                        Err(e) => format!("绑核失败: {e}"),
+                    }
+                };
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast(msg);
+                }
+            }
+        }
+        UiAction::SetAffinityPreset(preset) => {
+            if let Some(pid) = app.state.selected_pid {
+                let sys_mask = app
+                    .ui
+                    .as_ref()
+                    .and_then(|u| u.selected_detail.as_ref())
+                    .filter(|d| d.pid == pid)
+                    .map(|d| d.system_affinity_mask)
+                    .unwrap_or(0);
+                let target_mask = match preset {
+                    AffinityPreset::All => sys_mask,
+                    AffinityPreset::PCores => sys_mask & 0x0F,
+                    AffinityPreset::ECores => sys_mask & !0x0F,
+                };
+                let target_mask = if target_mask == 0 {
+                    sys_mask
+                } else {
+                    target_mask
+                };
+                if target_mask != 0 {
+                    let msg = match set_process_affinity(pid, target_mask) {
+                        Ok(()) => {
+                            app.detail_request = None;
+                            app.refresh_selected_detail();
+                            format!("已应用 PID {pid} 亲和性预设")
+                        }
+                        Err(e) => format!("绑核失败: {e}"),
+                    };
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast(msg);
+                    }
+                }
+            }
+        }
+        UiAction::CopyCommandLine => {
+            let text = app
+                .ui
+                .as_ref()
+                .and_then(|u| u.selected_detail.as_ref())
+                .map(|d| {
+                    if !d.command_line.is_empty() {
+                        d.command_line.clone()
+                    } else {
+                        d.exe_path.clone()
+                    }
+                })
+                .unwrap_or_default();
+            let msg = if !text.is_empty() && copy_to_clipboard(hwnd, &text) {
+                "已复制命令行"
+            } else {
+                "无可用命令行可复制"
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(msg);
+            }
+        }
+        UiAction::ToggleWindowTopmostPid(pid) => {
+            app.run_task(move || match toggle_window_topmost(pid) {
+                Ok(true) => "已置顶进程窗口".to_owned(),
+                Ok(false) => "已取消置顶窗口".to_owned(),
+                Err(e) => format!("置顶窗口失败: {e}"),
+            });
+        }
+        UiAction::CenterWindowPid(pid) => {
+            app.run_task(move || match center_process_window(pid) {
+                Ok(()) => "已将窗口拉回屏幕居中".to_owned(),
+                Err(e) => format!("居中窗口失败: {e}"),
+            });
+        }
+        _ => return None,
+    }
+    Some(DispatchFlow::Continue)
+}
