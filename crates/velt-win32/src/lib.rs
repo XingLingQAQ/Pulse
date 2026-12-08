@@ -778,16 +778,18 @@ pub fn close_and_wait_takeover(old_pid: u32) -> Option<SingleInstanceGuard> {
         windows_core::BOOL(1)
     }
 
-    // SAFETY: EnumWindows + OpenProcess(PROCESS_SYNCHRONIZE) + WaitForSingleObject are safe on valid PIDs.
-    unsafe {
-        let _ = EnumWindows(Some(enum_close_cb), LPARAM(old_pid as isize));
-        if let Ok(proc_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) {
-            let _ = WaitForSingleObject(proc_handle, 3000);
-            let _ = CloseHandle(proc_handle);
+    if old_pid != 0 && old_pid != std::process::id() {
+        // SAFETY: EnumWindows + OpenProcess(PROCESS_SYNCHRONIZE) + WaitForSingleObject are safe on valid PIDs.
+        unsafe {
+            let _ = EnumWindows(Some(enum_close_cb), LPARAM(old_pid as isize));
+            if let Ok(proc_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) {
+                let _ = WaitForSingleObject(proc_handle, 5000);
+                let _ = CloseHandle(proc_handle);
+            }
         }
     }
 
-    for _ in 0..10 {
+    for _ in 0..20 {
         if let Some(guard) = try_acquire_single_instance() {
             return Some(guard);
         }
