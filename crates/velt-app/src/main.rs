@@ -1931,6 +1931,15 @@ impl WindowHandler for VeltApp {
                 ui.leak_detection_enabled = settings_copy.leak_detection_enabled;
                 ui.leak_ignored_processes = settings_copy.leak_ignored_processes.clone();
                 ui.hover_pause_sort = settings_copy.hover_pause_sort;
+                ui.show_col_status = settings_copy.proc_col_status;
+                ui.show_col_gpu = settings_copy.proc_col_gpu;
+                ui.show_col_disk = settings_copy.proc_col_disk;
+                ui.show_col_net = settings_copy.proc_col_net;
+                ui.show_col_threads = settings_copy.proc_col_threads;
+                ui.proc_extra_cols = settings_copy.proc_extra_cols;
+                if let Some(collector) = &self.collector {
+                    collector.set_extra_cols_mask(settings_copy.proc_extra_cols);
+                }
                 self.state
                     .leak_detector
                     .set_enabled(settings_copy.leak_detection_enabled);
@@ -2427,6 +2436,17 @@ impl WindowHandler for VeltApp {
         if ctrl && vk == 0x08 {
             if self.pop_word_focused_text() {
                 self.sync_caret_timer(hwnd, true);
+                invalidate(hwnd);
+            }
+            return;
+        }
+
+        let col_picker_open = self.ui.as_ref().is_some_and(|u| u.col_picker_open);
+        if col_picker_open {
+            if vk == 0x1B {
+                if let Some(ui) = &mut self.ui {
+                    ui.col_picker_open = false;
+                }
                 invalidate(hwnd);
             }
             return;
@@ -4164,6 +4184,14 @@ mod tests {
             has_visible_window: false,
             category,
             gpu_percent: 0.0,
+            context_switches: 0,
+            hard_faults: 0,
+            paged_pool_bytes: 0,
+            non_paged_pool_bytes: 0,
+            gpu_dedicated_bytes: 0,
+            gpu_shared_bytes: 0,
+            command_line: Arc::from(""),
+            file_version: Arc::from(""),
         };
         let snap = Arc::new(SystemSnapshot {
             timestamp_ms: 1,

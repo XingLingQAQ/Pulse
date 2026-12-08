@@ -324,6 +324,10 @@ pub enum UiAction {
     OpenMemoryCleanerTab,
     ToggleColMenu,
     ToggleProcCol(usize),
+    OpenColPicker,
+    CloseColPicker,
+    ToggleExtraProcCol(u32),
+    ResetProcCols,
     RequestElevation,
     SetRenderPref(RenderPreference),
     SetMemoryCleanMode(bool),
@@ -392,6 +396,7 @@ pub(crate) enum DeleteConfirmTarget {
 
 #[derive(Debug, Clone)]
 pub(crate) enum ContextTarget {
+    ProcessHeader,
     Process {
         pid: u32,
         has_children: bool,
@@ -431,6 +436,7 @@ pub(crate) struct ContextMenuItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ContextAnchor {
+    ProcessHeader,
     ProcessPid(u32),
     ServiceName(String),
     StartupId(String),
@@ -587,6 +593,8 @@ pub struct VeltUi {
     pub show_col_disk: bool,
     pub show_col_net: bool,
     pub show_col_threads: bool,
+    pub col_picker_open: bool,
+    pub proc_extra_cols: u32,
     pub drawer_width: f32,
     pub run_modal_open: bool,
     pub restart_explorer_modal_open: bool,
@@ -957,6 +965,8 @@ impl VeltUi {
             show_col_disk: true,
             show_col_net: false,
             show_col_threads: false,
+            col_picker_open: false,
+            proc_extra_cols: 0,
             drawer_width: DRAWER_W,
             run_modal_open: false,
             restart_explorer_modal_open: false,
@@ -1906,6 +1916,7 @@ impl VeltUi {
     pub fn any_overlay_open(&self) -> bool {
         self.run_modal_open
             || self.restart_explorer_modal_open
+            || self.col_picker_open
             || self.delete_confirm.is_some()
             || self.palette_open
             || self.context_menu.open
@@ -2857,6 +2868,7 @@ impl VeltUi {
         };
 
         let anchor = match &target {
+            ContextTarget::ProcessHeader => ContextAnchor::ProcessHeader,
             ContextTarget::Process { pid, .. } => ContextAnchor::ProcessPid(*pid),
             ContextTarget::Service { name, .. } => ContextAnchor::ServiceName(name.to_string()),
             ContextTarget::Startup { id, .. } => ContextAnchor::StartupId(id.to_string()),
@@ -2865,6 +2877,24 @@ impl VeltUi {
         };
 
         let items = match target {
+            ContextTarget::ProcessHeader => vec![
+                ContextMenuItem {
+                    label: "选择列…",
+                    hint: "",
+                    enabled: true,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::OpenColPicker,
+                },
+                ContextMenuItem {
+                    label: "恢复默认列",
+                    hint: "",
+                    enabled: true,
+                    danger: false,
+                    separator_before: true,
+                    action: UiAction::ResetProcCols,
+                },
+            ],
             ContextTarget::Process {
                 pid,
                 has_children,
@@ -3489,6 +3519,10 @@ impl VeltUi {
 
         if self.restart_explorer_modal_open {
             self.draw_restart_explorer_modal();
+        }
+
+        if self.col_picker_open {
+            self.draw_col_picker_modal();
         }
 
         if self.delete_confirm.is_some() {
@@ -4637,6 +4671,119 @@ impl VeltUi {
             true,
             1.0,
         );
+    }
+
+    fn draw_col_picker_modal(&mut self) {
+        let t = self.theme;
+        let overlay = D2D1_COLOR_F {
+            r: 0.06,
+            g: 0.09,
+            b: 0.16,
+            a: 0.28,
+        };
+        self.painter
+            .fill_rect(Rect::new(0.0, 0.0, self.width, self.height), overlay);
+        self.hit_regions.push(HitRegion {
+            rect: Rect::new(0.0, 0.0, self.width, self.height),
+            action: UiAction::CloseColPicker,
+        });
+
+        let mw = 440.0;
+        let mh = 420.0;
+        let card = Rect::new((self.width - mw) * 0.5, (self.height - mh) * 0.5, mw, mh);
+        self.painter.draw_shadow_rounded_rect(card, 12.0, 1.0);
+        self.painter.fill_rounded_rect(card, 12.0, t.surface);
+        self.painter
+            .stroke_rounded_rect(card, 12.0, 1.0, t.border_strong);
+        self.hit_regions.push(HitRegion {
+            rect: card,
+            action: UiAction::None,
+        });
+
+        let px = card.x + 20.0;
+        let pw = card.w - 40.0;
+        self.painter.draw_text(
+            "选择进程列表显示列",
+            Rect::new(px, card.y + 18.0, pw, 22.0),
+            FontStyle::Brand,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            "勾选常规列或按需采集的性能扩展列（取消勾选后即停止额外采集）",
+            Rect::new(px, card.y + 42.0, pw, 18.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+
+        let regular = [
+            ("状态", self.show_col_status, UiAction::ToggleProcCol(0)),
+            ("GPU %", self.show_col_gpu, UiAction::ToggleProcCol(1)),
+            ("磁盘速率", self.show_col_disk, UiAction::ToggleProcCol(2)),
+            ("网络速率", self.show_col_net, UiAction::ToggleProcCol(3)),
+            (
+                "线程 / 句柄",
+                self.show_col_threads,
+                UiAction::ToggleProcCol(4),
+            ),
+        ];
+
+        let col_gap = 12.0;
+        let col_w = (pw - col_gap) * 0.5;
+        let row_h = 30.0;
+        let start_y = card.y + 72.0;
+        let total = regular.len() + tabs::processes::EXTRA_PROC_COLS.len();
+        let rows_per_col = total.div_ceil(2);
+
+        for idx in 0..total {
+            let (label, checked, action) = if idx < regular.len() {
+                let (lbl, on, act) = &regular[idx];
+                (*lbl, *on, act.clone())
+            } else {
+                let spec = &tabs::processes::EXTRA_PROC_COLS[idx - regular.len()];
+                (
+                    spec.label,
+                    (self.proc_extra_cols & spec.bit) != 0,
+                    UiAction::ToggleExtraProcCol(spec.bit),
+                )
+            };
+            let c = idx / rows_per_col;
+            let r = idx % rows_per_col;
+            let ix = px + c as f32 * (col_w + col_gap);
+            let iy = start_y + r as f32 * row_h;
+            let ir = Rect::new(ix, iy, col_w, row_h - 2.0);
+            let hov = ir.contains(self.hover_pos.0, self.hover_pos.1);
+            if hov {
+                self.painter.fill_rounded_rect(ir, 6.0, t.hover);
+            }
+            let box_r = Rect::new(ir.x + 8.0, ir.y + (ir.h - 14.0) * 0.5, 14.0, 14.0);
+            self.painter
+                .fill_rounded_rect(box_r, 4.0, if checked { t.accent } else { t.panel });
+            self.painter.stroke_rounded_rect(
+                box_r,
+                4.0,
+                1.0,
+                if checked { t.accent } else { t.border_strong },
+            );
+            if checked {
+                self.painter
+                    .draw_text("✓", box_r, FontStyle::Small, TextAlign::Center, t.ink_inv);
+            }
+            self.painter.draw_text(
+                label,
+                Rect::new(ir.x + 28.0, ir.y, ir.w - 32.0, ir.h),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.hit_regions.push(HitRegion { rect: ir, action });
+        }
+
+        let reset_r = Rect::new(px, card.y + card.h - 46.0, 92.0, 30.0);
+        self.draw_outline_btn(reset_r, "恢复默认", false, false, UiAction::ResetProcCols);
+        let ok_r = Rect::new(card.x + card.w - 94.0, card.y + card.h - 46.0, 74.0, 30.0);
+        self.draw_primary_btn_inner(ok_r, "完成", UiAction::CloseColPicker, true, 1.0);
     }
 
     fn draw_delete_confirm_modal(&mut self) {
@@ -6629,6 +6776,14 @@ mod tests {
                 has_visible_window: false,
                 category: velt_core::ProcessCategory::Background,
                 gpu_percent: 0.0,
+                context_switches: 0,
+                hard_faults: 0,
+                paged_pool_bytes: 0,
+                non_paged_pool_bytes: 0,
+                gpu_dedicated_bytes: 0,
+                gpu_shared_bytes: 0,
+                command_line: Arc::from(""),
+                file_version: Arc::from(""),
             }
         }
 
@@ -7353,6 +7508,14 @@ mod tests {
                 has_visible_window: false,
                 category: velt_core::ProcessCategory::Background,
                 gpu_percent: 0.0,
+                context_switches: 0,
+                hard_faults: 0,
+                paged_pool_bytes: 0,
+                non_paged_pool_bytes: 0,
+                gpu_dedicated_bytes: 0,
+                gpu_shared_bytes: 0,
+                command_line: Arc::from(""),
+                file_version: Arc::from(""),
             });
             state.apply_snapshot(Arc::new(snap));
 
@@ -7457,6 +7620,14 @@ mod tests {
                 has_visible_window: true,
                 category: velt_core::ProcessCategory::App,
                 gpu_percent: 0.0,
+                context_switches: 0,
+                hard_faults: 0,
+                paged_pool_bytes: 0,
+                non_paged_pool_bytes: 0,
+                gpu_dedicated_bytes: 0,
+                gpu_shared_bytes: 0,
+                command_line: Arc::from(""),
+                file_version: Arc::from(""),
             };
             let bg_proc = velt_core::ProcessSample {
                 pid: 1002,
@@ -7598,6 +7769,14 @@ mod tests {
                     has_visible_window: category == velt_core::ProcessCategory::App,
                     category,
                     gpu_percent: 0.0,
+                    context_switches: 0,
+                    hard_faults: 0,
+                    paged_pool_bytes: 0,
+                    non_paged_pool_bytes: 0,
+                    gpu_dedicated_bytes: 0,
+                    gpu_shared_bytes: 0,
+                    command_line: Arc::from(""),
+                    file_version: Arc::from(""),
                 });
             }
             state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
@@ -7696,6 +7875,14 @@ mod tests {
             has_visible_window: false,
             category: velt_core::ProcessCategory::Background,
             gpu_percent: 0.0,
+            context_switches: 0,
+            hard_faults: 0,
+            paged_pool_bytes: 0,
+            non_paged_pool_bytes: 0,
+            gpu_dedicated_bytes: 0,
+            gpu_shared_bytes: 0,
+            command_line: Arc::from(""),
+            file_version: Arc::from(""),
         };
         let processes: Vec<_> = (1..=40).map(|i| make_proc(i, (41 - i) as f32)).collect();
         state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
@@ -7782,5 +7969,84 @@ mod tests {
             ui.col_widths[0] = [None; 8];
         }
         Ok(())
+    }
+
+    #[test]
+    fn process_header_context_menu_and_col_picker_modal_emit_expected_actions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1280, 800, 96);
+        let state = AppState::new();
+
+        // SAFETY: CreateWindowExW creates a temporary hidden STATIC popup window for offscreen UI testing.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("velt_col_picker_test"),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                800,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result: Result<(), Box<dyn std::error::Error>> = {
+            ui.paint(hwnd, &state);
+            let hdr = ui
+                .rclick_regions
+                .iter()
+                .find(|r| matches!(r.target, ContextTarget::ProcessHeader))
+                .map(|r| r.rect)
+                .expect("ProcessHeader right-click region missing");
+            assert!(ui.open_context_menu_at(hdr.x + 20.0, hdr.y + hdr.h * 0.5));
+            assert!(
+                ui.context_menu
+                    .items
+                    .iter()
+                    .any(|item| item.action == UiAction::OpenColPicker)
+            );
+            assert!(
+                ui.context_menu
+                    .items
+                    .iter()
+                    .any(|item| item.action == UiAction::ResetProcCols)
+            );
+
+            ui.close_context_menu();
+            ui.col_picker_open = true;
+            ui.proc_extra_cols = velt_core::EXTRA_COL_RUNTIME | velt_core::EXTRA_COL_POWER_USAGE;
+            assert!(tabs::processes::extra_cols_total_width(ui.proc_extra_cols) > 0.0);
+            ui.paint(hwnd, &state);
+            assert!(ui.any_overlay_open());
+
+            for expected in [
+                UiAction::ToggleProcCol(0),
+                UiAction::ToggleExtraProcCol(velt_core::EXTRA_COL_RUNTIME),
+                UiAction::ToggleExtraProcCol(velt_core::EXTRA_COL_POWER_USAGE),
+                UiAction::ResetProcCols,
+                UiAction::CloseColPicker,
+            ] {
+                let r = ui
+                    .hit_regions
+                    .iter()
+                    .rfind(|hit| hit.action == expected)
+                    .map(|hit| hit.rect)
+                    .unwrap_or_else(|| panic!("missing hit region for {expected:?}"));
+                assert_eq!(ui.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5), expected);
+            }
+            Ok(())
+        };
+        // SAFETY: all paint calls finished and this test owns hwnd.
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        result
     }
 }

@@ -103,6 +103,7 @@ impl VeltUi {
                 let c1_r7_h = Self::setting_seg_row_h(pw, 258.0, 340.0);
                 let c1_r8_h = 58.0;
                 let c1_r9_h = 58.0;
+                let c1_r10_h = 58.0;
                 let c1_r1_custom_h = 54.0;
                 let card1_h = c1_r0_h
                     + c1_r1_h
@@ -114,7 +115,8 @@ impl VeltUi {
                     + c1_r6_h
                     + c1_r7_h
                     + c1_r8_h
-                    + c1_r9_h;
+                    + c1_r9_h
+                    + c1_r10_h;
                 let card1 = Rect::new(px, y, pw, card1_h);
                 self.painter.fill_rounded_rect(card1, 10.0, t.panel);
                 self.painter.stroke_rounded_rect(card1, 10.0, 1.0, t.border);
@@ -423,6 +425,26 @@ impl VeltUi {
                     self.hover_pause_sort,
                     UiAction::ToggleHoverPauseSort,
                 );
+                cy += c1_r9_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+
+                self.painter.draw_text(
+                    "进程列表显示列",
+                    Rect::new(px + 16.0, cy + 10.0, pw - 140.0, 20.0),
+                    FontStyle::BodyMedium,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    "自定义进程页显示的常规列与扩展性能列",
+                    Rect::new(px + 16.0, cy + 31.0, pw - 140.0, 18.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                let col_btn_r = Rect::new(px + pw - 104.0, cy + 16.0, 88.0, 26.0);
+                self.draw_outline_btn(col_btn_r, "选择列…", false, false, UiAction::OpenColPicker);
                 y += card1_h;
             }
             1 => {

@@ -75,8 +75,12 @@ pub use session::{
     SessionState, UserSession, disconnect_session, list_user_sessions, logoff_session,
 };
 pub use settings::{
-    CloseBehavior, TaskbarDockSide, VeltSettings, is_run_at_startup, load_settings, save_settings,
-    set_run_at_startup,
+    CloseBehavior, EXTRA_COL_ALL_MASK, EXTRA_COL_ARCH, EXTRA_COL_COMMAND_LINE,
+    EXTRA_COL_CONTEXT_SWITCHES, EXTRA_COL_ELEVATED, EXTRA_COL_FILE_VERSION,
+    EXTRA_COL_GPU_DEDICATED, EXTRA_COL_GPU_SHARED, EXTRA_COL_HARD_FAULTS,
+    EXTRA_COL_KERNEL_USER_CPU, EXTRA_COL_NON_PAGED_POOL, EXTRA_COL_PAGED_POOL,
+    EXTRA_COL_POWER_USAGE, EXTRA_COL_RUNTIME, TaskbarDockSide, VeltSettings, is_run_at_startup,
+    load_settings, save_settings, set_run_at_startup,
 };
 pub use startup::{
     StartupItem, StartupSource, add_startup_item, format_startup_command,
@@ -239,6 +243,14 @@ pub struct ProcessSample {
     pub has_visible_window: bool,
     pub category: ProcessCategory,
     pub gpu_percent: f32,
+    pub context_switches: u64,
+    pub hard_faults: u32,
+    pub paged_pool_bytes: u64,
+    pub non_paged_pool_bytes: u64,
+    pub gpu_dedicated_bytes: u64,
+    pub gpu_shared_bytes: u64,
+    pub command_line: Arc<str>,
+    pub file_version: Arc<str>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -403,6 +415,10 @@ pub struct SystemCollector {
     desc_cache: HashMap<Arc<str>, Arc<str>>,
     sid_cache: HashMap<Vec<u8>, Arc<str>>,
     user_cache: HashSet<Arc<str>>,
+    cmd_cache: HashMap<(u32, i64), Arc<str>>,
+    ver_cache: HashMap<Arc<str>, Arc<str>>,
+    empty_str: Arc<str>,
+    extra_cols_mask: u32,
     last_sample: Option<Instant>,
     logical_cpus: u32,
     cpu_name: String,
@@ -439,6 +455,10 @@ impl SystemCollector {
             desc_cache: HashMap::new(),
             sid_cache: HashMap::new(),
             user_cache: HashSet::new(),
+            cmd_cache: HashMap::new(),
+            ver_cache: HashMap::new(),
+            empty_str: Arc::from(""),
+            extra_cols_mask: 0,
             last_sample: None,
             logical_cpus: info.dwNumberOfProcessors,
             cpu_name,
@@ -474,6 +494,17 @@ impl SystemCollector {
         if let Some(cpu) = &mut self.cpu {
             cpu.set_use_utility(use_utility);
         }
+    }
+
+    pub fn set_extra_cols_mask(&mut self, mask: u32) {
+        let masked = mask & EXTRA_COL_ALL_MASK;
+        if (masked & EXTRA_COL_COMMAND_LINE) == 0 && !self.cmd_cache.is_empty() {
+            self.cmd_cache.clear();
+        }
+        if (masked & EXTRA_COL_FILE_VERSION) == 0 && !self.ver_cache.is_empty() {
+            self.ver_cache.clear();
+        }
+        self.extra_cols_mask = masked;
     }
 
     pub fn collect_fast_initial(&mut self) -> Result<SystemSnapshot, CoreError> {
@@ -585,7 +616,9 @@ impl SystemCollector {
         };
         // SAFETY: memory is initialized and dwLength matches its layout.
         unsafe { GlobalMemoryStatusEx(&mut memory) }.map_err(win32_error)?;
-        let records = nt::parse_processes(&self.buffer[..length])?;
+        let collect_ctx_switches = (self.extra_cols_mask & EXTRA_COL_CONTEXT_SWITCHES) != 0;
+        let records =
+            nt::parse_processes_with_options(&self.buffer[..length], collect_ctx_switches)?;
         nt::shrink_process_buffer(&mut self.buffer, length);
         let elapsed_secs = self
             .last_sample
@@ -625,10 +658,11 @@ impl SystemCollector {
         let disk_total_bytes_per_sec = disks.iter().fold(0_u64, |acc, d| {
             acc.saturating_add(d.read_bytes_per_sec.saturating_add(d.write_bytes_per_sec))
         });
-        let gpu_sample = self
-            .gpu
-            .as_mut()
-            .map_or_else(Default::default, |g| g.sample());
+        let need_per_pid_vram =
+            (self.extra_cols_mask & (EXTRA_COL_GPU_DEDICATED | EXTRA_COL_GPU_SHARED)) != 0;
+        let gpu_sample = self.gpu.as_mut().map_or_else(Default::default, |g| {
+            g.sample_with_pid_vram(need_per_pid_vram)
+        });
         let etw_rates = self
             .etw
             .as_ref()
@@ -709,6 +743,18 @@ impl SystemCollector {
                     .unwrap_or(0)
             };
             process.gpu_percent = gpu_sample.per_pid.get(&process.pid).copied().unwrap_or(0.0);
+            if need_per_pid_vram {
+                process.gpu_dedicated_bytes = gpu_sample
+                    .per_pid_dedicated
+                    .get(&process.pid)
+                    .copied()
+                    .unwrap_or(0);
+                process.gpu_shared_bytes = gpu_sample
+                    .per_pid_shared
+                    .get(&process.pid)
+                    .copied()
+                    .unwrap_or(0);
+            }
 
             if process.pid > 4 {
                 let key = (process.pid, process.create_time);
@@ -738,6 +784,38 @@ impl SystemCollector {
                 } else {
                     process.arch = "x64".to_owned();
                     process.integrity = "中".to_owned();
+                }
+                if (self.extra_cols_mask & EXTRA_COL_COMMAND_LINE) != 0 {
+                    let cmd = self
+                        .cmd_cache
+                        .entry(key)
+                        .or_insert_with(|| {
+                            process::query_process_command_line(process.pid)
+                                .map(Arc::<str>::from)
+                                .unwrap_or_else(|_| Arc::clone(&self.empty_str))
+                        })
+                        .clone();
+                    process.command_line = cmd;
+                } else {
+                    process.command_line = Arc::clone(&self.empty_str);
+                }
+                if (self.extra_cols_mask & EXTRA_COL_FILE_VERSION) != 0
+                    && !process.exe_path.is_empty()
+                {
+                    let ver = if let Some(cached) = self.ver_cache.get(&process.exe_path) {
+                        Arc::clone(cached)
+                    } else {
+                        let v: Arc<str> =
+                            Arc::from(process::query_file_version(&process.exe_path).as_str());
+                        if self.ver_cache.len() < 1024 {
+                            self.ver_cache
+                                .insert(Arc::clone(&process.exe_path), Arc::clone(&v));
+                        }
+                        v
+                    };
+                    process.file_version = ver;
+                } else {
+                    process.file_version = Arc::clone(&self.empty_str);
                 }
                 process.has_visible_window = window_info.visible_pids.contains(&process.pid);
                 if let Some((title, hung)) = window_info.titles.remove(&process.pid) {
@@ -773,6 +851,13 @@ impl SystemCollector {
                 .get(&pid)
                 .is_some_and(|p| p.create_time == created)
         });
+        if !self.cmd_cache.is_empty() {
+            self.cmd_cache.retain(|&(pid, created), _| {
+                self.current
+                    .get(&pid)
+                    .is_some_and(|p| p.create_time == created)
+            });
+        }
         self.desc_cache
             .retain(|path, _| Arc::strong_count(path) > 1);
         self.sid_cache.retain(|_, user| Arc::strong_count(user) > 1);

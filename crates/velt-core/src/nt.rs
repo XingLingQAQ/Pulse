@@ -245,6 +245,13 @@ pub(super) fn shrink_process_buffer(buffer: &mut Vec<u8>, returned: usize) {
 pub(super) fn parse_processes(
     buffer: &[u8],
 ) -> Result<Vec<(ProcessSample, ProcessCounters)>, CoreError> {
+    parse_processes_with_options(buffer, false)
+}
+
+pub(super) fn parse_processes_with_options(
+    buffer: &[u8],
+    collect_context_switches: bool,
+) -> Result<Vec<(ProcessSample, ProcessCounters)>, CoreError> {
     let mut processes = Vec::new();
     let mut offset = 0usize;
     loop {
@@ -274,21 +281,27 @@ pub(super) fn parse_processes(
         let threads = record
             .get(size_of::<SystemProcessInformation>()..threads_end)
             .ok_or_else(invalid_data)?;
-        let is_suspended = info.number_of_threads != 0
-            && threads
-                .as_chunks::<{ size_of::<SystemThreadInformation>() }>()
-                .0
-                .iter()
-                .all(|bytes| {
-                    // SAFETY: each chunk covers the integer-only thread layout.
-                    let thread = unsafe {
-                        bytes
-                            .as_ptr()
-                            .cast::<SystemThreadInformation>()
-                            .read_unaligned()
-                    };
-                    thread.thread_state == 5 && matches!(thread.wait_reason, 5 | 12)
-                });
+        let mut is_suspended = info.number_of_threads != 0;
+        let mut context_switches = 0u64;
+        for bytes in threads
+            .as_chunks::<{ size_of::<SystemThreadInformation>() }>()
+            .0
+        {
+            // SAFETY: each chunk covers the integer-only thread layout.
+            let thread = unsafe {
+                bytes
+                    .as_ptr()
+                    .cast::<SystemThreadInformation>()
+                    .read_unaligned()
+            };
+            if is_suspended && !(thread.thread_state == 5 && matches!(thread.wait_reason, 5 | 12)) {
+                is_suspended = false;
+            }
+            if collect_context_switches {
+                context_switches =
+                    context_switches.saturating_add(u64::from(thread.context_switches));
+            }
+        }
         let pid = u32::try_from(info.unique_process_id).map_err(|_| invalid_data())?;
         let ppid =
             u32::try_from(info.inherited_from_unique_process_id).map_err(|_| invalid_data())?;
@@ -346,6 +359,14 @@ pub(super) fn parse_processes(
                     ProcessCategory::Background
                 },
                 gpu_percent: 0.0,
+                context_switches,
+                hard_faults: info.hard_fault_count,
+                paged_pool_bytes: info.quota_paged_pool_usage as u64,
+                non_paged_pool_bytes: info.quota_non_paged_pool_usage as u64,
+                gpu_dedicated_bytes: 0,
+                gpu_shared_bytes: 0,
+                command_line: Default::default(),
+                file_version: Default::default(),
             },
             ProcessCounters {
                 create_time: info.create_time,

@@ -209,13 +209,41 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::ToggleProcCol(idx) => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                let next = match *idx {
+                    0 => {
+                        st.settings.proc_col_status = !st.settings.proc_col_status;
+                        st.settings.proc_col_status
+                    }
+                    1 => {
+                        st.settings.proc_col_gpu = !st.settings.proc_col_gpu;
+                        st.settings.proc_col_gpu
+                    }
+                    2 => {
+                        st.settings.proc_col_disk = !st.settings.proc_col_disk;
+                        st.settings.proc_col_disk
+                    }
+                    3 => {
+                        st.settings.proc_col_net = !st.settings.proc_col_net;
+                        st.settings.proc_col_net
+                    }
+                    4 => {
+                        st.settings.proc_col_threads = !st.settings.proc_col_threads;
+                        st.settings.proc_col_threads
+                    }
+                    _ => return Some(DispatchFlow::Continue),
+                };
+                let _ = velt_core::save_settings(&st.settings);
+                next
+            };
             if let Some(ui) = &mut app.ui {
                 match *idx {
-                    0 => ui.show_col_status = !ui.show_col_status,
-                    1 => ui.show_col_gpu = !ui.show_col_gpu,
-                    2 => ui.show_col_disk = !ui.show_col_disk,
-                    3 => ui.show_col_net = !ui.show_col_net,
-                    4 => ui.show_col_threads = !ui.show_col_threads,
+                    0 => ui.show_col_status = next,
+                    1 => ui.show_col_gpu = next,
+                    2 => ui.show_col_disk = next,
+                    3 => ui.show_col_net = next,
+                    4 => ui.show_col_threads = next,
                     _ => {}
                 }
             }

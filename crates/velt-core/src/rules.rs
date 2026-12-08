@@ -414,6 +414,14 @@ mod tests {
             has_visible_window: false,
             category: crate::ProcessCategory::Background,
             gpu_percent: 0.0,
+            context_switches: 0,
+            hard_faults: 0,
+            paged_pool_bytes: 0,
+            non_paged_pool_bytes: 0,
+            gpu_dedicated_bytes: 0,
+            gpu_shared_bytes: 0,
+            command_line: std::sync::Arc::from(""),
+            file_version: std::sync::Arc::from(""),
         };
         let first = eval.evaluate(&rules, std::slice::from_ref(&sample));
         assert_eq!(first.len(), 1);

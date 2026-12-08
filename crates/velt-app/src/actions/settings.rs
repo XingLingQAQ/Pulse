@@ -651,6 +651,52 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 });
             }
         }
+        UiAction::OpenColPicker => {
+            if let Some(ui) = &mut app.ui {
+                ui.col_menu_open = false;
+                ui.close_context_menu();
+                ui.col_picker_open = true;
+            }
+        }
+        UiAction::CloseColPicker => {
+            if let Some(ui) = &mut app.ui {
+                ui.col_picker_open = false;
+            }
+        }
+        UiAction::ToggleExtraProcCol(bit) => {
+            let next_mask = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.proc_extra_cols ^= bit;
+                let _ = save_settings(&st.settings);
+                st.settings.proc_extra_cols
+            };
+            if let Some(collector) = &app.collector {
+                collector.set_extra_cols_mask(next_mask);
+                collector.refresh();
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.proc_extra_cols = next_mask;
+            }
+        }
+        UiAction::ResetProcCols => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.reset_proc_columns();
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(collector) = &app.collector {
+                collector.set_extra_cols_mask(0);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.show_col_status = true;
+                ui.show_col_gpu = false;
+                ui.show_col_disk = true;
+                ui.show_col_net = false;
+                ui.show_col_threads = false;
+                ui.proc_extra_cols = 0;
+                ui.show_toast("已恢复默认进程列");
+            }
+        }
         UiAction::RestoreLeakIgnored(idx) => {
             let removed = {
                 let mut st = app.pill_shared.borrow_mut();

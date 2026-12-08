@@ -109,6 +109,14 @@ fn process(pid: u32, ppid: u32) -> ProcessSample {
         has_visible_window: false,
         category: crate::ProcessCategory::Background,
         gpu_percent: 0.0,
+        context_switches: 0,
+        hard_faults: 0,
+        paged_pool_bytes: 0,
+        non_paged_pool_bytes: 0,
+        gpu_dedicated_bytes: 0,
+        gpu_shared_bytes: 0,
+        command_line: Arc::from(""),
+        file_version: Arc::from(""),
     }
 }
 

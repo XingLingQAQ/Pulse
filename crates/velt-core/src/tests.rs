@@ -650,6 +650,14 @@ fn explorer_pids_matches_case_insensitively_and_skips_system_pids() {
         has_visible_window: false,
         category: ProcessCategory::Windows,
         gpu_percent: 0.0,
+        context_switches: 0,
+        hard_faults: 0,
+        paged_pool_bytes: 0,
+        non_paged_pool_bytes: 0,
+        gpu_dedicated_bytes: 0,
+        gpu_shared_bytes: 0,
+        command_line: Arc::from(""),
+        file_version: Arc::from(""),
     };
 
     let list = vec![

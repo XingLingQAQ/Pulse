@@ -337,6 +337,14 @@ fn scrolled_grouped_process_list_frames_do_not_allocate() -> Result<(), Box<dyn 
                 has_visible_window: category == velt_core::ProcessCategory::App,
                 category,
                 gpu_percent: 0.0,
+                context_switches: 0,
+                hard_faults: 0,
+                paged_pool_bytes: 0,
+                non_paged_pool_bytes: 0,
+                gpu_dedicated_bytes: 0,
+                gpu_shared_bytes: 0,
+                command_line: Arc::from(""),
+                file_version: Arc::from(""),
             });
         }
 
@@ -370,6 +378,105 @@ fn scrolled_grouped_process_list_frames_do_not_allocate() -> Result<(), Box<dyn 
         assert!(frames >= 10);
         Ok(())
     })();
+    // SAFETY: all paint calls finished and this test owns hwnd.
+    unsafe {
+        DestroyWindow(hwnd)?;
+    }
+    result
+}
+
+#[test]
+fn extra_process_columns_warmed_frames_do_not_allocate() -> Result<(), Box<dyn std::error::Error>> {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    let mut ui = VeltUi::new(96)?;
+    ui.set_render_preference(RenderPreference::Software);
+    ui.resize(1600, 900, 96);
+    ui.proc_extra_cols = velt_core::EXTRA_COL_ALL_MASK;
+
+    // SAFETY: CreateWindowExW creates a temporary hidden STATIC popup window for offscreen UI testing.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            windows::core::w!("STATIC"),
+            windows::core::w!("velt_extra_cols_alloc_test"),
+            WS_POPUP,
+            0,
+            0,
+            1600,
+            900,
+            None,
+            None,
+            None,
+            None,
+        )?
+    };
+    let result: Result<(), Box<dyn std::error::Error>> = {
+        let mut processes = Vec::new();
+        for i in 0..24u32 {
+            processes.push(velt_core::ProcessSample {
+                pid: 2000 + i,
+                ppid: 4,
+                name: format!("extra_{i}.exe"),
+                group: velt_core::ProcessGroup::App,
+                cpu_percent: 2.5,
+                private_working_set: 64 * 1024 * 1024,
+                disk_bytes_per_sec: 1024 * 1024,
+                net_bps: 4096,
+                threads: 4,
+                handles: 80,
+                priority_base: 8,
+                is_suspended: false,
+                session_id: 1,
+                commit_bytes: 96 * 1024 * 1024,
+                kernel_percent: 0.5,
+                user_percent: 2.0,
+                read_total_bytes: 0,
+                write_total_bytes: 0,
+                create_time: 133_000_000_000_000_000,
+                exe_path: Arc::from("C:\\App\\extra.exe"),
+                file_description: Arc::from("Extra App"),
+                window_title: String::new(),
+                subprocess_role: String::new(),
+                semantic_tag: String::new(),
+                user: Arc::from("User"),
+                arch: "x64".to_owned(),
+                integrity: "高".to_owned(),
+                is_efficiency_mode: false,
+                is_hung: false,
+                has_visible_window: true,
+                category: velt_core::ProcessCategory::App,
+                gpu_percent: 1.5,
+                context_switches: 12_345,
+                hard_faults: 3,
+                paged_pool_bytes: 256 * 1024,
+                non_paged_pool_bytes: 64 * 1024,
+                gpu_dedicated_bytes: 128 * 1024 * 1024,
+                gpu_shared_bytes: 32 * 1024 * 1024,
+                command_line: Arc::from("\"C:\\App\\extra.exe\" --flag"),
+                file_version: Arc::from("1.2.3.4"),
+            });
+        }
+        let mut state = AppState::new();
+        state.mode = velt_state::ViewMode::Pro;
+        state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+            timestamp_ms: 1_000,
+            summary: velt_core::SystemSummary::default(),
+            processes,
+            ports: Vec::new(),
+        }));
+        for _ in 0..4 {
+            let _ = ui.tick_animations(&state);
+            ui.paint(hwnd, &state);
+        }
+        for frame in 0..8 {
+            COUNT.with(|count| count.set(Some(0)));
+            let _ = ui.tick_animations(&state);
+            ui.paint(hwnd, &state);
+            let allocations = COUNT.with(|count| count.replace(None)).unwrap_or(0);
+            assert_eq!(allocations, 0, "extra cols frame {frame}");
+        }
+        Ok(())
+    };
     // SAFETY: all paint calls finished and this test owns hwnd.
     unsafe {
         DestroyWindow(hwnd)?;

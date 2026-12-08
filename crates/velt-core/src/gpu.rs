@@ -54,6 +54,8 @@ pub(crate) struct GpuSample {
     pub shared_vram_used_bytes: u64,
     pub adapters: Vec<GpuAdapterSample>,
     pub per_pid: HashMap<u32, f32>,
+    pub per_pid_dedicated: HashMap<u32, u64>,
+    pub per_pid_shared: HashMap<u32, u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -346,6 +348,10 @@ pub(crate) struct GpuCollector {
     engine_counter: *mut c_void,
     dedicated_mem_counter: *mut c_void,
     shared_mem_counter: *mut c_void,
+    proc_dedicated_mem_counter: *mut c_void,
+    proc_shared_mem_counter: *mut c_void,
+    proc_vram_initialized: bool,
+    add_counter_fn: Option<PdhAddEnglishCounterWFn>,
     collect_fn: Option<PdhCollectQueryDataFn>,
     get_arr_fn: Option<PdhGetFormattedCounterArrayWFn>,
     close_fn: Option<PdhCloseQueryFn>,
@@ -398,6 +404,10 @@ impl GpuCollector {
             engine_counter: std::ptr::null_mut(),
             dedicated_mem_counter: std::ptr::null_mut(),
             shared_mem_counter: std::ptr::null_mut(),
+            proc_dedicated_mem_counter: std::ptr::null_mut(),
+            proc_shared_mem_counter: std::ptr::null_mut(),
+            proc_vram_initialized: false,
+            add_counter_fn: None,
             collect_fn: None,
             get_arr_fn: None,
             close_fn: None,
@@ -475,6 +485,7 @@ impl GpuCollector {
             self.engine_counter = engine_counter;
             self.dedicated_mem_counter = dedicated_mem_counter;
             self.shared_mem_counter = shared_mem_counter;
+            self.add_counter_fn = Some(add_fn);
             self.collect_fn = Some(collect_fn);
             self.get_arr_fn = Some(get_arr_fn);
             self.close_fn = Some(close_fn);
@@ -528,7 +539,12 @@ impl GpuCollector {
         items_len
     }
 
+    #[cfg(test)]
     pub fn sample(&mut self) -> GpuSample {
+        self.sample_with_pid_vram(false)
+    }
+
+    pub fn sample_with_pid_vram(&mut self, need_per_pid_vram: bool) -> GpuSample {
         if self.adapters.is_empty() {
             return GpuSample::default();
         }
@@ -537,6 +553,37 @@ impl GpuCollector {
         };
         if self.query.is_null() || self.engine_counter.is_null() {
             return GpuSample::default();
+        }
+        if need_per_pid_vram && !self.proc_vram_initialized {
+            self.proc_vram_initialized = true;
+            if let Some(add_fn) = self.add_counter_fn {
+                let mut ded: *mut c_void = std::ptr::null_mut();
+                // SAFETY: query is an open PDH handle and counter path is a static wide literal.
+                if unsafe {
+                    add_fn(
+                        self.query,
+                        w!("\\GPU Process Memory(*)\\Dedicated Usage"),
+                        0,
+                        &mut ded,
+                    )
+                } == 0
+                {
+                    self.proc_dedicated_mem_counter = ded;
+                }
+                let mut shr: *mut c_void = std::ptr::null_mut();
+                // SAFETY: query is an open PDH handle and counter path is a static wide literal.
+                if unsafe {
+                    add_fn(
+                        self.query,
+                        w!("\\GPU Process Memory(*)\\Shared Usage"),
+                        0,
+                        &mut shr,
+                    )
+                } == 0
+                {
+                    self.proc_shared_mem_counter = shr;
+                }
+            }
         }
         // SAFETY: query is an open PDH handle.
         if unsafe { collect(self.query) } != 0 {
@@ -587,6 +634,16 @@ impl GpuCollector {
 
         let dedicated_by_luid = self.sample_memory_counter_map(self.dedicated_mem_counter);
         let shared_by_luid = self.sample_memory_counter_map(self.shared_mem_counter);
+        let per_pid_dedicated = if need_per_pid_vram && !self.proc_dedicated_mem_counter.is_null() {
+            self.sample_proc_memory_map(self.proc_dedicated_mem_counter)
+        } else {
+            HashMap::new()
+        };
+        let per_pid_shared = if need_per_pid_vram && !self.proc_shared_mem_counter.is_null() {
+            self.sample_proc_memory_map(self.proc_shared_mem_counter)
+        } else {
+            HashMap::new()
+        };
         let nvidia_count = self
             .adapters
             .iter()
@@ -656,7 +713,46 @@ impl GpuCollector {
             shared_vram_used_bytes,
             adapters,
             per_pid,
+            per_pid_dedicated,
+            per_pid_shared,
         }
+    }
+
+    fn sample_proc_memory_map(&mut self, counter: *mut c_void) -> HashMap<u32, u64> {
+        let mut totals = HashMap::new();
+        let len = self.read_counter_array(counter);
+        if len == 0 {
+            return totals;
+        }
+        // SAFETY: read_counter_array verified len * size_of::<PdhFmtCounterValueItemW>() <= array_buf.len().
+        let items = unsafe {
+            std::slice::from_raw_parts(
+                self.array_buf.as_ptr().cast::<PdhFmtCounterValueItemW>(),
+                len,
+            )
+        };
+        for item in items {
+            if !is_valid_pdh_status(item.fmt_value.status) {
+                continue;
+            }
+            let val = item.fmt_value.double_value;
+            if !val.is_finite() || val < 0.0 {
+                continue;
+            }
+            if !decode_utf16_ptr_into(item.name, &mut self.name_buf) {
+                continue;
+            }
+            if let Some(pid) = self
+                .name_buf
+                .strip_prefix("pid_")
+                .and_then(|r| r.split('_').next())
+                .and_then(|p| p.parse::<u32>().ok())
+            {
+                let entry = totals.entry(pid).or_insert(0u64);
+                *entry = entry.saturating_add(val as u64);
+            }
+        }
+        totals
     }
 
     fn sample_memory_counter_map(&mut self, counter: *mut c_void) -> HashMap<(u32, u32), u64> {

@@ -122,6 +122,14 @@ pub struct ProcessRow {
     pub primary_port: Option<u16>,
     pub create_time: i64,
     pub gpu_percent: f32,
+    pub context_switches: u64,
+    pub hard_faults: u32,
+    pub paged_pool_bytes: u64,
+    pub non_paged_pool_bytes: u64,
+    pub gpu_dedicated_bytes: u64,
+    pub gpu_shared_bytes: u64,
+    pub command_line: Arc<str>,
+    pub file_version: Arc<str>,
 }
 
 impl ProcessRow {
@@ -161,6 +169,35 @@ impl ProcessRow {
             primary_port: None,
             create_time: 0,
             gpu_percent: 0.0,
+            context_switches: 0,
+            hard_faults: 0,
+            paged_pool_bytes: 0,
+            non_paged_pool_bytes: 0,
+            gpu_dedicated_bytes: 0,
+            gpu_shared_bytes: 0,
+            command_line: Arc::from(""),
+            file_version: Arc::from(""),
+        }
+    }
+
+    pub fn is_elevated(&self) -> bool {
+        self.integrity == "高" || self.integrity == "系统"
+    }
+
+    /// Estimates power impact level (`0..=4`) from CPU, GPU, and disk activity.
+    pub fn power_usage_level(&self) -> (&'static str, u8) {
+        let disk_mb = self.disk_bytes_per_sec as f32 / (1024.0 * 1024.0);
+        let score = self.cpu_percent + self.gpu_percent * 0.5 + disk_mb * 0.5;
+        if score >= 35.0 {
+            ("极高", 4)
+        } else if score >= 15.0 {
+            ("高", 3)
+        } else if score >= 4.0 {
+            ("中", 2)
+        } else if score >= 0.5 {
+            ("低", 1)
+        } else {
+            ("极低", 0)
         }
     }
 
@@ -257,6 +294,14 @@ impl From<&ProcessSample> for ProcessRow {
             primary_port: None,
             create_time: process.create_time,
             gpu_percent: process.gpu_percent,
+            context_switches: process.context_switches,
+            hard_faults: process.hard_faults,
+            paged_pool_bytes: process.paged_pool_bytes,
+            non_paged_pool_bytes: process.non_paged_pool_bytes,
+            gpu_dedicated_bytes: process.gpu_dedicated_bytes,
+            gpu_shared_bytes: process.gpu_shared_bytes,
+            command_line: process.command_line.clone(),
+            file_version: process.file_version.clone(),
         }
     }
 }
@@ -401,6 +446,7 @@ enum CollectorCommand {
     SetInterval(u64),
     SetNetAdapter(Option<u64>),
     SetCpuUseUtility(bool),
+    SetExtraColsMask(u32),
     Refresh,
 }
 
@@ -453,6 +499,9 @@ impl CollectorLoop {
                         Ok(CollectorCommand::SetCpuUseUtility(use_utility)) => {
                             collector.set_cpu_use_utility(use_utility);
                         }
+                        Ok(CollectorCommand::SetExtraColsMask(mask)) => {
+                            collector.set_extra_cols_mask(mask);
+                        }
                         Ok(CollectorCommand::Refresh) => {}
                         Err(mpsc::TryRecvError::Empty) => break,
                     }
@@ -474,6 +523,9 @@ impl CollectorLoop {
                             Ok(CollectorCommand::SetCpuUseUtility(use_utility)) => {
                                 collector.set_cpu_use_utility(use_utility);
                             }
+                            Ok(CollectorCommand::SetExtraColsMask(mask)) => {
+                                collector.set_extra_cols_mask(mask);
+                            }
                             Ok(CollectorCommand::Refresh) => {}
                             Err(mpsc::TryRecvError::Empty) => break,
                         }
@@ -494,6 +546,9 @@ impl CollectorLoop {
                         }
                         Ok(CollectorCommand::SetCpuUseUtility(use_utility)) => {
                             collector.set_cpu_use_utility(use_utility);
+                        }
+                        Ok(CollectorCommand::SetExtraColsMask(mask)) => {
+                            collector.set_extra_cols_mask(mask);
                         }
                         Ok(CollectorCommand::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Ok(CollectorCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -535,6 +590,12 @@ impl CollectorLoop {
             .command_sender
             .send(CollectorCommand::SetCpuUseUtility(use_utility));
         let _ = self.command_sender.send(CollectorCommand::Refresh);
+    }
+
+    pub fn set_extra_cols_mask(&self, mask: u32) {
+        let _ = self
+            .command_sender
+            .send(CollectorCommand::SetExtraColsMask(mask));
     }
 
     pub fn refresh(&self) {
@@ -1400,6 +1461,28 @@ fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> 
                 row.commit_bytes = row.commit_bytes.saturating_add(process.commit_bytes);
                 row.kernel_percent += process.kernel_percent;
                 row.user_percent += process.user_percent;
+                row.context_switches = row
+                    .context_switches
+                    .saturating_add(process.context_switches);
+                row.hard_faults = row.hard_faults.saturating_add(process.hard_faults);
+                row.paged_pool_bytes = row
+                    .paged_pool_bytes
+                    .saturating_add(process.paged_pool_bytes);
+                row.non_paged_pool_bytes = row
+                    .non_paged_pool_bytes
+                    .saturating_add(process.non_paged_pool_bytes);
+                row.gpu_dedicated_bytes = row
+                    .gpu_dedicated_bytes
+                    .saturating_add(process.gpu_dedicated_bytes);
+                row.gpu_shared_bytes = row
+                    .gpu_shared_bytes
+                    .saturating_add(process.gpu_shared_bytes);
+                if row.command_line.is_empty() && !process.command_line.is_empty() {
+                    row.command_line.clone_from(&process.command_line);
+                }
+                if row.file_version.is_empty() && !process.file_version.is_empty() {
+                    row.file_version.clone_from(&process.file_version);
+                }
                 row.read_total_bytes = row
                     .read_total_bytes
                     .saturating_add(process.read_total_bytes);

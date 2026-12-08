@@ -28,6 +28,117 @@ pub(crate) struct ProcessColumnWidths {
     pub(crate) port: f32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ExtraProcColSpec {
+    pub(crate) bit: u32,
+    pub(crate) label: &'static str,
+    pub(crate) width: f32,
+    pub(crate) align: TextAlign,
+    pub(crate) mono: bool,
+}
+
+pub(crate) const EXTRA_PROC_COLS: [ExtraProcColSpec; 13] = [
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_RUNTIME,
+        label: "运行时长",
+        width: 78.0,
+        align: TextAlign::Center,
+        mono: true,
+    },
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_KERNEL_USER_CPU,
+        label: "内核/用户",
+        width: 88.0,
+        align: TextAlign::Center,
+        mono: true,
+    },
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_CONTEXT_SWITCHES,
+        label: "上下文切换",
+        width: 84.0,
+        align: TextAlign::Center,
+        mono: true,
+    },
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_HARD_FAULTS,
+        label: "硬页错误",
+        width: 72.0,
+        align: TextAlign::Center,
+        mono: true,
+    },
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_PAGED_POOL,
+        label: "分页池",
+        width: 76.0,
+        align: TextAlign::Center,
+        mono: true,
+    },
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_NON_PAGED_POOL,
+        label: "非分页池",
+        width: 76.0,
+        align: TextAlign::Center,
+        mono: true,
+    },
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_GPU_DEDICATED,
+        label: "专用显存",
+        width: 78.0,
+        align: TextAlign::Center,
+        mono: true,
+    },
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_GPU_SHARED,
+        label: "共享显存",
+        width: 78.0,
+        align: TextAlign::Center,
+        mono: true,
+    },
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_COMMAND_LINE,
+        label: "命令行",
+        width: 180.0,
+        align: TextAlign::Left,
+        mono: false,
+    },
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_ARCH,
+        label: "架构",
+        width: 52.0,
+        align: TextAlign::Center,
+        mono: true,
+    },
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_ELEVATED,
+        label: "提权",
+        width: 48.0,
+        align: TextAlign::Center,
+        mono: false,
+    },
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_FILE_VERSION,
+        label: "文件版本",
+        width: 86.0,
+        align: TextAlign::Center,
+        mono: true,
+    },
+    ExtraProcColSpec {
+        bit: velt_core::EXTRA_COL_POWER_USAGE,
+        label: "功耗影响",
+        width: 64.0,
+        align: TextAlign::Center,
+        mono: false,
+    },
+];
+
+pub(crate) fn extra_cols_total_width(mask: u32) -> f32 {
+    EXTRA_PROC_COLS
+        .iter()
+        .filter(|c| (mask & c.bit) != 0)
+        .map(|c| c.width)
+        .sum()
+}
+
 #[cfg(test)]
 impl ProcessColumnWidths {
     pub(crate) fn total(&self) -> f32 {
@@ -765,7 +876,8 @@ impl VeltUi {
             0.0
         };
         let port = if is_pro { 58.0 } else { 0.0 };
-        let fixed = pid + status + cpu + gpu + mem + disk + net + thr + port;
+        let extra = extra_cols_total_width(self.proc_extra_cols);
+        let fixed = pid + status + cpu + gpu + mem + disk + net + thr + port + extra;
         let name = (hdr_w - fixed).max(90.0);
         ProcessColumnWidths {
             name,
@@ -999,9 +1111,33 @@ impl VeltUi {
                 FontStyle::Small,
                 TextAlign::Center,
                 true,
-                false,
+                self.proc_extra_cols != 0,
             );
+            cx += port_w;
         }
+        if self.proc_extra_cols != 0 {
+            for spec in EXTRA_PROC_COLS {
+                if (self.proc_extra_cols & spec.bit) == 0 {
+                    continue;
+                }
+                self.draw_static_col_divider(cx, hdr_r);
+                self.painter.draw_text(
+                    spec.label,
+                    Rect::new(cx + 4.0, hdr_r.y, (spec.width - 8.0).max(16.0), hdr_r.h),
+                    FontStyle::Small,
+                    spec.align,
+                    t.text_3,
+                );
+                cx += spec.width;
+            }
+        }
+        let hdr_title_start = self.context_titles.len();
+        self.context_titles.push_str("进程列表列");
+        self.rclick_regions.push(RClickRegion {
+            rect: hdr_r,
+            title: hdr_title_start..self.context_titles.len(),
+            target: ContextTarget::ProcessHeader,
+        });
 
         let list_y = r.y + COLHDR_H;
         let list_h = (r.y + r.h - list_y).max(1.0);
@@ -1428,6 +1564,10 @@ impl VeltUi {
                     TextAlign::Center,
                     port_color,
                 );
+                vx += port_w;
+            }
+            if self.proc_extra_cols != 0 {
+                self.draw_extra_proc_cells(row, vx, rr);
             }
 
             let dbl_action = if item.has_children {
@@ -1465,6 +1605,142 @@ impl VeltUi {
             rclick_start,
             self.list_scroll.viewport,
         );
+    }
+
+    fn draw_extra_proc_cells(&mut self, row: &ProcessRow, mut vx: f32, rr: Rect) {
+        let t = self.theme;
+        let now_secs = now_unix_secs();
+        for spec in EXTRA_PROC_COLS {
+            if (self.proc_extra_cols & spec.bit) == 0 {
+                continue;
+            }
+            let cell_r = Rect::new(vx + 4.0, rr.y, (spec.width - 8.0).max(16.0), rr.h);
+            let style = if spec.mono {
+                FontStyle::SmallMono
+            } else {
+                FontStyle::Small
+            };
+            let mut color = t.text_3;
+            let text: &str = match spec.bit {
+                velt_core::EXTRA_COL_RUNTIME => {
+                    if row.create_time <= 0 {
+                        "—"
+                    } else {
+                        const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+                        let start_unix =
+                            (row.create_time as u64 / 10_000_000).saturating_sub(EPOCH_DIFF_SECS);
+                        let secs = now_secs.saturating_sub(start_unix);
+                        let d = secs / 86_400;
+                        let h = (secs % 86_400) / 3600;
+                        let m = (secs % 3600) / 60;
+                        let s = secs % 60;
+                        if d > 0 {
+                            format_text(&mut self.fmt_buf, format_args!("{d}d {h}h"))
+                        } else if h > 0 {
+                            format_text(&mut self.fmt_buf, format_args!("{h}h {m}m"))
+                        } else if m > 0 {
+                            format_text(&mut self.fmt_buf, format_args!("{m}m {s}s"))
+                        } else {
+                            format_text(&mut self.fmt_buf, format_args!("{s}s"))
+                        }
+                    }
+                }
+                velt_core::EXTRA_COL_KERNEL_USER_CPU => format_text(
+                    &mut self.fmt_buf,
+                    format_args!("{:.1}%/{:.1}%", row.kernel_percent, row.user_percent),
+                ),
+                velt_core::EXTRA_COL_CONTEXT_SWITCHES => {
+                    if row.context_switches >= 1_000_000 {
+                        format_text(
+                            &mut self.fmt_buf,
+                            format_args!("{:.1}M", row.context_switches as f64 / 1_000_000.0),
+                        )
+                    } else if row.context_switches >= 1_000 {
+                        format_text(
+                            &mut self.fmt_buf,
+                            format_args!("{:.1}K", row.context_switches as f64 / 1_000.0),
+                        )
+                    } else {
+                        format_text(&mut self.fmt_buf, format_args!("{}", row.context_switches))
+                    }
+                }
+                velt_core::EXTRA_COL_HARD_FAULTS => {
+                    format_text(&mut self.fmt_buf, format_args!("{}", row.hard_faults))
+                }
+                velt_core::EXTRA_COL_PAGED_POOL => {
+                    if row.paged_pool_bytes == 0 {
+                        "—"
+                    } else {
+                        format_mem_into(&mut self.fmt_buf, row.paged_pool_bytes)
+                    }
+                }
+                velt_core::EXTRA_COL_NON_PAGED_POOL => {
+                    if row.non_paged_pool_bytes == 0 {
+                        "—"
+                    } else {
+                        format_mem_into(&mut self.fmt_buf, row.non_paged_pool_bytes)
+                    }
+                }
+                velt_core::EXTRA_COL_GPU_DEDICATED => {
+                    if row.gpu_dedicated_bytes == 0 {
+                        "—"
+                    } else {
+                        color = t.text_2;
+                        format_mem_into(&mut self.fmt_buf, row.gpu_dedicated_bytes)
+                    }
+                }
+                velt_core::EXTRA_COL_GPU_SHARED => {
+                    if row.gpu_shared_bytes == 0 {
+                        "—"
+                    } else {
+                        format_mem_into(&mut self.fmt_buf, row.gpu_shared_bytes)
+                    }
+                }
+                velt_core::EXTRA_COL_COMMAND_LINE => {
+                    if row.command_line.is_empty() {
+                        "—"
+                    } else {
+                        color = t.text_2;
+                        &row.command_line
+                    }
+                }
+                velt_core::EXTRA_COL_ARCH => {
+                    if row.arch.is_empty() {
+                        "—"
+                    } else {
+                        &row.arch
+                    }
+                }
+                velt_core::EXTRA_COL_ELEVATED => {
+                    if row.is_elevated() {
+                        color = t.text_1;
+                        "是"
+                    } else {
+                        "否"
+                    }
+                }
+                velt_core::EXTRA_COL_FILE_VERSION => {
+                    if row.file_version.is_empty() {
+                        "—"
+                    } else {
+                        &row.file_version
+                    }
+                }
+                velt_core::EXTRA_COL_POWER_USAGE => {
+                    let (label, lvl) = row.power_usage_level();
+                    if lvl >= 3 {
+                        color = t.amber;
+                    } else if lvl >= 2 {
+                        color = t.text_1;
+                    }
+                    label
+                }
+                _ => "—",
+            };
+            self.painter
+                .draw_text(text, cell_r, style, spec.align, color);
+            vx += spec.width;
+        }
     }
 
     pub(crate) fn draw_col_menu(&mut self, tree_view: bool) {

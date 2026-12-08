@@ -1129,6 +1129,64 @@ fn query_file_description(exe_path: &str) -> String {
     String::new()
 }
 
+pub(crate) fn query_process_command_line(pid: u32) -> Result<String, CoreError> {
+    let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    nt::command_line(HANDLE(process.as_raw_handle()))
+}
+
+pub(crate) fn query_file_version(exe_path: &str) -> String {
+    if exe_path.is_empty() {
+        return String::new();
+    }
+    let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dummy = 0u32;
+    // SAFETY: wide is NUL-terminated.
+    let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut dummy)) };
+    if size == 0 {
+        return String::new();
+    }
+    let mut data = vec![0u8; size as usize];
+    // SAFETY: data is writable for size bytes.
+    if unsafe {
+        GetFileVersionInfoW(
+            PCWSTR(wide.as_ptr()),
+            Some(0),
+            size,
+            data.as_mut_ptr().cast::<c_void>(),
+        )
+    }
+    .is_err()
+    {
+        return String::new();
+    }
+    #[repr(C)]
+    struct VsFixedFileInfo {
+        signature: u32,
+        struc_version: u32,
+        file_version_ms: u32,
+        file_version_ls: u32,
+    }
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    // SAFETY: data holds valid version info resource; root block yields VS_FIXEDFILEINFO.
+    if unsafe { VerQueryValueW(data.as_ptr().cast::<c_void>(), w!("\\"), &mut ptr, &mut len) }
+        .as_bool()
+        && !ptr.is_null()
+        && len as usize >= size_of::<VsFixedFileInfo>()
+    {
+        // SAFETY: ptr points to at least size_of::<VsFixedFileInfo>() bytes inside data.
+        let info = unsafe { ptr.cast::<VsFixedFileInfo>().read_unaligned() };
+        if info.signature == 0xFEEF_04BD {
+            let major = info.file_version_ms >> 16;
+            let minor = info.file_version_ms & 0xFFFF;
+            let build = info.file_version_ls >> 16;
+            let rev = info.file_version_ls & 0xFFFF;
+            return format!("{major}.{minor}.{build}.{rev}");
+        }
+    }
+    String::new()
+}
+
 pub(crate) fn query_efficiency_mode(pid: u32) -> bool {
     let Ok(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
         return false;
