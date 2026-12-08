@@ -47,7 +47,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible,
-    SW_SHOWNORMAL, WS_EX_TOOLWINDOW,
+    SW_SHOWNORMAL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, s, w};
 
@@ -1204,6 +1204,32 @@ fn is_shell_host_window_class(cls_name: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_foreground_app_window(
+    is_visible: bool,
+    is_cloaked: bool,
+    ex_style: u32,
+    has_owner: bool,
+    width: i32,
+    height: i32,
+    title: &str,
+    cls_name: &str,
+) -> bool {
+    if !is_visible || is_cloaked || width <= 0 || height <= 0 {
+        return false;
+    }
+    if title.is_empty() || is_noise_window_title(title) {
+        return false;
+    }
+    if is_shell_host_window_class(cls_name) || cls_name == "ApplicationFrameWindow" {
+        return false;
+    }
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+    !has_owner || (ex_style & WS_EX_APPWINDOW.0) != 0
+}
+
 pub(crate) fn collect_window_info() -> WindowCollection {
     struct EnumState {
         candidates: HashMap<u32, Vec<(i32, String)>>,
@@ -1250,7 +1276,7 @@ pub(crate) fn collect_window_info() -> WindowCollection {
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid <= 4 || pid == std::process::id() {
+            if pid <= 4 {
                 return BOOL(1);
             }
             let mut cloaked: u32 = 0;
@@ -1286,9 +1312,12 @@ pub(crate) fn collect_window_info() -> WindowCollection {
             let owner = GetWindow(hwnd, GW_OWNER).ok();
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             let mut rc = RECT::default();
-            let has_area = GetWindowRect(hwnd, &mut rc).is_ok()
-                && (rc.right - rc.left) > 100
-                && (rc.bottom - rc.top) > 100;
+            let (win_w, win_h) = if GetWindowRect(hwnd, &mut rc).is_ok() {
+                (rc.right - rc.left, rc.bottom - rc.top)
+            } else {
+                (0, 0)
+            };
+            let has_area = win_w > 100 && win_h > 100;
 
             let mut score = 10;
             if owner.is_none() {
@@ -1314,10 +1343,16 @@ pub(crate) fn collect_window_info() -> WindowCollection {
                 String::new()
             };
             let is_app_frame = cls_name == "ApplicationFrameWindow";
-            if (ex_style & WS_EX_TOOLWINDOW.0) == 0
-                && !is_shell_host_window_class(&cls_name)
-                && !is_app_frame
-            {
+            if is_foreground_app_window(
+                true,
+                false,
+                ex_style,
+                owner.is_some(),
+                win_w,
+                win_h,
+                &title,
+                &cls_name,
+            ) {
                 st.visible_pids.insert(pid);
             }
             if is_app_frame {

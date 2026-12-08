@@ -536,3 +536,134 @@ fn io_priority_memory_priority_and_aedebug_formatting_work() -> Result<(), CoreE
     assert_eq!(args2, "999");
     Ok(())
 }
+
+#[test]
+fn foreground_window_filter_accepts_borderless_apps_and_rejects_tool_or_hidden_windows() {
+    use crate::{ProcessCategory, classify_process_category};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+
+    let velt_main = is_foreground_app_window(
+        true,
+        false,
+        0,
+        false,
+        1240,
+        780,
+        "Velt",
+        "VeltMainWindowClass",
+    );
+    assert!(velt_main);
+    assert_eq!(
+        classify_process_category(4242, "velt.exe", r"D:\Project\pulse\velt.exe", velt_main),
+        ProcessCategory::App
+    );
+
+    assert!(is_foreground_app_window(
+        true,
+        false,
+        WS_EX_APPWINDOW.0,
+        true,
+        800,
+        600,
+        "App Dialog",
+        "CustomAppWindow",
+    ));
+
+    let pill_only = is_foreground_app_window(
+        true,
+        false,
+        WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYERED.0,
+        false,
+        240,
+        36,
+        "VeltPill",
+        "VeltFloatingPillClass",
+    );
+    assert!(!pill_only);
+    assert_eq!(
+        classify_process_category(4242, "velt.exe", r"D:\Project\pulse\velt.exe", pill_only),
+        ProcessCategory::Background
+    );
+
+    assert!(!is_foreground_app_window(
+        false,
+        false,
+        0,
+        false,
+        1240,
+        780,
+        "Velt",
+        "VeltMainWindowClass",
+    ));
+    assert!(!is_foreground_app_window(
+        true,
+        true,
+        0,
+        false,
+        1240,
+        780,
+        "Settings",
+        "ApplicationFrameWindow",
+    ));
+    assert!(!is_foreground_app_window(
+        true,
+        false,
+        0,
+        false,
+        400,
+        300,
+        "",
+        "HiddenHelperWnd",
+    ));
+    assert!(!is_foreground_app_window(
+        true,
+        false,
+        0,
+        false,
+        400,
+        300,
+        "Default IME",
+        "IME",
+    ));
+    assert!(!is_foreground_app_window(
+        true,
+        false,
+        0,
+        false,
+        0,
+        0,
+        "TrayMsg",
+        "TrayDummyWnd",
+    ));
+    assert!(!is_foreground_app_window(
+        true,
+        false,
+        0,
+        true,
+        320,
+        200,
+        "Popup",
+        "OwnedPopup",
+    ));
+    assert!(!is_foreground_app_window(
+        true,
+        false,
+        0,
+        false,
+        1920,
+        1080,
+        "Program Manager",
+        "Progman",
+    ));
+    assert_eq!(
+        classify_process_category(
+            900,
+            "svchost.exe",
+            r"C:\Windows\System32\svchost.exe",
+            false
+        ),
+        ProcessCategory::Windows
+    );
+}
