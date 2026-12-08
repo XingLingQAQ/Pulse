@@ -53,8 +53,10 @@ pub use peb::{ProcessEnvInfo, inspect_process_env};
 pub use ports::{ListeningPort, PortProtocol, disconnect_tcp_port_connections};
 pub use process::{
     ModuleInfo, PriorityClass, ProcessDetail, ProcessHandleItem, ThreadInfo, ThreadState,
-    default_minidump_path, empty_working_set, inspect_process, inspect_process_handles,
-    inspect_process_modules, inspect_process_threads, resume_process, resume_thread, run_new_task,
+    default_minidump_path, empty_working_set, inspect_process, inspect_process_for_instance,
+    inspect_process_handles, inspect_process_handles_for_instance, inspect_process_modules,
+    inspect_process_modules_for_instance, inspect_process_threads,
+    inspect_process_threads_for_instance, resume_process, resume_thread, run_new_task,
     set_efficiency_mode, set_process_affinity, set_process_priority, suspend_process,
     suspend_thread, terminate_process_tree, trim_current_working_set, write_minidump,
 };

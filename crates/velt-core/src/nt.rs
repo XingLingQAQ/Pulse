@@ -382,7 +382,10 @@ fn wait_reason_name(raw: u32) -> &'static str {
     }
 }
 
-pub(super) fn query_process_threads(target_pid: u32) -> Result<Vec<ThreadInfo>, CoreError> {
+pub(super) fn query_process_threads_for_instance(
+    target_pid: u32,
+    expected_create_time: Option<i64>,
+) -> Result<Vec<ThreadInfo>, CoreError> {
     let mut buffer = vec![0u8; 64 * 1024];
     let len = query_processes(&mut buffer)?;
     let slice = buffer.get(..len).ok_or_else(invalid_data)?;
@@ -407,6 +410,11 @@ pub(super) fn query_process_threads(target_pid: u32) -> Result<Vec<ThreadInfo>, 
         let record = remaining.get(..record_length).ok_or_else(invalid_data)?;
         let pid = u32::try_from(info.unique_process_id).map_err(|_| invalid_data())?;
         if pid == target_pid {
+            if let Some(expected) = expected_create_time
+                && info.create_time != expected
+            {
+                return Err(CoreError::NotFound);
+            }
             let thread_bytes = (info.number_of_threads as usize)
                 .checked_mul(size_of::<SystemThreadInformation>())
                 .ok_or_else(invalid_data)?;

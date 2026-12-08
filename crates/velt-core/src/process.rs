@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use windows::Win32::Foundation::{
-    ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM, RECT,
+    ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, FILETIME, FreeLibrary, HANDLE, HMODULE, HWND,
+    LPARAM, RECT,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{
@@ -27,9 +28,9 @@ use windows::Win32::System::SystemInformation::{
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
     GetCurrentThreadId, GetPriorityClass, GetProcessAffinityMask, GetProcessInformation,
-    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IsWow64Process2, NORMAL_PRIORITY_CLASS, OpenProcess,
-    OpenProcessToken, OpenThread, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS,
-    PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IsWow64Process2,
+    NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken, OpenThread, PROCESS_ACCESS_RIGHTS,
+    PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
     PROCESS_SET_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_VM_READ,
@@ -109,9 +110,41 @@ fn check_control_pid(pid: u32) -> Result<(), CoreError> {
     }
 }
 
+pub(crate) fn process_create_time_from_handle(handle: HANDLE) -> Result<i64, CoreError> {
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: handle has query rights and all four FILETIME pointers are valid writable structs.
+    unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }
+        .map_err(win32_error)?;
+    Ok(((created.dwHighDateTime as i64) << 32) | (created.dwLowDateTime as i64))
+}
+
+fn verify_process_create_time(
+    handle: HANDLE,
+    expected_create_time: Option<i64>,
+) -> Result<(), CoreError> {
+    let Some(expected) = expected_create_time else {
+        return Ok(());
+    };
+    if process_create_time_from_handle(handle)? != expected {
+        return Err(CoreError::NotFound);
+    }
+    Ok(())
+}
+
 pub fn inspect_process(pid: u32) -> Result<ProcessDetail, CoreError> {
+    inspect_process_for_instance(pid, None)
+}
+
+pub fn inspect_process_for_instance(
+    pid: u32,
+    expected_create_time: Option<i64>,
+) -> Result<ProcessDetail, CoreError> {
     let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
     let handle = HANDLE(process.as_raw_handle());
+    verify_process_create_time(handle, expected_create_time)?;
     let mut path = vec![0u16; 32768];
     let mut length = path.len() as u32;
     // SAFETY: handle has query rights; path and length are writable for the supplied size.
@@ -380,7 +413,14 @@ pub struct ProcessHandleItem {
 }
 
 pub fn inspect_process_threads(pid: u32) -> Result<Vec<ThreadInfo>, CoreError> {
-    nt::query_process_threads(pid)
+    inspect_process_threads_for_instance(pid, None)
+}
+
+pub fn inspect_process_threads_for_instance(
+    pid: u32,
+    expected_create_time: Option<i64>,
+) -> Result<Vec<ThreadInfo>, CoreError> {
+    nt::query_process_threads_for_instance(pid, expected_create_time)
 }
 
 pub fn suspend_thread(tid: u32) -> Result<(), CoreError> {
@@ -417,8 +457,16 @@ pub fn resume_thread(tid: u32) -> Result<(), CoreError> {
 }
 
 pub fn inspect_process_modules(pid: u32) -> Result<Vec<ModuleInfo>, CoreError> {
+    inspect_process_modules_for_instance(pid, None)
+}
+
+pub fn inspect_process_modules_for_instance(
+    pid: u32,
+    expected_create_time: Option<i64>,
+) -> Result<Vec<ModuleInfo>, CoreError> {
     let process = open_process(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
     let handle = HANDLE(process.as_raw_handle());
+    verify_process_create_time(handle, expected_create_time)?;
     let mut modules = vec![HMODULE::default(); 256];
     let mut needed = 0u32;
     loop {
@@ -472,6 +520,18 @@ pub fn inspect_process_handles(
     pid: u32,
     ports: &[ListeningPort],
 ) -> Result<Vec<ProcessHandleItem>, CoreError> {
+    inspect_process_handles_for_instance(pid, None, ports)
+}
+
+pub fn inspect_process_handles_for_instance(
+    pid: u32,
+    expected_create_time: Option<i64>,
+    ports: &[ListeningPort],
+) -> Result<Vec<ProcessHandleItem>, CoreError> {
+    if expected_create_time.is_some() {
+        let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        verify_process_create_time(HANDLE(process.as_raw_handle()), expected_create_time)?;
+    }
     let mut items: Vec<ProcessHandleItem> = ports
         .iter()
         .filter(|p| p.pid == pid)

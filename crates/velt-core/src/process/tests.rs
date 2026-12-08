@@ -449,3 +449,39 @@ fn suspend_thread_refuses_zero_and_current_thread() {
     ));
     assert!(matches!(resume_thread(0), Err(CoreError::AccessDenied)));
 }
+
+#[test]
+fn process_instance_create_time_verification_rejects_pid_reuse()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pid = std::process::id();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle valid for the current process.
+    let actual_create_time = process_create_time_from_handle(unsafe {
+        windows::Win32::System::Threading::GetCurrentProcess()
+    })?;
+    let wrong_create_time = actual_create_time.wrapping_add(1);
+
+    assert!(inspect_process_for_instance(pid, Some(actual_create_time)).is_ok());
+    assert!(matches!(
+        inspect_process_for_instance(pid, Some(wrong_create_time)),
+        Err(CoreError::NotFound)
+    ));
+
+    assert!(inspect_process_modules_for_instance(pid, Some(actual_create_time)).is_ok());
+    assert!(matches!(
+        inspect_process_modules_for_instance(pid, Some(wrong_create_time)),
+        Err(CoreError::NotFound)
+    ));
+
+    assert!(inspect_process_threads_for_instance(pid, Some(actual_create_time)).is_ok());
+    assert!(matches!(
+        inspect_process_threads_for_instance(pid, Some(wrong_create_time)),
+        Err(CoreError::NotFound)
+    ));
+
+    assert!(inspect_process_handles_for_instance(pid, Some(actual_create_time), &[]).is_ok());
+    assert!(matches!(
+        inspect_process_handles_for_instance(pid, Some(wrong_create_time), &[]),
+        Err(CoreError::NotFound)
+    ));
+    Ok(())
+}
