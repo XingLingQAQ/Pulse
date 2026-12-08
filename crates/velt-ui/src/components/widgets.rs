@@ -1,0 +1,389 @@
+//! Reusable stateless widget helpers (buttons, badges, cards, segmented bars, switches, text inputs, chevrons).
+
+use std::cell::Cell;
+
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+
+use crate::painter::{FontStyle, Painter, Rect, TextAlign};
+use crate::theme::{Theme, ThemeMode};
+use crate::{HitRegion, UiAction, fade_color, lerp_color};
+
+/// Draws an expand/collapse chevron vector icon via the painter.
+#[inline]
+pub fn draw_chevron(painter: &Painter, rect: Rect, expanded: bool, color: D2D1_COLOR_F) {
+    painter.draw_chevron(rect, expanded, color);
+}
+
+/// Draws a rounded card container and returns the inner `body` rectangle.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_card(
+    painter: &Painter,
+    rect: Rect,
+    radius: f32,
+    bg: D2D1_COLOR_F,
+    border: D2D1_COLOR_F,
+    pad_x: f32,
+    pad_y: f32,
+) -> Rect {
+    painter.fill_rounded_rect(rect, radius, bg);
+    painter.stroke_rounded_rect(rect, radius, 1.0, border);
+    Rect::new(
+        rect.x + pad_x,
+        rect.y + pad_y,
+        (rect.w - pad_x * 2.0).max(0.0),
+        (rect.h - pad_y * 2.0).max(0.0),
+    )
+}
+
+/// Draws a compact outlined monospace badge.
+pub fn draw_mini_badge(painter: &Painter, theme: Theme, rect: Rect, text: &str) {
+    painter.stroke_rounded_rect(rect, 5.0, 1.0, theme.border_strong);
+    painter.draw_text(
+        text,
+        rect,
+        FontStyle::SmallMono,
+        TextAlign::Center,
+        theme.text_2,
+    );
+}
+
+/// Draws a filled pill/capsule badge with optional border.
+pub fn draw_pill_badge(
+    painter: &Painter,
+    rect: Rect,
+    text: &str,
+    bg: D2D1_COLOR_F,
+    fg: D2D1_COLOR_F,
+    border: Option<D2D1_COLOR_F>,
+    font: FontStyle,
+) {
+    let radius = (rect.h * 0.5).max(4.0);
+    painter.fill_rounded_rect(rect, radius, bg);
+    if let Some(stroke) = border {
+        painter.stroke_rounded_rect(rect, radius, 1.0, stroke);
+    }
+    painter.draw_text(text, rect, font, TextAlign::Center, fg);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_outline_btn(
+    painter: &Painter,
+    theme: Theme,
+    hover_pos: (f32, f32),
+    mouse_down: bool,
+    hit_regions: &mut Vec<HitRegion>,
+    rect: Rect,
+    label: &str,
+    active: bool,
+    danger: bool,
+    action: UiAction,
+    allow_hover: bool,
+    alpha: f32,
+    font: FontStyle,
+) {
+    let hovered = allow_hover && rect.contains(hover_pos.0, hover_pos.1);
+    let pressed = hovered && mouse_down;
+    if pressed {
+        painter.fill_rounded_rect(rect, 6.0, fade_color(theme.selected, alpha));
+    } else if active {
+        painter.fill_rounded_rect(rect, 6.0, fade_color(theme.accent_soft, alpha));
+    } else if hovered {
+        painter.fill_rounded_rect(rect, 6.0, fade_color(theme.hover, alpha));
+    }
+    painter.stroke_rounded_rect(
+        rect,
+        6.0,
+        1.0,
+        fade_color(
+            if active || hovered {
+                theme.accent
+            } else {
+                theme.border_strong
+            },
+            alpha,
+        ),
+    );
+    painter.draw_text(
+        label,
+        rect,
+        font,
+        TextAlign::Center,
+        fade_color(
+            if danger && hovered {
+                theme.danger
+            } else if active || hovered {
+                theme.text_1
+            } else {
+                theme.text_2
+            },
+            alpha,
+        ),
+    );
+    hit_regions.push(HitRegion { rect, action });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_primary_btn(
+    painter: &Painter,
+    theme: Theme,
+    hover_pos: (f32, f32),
+    mouse_down: bool,
+    hit_regions: &mut Vec<HitRegion>,
+    rect: Rect,
+    label: &str,
+    action: UiAction,
+    allow_hover: bool,
+    alpha: f32,
+) {
+    let hovered = allow_hover && rect.contains(hover_pos.0, hover_pos.1);
+    let mut bg = theme.accent;
+    if hovered && mouse_down {
+        bg.a = 0.72 * alpha;
+    } else if hovered {
+        bg.a = 0.86 * alpha;
+    } else {
+        bg.a *= alpha;
+    }
+    painter.fill_rounded_rect(rect, 6.0, bg);
+    painter.draw_text(
+        label,
+        rect,
+        FontStyle::Small,
+        TextAlign::Center,
+        fade_color(theme.accent_inv, alpha),
+    );
+    hit_regions.push(HitRegion { rect, action });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_segmented_two(
+    painter: &Painter,
+    theme: Theme,
+    hover_pos: (f32, f32),
+    allow_hover: bool,
+    hit_regions: &mut Vec<HitRegion>,
+    track_r: Rect,
+    first_w: f32,
+    first_label: &str,
+    second_label: &str,
+    first_active: bool,
+    anim_t: f32,
+    first_action: UiAction,
+    second_action: UiAction,
+) {
+    let pad = 3.0;
+    let gap = 2.0;
+    let seg_h = (track_r.h - pad * 2.0).round();
+    let seg1_r = Rect::new(
+        (track_r.x + pad).round(),
+        (track_r.y + pad).round(),
+        first_w.round(),
+        seg_h,
+    );
+    let seg2_w = (track_r.w - pad * 2.0 - first_w - gap).max(20.0).round();
+    let seg2_r = Rect::new(
+        (seg1_r.x + seg1_r.w + gap).round(),
+        (track_r.y + pad).round(),
+        seg2_w,
+        seg_h,
+    );
+
+    painter.fill_rounded_rect(track_r, 7.0, theme.track);
+    painter.stroke_rounded_rect(track_r, 7.0, 1.0, theme.border);
+
+    let clamped = anim_t.clamp(0.0, 1.0);
+    let thumb_r = Rect::new(
+        (seg1_r.x + (seg2_r.x - seg1_r.x) * clamped).round(),
+        seg1_r.y,
+        (seg1_r.w + (seg2_r.w - seg1_r.w) * clamped).round(),
+        seg_h,
+    );
+
+    for (seg_r, active) in [(seg1_r, first_active), (seg2_r, !first_active)] {
+        let hovered = allow_hover && seg_r.contains(hover_pos.0, hover_pos.1);
+        if !active && hovered {
+            painter.fill_rounded_rect(seg_r, 5.0, theme.hover);
+        }
+    }
+
+    painter.fill_rounded_rect(thumb_r, 5.0, theme.surface);
+    painter.stroke_rounded_rect(thumb_r, 5.0, 1.0, theme.border);
+
+    for (seg_r, label, active, action) in [
+        (seg1_r, first_label, first_active, first_action),
+        (seg2_r, second_label, !first_active, second_action),
+    ] {
+        painter.draw_text(
+            label,
+            seg_r,
+            FontStyle::Small,
+            TextAlign::Center,
+            if active { theme.text_1 } else { theme.text_2 },
+        );
+        hit_regions.push(HitRegion {
+            rect: seg_r,
+            action,
+        });
+    }
+}
+
+pub(crate) fn draw_pill_switch(
+    painter: &Painter,
+    theme: Theme,
+    hit_regions: &mut Vec<HitRegion>,
+    sw_r: Rect,
+    pos: f32,
+    action: UiAction,
+) {
+    let pos = pos.clamp(0.0, 1.0);
+    let track_col = lerp_color(theme.border_strong, theme.accent, pos);
+    let knob_col = lerp_color(theme.ink_inv, theme.accent_inv, pos);
+    painter.fill_rounded_rect(sw_r, 9.0, track_col);
+    let knob_x = sw_r.x + 9.0 + 14.0 * pos;
+    painter.fill_circle(knob_x, sw_r.y + 9.0, 7.0, knob_col);
+    hit_regions.push(HitRegion { rect: sw_r, action });
+}
+
+pub fn draw_kv(painter: &Painter, theme: Theme, r: Rect, k: &str, v: &str, mono: bool) {
+    painter.draw_text(
+        k,
+        Rect::new(r.x, r.y, r.w, 14.0),
+        FontStyle::Small,
+        TextAlign::Left,
+        theme.text_3,
+    );
+    painter.draw_text(
+        v,
+        Rect::new(r.x, r.y + 16.0, r.w - 4.0, 18.0),
+        if mono {
+            FontStyle::SmallMono
+        } else {
+            FontStyle::Small
+        },
+        TextAlign::Left,
+        theme.text_1,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_with_caret_sel(
+    painter: &Painter,
+    theme: Theme,
+    text_selected_all: bool,
+    window_focused: bool,
+    caret_visible: bool,
+    search_text_overflow: &Cell<f32>,
+    active_ime_pos: &Cell<Option<(f32, f32)>>,
+    text: &str,
+    placeholder: &str,
+    rect: Rect,
+    style: FontStyle,
+    focused: bool,
+    alpha: f32,
+    search_state: Option<(usize, Option<(usize, usize)>)>,
+) {
+    painter.push_clip(rect);
+    let mut overflow = 0.0_f32;
+    let caret_pos = search_state.map_or(text.len(), |(c, _)| c.min(text.len()));
+    let sel_range = search_state.map(|(_, s)| s).unwrap_or_else(|| {
+        (focused && text_selected_all && !text.is_empty()).then_some((0, text.len()))
+    });
+
+    if text.is_empty() {
+        if !focused {
+            painter.draw_text(
+                placeholder,
+                rect,
+                style,
+                TextAlign::Left,
+                fade_color(theme.text_3, alpha),
+            );
+        }
+    } else {
+        let text_w = painter.measure_text_width(text, style);
+        let caret_w = if caret_pos == text.len() {
+            text_w
+        } else {
+            painter.measure_text_width(&text[..caret_pos], style)
+        };
+        let max_overflow = (text_w - (rect.w - 3.0)).max(0.0);
+        if search_state.is_some() {
+            let prev = search_text_overflow.get().clamp(0.0, max_overflow);
+            overflow = if caret_w - prev > (rect.w - 4.0).max(0.0) {
+                (caret_w - (rect.w - 4.0).max(0.0)).min(max_overflow)
+            } else if caret_w < prev {
+                caret_w.max(0.0)
+            } else {
+                prev
+            };
+        } else {
+            overflow = max_overflow;
+        }
+        let text_rect = Rect::new(rect.x - overflow, rect.y, text_w + 8.0, rect.h);
+        if let Some((s0, s1)) = sel_range
+            && s1 > s0
+        {
+            let x0 = painter.measure_text_width(&text[..s0], style);
+            let x1 = if s1 == text.len() {
+                text_w
+            } else {
+                painter.measure_text_width(&text[..s1], style)
+            };
+            let sel_h = match style {
+                FontStyle::Small | FontStyle::SmallMono => 16.0,
+                _ => 18.0,
+            };
+            let sel_y = (rect.y + (rect.h - sel_h) * 0.5).round();
+            let sel_a = if theme.mode == ThemeMode::Dark {
+                0.34
+            } else {
+                0.22
+            };
+            painter.fill_rounded_rect(
+                Rect::new(
+                    (rect.x - overflow + x0).round(),
+                    sel_y,
+                    (x1 - x0).ceil().max(4.0),
+                    sel_h,
+                ),
+                3.0,
+                fade_color(theme.accent, sel_a * alpha),
+            );
+        }
+        painter.draw_text(
+            text,
+            text_rect,
+            style,
+            TextAlign::Left,
+            fade_color(theme.text_1, alpha),
+        );
+    }
+    if search_state.is_some() {
+        search_text_overflow.set(overflow);
+    }
+    if focused {
+        let caret_w = if text.is_empty() || caret_pos == 0 {
+            0.0
+        } else {
+            painter.measure_text_width(&text[..caret_pos], style)
+        };
+        let caret_x = (rect.x - overflow + caret_w)
+            .clamp(rect.x, (rect.x + rect.w - 2.0).max(rect.x))
+            .round()
+            + 0.25;
+        let caret_h = match style {
+            FontStyle::Small | FontStyle::SmallMono => 14.0,
+            _ => 16.0,
+        };
+        let caret_y = (rect.y + (rect.h - caret_h) * 0.5).round();
+        active_ime_pos.set(Some((caret_x, caret_y + caret_h + 2.0)));
+        let has_nonempty_sel = sel_range.is_some_and(|(s0, s1)| s1 > s0);
+        if window_focused && caret_visible && !has_nonempty_sel {
+            painter.fill_rect(
+                Rect::new(caret_x, caret_y, 1.5, caret_h),
+                fade_color(theme.ink, alpha),
+            );
+        }
+    }
+    painter.pop_clip();
+}

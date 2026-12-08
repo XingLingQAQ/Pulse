@@ -3,6 +3,7 @@
 //! Renders the main window, virtualized tables, performance charts, and floating pill
 //! with hardware-first Direct2D and automatic software rasterization fallback.
 
+pub mod components;
 pub mod menu;
 pub mod painter;
 pub mod pill;
@@ -18,6 +19,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
+use components::scroll::ScrollState;
+use components::widgets;
 use painter::{ChartColors, FontStyle, Painter, Rect, RenderPreference, SidebarIcon, TextAlign};
 use taffy::prelude::*;
 use theme::{AccentColor, MetricKind, Theme, ThemeMode};
@@ -394,19 +397,19 @@ struct ContextMenuState {
 }
 
 #[derive(Debug, Clone)]
-struct HitRegion {
+pub(crate) struct HitRegion {
     rect: Rect,
     action: UiAction,
 }
 
 #[derive(Debug, Clone)]
-struct DoubleClickRegion {
+pub(crate) struct DoubleClickRegion {
     rect: Rect,
     action: DoubleClickAction,
 }
 
 #[derive(Debug, Clone)]
-struct RClickRegion {
+pub(crate) struct RClickRegion {
     rect: Rect,
     title: Range<usize>,
     target: ContextTarget,
@@ -438,8 +441,7 @@ pub struct VeltUi {
     pub search_dragging: bool,
     pub text_selected_all: bool,
     pub caret_visible: bool,
-    pub scroll_offset: f32,
-    pub scroll_target: f32,
+    pub list_scroll: ScrollState,
     pub hover_pos: (f32, f32),
     pub mouse_down: bool,
     pub width: f32,
@@ -603,20 +605,12 @@ pub struct VeltUi {
     net_stats_bottom_y: f32,
     #[cfg(test)]
     net_adapter_panel_y: f32,
-    list_viewport: Rect,
-    list_content_h: f32,
     col_widths: [[Option<f32>; 8]; 5],
     col_dividers: Vec<ColDivider>,
     drawer_edge_x: Option<(f32, f32, f32)>,
     drawer_panel_rect: Rect,
     resize_drag: Option<ResizeDrag>,
-    drawer_viewport: Rect,
-    drawer_content_h: f32,
-    drawer_scroll_offset: f32,
-    drawer_scroll_target: f32,
-    scrollbar_thumb: Rect,
-    scrollbar_dragging: bool,
-    scrollbar_drag_offset: f32,
+    pub(crate) drawer_scroll: ScrollState,
     context_menu: ContextMenuState,
     context_menu_scroll: f32,
     pub window_focused: bool,
@@ -792,8 +786,7 @@ impl VeltUi {
             search_sel_anchor: None,
             search_dragging: false,
             text_selected_all: false,
-            scroll_offset: 0.0,
-            scroll_target: 0.0,
+            list_scroll: ScrollState::default(),
             hover_pos: (-1.0, -1.0),
             mouse_down: false,
             width: 1240.0,
@@ -955,20 +948,12 @@ impl VeltUi {
             net_stats_bottom_y: 0.0,
             #[cfg(test)]
             net_adapter_panel_y: 0.0,
-            list_viewport: Rect::default(),
-            list_content_h: 0.0,
             col_widths: [[None; 8]; 5],
             col_dividers: Vec::with_capacity(24),
             drawer_edge_x: None,
             drawer_panel_rect: Rect::default(),
             resize_drag: None,
-            drawer_viewport: Rect::default(),
-            drawer_content_h: 0.0,
-            drawer_scroll_offset: 0.0,
-            drawer_scroll_target: 0.0,
-            scrollbar_thumb: Rect::default(),
-            scrollbar_dragging: false,
-            scrollbar_drag_offset: 0.0,
+            drawer_scroll: ScrollState::default(),
             context_menu: ContextMenuState::default(),
             context_menu_scroll: 0.0,
             window_focused: true,
@@ -1223,23 +1208,24 @@ impl VeltUi {
             return;
         }
         let stride = self.row_height() + 1.0;
-        let top_idx = (self.scroll_target / stride).floor().max(0.0) as usize;
-        let anchor = if same_view_params && self.scroll_target > 0.5 && !self.scrollbar_dragging {
-            self.cached_proc_items.get(top_idx).map(|item| {
-                if let Some(hdr) = item.category_header {
-                    (Some(hdr.category), 0, 0, false)
-                } else {
-                    (
-                        None,
-                        item.row.pid,
-                        item.row.create_time,
-                        item.is_group_child,
-                    )
-                }
-            })
-        } else {
-            None
-        };
+        let top_idx = (self.list_scroll.target / stride).floor().max(0.0) as usize;
+        let anchor =
+            if same_view_params && self.list_scroll.target > 0.5 && !self.list_scroll.dragging {
+                self.cached_proc_items.get(top_idx).map(|item| {
+                    if let Some(hdr) = item.category_header {
+                        (Some(hdr.category), 0, 0, false)
+                    } else {
+                        (
+                            None,
+                            item.row.pid,
+                            item.row.create_time,
+                            item.is_group_child,
+                        )
+                    }
+                })
+            } else {
+                None
+            };
         let key = (
             state.view_rev,
             state.mode,
@@ -1264,10 +1250,10 @@ impl VeltUi {
             && new_idx != top_idx
         {
             let max_scroll =
-                (next_items.len() as f32 * stride + 8.0 - self.list_viewport.h).max(0.0);
+                (next_items.len() as f32 * stride + 8.0 - self.list_scroll.viewport.h).max(0.0);
             let delta = (new_idx as f32 - top_idx as f32) * stride;
-            self.scroll_target = (self.scroll_target + delta).clamp(0.0, max_scroll);
-            self.scroll_offset = (self.scroll_offset + delta).clamp(0.0, max_scroll);
+            self.list_scroll.target = (self.list_scroll.target + delta).clamp(0.0, max_scroll);
+            self.list_scroll.offset = (self.list_scroll.offset + delta).clamp(0.0, max_scroll);
         }
         self.cached_proc_items = next_items;
         self.selected_row_key = None;
@@ -1396,8 +1382,8 @@ impl VeltUi {
     }
 
     pub fn reset_scroll(&mut self) {
-        self.scroll_offset = 0.0;
-        self.scroll_target = 0.0;
+        self.list_scroll.offset = 0.0;
+        self.list_scroll.target = 0.0;
     }
 
     pub fn set_settings_category(&mut self, idx: usize) {
@@ -1409,16 +1395,16 @@ impl VeltUi {
         let items = state.visible_process_items();
         if let Some(idx) = items.iter().position(|item| item.row.pid == pid) {
             let stride = self.row_height() + 1.0;
-            let view_h = self.list_viewport.h.max(200.0);
+            let view_h = self.list_scroll.viewport.h.max(200.0);
             let y = (idx as f32 * stride - view_h * 0.35).max(0.0);
-            self.scroll_offset = y;
-            self.scroll_target = y;
+            self.list_scroll.offset = y;
+            self.list_scroll.target = y;
         }
     }
 
     pub fn reset_drawer_scroll(&mut self) {
-        self.drawer_scroll_offset = 0.0;
-        self.drawer_scroll_target = 0.0;
+        self.drawer_scroll.offset = 0.0;
+        self.drawer_scroll.target = 0.0;
     }
 
     pub fn trigger_tab_fade(&mut self) {
@@ -1483,15 +1469,11 @@ impl VeltUi {
     }
 
     fn clamp_list_scroll(&mut self, viewport_h: f32, content_h: f32) {
-        let max_scroll = (content_h - viewport_h).max(0.0);
-        self.scroll_offset = self.scroll_offset.clamp(0.0, max_scroll);
-        self.scroll_target = self.scroll_target.clamp(0.0, max_scroll);
+        self.list_scroll.clamp(viewport_h, content_h);
     }
 
     fn clamp_drawer_scroll(&mut self, viewport_h: f32, content_h: f32) {
-        let max_scroll = (content_h - viewport_h).max(0.0);
-        self.drawer_scroll_offset = self.drawer_scroll_offset.clamp(0.0, max_scroll);
-        self.drawer_scroll_target = self.drawer_scroll_target.clamp(0.0, max_scroll);
+        self.drawer_scroll.clamp(viewport_h, content_h);
     }
 
     fn clip_regions_since(
@@ -1501,33 +1483,15 @@ impl VeltUi {
         rclick_start: usize,
         clip: Rect,
     ) {
-        let mut i = hit_start;
-        while i < self.hit_regions.len() {
-            if let Some(clipped) = self.hit_regions[i].rect.intersect(clip) {
-                self.hit_regions[i].rect = clipped;
-                i += 1;
-            } else {
-                self.hit_regions.remove(i);
-            }
-        }
-        let mut i = dbl_start;
-        while i < self.dbl_regions.len() {
-            if let Some(clipped) = self.dbl_regions[i].rect.intersect(clip) {
-                self.dbl_regions[i].rect = clipped;
-                i += 1;
-            } else {
-                self.dbl_regions.remove(i);
-            }
-        }
-        let mut i = rclick_start;
-        while i < self.rclick_regions.len() {
-            if let Some(clipped) = self.rclick_regions[i].rect.intersect(clip) {
-                self.rclick_regions[i].rect = clipped;
-                i += 1;
-            } else {
-                self.rclick_regions.remove(i);
-            }
-        }
+        ScrollState::clip_regions_since(
+            &mut self.hit_regions,
+            &mut self.dbl_regions,
+            &mut self.rclick_regions,
+            hit_start,
+            dbl_start,
+            rclick_start,
+            clip,
+        );
     }
 
     pub fn search_selection_range(&self, text_len: usize) -> Option<(usize, usize)> {
@@ -1646,112 +1610,22 @@ impl VeltUi {
         alpha: f32,
         search_state: Option<(usize, Option<(usize, usize)>)>,
     ) {
-        let t = self.theme;
-        self.painter.push_clip(rect);
-        let mut overflow = 0.0_f32;
-        let caret_pos = search_state.map_or(text.len(), |(c, _)| c.min(text.len()));
-        let sel_range = search_state.map(|(_, s)| s).unwrap_or_else(|| {
-            (focused && self.text_selected_all && !text.is_empty()).then_some((0, text.len()))
-        });
-
-        if text.is_empty() {
-            if !focused {
-                self.painter.draw_text(
-                    placeholder,
-                    rect,
-                    style,
-                    TextAlign::Left,
-                    fade_color(t.text_3, alpha),
-                );
-            }
-        } else {
-            let text_w = self.painter.measure_text_width(text, style);
-            let caret_w = if caret_pos == text.len() {
-                text_w
-            } else {
-                self.painter.measure_text_width(&text[..caret_pos], style)
-            };
-            let max_overflow = (text_w - (rect.w - 3.0)).max(0.0);
-            if search_state.is_some() {
-                let prev = self.search_text_overflow.get().clamp(0.0, max_overflow);
-                overflow = if caret_w - prev > (rect.w - 4.0).max(0.0) {
-                    (caret_w - (rect.w - 4.0).max(0.0)).min(max_overflow)
-                } else if caret_w < prev {
-                    caret_w.max(0.0)
-                } else {
-                    prev
-                };
-            } else {
-                overflow = max_overflow;
-            }
-            let text_rect = Rect::new(rect.x - overflow, rect.y, text_w + 8.0, rect.h);
-            if let Some((s0, s1)) = sel_range
-                && s1 > s0
-            {
-                let x0 = self.painter.measure_text_width(&text[..s0], style);
-                let x1 = if s1 == text.len() {
-                    text_w
-                } else {
-                    self.painter.measure_text_width(&text[..s1], style)
-                };
-                let sel_h = match style {
-                    FontStyle::Small | FontStyle::SmallMono => 16.0,
-                    _ => 18.0,
-                };
-                let sel_y = (rect.y + (rect.h - sel_h) * 0.5).round();
-                let sel_a = if t.mode == ThemeMode::Dark {
-                    0.34
-                } else {
-                    0.22
-                };
-                self.painter.fill_rounded_rect(
-                    Rect::new(
-                        (rect.x - overflow + x0).round(),
-                        sel_y,
-                        (x1 - x0).ceil().max(4.0),
-                        sel_h,
-                    ),
-                    3.0,
-                    fade_color(t.accent, sel_a * alpha),
-                );
-            }
-            self.painter.draw_text(
-                text,
-                text_rect,
-                style,
-                TextAlign::Left,
-                fade_color(t.text_1, alpha),
-            );
-        }
-        if search_state.is_some() {
-            self.search_text_overflow.set(overflow);
-        }
-        if focused {
-            let caret_w = if text.is_empty() || caret_pos == 0 {
-                0.0
-            } else {
-                self.painter.measure_text_width(&text[..caret_pos], style)
-            };
-            let caret_x = (rect.x - overflow + caret_w)
-                .clamp(rect.x, (rect.x + rect.w - 2.0).max(rect.x))
-                .round()
-                + 0.25;
-            let caret_h = match style {
-                FontStyle::Small | FontStyle::SmallMono => 14.0,
-                _ => 16.0,
-            };
-            let caret_y = (rect.y + (rect.h - caret_h) * 0.5).round();
-            self.active_ime_pos
-                .set(Some((caret_x, caret_y + caret_h + 2.0)));
-            let has_nonempty_sel = sel_range.is_some_and(|(s0, s1)| s1 > s0);
-            if self.window_focused && self.caret_visible && !has_nonempty_sel {
-                self.painter.fill_rect(
-                    Rect::new(caret_x, caret_y, 1.5, caret_h),
-                    fade_color(t.ink, alpha),
-                );
-            }
-        }
-        self.painter.pop_clip();
+        widgets::draw_text_with_caret_sel(
+            &self.painter,
+            self.theme,
+            self.text_selected_all,
+            self.window_focused,
+            self.caret_visible,
+            &self.search_text_overflow,
+            &self.active_ime_pos,
+            text,
+            placeholder,
+            rect,
+            style,
+            focused,
+            alpha,
+            search_state,
+        );
     }
 
     pub fn take_pending_icons(&mut self) -> Vec<String> {
@@ -1812,14 +1686,15 @@ impl VeltUi {
         let changed = action != self.last_hover_action
             || row_idx != self.last_hover_row
             || history_idx != self.history_hover_idx
-            || self.scrollbar_thumb.contains(x, y)
-                != self.scrollbar_thumb.contains(old_pos.0, old_pos.1);
+            || self.list_scroll.thumb.contains(x, y)
+                != self.list_scroll.thumb.contains(old_pos.0, old_pos.1);
         self.history_hover_idx = history_idx;
         self.last_hover_action = action;
         self.last_hover_row = row_idx;
         changed
     }
 
+    #[inline]
     fn apply_scroll_input(
         offset: &mut f32,
         target: &mut f32,
@@ -1827,33 +1702,18 @@ impl VeltUi {
         delta: f32,
         immediate: bool,
     ) -> bool {
-        let prev_offset = *offset;
-        let prev_target = *target;
-        let next = (*target + delta).clamp(0.0, max_scroll);
-        *target = if next <= 0.01 { 0.0 } else { next };
-        if immediate {
-            *offset = *target;
-        } else {
-            let diff = *target - *offset;
-            if diff.abs() <= 0.5 {
-                *offset = *target;
-            } else {
-                *offset += diff * 0.35;
-            }
-        }
-        (*offset - prev_offset).abs() > 0.001
-            || (*target - prev_target).abs() > 0.001
-            || (*offset - *target).abs() > 0.01
+        ScrollState::apply_scroll_input(offset, target, max_scroll, delta, immediate)
     }
 
     pub fn scroll(&mut self, wheel_steps: f32, total_rows: usize) -> bool {
         let content_h = self
-            .list_content_h
+            .list_scroll
+            .content_h
             .max((total_rows as f32) * (self.row_height() + 1.0));
-        let max_scroll = (content_h - self.list_viewport.h).max(0.0);
+        let max_scroll = (content_h - self.list_scroll.viewport.h).max(0.0);
         Self::apply_scroll_input(
-            &mut self.scroll_offset,
-            &mut self.scroll_target,
+            &mut self.list_scroll.offset,
+            &mut self.list_scroll.target,
             max_scroll,
             -wheel_steps * 84.0,
             false,
@@ -1890,11 +1750,12 @@ impl VeltUi {
             return false;
         }
         if self.drawer_panel_rect.w > 0.0 && self.drawer_panel_rect.contains(x, y) {
-            if self.drawer_viewport.w > 0.0 {
-                let max_scroll = (self.drawer_content_h - self.drawer_viewport.h).max(0.0);
+            if self.drawer_scroll.viewport.w > 0.0 {
+                let max_scroll =
+                    (self.drawer_scroll.content_h - self.drawer_scroll.viewport.h).max(0.0);
                 return Self::apply_scroll_input(
-                    &mut self.drawer_scroll_offset,
-                    &mut self.drawer_scroll_target,
+                    &mut self.drawer_scroll.offset,
+                    &mut self.drawer_scroll.target,
                     max_scroll,
                     -wheel_steps * 72.0,
                     false,
@@ -1902,7 +1763,7 @@ impl VeltUi {
             }
             return false;
         }
-        if self.list_viewport.w > 0.0 && self.list_viewport.contains(x, y) {
+        if self.list_scroll.viewport.w > 0.0 && self.list_scroll.viewport.contains(x, y) {
             return self.scroll(wheel_steps, total_rows);
         }
         false
@@ -1910,25 +1771,27 @@ impl VeltUi {
 
     pub fn scroll_by_page(&mut self, pages: f32, total_rows: usize) -> bool {
         let content_h = self
-            .list_content_h
+            .list_scroll
+            .content_h
             .max((total_rows as f32) * (self.row_height() + 1.0));
-        let max_scroll = (content_h - self.list_viewport.h).max(0.0);
-        let step = (self.list_viewport.h * 0.85).max(self.row_height() * 4.0);
-        let prev = self.scroll_offset;
-        self.scroll_offset = (self.scroll_offset + pages * step).clamp(0.0, max_scroll);
-        self.scroll_target = self.scroll_offset;
-        (self.scroll_offset - prev).abs() > 0.01
+        let max_scroll = (content_h - self.list_scroll.viewport.h).max(0.0);
+        let step = (self.list_scroll.viewport.h * 0.85).max(self.row_height() * 4.0);
+        let prev = self.list_scroll.offset;
+        self.list_scroll.offset = (self.list_scroll.offset + pages * step).clamp(0.0, max_scroll);
+        self.list_scroll.target = self.list_scroll.offset;
+        (self.list_scroll.offset - prev).abs() > 0.01
     }
 
     pub fn scroll_to_edge(&mut self, bottom: bool, total_rows: usize) -> bool {
         let content_h = self
-            .list_content_h
+            .list_scroll
+            .content_h
             .max((total_rows as f32) * (self.row_height() + 1.0));
-        let max_scroll = (content_h - self.list_viewport.h).max(0.0);
-        let prev = self.scroll_offset;
-        self.scroll_offset = if bottom { max_scroll } else { 0.0 };
-        self.scroll_target = self.scroll_offset;
-        (self.scroll_offset - prev).abs() > 0.01
+        let max_scroll = (content_h - self.list_scroll.viewport.h).max(0.0);
+        let prev = self.list_scroll.offset;
+        self.list_scroll.offset = if bottom { max_scroll } else { 0.0 };
+        self.list_scroll.target = self.list_scroll.offset;
+        (self.list_scroll.offset - prev).abs() > 0.01
     }
 
     pub fn is_resize_hover(&self, x: f32, y: f32) -> bool {
@@ -2213,16 +2076,16 @@ impl VeltUi {
     }
 
     pub fn ensure_row_visible(&mut self, row_index: usize) {
-        if self.list_viewport.h <= 0.0 {
+        if self.list_scroll.viewport.h <= 0.0 {
             return;
         }
         let stride = self.row_height() + 1.0;
         let top = row_index as f32 * stride;
         let bottom = top + self.row_height() + 4.0;
-        if top < self.scroll_target {
-            self.scroll_target = top;
-        } else if bottom > self.scroll_target + self.list_viewport.h {
-            self.scroll_target = (bottom - self.list_viewport.h).max(0.0);
+        if top < self.list_scroll.target {
+            self.list_scroll.target = top;
+        } else if bottom > self.list_scroll.target + self.list_scroll.viewport.h {
+            self.list_scroll.target = (bottom - self.list_scroll.viewport.h).max(0.0);
         }
     }
 
@@ -2230,34 +2093,15 @@ impl VeltUi {
         if self.any_overlay_open() || self.col_menu_open {
             return false;
         }
-        if self.scrollbar_thumb.w > 0.0 && self.scrollbar_thumb.contains(x, y) {
-            self.scrollbar_dragging = true;
-            self.scrollbar_drag_offset = y - self.scrollbar_thumb.y;
-            return true;
-        }
-        false
+        self.list_scroll.start_drag(x, y)
     }
 
     pub fn drag_scrollbar(&mut self, y: f32) -> bool {
-        if !self.scrollbar_dragging {
-            return false;
-        }
-        let max_scroll = (self.list_content_h - self.list_viewport.h).max(0.0);
-        let track_h = (self.list_viewport.h - self.scrollbar_thumb.h).max(1.0);
-        let rel = ((y - self.scrollbar_drag_offset) - self.list_viewport.y).clamp(0.0, track_h);
-        let ratio = rel / track_h;
-        let delta = ratio * max_scroll - self.scroll_target;
-        Self::apply_scroll_input(
-            &mut self.scroll_offset,
-            &mut self.scroll_target,
-            max_scroll,
-            delta,
-            true,
-        )
+        self.list_scroll.drag(y)
     }
 
     pub fn stop_scrollbar_drag(&mut self) {
-        self.scrollbar_dragging = false;
+        self.list_scroll.stop_drag();
     }
 
     pub fn tick_animations(&mut self, state: &AppState) -> (bool, bool) {
@@ -2281,8 +2125,8 @@ impl VeltUi {
             self.anim_kpi_pct,
             self.anim_mem_comp,
             self.tab_fade,
-            self.scroll_offset,
-            self.drawer_scroll_offset,
+            self.list_scroll.offset,
+            self.drawer_scroll.offset,
         );
         let switch_before = self.switch_anim;
         let toast_before = (self.toast_alpha, self.status_toast.is_some());
@@ -2382,27 +2226,28 @@ impl VeltUi {
         active |= step_toward(&mut self.tab_fade, 1.0, fast_decay);
 
         let snap_eps = 0.5 / ((self.painter.dpi().max(96) as f32) / 96.0);
-        if (self.scroll_offset - self.scroll_target).abs() > snap_eps {
-            self.scroll_offset += (self.scroll_target - self.scroll_offset) * scroll_decay;
-            if (self.scroll_offset - self.scroll_target).abs() <= snap_eps {
-                self.scroll_offset = self.scroll_target;
+        if (self.list_scroll.offset - self.list_scroll.target).abs() > snap_eps {
+            self.list_scroll.offset +=
+                (self.list_scroll.target - self.list_scroll.offset) * scroll_decay;
+            if (self.list_scroll.offset - self.list_scroll.target).abs() <= snap_eps {
+                self.list_scroll.offset = self.list_scroll.target;
             } else {
                 active = true;
             }
         } else {
-            self.scroll_offset = self.scroll_target;
+            self.list_scroll.offset = self.list_scroll.target;
         }
 
-        if (self.drawer_scroll_offset - self.drawer_scroll_target).abs() > snap_eps {
-            self.drawer_scroll_offset +=
-                (self.drawer_scroll_target - self.drawer_scroll_offset) * scroll_decay;
-            if (self.drawer_scroll_offset - self.drawer_scroll_target).abs() <= snap_eps {
-                self.drawer_scroll_offset = self.drawer_scroll_target;
+        if (self.drawer_scroll.offset - self.drawer_scroll.target).abs() > snap_eps {
+            self.drawer_scroll.offset +=
+                (self.drawer_scroll.target - self.drawer_scroll.offset) * scroll_decay;
+            if (self.drawer_scroll.offset - self.drawer_scroll.target).abs() <= snap_eps {
+                self.drawer_scroll.offset = self.drawer_scroll.target;
             } else {
                 active = true;
             }
         } else {
-            self.drawer_scroll_offset = self.drawer_scroll_target;
+            self.drawer_scroll.offset = self.drawer_scroll.target;
         }
 
         if self.status_toast.is_some() {
@@ -2442,8 +2287,8 @@ impl VeltUi {
             self.anim_kpi_pct,
             self.anim_mem_comp,
             self.tab_fade,
-            self.scroll_offset,
-            self.drawer_scroll_offset,
+            self.list_scroll.offset,
+            self.drawer_scroll.offset,
         );
         (
             active,
@@ -2923,10 +2768,10 @@ impl VeltUi {
         self.history_hover_idx = None;
         self.text_input_rects.clear();
         self.pending_icons.clear();
-        self.scrollbar_thumb = Rect::default();
-        self.list_content_h = 0.0;
-        self.drawer_viewport = Rect::default();
-        self.drawer_content_h = 0.0;
+        self.list_scroll.thumb = Rect::default();
+        self.list_scroll.content_h = 0.0;
+        self.drawer_scroll.viewport = Rect::default();
+        self.drawer_scroll.content_h = 0.0;
         self.switch_counter = 0;
 
         let (sidebar_r, header_r, body_r) = self.compute_shell_layout();
@@ -3034,26 +2879,8 @@ impl VeltUi {
     }
 
     fn draw_scrollbar(&mut self) {
-        if self.list_viewport.h <= 0.0 || self.list_content_h <= self.list_viewport.h + 1.0 {
-            return;
-        }
-        let t = self.theme;
-        let max_scroll = (self.list_content_h - self.list_viewport.h).max(1.0);
-        if self.scroll_offset > max_scroll {
-            self.scroll_offset = max_scroll;
-            self.scroll_target = max_scroll;
-        }
-        let ratio = (self.list_viewport.h / self.list_content_h).clamp(0.08, 1.0);
-        let thumb_h = (self.list_viewport.h * ratio).max(28.0);
-        let track_h = (self.list_viewport.h - thumb_h).max(1.0);
-        let thumb_y = self.list_viewport.y + (self.scroll_offset / max_scroll) * track_h;
-        let thumb_x = self.list_viewport.x + self.list_viewport.w - 8.0;
-        let thumb = Rect::new(thumb_x, thumb_y, 4.5, thumb_h);
-        let hovered = self.scrollbar_dragging || thumb.contains(self.hover_pos.0, self.hover_pos.1);
-        let mut color = if hovered { t.text_3 } else { t.border_strong };
-        color.a = if hovered { 0.75 } else { 0.55 };
-        self.painter.fill_rounded_rect(thumb, 2.5, color);
-        self.scrollbar_thumb = Rect::new(thumb.x - 4.0, thumb.y, 12.0, thumb.h);
+        self.list_scroll
+            .draw_scrollbar(&self.painter, self.theme, self.hover_pos);
     }
 
     fn draw_process_icon(&mut self, exe_path: &str, rect: Rect) {
@@ -4385,20 +4212,20 @@ impl VeltUi {
 
         let list_y = r.y + COLHDR_H;
         let list_h = (r.y + r.h - list_y).max(1.0);
-        self.list_viewport = Rect::new(r.x, list_y, r.w, list_h);
+        self.list_scroll.viewport = Rect::new(r.x, list_y, r.w, list_h);
         let stride = self.row_height() + 1.0;
-        self.list_content_h = items.len() as f32 * stride + 8.0;
-        self.clamp_list_scroll(list_h, self.list_content_h);
+        self.list_scroll.content_h = items.len() as f32 * stride + 8.0;
+        self.clamp_list_scroll(list_h, self.list_scroll.content_h);
 
-        let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
+        let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
         let visible_cnt = ((list_h / stride).ceil() as usize) + 2;
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(self.list_viewport);
+        self.painter.push_clip(self.list_scroll.viewport);
 
         for (offset_i, item) in items.iter().enumerate().skip(first_idx).take(visible_cnt) {
-            let ry = (list_y + 2.0 + (offset_i as f32) * stride - self.scroll_offset).round();
+            let ry = (list_y + 2.0 + (offset_i as f32) * stride - self.list_scroll.offset).round();
             if ry + self.row_height() < list_y || ry > r.y + r.h {
                 continue;
             }
@@ -4414,7 +4241,8 @@ impl VeltUi {
                 if hovered {
                     self.painter.fill_rounded_rect(rr, 8.0, t.hover);
                 }
-                self.painter.draw_chevron(
+                widgets::draw_chevron(
+                    &self.painter,
                     Rect::new(rr.x + 10.0, rr.y, 18.0, rr.h),
                     !header.collapsed,
                     if hovered { t.text_1 } else { t.text_2 },
@@ -4502,7 +4330,8 @@ impl VeltUi {
                 if chev_hovered {
                     self.painter.fill_rounded_rect(chev_r, 5.0, t.hover);
                 }
-                self.painter.draw_chevron(
+                widgets::draw_chevron(
+                    &self.painter,
                     chev_r,
                     item.is_expanded,
                     if chev_hovered { t.text_1 } else { t.text_2 },
@@ -4837,7 +4666,12 @@ impl VeltUi {
             });
         }
         self.painter.pop_clip();
-        self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
+        self.clip_regions_since(
+            hit_start,
+            dbl_start,
+            rclick_start,
+            self.list_scroll.viewport,
+        );
     }
 
     fn draw_col_menu(&mut self, tree_view: bool) {
@@ -5138,20 +4972,8 @@ impl VeltUi {
     }
 
     fn draw_drawer_scrollbar(&self, list_r: Rect, content_h: f32) {
-        if list_r.h <= 0.0 || content_h <= list_r.h + 1.0 {
-            return;
-        }
-        let t = self.theme;
-        let max_scroll = (content_h - list_r.h).max(1.0);
-        let offset = self.drawer_scroll_offset.clamp(0.0, max_scroll);
-        let ratio = (list_r.h / content_h).clamp(0.08, 1.0);
-        let thumb_h = (list_r.h * ratio).max(24.0);
-        let track_h = (list_r.h - thumb_h).max(1.0);
-        let thumb_y = list_r.y + (offset / max_scroll) * track_h;
-        let thumb = Rect::new(list_r.x + list_r.w - 5.0, thumb_y, 4.0, thumb_h);
-        let mut color = t.border_strong;
-        color.a = 0.6;
-        self.painter.fill_rounded_rect(thumb, 2.0, color);
+        self.drawer_scroll
+            .draw_drawer_scrollbar(&self.painter, self.theme, list_r, content_h);
     }
 
     fn draw_drawer_overview(&mut self, r: Rect, row: &ProcessRow) {
@@ -5175,8 +4997,8 @@ impl VeltUi {
         let core_rows = cores.div_ceil(4);
         let cw = (r.w - 16.0).max(80.0);
         let content_h = 434.0 + core_rows as f32 * 30.0 + 16.0;
-        self.drawer_viewport = r;
-        self.drawer_content_h = content_h;
+        self.drawer_scroll.viewport = r;
+        self.drawer_scroll.content_h = content_h;
         self.clamp_drawer_scroll(r.h, content_h);
 
         let hit_start = self.hit_regions.len();
@@ -5184,7 +5006,7 @@ impl VeltUi {
         let rclick_start = self.rclick_regions.len();
         self.painter.push_clip(r);
 
-        let mut y = r.y - self.drawer_scroll_offset;
+        let mut y = r.y - self.drawer_scroll.offset;
         let mut buf = std::mem::take(&mut self.fmt_buf);
 
         let c3_w = cw / 3.0;
@@ -5516,12 +5338,12 @@ impl VeltUi {
         };
         let content_h =
             thread_hdr_h + threads_block_h + 10.0 + handle_hdr_h + handles_block_h + 6.0;
-        self.drawer_viewport = r;
-        self.drawer_content_h = content_h;
+        self.drawer_scroll.viewport = r;
+        self.drawer_scroll.content_h = content_h;
         let max_scroll = (content_h - r.h).max(0.0);
-        if self.drawer_scroll_offset > max_scroll {
-            self.drawer_scroll_offset = max_scroll;
-            self.drawer_scroll_target = max_scroll;
+        if self.drawer_scroll.offset > max_scroll {
+            self.drawer_scroll.offset = max_scroll;
+            self.drawer_scroll.target = max_scroll;
         }
 
         let hit_start = self.hit_regions.len();
@@ -5529,7 +5351,7 @@ impl VeltUi {
         let rclick_start = self.rclick_regions.len();
         self.painter.push_clip(r);
 
-        let mut y = (r.y - self.drawer_scroll_offset).round();
+        let mut y = (r.y - self.drawer_scroll.offset).round();
         if y + 16.0 >= r.y && y <= r.y + r.h {
             self.painter.draw_text(
                 format_text(&mut self.fmt_buf, format_args!("线程 ({})", row.threads)),
@@ -5694,14 +5516,14 @@ impl VeltUi {
         }
         let stride = 34.0;
         let content_h = self.selected_modules.len() as f32 * stride + 4.0;
-        self.drawer_viewport = list_r;
-        self.drawer_content_h = content_h;
+        self.drawer_scroll.viewport = list_r;
+        self.drawer_scroll.content_h = content_h;
         let max_scroll = (content_h - list_r.h).max(0.0);
-        if self.drawer_scroll_offset > max_scroll {
-            self.drawer_scroll_offset = max_scroll;
-            self.drawer_scroll_target = max_scroll;
+        if self.drawer_scroll.offset > max_scroll {
+            self.drawer_scroll.offset = max_scroll;
+            self.drawer_scroll.target = max_scroll;
         }
-        let first_idx = (self.drawer_scroll_offset / stride).floor().max(0.0) as usize;
+        let first_idx = (self.drawer_scroll.offset / stride).floor().max(0.0) as usize;
         let visible_cnt = ((list_r.h / stride).ceil() as usize) + 2;
 
         self.painter.push_clip(list_r);
@@ -5712,7 +5534,7 @@ impl VeltUi {
             .skip(first_idx)
             .take(visible_cnt)
         {
-            let ry = (list_r.y + idx as f32 * stride - self.drawer_scroll_offset).round();
+            let ry = (list_r.y + idx as f32 * stride - self.drawer_scroll.offset).round();
             if ry + 30.0 < list_r.y || ry > list_r.y + list_r.h {
                 continue;
             }
@@ -6770,19 +6592,21 @@ impl VeltUi {
                 let avail_h = chart_r.h - pad * 2.0 - gap * (rows_cnt - 1) as f32;
                 let cell_h = (avail_h / rows_cnt as f32).clamp(46.0, 74.0).floor();
                 let grid_h = pad * 2.0 + rows_cnt as f32 * cell_h + (rows_cnt - 1) as f32 * gap;
-                self.list_viewport = chart_r;
-                self.list_content_h = grid_h;
+                self.list_scroll.viewport = chart_r;
+                self.list_scroll.content_h = grid_h;
                 self.clamp_list_scroll(chart_r.h, grid_h);
 
                 self.painter.push_clip(chart_r);
-                let first = (self.scroll_offset / (cell_h + gap)).floor().max(0.0) as usize * cols;
+                let first =
+                    (self.list_scroll.offset / (cell_h + gap)).floor().max(0.0) as usize * cols;
                 let count = ((chart_r.h / (cell_h + gap)).ceil() as usize + 2) * cols;
                 for (idx, &pct) in cores.iter().enumerate().skip(first).take(count) {
                     let c = idx % cols;
                     let rr = idx / cols;
                     let cr = Rect::new(
                         (chart_r.x + pad + c as f32 * (cell_w + gap)).round(),
-                        (chart_r.y + pad + rr as f32 * (cell_h + gap) - self.scroll_offset).round(),
+                        (chart_r.y + pad + rr as f32 * (cell_h + gap) - self.list_scroll.offset)
+                            .round(),
                         cell_w,
                         cell_h,
                     );
@@ -7036,13 +6860,14 @@ impl VeltUi {
                 let row_h = 30.0;
                 let gap = 4.0;
                 let content_h = adapters.len() as f32 * (row_h + gap) - gap;
-                self.list_viewport = list_r;
-                self.list_content_h = content_h;
+                self.list_scroll.viewport = list_r;
+                self.list_scroll.content_h = content_h;
                 self.clamp_list_scroll(list_r.h, content_h);
                 self.painter.push_clip(list_r);
                 let overlay_open = self.any_overlay_open();
                 for (idx, adapter) in adapters.iter().enumerate() {
-                    let ry = (list_r.y + idx as f32 * (row_h + gap) - self.scroll_offset).round();
+                    let ry =
+                        (list_r.y + idx as f32 * (row_h + gap) - self.list_scroll.offset).round();
                     let rr = Rect::new(list_r.x, ry, list_r.w, row_h);
                     if rr.y + rr.h < list_r.y || rr.y > list_r.y + list_r.h {
                         continue;
@@ -7288,7 +7113,7 @@ impl VeltUi {
         let chart_y = right_r.y + 78.0;
         let chart_h = (right_r.h - 78.0 - 160.0).clamp(150.0, 320.0);
         let chart_r = Rect::new(px, chart_y, pw, chart_h);
-        self.list_viewport = chart_r;
+        self.list_scroll.viewport = chart_r;
         self.painter.fill_rounded_rect(chart_r, 12.0, t.panel);
         self.painter
             .stroke_rounded_rect(chart_r, 12.0, 1.0, t.border);
@@ -7659,16 +7484,16 @@ impl VeltUi {
         );
 
         let list_y = body.y + COLHDR_H;
-        self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
+        self.list_scroll.viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
         let stride = self.row_height() + 1.0;
-        self.list_content_h = startups.len() as f32 * stride + 8.0;
-        self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
-        let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
-        let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
+        self.list_scroll.content_h = startups.len() as f32 * stride + 8.0;
+        self.clamp_list_scroll(self.list_scroll.viewport.h, self.list_scroll.content_h);
+        let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
+        let visible_cnt = ((self.list_scroll.viewport.h / stride).ceil() as usize) + 2;
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(self.list_viewport);
+        self.painter.push_clip(self.list_scroll.viewport);
 
         for (idx, item) in startups
             .iter()
@@ -7676,7 +7501,7 @@ impl VeltUi {
             .take((first_idx + visible_cnt).min(startups.len()))
             .skip(first_idx)
         {
-            let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
+            let ry = (list_y + 2.0 + idx as f32 * stride - self.list_scroll.offset).round();
             if ry + self.row_height() < list_y || ry > body.y + body.h {
                 continue;
             }
@@ -7758,7 +7583,12 @@ impl VeltUi {
         self.startup_exes = exes;
         self.label_buf = label_buf;
         self.painter.pop_clip();
-        self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
+        self.clip_regions_since(
+            hit_start,
+            dbl_start,
+            rclick_start,
+            self.list_scroll.viewport,
+        );
     }
 
     fn draw_users_tab(&mut self, r: Rect, state: &AppState) {
@@ -7845,19 +7675,19 @@ impl VeltUi {
         );
 
         let list_y = body.y + COLHDR_H;
-        self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
+        self.list_scroll.viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
         let stride = self.row_height() + 1.0;
-        self.list_content_h = rows.len() as f32 * stride + 8.0;
-        self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
-        let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
-        let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
+        self.list_scroll.content_h = rows.len() as f32 * stride + 8.0;
+        self.clamp_list_scroll(self.list_scroll.viewport.h, self.list_scroll.content_h);
+        let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
+        let visible_cnt = ((self.list_scroll.viewport.h / stride).ceil() as usize) + 2;
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(self.list_viewport);
+        self.painter.push_clip(self.list_scroll.viewport);
 
         for (idx, u) in rows.iter().enumerate().skip(first_idx).take(visible_cnt) {
-            let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
+            let ry = (list_y + 2.0 + idx as f32 * stride - self.list_scroll.offset).round();
             if ry + self.row_height() < list_y || ry > body.y + body.h {
                 continue;
             }
@@ -7970,7 +7800,12 @@ impl VeltUi {
             });
         }
         self.painter.pop_clip();
-        self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
+        self.clip_regions_since(
+            hit_start,
+            dbl_start,
+            rclick_start,
+            self.list_scroll.viewport,
+        );
         self.cached_users = rows;
     }
 
@@ -8092,16 +7927,16 @@ impl VeltUi {
         );
 
         let list_y = body.y + COLHDR_H;
-        self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
+        self.list_scroll.viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
         let stride = self.row_height() + 1.0;
-        self.list_content_h = matching_indices.len() as f32 * stride + 8.0;
-        self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
-        let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
-        let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
+        self.list_scroll.content_h = matching_indices.len() as f32 * stride + 8.0;
+        self.clamp_list_scroll(self.list_scroll.viewport.h, self.list_scroll.content_h);
+        let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
+        let visible_cnt = ((self.list_scroll.viewport.h / stride).ceil() as usize) + 2;
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(self.list_viewport);
+        self.painter.push_clip(self.list_scroll.viewport);
 
         for (disp_i, &svc_idx) in matching_indices
             .iter()
@@ -8110,7 +7945,7 @@ impl VeltUi {
             .take(visible_cnt)
         {
             let s = &self.services[svc_idx];
-            let ry = (list_y + 2.0 + disp_i as f32 * stride - self.scroll_offset).round();
+            let ry = (list_y + 2.0 + disp_i as f32 * stride - self.list_scroll.offset).round();
             if ry + self.row_height() < list_y || ry > body.y + body.h {
                 continue;
             }
@@ -8236,7 +8071,12 @@ impl VeltUi {
             });
         }
         self.painter.pop_clip();
-        self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
+        self.clip_regions_since(
+            hit_start,
+            dbl_start,
+            rclick_start,
+            self.list_scroll.viewport,
+        );
         self.cached_svc_indices = matching_indices;
         self.label_buf = label_buf;
     }
@@ -8592,7 +8432,7 @@ impl VeltUi {
         let hdr = Rect::new(px, table_top + 4.0, pw, COLHDR_H - 4.0);
         let list_y = table_top + COLHDR_H;
         let list_h = (body.y + body.h - list_y).max(1.0);
-        self.list_viewport = Rect::new(body.x, list_y, body.w, list_h);
+        self.list_scroll.viewport = Rect::new(body.x, list_y, body.w, list_h);
 
         match self.hunter_mode {
             HunterMode::File => {
@@ -8647,7 +8487,7 @@ impl VeltUi {
                 if let Some(err) = &self.hunter_error {
                     self.painter.draw_text(
                         format_text(&mut label_buf, format_args!("查询失败: {err}")),
-                        self.list_viewport,
+                        self.list_scroll.viewport,
                         FontStyle::Body,
                         TextAlign::Center,
                         t.danger,
@@ -8658,7 +8498,7 @@ impl VeltUi {
                 if self.hunter_queried_path.is_none() {
                     self.painter.draw_text(
                         "输入路径、拖入文件或使用 Ctrl+K lock <path> 开始检查",
-                        self.list_viewport,
+                        self.list_scroll.viewport,
                         FontStyle::Small,
                         TextAlign::Center,
                         t.text_3,
@@ -8667,10 +8507,15 @@ impl VeltUi {
                     return;
                 }
                 if self.hunter_lockers.is_empty() {
-                    let cy = self.list_viewport.y + self.list_viewport.h * 0.36;
+                    let cy = self.list_scroll.viewport.y + self.list_scroll.viewport.h * 0.36;
                     self.painter.draw_text(
                         "当前无进程占用该文件",
-                        Rect::new(self.list_viewport.x, cy, self.list_viewport.w, 24.0),
+                        Rect::new(
+                            self.list_scroll.viewport.x,
+                            cy,
+                            self.list_scroll.viewport.w,
+                            24.0,
+                        ),
                         FontStyle::BodyMedium,
                         TextAlign::Center,
                         t.text_1,
@@ -8679,9 +8524,9 @@ impl VeltUi {
                         self.painter.draw_text(
                             q,
                             Rect::new(
-                                self.list_viewport.x + 24.0,
+                                self.list_scroll.viewport.x + 24.0,
                                 cy + 26.0,
-                                self.list_viewport.w - 48.0,
+                                self.list_scroll.viewport.w - 48.0,
                                 20.0,
                             ),
                             FontStyle::SmallMono,
@@ -8694,18 +8539,18 @@ impl VeltUi {
                 }
 
                 let stride = self.row_height() + 1.0;
-                self.list_content_h = self.hunter_lockers.len() as f32 * stride + 8.0;
-                self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
-                let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
-                let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
+                self.list_scroll.content_h = self.hunter_lockers.len() as f32 * stride + 8.0;
+                self.clamp_list_scroll(self.list_scroll.viewport.h, self.list_scroll.content_h);
+                let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
+                let visible_cnt = ((self.list_scroll.viewport.h / stride).ceil() as usize) + 2;
                 let hit_start = self.hit_regions.len();
                 let dbl_start = self.dbl_regions.len();
                 let rclick_start = self.rclick_regions.len();
-                self.painter.push_clip(self.list_viewport);
+                self.painter.push_clip(self.list_scroll.viewport);
                 let lockers = std::mem::take(&mut self.hunter_lockers);
 
                 for (idx, row) in lockers.iter().enumerate().skip(first_idx).take(visible_cnt) {
-                    let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
+                    let ry = (list_y + 2.0 + idx as f32 * stride - self.list_scroll.offset).round();
                     if ry + self.row_height() < list_y || ry > body.y + body.h {
                         continue;
                     }
@@ -8838,7 +8683,12 @@ impl VeltUi {
                     });
                 }
                 self.painter.pop_clip();
-                self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
+                self.clip_regions_since(
+                    hit_start,
+                    dbl_start,
+                    rclick_start,
+                    self.list_scroll.viewport,
+                );
                 self.hunter_lockers = lockers;
             }
             HunterMode::Port => {
@@ -8921,7 +8771,7 @@ impl VeltUi {
                     };
                     self.painter.draw_text(
                         msg,
-                        self.list_viewport,
+                        self.list_scroll.viewport,
                         FontStyle::Small,
                         TextAlign::Center,
                         t.text_3,
@@ -8931,14 +8781,14 @@ impl VeltUi {
                 }
 
                 let stride = self.row_height() + 1.0;
-                self.list_content_h = filtered_ports.len() as f32 * stride + 8.0;
-                self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
-                let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
-                let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
+                self.list_scroll.content_h = filtered_ports.len() as f32 * stride + 8.0;
+                self.clamp_list_scroll(self.list_scroll.viewport.h, self.list_scroll.content_h);
+                let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
+                let visible_cnt = ((self.list_scroll.viewport.h / stride).ceil() as usize) + 2;
                 let hit_start = self.hit_regions.len();
                 let dbl_start = self.dbl_regions.len();
                 let rclick_start = self.rclick_regions.len();
-                self.painter.push_clip(self.list_viewport);
+                self.painter.push_clip(self.list_scroll.viewport);
 
                 for (idx, &index) in filtered_ports
                     .iter()
@@ -8949,7 +8799,7 @@ impl VeltUi {
                     let Some(p) = state.latest.as_ref().and_then(|s| s.ports.get(index)) else {
                         continue;
                     };
-                    let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
+                    let ry = (list_y + 2.0 + idx as f32 * stride - self.list_scroll.offset).round();
                     if ry + self.row_height() < list_y || ry > body.y + body.h {
                         continue;
                     }
@@ -9113,7 +8963,12 @@ impl VeltUi {
                     self.show_toast("目标端口已不存在，已取消菜单");
                 }
                 self.painter.pop_clip();
-                self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
+                self.clip_regions_since(
+                    hit_start,
+                    dbl_start,
+                    rclick_start,
+                    self.list_scroll.viewport,
+                );
                 self.cached_ports = filtered_ports;
             }
         }
@@ -9128,7 +8983,7 @@ impl VeltUi {
             "查看内存分布、选择清理项目并设置自动清理",
             "",
         );
-        self.list_viewport = body;
+        self.list_scroll.viewport = body;
         let log_rows = self.mem_clean_logs.len().max(1);
         let log_card_h = (log_rows as f32 * 40.0 + 8.0).max(56.0);
         let total_content_h = 18.0
@@ -9143,15 +8998,15 @@ impl VeltUi {
             + 22.0
             + log_card_h
             + 24.0;
-        self.list_content_h = total_content_h.max(body.h);
-        self.clamp_list_scroll(body.h, self.list_content_h);
+        self.list_scroll.content_h = total_content_h.max(body.h);
+        self.clamp_list_scroll(body.h, self.list_scroll.content_h);
 
         let pw = (body.w - 64.0)
             .clamp(540.0, 820.0)
             .min(body.w - 32.0)
             .max(280.0);
         let px = (body.x + (body.w - pw) * 0.5).floor();
-        let mut y = (body.y + 18.0 - self.scroll_offset).round();
+        let mut y = (body.y + 18.0 - self.list_scroll.offset).round();
 
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
@@ -9734,9 +9589,9 @@ impl VeltUi {
             body.w,
             (body.h - anchor_bar.h).max(1.0),
         );
-        self.list_viewport = scroll_body;
+        self.list_scroll.viewport = scroll_body;
         let content_top = scroll_body.y + 18.0;
-        let mut y = content_top - self.scroll_offset;
+        let mut y = content_top - self.list_scroll.offset;
 
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
@@ -10928,8 +10783,8 @@ impl VeltUi {
                 y = ry;
             }
         }
-        self.list_content_h = (y + 24.0) - (scroll_body.y - self.scroll_offset);
-        self.clamp_list_scroll(scroll_body.h, self.list_content_h);
+        self.list_scroll.content_h = (y + 24.0) - (scroll_body.y - self.list_scroll.offset);
+        self.clamp_list_scroll(scroll_body.h, self.list_scroll.content_h);
         self.painter.pop_clip();
         self.clip_regions_since(hit_start, dbl_start, rclick_start, scroll_body);
         self.label_buf = label_buf;
@@ -12101,7 +11956,6 @@ impl VeltUi {
     }
 
     fn draw_pill_switch(&mut self, sw_r: Rect, on: bool, action: UiAction) {
-        let t = self.theme;
         let pos = if self.active_tab == ActiveTab::Settings
             && self.switch_counter < self.switch_anim.len()
         {
@@ -12119,26 +11973,18 @@ impl VeltUi {
         } else {
             0.0
         };
-        let track_col = lerp_color(t.border_strong, t.accent, pos);
-        let knob_col = lerp_color(t.ink_inv, t.accent_inv, pos);
-        self.painter.fill_rounded_rect(sw_r, 9.0, track_col);
-        let knob_x = sw_r.x + 9.0 + 14.0 * pos;
-        self.painter
-            .fill_circle(knob_x, sw_r.y + 9.0, 7.0, knob_col);
-        self.hit_regions.push(HitRegion { rect: sw_r, action });
+        widgets::draw_pill_switch(
+            &self.painter,
+            self.theme,
+            &mut self.hit_regions,
+            sw_r,
+            pos,
+            action,
+        );
     }
 
     fn draw_mini_badge(&self, rect: Rect, text: &str) {
-        let t = self.theme;
-        self.painter
-            .stroke_rounded_rect(rect, 5.0, 1.0, t.border_strong);
-        self.painter.draw_text(
-            text,
-            rect,
-            FontStyle::SmallMono,
-            TextAlign::Center,
-            t.text_2,
-        );
+        widgets::draw_mini_badge(&self.painter, self.theme, rect, text);
     }
 
     fn draw_outline_btn(
@@ -12173,49 +12019,21 @@ impl VeltUi {
         alpha: f32,
         font: FontStyle,
     ) {
-        let t = self.theme;
-        let hovered = allow_hover && rect.contains(self.hover_pos.0, self.hover_pos.1);
-        let pressed = hovered && self.mouse_down;
-        if pressed {
-            self.painter
-                .fill_rounded_rect(rect, 6.0, fade_color(t.selected, alpha));
-        } else if active {
-            self.painter
-                .fill_rounded_rect(rect, 6.0, fade_color(t.accent_soft, alpha));
-        } else if hovered {
-            self.painter
-                .fill_rounded_rect(rect, 6.0, fade_color(t.hover, alpha));
-        }
-        self.painter.stroke_rounded_rect(
+        widgets::draw_outline_btn(
+            &self.painter,
+            self.theme,
+            self.hover_pos,
+            self.mouse_down,
+            &mut self.hit_regions,
             rect,
-            6.0,
-            1.0,
-            fade_color(
-                if active || hovered {
-                    t.accent
-                } else {
-                    t.border_strong
-                },
-                alpha,
-            ),
-        );
-        self.painter.draw_text(
             label,
-            rect,
+            active,
+            danger,
+            action,
+            allow_hover,
+            alpha,
             font,
-            TextAlign::Center,
-            fade_color(
-                if danger && hovered {
-                    t.danger
-                } else if active || hovered {
-                    t.text_1
-                } else {
-                    t.text_2
-                },
-                alpha,
-            ),
         );
-        self.hit_regions.push(HitRegion { rect, action });
     }
 
     fn draw_primary_btn(&mut self, rect: Rect, label: &str, action: UiAction) {
@@ -12230,25 +12048,18 @@ impl VeltUi {
         allow_hover: bool,
         alpha: f32,
     ) {
-        let t = self.theme;
-        let hovered = allow_hover && rect.contains(self.hover_pos.0, self.hover_pos.1);
-        let mut bg = t.accent;
-        if hovered && self.mouse_down {
-            bg.a = 0.72 * alpha;
-        } else if hovered {
-            bg.a = 0.86 * alpha;
-        } else {
-            bg.a *= alpha;
-        }
-        self.painter.fill_rounded_rect(rect, 6.0, bg);
-        self.painter.draw_text(
-            label,
+        widgets::draw_primary_btn(
+            &self.painter,
+            self.theme,
+            self.hover_pos,
+            self.mouse_down,
+            &mut self.hit_regions,
             rect,
-            FontStyle::Small,
-            TextAlign::Center,
-            fade_color(t.accent_inv, alpha),
+            label,
+            action,
+            allow_hover,
+            alpha,
         );
-        self.hit_regions.push(HitRegion { rect, action });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12263,87 +12074,26 @@ impl VeltUi {
         first_action: UiAction,
         second_action: UiAction,
     ) {
-        let t = self.theme;
-        let pad = 3.0;
-        let gap = 2.0;
-        let seg_h = (track_r.h - pad * 2.0).round();
-        let seg1_r = Rect::new(
-            (track_r.x + pad).round(),
-            (track_r.y + pad).round(),
-            first_w.round(),
-            seg_h,
+        let allow_hover = !self.run_modal_open && !self.context_menu.open;
+        widgets::draw_segmented_two(
+            &self.painter,
+            self.theme,
+            self.hover_pos,
+            allow_hover,
+            &mut self.hit_regions,
+            track_r,
+            first_w,
+            first_label,
+            second_label,
+            first_active,
+            anim_t,
+            first_action,
+            second_action,
         );
-        let seg2_w = (track_r.w - pad * 2.0 - first_w - gap).max(20.0).round();
-        let seg2_r = Rect::new(
-            (seg1_r.x + seg1_r.w + gap).round(),
-            (track_r.y + pad).round(),
-            seg2_w,
-            seg_h,
-        );
-
-        self.painter.fill_rounded_rect(track_r, 7.0, t.track);
-        self.painter
-            .stroke_rounded_rect(track_r, 7.0, 1.0, t.border);
-
-        let clamped = anim_t.clamp(0.0, 1.0);
-        let thumb_r = Rect::new(
-            (seg1_r.x + (seg2_r.x - seg1_r.x) * clamped).round(),
-            seg1_r.y,
-            (seg1_r.w + (seg2_r.w - seg1_r.w) * clamped).round(),
-            seg_h,
-        );
-
-        for (seg_r, active) in [(seg1_r, first_active), (seg2_r, !first_active)] {
-            let hovered = !self.run_modal_open
-                && !self.context_menu.open
-                && seg_r.contains(self.hover_pos.0, self.hover_pos.1);
-            if !active && hovered {
-                self.painter.fill_rounded_rect(seg_r, 5.0, t.hover);
-            }
-        }
-
-        self.painter.fill_rounded_rect(thumb_r, 5.0, t.surface);
-        self.painter
-            .stroke_rounded_rect(thumb_r, 5.0, 1.0, t.border);
-
-        for (seg_r, label, active, action) in [
-            (seg1_r, first_label, first_active, first_action),
-            (seg2_r, second_label, !first_active, second_action),
-        ] {
-            self.painter.draw_text(
-                label,
-                seg_r,
-                FontStyle::Small,
-                TextAlign::Center,
-                if active { t.text_1 } else { t.text_2 },
-            );
-            self.hit_regions.push(HitRegion {
-                rect: seg_r,
-                action,
-            });
-        }
     }
 
     fn draw_kv(&self, r: Rect, k: &str, v: &str, mono: bool) {
-        let t = self.theme;
-        self.painter.draw_text(
-            k,
-            Rect::new(r.x, r.y, r.w, 14.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            t.text_3,
-        );
-        self.painter.draw_text(
-            v,
-            Rect::new(r.x, r.y + 16.0, r.w - 4.0, 18.0),
-            if mono {
-                FontStyle::SmallMono
-            } else {
-                FontStyle::Small
-            },
-            TextAlign::Left,
-            t.text_1,
-        );
+        widgets::draw_kv(&self.painter, self.theme, r, k, v, mono);
     }
 }
 
@@ -12367,12 +12117,12 @@ fn step_toward_px(val: &mut f32, target: f32, factor: f32) -> bool {
     }
 }
 
-fn fade_color(mut c: D2D1_COLOR_F, alpha: f32) -> D2D1_COLOR_F {
+pub(crate) fn fade_color(mut c: D2D1_COLOR_F, alpha: f32) -> D2D1_COLOR_F {
     c.a *= alpha;
     c
 }
 
-fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+pub(crate) fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
     let k = t.clamp(0.0, 1.0);
     D2D1_COLOR_F {
         r: a.r + (b.r - a.r) * k,
@@ -12916,12 +12666,12 @@ mod tests {
     -> windows_core::Result<()> {
         let mut ui = VeltUi::new(192)?;
         let state = AppState::new();
-        ui.list_viewport = Rect::new(200.0, 100.0, 600.0, 400.0);
-        ui.list_content_h = 2000.0;
+        ui.list_scroll.viewport = Rect::new(200.0, 100.0, 600.0, 400.0);
+        ui.list_scroll.content_h = 2000.0;
         assert!(ui.scroll_at(300.0, 200.0, -0.25, 0));
-        assert!((ui.scroll_target - 21.0).abs() < 0.01);
+        assert!((ui.list_scroll.target - 21.0).abs() < 0.01);
         assert!(
-            ui.scroll_offset > 0.0 && ui.scroll_offset < ui.scroll_target,
+            ui.list_scroll.offset > 0.0 && ui.list_scroll.offset < ui.list_scroll.target,
             "mouse wheel must advance scroll_offset on the first frame to avoid a zero-motion paint"
         );
         for _ in 0..600 {
@@ -12929,15 +12679,15 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(ui.scroll_offset, ui.scroll_target);
+        assert_eq!(ui.list_scroll.offset, ui.list_scroll.target);
 
         ui.drawer_panel_rect = Rect::new(840.0, 50.0, 360.0, 600.0);
-        ui.drawer_viewport = Rect::new(850.0, 120.0, 340.0, 400.0);
-        ui.drawer_content_h = 1200.0;
+        ui.drawer_scroll.viewport = Rect::new(850.0, 120.0, 340.0, 400.0);
+        ui.drawer_scroll.content_h = 1200.0;
         assert!(ui.scroll_at(900.0, 200.0, -0.5, 0));
-        assert!((ui.drawer_scroll_target - 36.0).abs() < 0.01);
+        assert!((ui.drawer_scroll.target - 36.0).abs() < 0.01);
         assert!(
-            ui.drawer_scroll_offset > 0.0 && ui.drawer_scroll_offset < ui.drawer_scroll_target,
+            ui.drawer_scroll.offset > 0.0 && ui.drawer_scroll.offset < ui.drawer_scroll.target,
             "drawer wheel must advance drawer_scroll_offset on the first frame"
         );
         for _ in 0..600 {
@@ -12945,22 +12695,22 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(ui.drawer_scroll_offset, ui.drawer_scroll_target);
+        assert_eq!(ui.drawer_scroll.offset, ui.drawer_scroll.target);
         Ok(())
     }
 
     #[test]
     fn overlay_isolation_and_scroll_clamping_work() -> windows_core::Result<()> {
         let mut ui = VeltUi::new(96)?;
-        ui.list_viewport = Rect::new(200.0, 100.0, 600.0, 400.0);
-        ui.list_content_h = 1200.0;
-        ui.scroll_offset = 500.0;
-        ui.scroll_target = 500.0;
+        ui.list_scroll.viewport = Rect::new(200.0, 100.0, 600.0, 400.0);
+        ui.list_scroll.content_h = 1200.0;
+        ui.list_scroll.offset = 500.0;
+        ui.list_scroll.target = 500.0;
         ui.clamp_list_scroll(400.0, 200.0);
-        assert_eq!(ui.scroll_offset, 0.0);
-        assert_eq!(ui.scroll_target, 0.0);
+        assert_eq!(ui.list_scroll.offset, 0.0);
+        assert_eq!(ui.list_scroll.target, 0.0);
 
-        ui.list_content_h = 1200.0;
+        ui.list_scroll.content_h = 1200.0;
         ui.palette_open = true;
         assert!(!ui.scroll_at(300.0, 200.0, -1.0, 50));
         assert!(ui.double_click_at(300.0, 200.0).is_none());
@@ -13138,12 +12888,12 @@ mod tests {
 
             // 1. Initial render with 0 logs: content exceeds 620px window body, scroll starts at 0.
             ui.paint(hwnd, &state);
-            let body = ui.list_viewport;
+            let body = ui.list_scroll.viewport;
             assert!(body.h > 0.0);
-            let max_scroll_0 = (ui.list_content_h - body.h).max(0.0);
+            let max_scroll_0 = (ui.list_scroll.content_h - body.h).max(0.0);
             assert!(max_scroll_0 > 0.0);
-            assert_eq!(ui.scroll_offset, 0.0);
-            assert_eq!(ui.scroll_target, 0.0);
+            assert_eq!(ui.list_scroll.offset, 0.0);
+            assert_eq!(ui.list_scroll.target, 0.0);
 
             // 2. Scroll to bottom via wheel (total_rows = 0) and verify zero bounce across re-renders.
             let cx = body.x + body.w * 0.5;
@@ -13156,15 +12906,15 @@ mod tests {
                     break;
                 }
             }
-            assert!((ui.scroll_offset - max_scroll_0).abs() < 0.01);
-            assert_eq!(ui.scroll_offset, ui.scroll_target);
+            assert!((ui.list_scroll.offset - max_scroll_0).abs() < 0.01);
+            assert_eq!(ui.list_scroll.offset, ui.list_scroll.target);
             assert!(!ui.scroll_at(cx, cy, -1.0, 0));
             ui.paint(hwnd, &state);
-            assert!((ui.scroll_offset - max_scroll_0).abs() < 0.01);
-            assert_eq!(ui.scroll_offset, ui.scroll_target);
+            assert!((ui.list_scroll.offset - max_scroll_0).abs() < 0.01);
+            assert_eq!(ui.list_scroll.offset, ui.list_scroll.target);
             let _ = ui.tick_animations(&state);
-            assert!((ui.scroll_offset - max_scroll_0).abs() < 0.01);
-            assert_eq!(ui.scroll_offset, ui.scroll_target);
+            assert!((ui.list_scroll.offset - max_scroll_0).abs() < 0.01);
+            assert_eq!(ui.list_scroll.offset, ui.list_scroll.target);
 
             // 3. Scroll back to top and verify zero bounce.
             for _ in 0..20 {
@@ -13175,12 +12925,12 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!(ui.scroll_offset, 0.0);
-            assert_eq!(ui.scroll_target, 0.0);
+            assert_eq!(ui.list_scroll.offset, 0.0);
+            assert_eq!(ui.list_scroll.target, 0.0);
             assert!(!ui.scroll_at(cx, cy, 1.0, 0));
             ui.paint(hwnd, &state);
-            assert_eq!(ui.scroll_offset, 0.0);
-            assert_eq!(ui.scroll_target, 0.0);
+            assert_eq!(ui.list_scroll.offset, 0.0);
+            assert_eq!(ui.list_scroll.target, 0.0);
 
             // 4. Add log entries -> scroll to new bottom -> reduce logs -> verify clean clamp & zero bounce.
             ui.mem_clean_logs = (0..8)
@@ -13193,22 +12943,22 @@ mod tests {
                 })
                 .collect();
             ui.paint(hwnd, &state);
-            let max_scroll_8 = (ui.list_content_h - ui.list_viewport.h).max(0.0);
+            let max_scroll_8 = (ui.list_scroll.content_h - ui.list_scroll.viewport.h).max(0.0);
             assert!(max_scroll_8 > max_scroll_0);
             assert!(ui.scroll_to_edge(true, 0));
-            assert!((ui.scroll_offset - max_scroll_8).abs() < 0.01);
+            assert!((ui.list_scroll.offset - max_scroll_8).abs() < 0.01);
             ui.paint(hwnd, &state);
-            assert!((ui.scroll_offset - max_scroll_8).abs() < 0.01);
-            assert_eq!(ui.scroll_offset, ui.scroll_target);
+            assert!((ui.list_scroll.offset - max_scroll_8).abs() < 0.01);
+            assert_eq!(ui.list_scroll.offset, ui.list_scroll.target);
 
             ui.mem_clean_logs.truncate(1);
             ui.paint(hwnd, &state);
-            assert!((ui.scroll_offset - max_scroll_0).abs() < 0.01);
-            assert_eq!(ui.scroll_offset, ui.scroll_target);
+            assert!((ui.list_scroll.offset - max_scroll_0).abs() < 0.01);
+            assert_eq!(ui.list_scroll.offset, ui.list_scroll.target);
             ui.paint(hwnd, &state);
-            assert!((ui.scroll_offset - max_scroll_0).abs() < 0.01);
+            assert!((ui.list_scroll.offset - max_scroll_0).abs() < 0.01);
             let _ = ui.tick_animations(&state);
-            assert_eq!(ui.scroll_offset, ui.scroll_target);
+            assert_eq!(ui.list_scroll.offset, ui.list_scroll.target);
 
             Ok(())
         })();
@@ -13323,8 +13073,8 @@ mod tests {
                     SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER)?;
                 }
                 ui.resize(w as u32, h as u32, 96);
-                ui.scroll_offset = 0.0;
-                ui.scroll_target = 0.0;
+                ui.list_scroll.offset = 0.0;
+                ui.list_scroll.target = 0.0;
                 ui.paint(hwnd, &state);
                 for i in 0..ui.hit_regions.len() {
                     for j in (i + 1)..ui.hit_regions.len() {
@@ -13393,9 +13143,9 @@ mod tests {
 
             // Appearance page exceeds 560px height and can scroll smoothly.
             assert!(ui.scroll(-2.0, 0));
-            assert!(ui.scroll_target > 0.0);
+            assert!(ui.list_scroll.target > 0.0);
             let _ = ui.tick_animations(&state);
-            assert!(ui.scroll_offset > 0.0);
+            assert!(ui.list_scroll.offset > 0.0);
 
             for (idx, expected_action) in [
                 (4usize, UiAction::CheckForUpdates),
@@ -13417,8 +13167,8 @@ mod tests {
 
                 ui.set_settings_category(idx);
                 assert_eq!(ui.settings_category, idx);
-                assert_eq!(ui.scroll_offset, 0.0);
-                assert_eq!(ui.scroll_target, 0.0);
+                assert_eq!(ui.list_scroll.offset, 0.0);
+                assert_eq!(ui.list_scroll.target, 0.0);
 
                 ui.paint(hwnd, &state);
                 assert!(
@@ -13475,10 +13225,10 @@ mod tests {
             ui.set_startups(items);
             ui.paint(hwnd, &state);
 
-            assert!(ui.list_content_h > ui.list_viewport.h);
-            assert!(ui.scrollbar_thumb.h > 0.0);
+            assert!(ui.list_scroll.content_h > ui.list_scroll.viewport.h);
+            assert!(ui.list_scroll.thumb.h > 0.0);
 
-            let vp = ui.list_viewport;
+            let vp = ui.list_scroll.viewport;
             let cx = vp.x + vp.w * 0.5;
             let cy = vp.y + vp.h * 0.5;
             assert!(ui.scroll_at(cx, cy, -2.0, 0));
@@ -13487,24 +13237,24 @@ mod tests {
                     break;
                 }
             }
-            let after_down = ui.scroll_offset;
+            let after_down = ui.list_scroll.offset;
             assert!(after_down > 0.0);
 
             // Repaint must not bounce scroll_offset back to 0.
             ui.paint(hwnd, &state);
-            assert!((ui.scroll_offset - after_down).abs() < 0.01);
+            assert!((ui.list_scroll.offset - after_down).abs() < 0.01);
 
             // Scroll to bottom and verify clamping at max_scroll without bounce.
-            let max_scroll = (ui.list_content_h - ui.list_viewport.h).max(0.0);
+            let max_scroll = (ui.list_scroll.content_h - ui.list_scroll.viewport.h).max(0.0);
             assert!(ui.scroll_at(cx, cy, -100.0, 0));
             for _ in 0..600 {
                 if !ui.tick_animations(&state).1 {
                     break;
                 }
             }
-            assert!((ui.scroll_offset - max_scroll).abs() < 0.01);
+            assert!((ui.list_scroll.offset - max_scroll).abs() < 0.01);
             ui.paint(hwnd, &state);
-            assert!((ui.scroll_offset - max_scroll).abs() < 0.01);
+            assert!((ui.list_scroll.offset - max_scroll).abs() < 0.01);
 
             // Scroll back up to top.
             assert!(ui.scroll_at(cx, cy, 100.0, 0));
@@ -13513,7 +13263,7 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!(ui.scroll_offset, 0.0);
+            assert_eq!(ui.list_scroll.offset, 0.0);
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.
@@ -14365,8 +14115,8 @@ mod tests {
             ui.resize(1200, 760, 96);
             ui.drawer_open = true;
             ui.drawer_progress = 1.0;
-            ui.drawer_scroll_offset = 120.0;
-            ui.drawer_scroll_target = 120.0;
+            ui.drawer_scroll.offset = 120.0;
+            ui.drawer_scroll.target = 120.0;
             ui.paint(hwnd, &state);
 
             let tab_regions: Vec<_> = ui
@@ -14388,8 +14138,8 @@ mod tests {
             }
 
             ui.reset_drawer_scroll();
-            assert_eq!(ui.drawer_scroll_offset, 0.0);
-            assert_eq!(ui.drawer_scroll_target, 0.0);
+            assert_eq!(ui.drawer_scroll.offset, 0.0);
+            assert_eq!(ui.drawer_scroll.target, 0.0);
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.
@@ -14620,26 +14370,26 @@ mod tests {
             let total_items = ui.cached_proc_items.len();
             assert_eq!(total_items, 83);
             let stride = ui.row_height() + 1.0;
-            assert!((ui.list_content_h - (total_items as f32 * stride + 8.0)).abs() < 0.01);
+            assert!((ui.list_scroll.content_h - (total_items as f32 * stride + 8.0)).abs() < 0.01);
 
             // Culling: only visible rows in the viewport emit rclick_regions, not all 80 processes.
-            let visible_max = ((ui.list_viewport.h / stride).ceil() as usize) + 2;
+            let visible_max = ((ui.list_scroll.viewport.h / stride).ceil() as usize) + 2;
             assert!(ui.rclick_regions.len() <= visible_max);
             assert!(ui.rclick_regions.len() < 30);
 
             // Scroll to the bottom and verify clamping and last row visibility.
-            let max_scroll = (ui.list_content_h - ui.list_viewport.h).max(0.0);
+            let max_scroll = (ui.list_scroll.content_h - ui.list_scroll.viewport.h).max(0.0);
             assert!(max_scroll > 0.0);
             assert!(ui.scroll_to_edge(true, 0));
-            assert!((ui.scroll_offset - max_scroll).abs() < 0.01);
-            assert_eq!(ui.scroll_offset, ui.scroll_target);
+            assert!((ui.list_scroll.offset - max_scroll).abs() < 0.01);
+            assert_eq!(ui.list_scroll.offset, ui.list_scroll.target);
             ui.paint(hwnd, &state);
             assert!(ui.rclick_regions.len() <= visible_max);
             assert!(
                 ui.rclick_regions
                     .iter()
-                    .all(|reg| reg.rect.y + reg.rect.h >= ui.list_viewport.y
-                        && reg.rect.y <= ui.list_viewport.y + ui.list_viewport.h)
+                    .all(|reg| reg.rect.y + reg.rect.h >= ui.list_scroll.viewport.y
+                        && reg.rect.y <= ui.list_scroll.viewport.y + ui.list_scroll.viewport.h)
             );
 
             // Collapsing a category shrinks list_content_h and clamps scroll_offset cleanly.
@@ -14647,9 +14397,11 @@ mod tests {
             ui.paint(hwnd, &state);
             let collapsed_items = ui.cached_proc_items.len();
             assert!(collapsed_items < total_items);
-            assert!((ui.list_content_h - (collapsed_items as f32 * stride + 8.0)).abs() < 0.01);
-            let new_max = (ui.list_content_h - ui.list_viewport.h).max(0.0);
-            assert!(ui.scroll_offset <= new_max + 0.01);
+            assert!(
+                (ui.list_scroll.content_h - (collapsed_items as f32 * stride + 8.0)).abs() < 0.01
+            );
+            let new_max = (ui.list_scroll.content_h - ui.list_scroll.viewport.h).max(0.0);
+            assert!(ui.list_scroll.offset <= new_max + 0.01);
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.
@@ -14708,12 +14460,12 @@ mod tests {
         }));
 
         let mut ui = VeltUi::new(96)?;
-        ui.list_viewport = Rect::new(200.0, 100.0, 600.0, 300.0);
+        ui.list_scroll.viewport = Rect::new(200.0, 100.0, 600.0, 300.0);
         ui.set_active_tab(ActiveTab::Processes);
         ui.prepare_process_items(&state);
         let stride = ui.row_height() + 1.0;
-        ui.scroll_offset = 10.0 * stride;
-        ui.scroll_target = 10.0 * stride;
+        ui.list_scroll.offset = 10.0 * stride;
+        ui.list_scroll.target = 10.0 * stride;
         let anchored_pid = ui.cached_proc_items[10].row.pid;
 
         // Reorder snapshot so anchored_pid moves down by 3 rows.
@@ -14741,7 +14493,7 @@ mod tests {
         }));
 
         ui.prepare_process_items(&state);
-        let new_top_idx = (ui.scroll_offset / stride).floor() as usize;
+        let new_top_idx = (ui.list_scroll.offset / stride).floor() as usize;
         assert_eq!(ui.cached_proc_items[new_top_idx].row.pid, anchored_pid);
         Ok(())
     }
