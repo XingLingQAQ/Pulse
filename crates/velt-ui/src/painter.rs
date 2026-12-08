@@ -1,5 +1,5 @@
 //! Safe Direct2D/DirectWrite drawing wrapper with hardware-first / software-fallback rendering,
-//! bounded bitmap & text-width caches, and reusable UTF-16 scratch buffers.
+//! bounded bitmap & text-layout caches, and reusable UTF-16 scratch buffers.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -13,28 +13,29 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
-    D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
-    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_HARDWARE, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory,
-    ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DASH_STYLE_CUSTOM,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_HARDWARE,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
+    ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
     ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextFormat,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows_core::{BOOL, PCWSTR, w};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderPreference {
@@ -65,7 +66,7 @@ pub struct ChartColors {
     pub grid: D2D1_COLOR_F,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SidebarIcon {
     Processes,
     Performance,
@@ -77,14 +78,14 @@ pub enum SidebarIcon {
     Settings,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextAlign {
     Left,
     Center,
     Right,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontStyle {
     Body,
     BodyMedium,
@@ -141,8 +142,73 @@ struct ChartGeometry {
     line: ID2D1PathGeometry,
 }
 
-const MAX_BITMAP_UPLOADS_PER_FRAME: u8 = 4;
-const MAX_COLD_TEXT_MEASURES_PER_FRAME: u8 = 16;
+const TEXT_LAYOUT_CAPACITY: usize = 2048;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TextLayoutKey {
+    text: String,
+    style: FontStyle,
+    width: u32,
+    height: u32,
+    align: TextAlign,
+    font_scale_pct: u8,
+}
+
+struct TextLayoutCache {
+    layouts: HashMap<TextLayoutKey, IDWriteTextLayout>,
+    order: VecDeque<TextLayoutKey>,
+    lookup: TextLayoutKey,
+}
+
+impl TextLayoutCache {
+    fn new() -> Self {
+        Self {
+            layouts: HashMap::with_capacity(TEXT_LAYOUT_CAPACITY),
+            order: VecDeque::with_capacity(TEXT_LAYOUT_CAPACITY),
+            lookup: TextLayoutKey {
+                text: String::with_capacity(512),
+                style: FontStyle::Body,
+                width: 0,
+                height: 0,
+                align: TextAlign::Left,
+                font_scale_pct: 100,
+            },
+        }
+    }
+
+    fn clear(&mut self) {
+        self.layouts.clear();
+        self.order.clear();
+        self.lookup.text.clear();
+    }
+}
+
+const VECTOR_ICON_CAPACITY: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum VectorIcon {
+    Sidebar(SidebarIcon),
+    Placeholder,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct VectorIconKey {
+    icon: VectorIcon,
+    rect: [u32; 4],
+    colors: [[u32; 4]; 3],
+    dpi: u32,
+}
+
+struct IconBitmap {
+    bitmap: ID2D1Bitmap,
+    bounds: Rect,
+}
+
+struct VectorCanvas<'a> {
+    target: &'a ID2D1RenderTarget,
+    brush: &'a ID2D1SolidColorBrush,
+    round_style: Option<&'a ID2D1StrokeStyle>,
+}
 
 pub struct Painter {
     charts: RefCell<[Option<ChartGeometry>; 3]>,
@@ -155,16 +221,14 @@ pub struct Painter {
     round_style: Option<ID2D1StrokeStyle>,
     bitmap_cache: HashMap<String, Option<ID2D1Bitmap>>,
     bitmap_order: VecDeque<String>,
-    bitmap_uploads_this_frame: Cell<u8>,
-    deferred_bitmap_uploads: Cell<bool>,
     text_width_cache: RefCell<[HashMap<String, f32>; 8]>,
     text_width_order: RefCell<[VecDeque<String>; 8]>,
-    cold_text_measures_this_frame: Cell<u8>,
-    deferred_text_measures: Cell<bool>,
+    text_layout_cache: RefCell<TextLayoutCache>,
+    vector_icons: RefCell<HashMap<VectorIconKey, IconBitmap>>,
+    vector_icon_order: RefCell<VecDeque<VectorIconKey>>,
     utf16_buf: RefCell<Vec<u16>>,
     bgra_buf: RefCell<Vec<u8>>,
     aa_mode: Cell<Option<D2D1_ANTIALIAS_MODE>>,
-    text_aligns: Cell<[u8; 8]>,
     backend: RenderBackend,
     render_pref: RenderPreference,
     dpi: u32,
@@ -321,16 +385,14 @@ impl Painter {
                 round_style,
                 bitmap_cache: HashMap::new(),
                 bitmap_order: VecDeque::new(),
-                bitmap_uploads_this_frame: Cell::new(0),
-                deferred_bitmap_uploads: Cell::new(false),
                 text_width_cache: RefCell::new(std::array::from_fn(|_| HashMap::new())),
                 text_width_order: RefCell::new(std::array::from_fn(|_| VecDeque::new())),
-                cold_text_measures_this_frame: Cell::new(0),
-                deferred_text_measures: Cell::new(false),
+                text_layout_cache: RefCell::new(TextLayoutCache::new()),
+                vector_icons: RefCell::new(HashMap::with_capacity(VECTOR_ICON_CAPACITY)),
+                vector_icon_order: RefCell::new(VecDeque::with_capacity(VECTOR_ICON_CAPACITY)),
                 utf16_buf: RefCell::new(Vec::with_capacity(512)),
                 bgra_buf: RefCell::new(Vec::with_capacity(4096)),
                 aa_mode: Cell::new(None),
-                text_aligns: Cell::new([u8::MAX; 8]),
                 backend: RenderBackend::Hardware,
                 render_pref: RenderPreference::Auto,
                 dpi: dpi.max(96),
@@ -373,7 +435,9 @@ impl Painter {
             self.fmt_kpi = kpi;
             self.fmt_brand = br;
             self.fmt_mono = m;
-            self.text_aligns.set([u8::MAX; 8]);
+            self.text_layout_cache.get_mut().clear();
+            self.vector_icons.get_mut().clear();
+            self.vector_icon_order.get_mut().clear();
             for map in self.text_width_cache.borrow_mut().iter_mut() {
                 map.clear();
             }
@@ -407,6 +471,9 @@ impl Painter {
     }
 
     pub fn discard_resources(&mut self) {
+        self.vector_icons.get_mut().clear();
+        self.vector_icon_order.get_mut().clear();
+        self.text_layout_cache.get_mut().clear();
         self.bitmap_cache.clear();
         self.bitmap_cache.shrink_to_fit();
         self.bitmap_order.clear();
@@ -433,6 +500,8 @@ impl Painter {
     }
 
     pub fn set_dpi(&mut self, dpi: u32) {
+        self.vector_icons.get_mut().clear();
+        self.vector_icon_order.get_mut().clear();
         self.dpi = dpi.max(96);
         if let Some(target) = &self.target {
             // SAFETY: target is a live ID2D1HwndRenderTarget owned by self; dpi >= 96.
@@ -551,10 +620,6 @@ impl Painter {
     pub fn begin(&mut self, hwnd: HWND, clear_color: D2D1_COLOR_F) -> windows_core::Result<()> {
         self.ensure_target(hwnd)?;
         self.aa_mode.set(None);
-        self.bitmap_uploads_this_frame.set(0);
-        self.deferred_bitmap_uploads.set(false);
-        self.cold_text_measures_this_frame.set(0);
-        self.deferred_text_measures.set(false);
         if let Some(target) = &self.target {
             // SAFETY: target is a live ID2D1HwndRenderTarget; BeginDraw/Clear are paired with end().
             unsafe {
@@ -609,32 +674,14 @@ impl Painter {
     }
 
     pub fn fill_rounded_rect(&self, rect: Rect, radius: f32, color: D2D1_COLOR_F) {
-        if let Some((target, brush)) = self.set_color(color) {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: rect.to_d2d(),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            // SAFETY: target and brush are live; rr contains finite UI coordinates.
-            unsafe {
-                target.FillRoundedRectangle(&rr, brush);
-            }
+        if let Some(canvas) = self.vector_canvas() {
+            canvas.fill_rounded_rect(rect, radius, color);
         }
     }
 
     pub fn stroke_rounded_rect(&self, rect: Rect, radius: f32, width: f32, color: D2D1_COLOR_F) {
-        if let Some((target, brush)) = self.set_color(color) {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: rect.to_d2d(),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            // SAFETY: target and brush are live; rr contains finite UI coordinates.
-            unsafe {
-                target.DrawRoundedRectangle(&rr, brush, width, None);
-            }
+        if let Some(canvas) = self.vector_canvas() {
+            canvas.stroke_rounded_rect(rect, radius, width, color);
         }
     }
 
@@ -814,48 +861,584 @@ impl Painter {
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) {
-        if let Some((target, brush)) = self.set_color(color) {
-            let ellipse = D2D1_ELLIPSE {
-                point: Vector2 { X: cx, Y: cy },
-                radiusX: r,
-                radiusY: r,
-            };
-            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            // SAFETY: target and brush are live; ellipse contains UI coordinates.
-            unsafe {
-                target.FillEllipse(&ellipse, brush);
-            }
+        if let Some(canvas) = self.vector_canvas() {
+            canvas.fill_circle(cx, cy, r, color);
         }
     }
 
     pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, width: f32, color: D2D1_COLOR_F) {
-        if let Some((target, brush)) = self.set_color(color) {
-            let ellipse = D2D1_ELLIPSE {
-                point: Vector2 { X: cx, Y: cy },
-                radiusX: r,
-                radiusY: r,
+        if let Some(canvas) = self.vector_canvas() {
+            canvas.stroke_circle(cx, cy, r, width, color);
+        }
+    }
+
+    fn vector_canvas(&self) -> Option<VectorCanvas<'_>> {
+        let target = self.target.as_ref()?;
+        let brush = self.brush.as_ref()?;
+        self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        Some(VectorCanvas {
+            target,
+            brush,
+            round_style: self.round_style.as_ref(),
+        })
+    }
+
+    pub fn draw_sidebar_icon(&self, icon: SidebarIcon, rect: Rect, color: D2D1_COLOR_F) {
+        self.draw_vector_icon(VectorIcon::Sidebar(icon), rect, [color; 3]);
+    }
+
+    fn draw_vector_icon(&self, icon: VectorIcon, rect: Rect, colors: [D2D1_COLOR_F; 3]) {
+        let Some(target) = &self.target else {
+            return;
+        };
+        // Integer DIP translations must also land on integer device pixels.
+        let mut a = self.dpi;
+        let mut b = 96;
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let period = (96 / a) as f32;
+        let local = Rect::new(
+            rect.x.rem_euclid(period),
+            rect.y.rem_euclid(period),
+            rect.w,
+            rect.h,
+        );
+        let key = VectorIconKey {
+            icon,
+            rect: [
+                local.x.to_bits(),
+                local.y.to_bits(),
+                rect.w.to_bits(),
+                rect.h.to_bits(),
+            ],
+            colors: colors.map(|c| [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]),
+            dpi: self.dpi,
+        };
+        let mut cache = self.vector_icons.borrow_mut();
+        if !cache.contains_key(&key) {
+            let Ok(bitmap) = self.rasterize_icon(icon, local, colors) else {
+                if let Some(canvas) = self.vector_canvas() {
+                    canvas.draw_icon(icon, rect, colors);
+                }
+                return;
             };
-            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            // SAFETY: target and brush are live; ellipse contains UI coordinates.
+            let mut order = self.vector_icon_order.borrow_mut();
+            if cache.len() == VECTOR_ICON_CAPACITY
+                && let Some(oldest) = order.pop_front()
+            {
+                cache.remove(&oldest);
+            }
+            order.push_back(key);
+            cache.insert(key, bitmap);
+        }
+        if let Some(cached) = cache.get(&key) {
+            let left = rect.x - local.x + cached.bounds.x;
+            let top = rect.y - local.y + cached.bounds.y;
+            let dest = D2D_RECT_F {
+                left,
+                top,
+                right: left + cached.bounds.w,
+                bottom: top + cached.bounds.h,
+            };
+            // SAFETY: bitmap belongs to a compatible target and dest preserves its pixel grid.
             unsafe {
-                target.DrawEllipse(&ellipse, brush, width, self.round_style.as_ref());
+                target.DrawBitmap(
+                    &cached.bitmap,
+                    Some(&dest),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
             }
         }
     }
 
-    fn draw_round_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: D2D1_COLOR_F) {
-        if let Some((target, brush)) = self.set_color(color) {
+    fn rasterize_icon(
+        &self,
+        icon: VectorIcon,
+        rect: Rect,
+        colors: [D2D1_COLOR_F; 3],
+    ) -> windows_core::Result<IconBitmap> {
+        let Some(target) = &self.target else {
+            return Err(windows_core::Error::from_hresult(
+                windows::Win32::Foundation::E_FAIL,
+            ));
+        };
+        let scale = self.dpi as f32 / 96.0;
+        let left = ((rect.x - 2.0) * scale).floor();
+        let top = ((rect.y - 2.0) * scale).floor();
+        let size = D2D_SIZE_U {
+            width: (((rect.x + rect.w + 2.0) * scale).ceil() - left) as u32,
+            height: (((rect.y + rect.h + 2.0) * scale).ceil() - top) as u32,
+        };
+        let bounds = Rect::new(
+            left / scale,
+            top / scale,
+            size.width as f32 / scale,
+            size.height as f32 / scale,
+        );
+        // SAFETY: target is live; compatible target owns its bitmap and brush on this UI thread.
+        unsafe {
+            let offscreen = target.CreateCompatibleRenderTarget(
+                None,
+                Some(&size),
+                None,
+                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+            )?;
+            let brush = offscreen.CreateSolidColorBrush(&colors[0], None)?;
+            offscreen.SetTransform(&Matrix3x2 {
+                M11: 1.0,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.0,
+                M31: -bounds.x,
+                M32: -bounds.y,
+            });
+            offscreen.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            offscreen.BeginDraw();
+            offscreen.Clear(Some(&D2D1_COLOR_F::default()));
+            VectorCanvas {
+                target: &offscreen,
+                brush: &brush,
+                round_style: self.round_style.as_ref(),
+            }
+            .draw_icon(icon, rect, colors);
+            offscreen.EndDraw(None, None)?;
+            Ok(IconBitmap {
+                bitmap: offscreen.GetBitmap()?,
+                bounds,
+            })
+        }
+    }
+
+    pub fn draw_text(
+        &self,
+        text: &str,
+        rect: Rect,
+        style: FontStyle,
+        align: TextAlign,
+        color: D2D1_COLOR_F,
+    ) {
+        let Some((target, brush)) = self.set_color(color) else {
+            return;
+        };
+        let bounds = rect.to_d2d();
+        let Ok(layout) = self.text_layout(text, style, rect.w.round(), rect.h.round(), align)
+        else {
+            return;
+        };
+        // SAFETY: layout, target and brush are live on the UI thread.
+        unsafe {
+            target.DrawTextLayout(
+                Vector2 {
+                    X: bounds.left,
+                    Y: bounds.top,
+                },
+                &layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+    }
+
+    pub fn draw_area_chart(
+        &self,
+        slot: usize,
+        revision: u64,
+        rect: Rect,
+        values: &[f32],
+        max_val: f32,
+        colors: ChartColors,
+    ) {
+        let ChartColors { stroke, fill, grid } = colors;
+        for i in 1..=4 {
+            let y = rect.y + (rect.h / 5.0) * i as f32;
+            self.draw_line(rect.x, y, rect.x + rect.w, y, 1.0, grid);
+        }
+        if values.len() < 2 || max_val <= 0.0 || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let Some(brush) = self.brush.as_ref() else {
+            return;
+        };
+
+        let pad_y = 10.0;
+        let usable_h = (rect.h - pad_y * 2.0).max(1.0);
+        let slots = (values.len() - 1).max(1) as f32;
+        let step_x = rect.w / slots;
+
+        let point_at = |idx: usize, val: f32| -> Vector2 {
+            let norm = (val / max_val).clamp(0.0, 1.0);
+            Vector2 {
+                X: rect.x + idx as f32 * step_x,
+                Y: rect.y + rect.h - pad_y - norm * usable_h,
+            }
+        };
+
+        let key = (
+            revision,
+            [
+                rect.x.to_bits(),
+                rect.y.to_bits(),
+                rect.w.to_bits(),
+                rect.h.to_bits(),
+                max_val.to_bits(),
+            ],
+        );
+        let mut charts = self.charts.borrow_mut();
+        let Some(cached) = charts.get_mut(slot) else {
+            return;
+        };
+        if cached.as_ref().is_none_or(|chart| chart.key != key) {
+            // SAFETY: factory owns both paths; sinks close before rendering.
+            let geometry = unsafe {
+                (|| -> windows_core::Result<ChartGeometry> {
+                    let area = self.factory.CreatePathGeometry()?;
+                    let sink = area.Open()?;
+                    let first = point_at(0, values[0]);
+                    sink.BeginFigure(
+                        Vector2 {
+                            X: first.X,
+                            Y: rect.y + rect.h,
+                        },
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    for (idx, &v) in values.iter().enumerate() {
+                        sink.AddLine(point_at(idx, v));
+                    }
+                    sink.AddLine(Vector2 {
+                        X: rect.x + rect.w,
+                        Y: rect.y + rect.h,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink.Close()?;
+                    let line = self.factory.CreatePathGeometry()?;
+                    let sink = line.Open()?;
+                    sink.BeginFigure(first, D2D1_FIGURE_BEGIN_HOLLOW);
+                    for (idx, &v) in values.iter().enumerate().skip(1) {
+                        sink.AddLine(point_at(idx, v));
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink.Close()?;
+                    Ok(ChartGeometry { key, area, line })
+                })()
+            };
+            *cached = geometry.ok();
+        }
+        if let Some(chart) = cached {
             self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            // SAFETY: target, brush, and optional round_style are live resources from the same factory.
+            // SAFETY: paths are closed and target/brush belong to this painter.
             unsafe {
-                target.DrawLine(
-                    Vector2 { X: x0, Y: y0 },
-                    Vector2 { X: x1, Y: y1 },
-                    brush,
-                    width,
-                    self.round_style.as_ref(),
+                if fill.a > 0.0 {
+                    brush.SetColor(&fill);
+                    target.FillGeometry(&chart.area, brush, None);
+                }
+                brush.SetColor(&stroke);
+                target.DrawGeometry(&chart.line, brush, 1.6, None);
+            }
+        }
+    }
+
+    pub fn dwrite(&self) -> &IDWriteFactory {
+        &self.dwrite
+    }
+
+    fn text_layout(
+        &self,
+        text: &str,
+        style: FontStyle,
+        width: f32,
+        height: f32,
+        align: TextAlign,
+    ) -> windows_core::Result<IDWriteTextLayout> {
+        let mut cache = self.text_layout_cache.borrow_mut();
+        cache.lookup.text.clear();
+        cache.lookup.text.push_str(text);
+        cache.lookup.style = style;
+        cache.lookup.width = width.to_bits();
+        cache.lookup.height = height.to_bits();
+        cache.lookup.align = align;
+        cache.lookup.font_scale_pct = self.font_scale_pct;
+        if let Some(layout) = cache.layouts.get(&cache.lookup) {
+            return Ok(layout.clone());
+        }
+        let fmt = match style {
+            FontStyle::Body => &self.fmt_body,
+            FontStyle::BodyMedium => &self.fmt_body_med,
+            FontStyle::Small => &self.fmt_small,
+            FontStyle::SmallMono => &self.fmt_small_mono,
+            FontStyle::SmallMonoWrap => &self.fmt_small_mono_wrap,
+            FontStyle::KpiValue => &self.fmt_kpi,
+            FontStyle::Brand => &self.fmt_brand,
+            FontStyle::Mono => &self.fmt_mono,
+        };
+        let dwrite_align: DWRITE_TEXT_ALIGNMENT = match align {
+            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+        };
+        let mut wide = self.utf16_buf.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
+        // SAFETY: wide and fmt outlive creation; alignment belongs to this new layout only.
+        let layout = unsafe {
+            let layout = self.dwrite.CreateTextLayout(&wide, fmt, width, height)?;
+            layout.SetTextAlignment(dwrite_align)?;
+            layout
+        };
+        if cache.layouts.len() == TEXT_LAYOUT_CAPACITY
+            && let Some(oldest) = cache.order.pop_front()
+        {
+            cache.layouts.remove(&oldest);
+        }
+        let key = cache.lookup.clone();
+        cache.order.push_back(key.clone());
+        cache.layouts.insert(key, layout.clone());
+        Ok(layout)
+    }
+
+    pub fn measure_text_width(&self, text: &str, style: FontStyle) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let style_id = style as usize;
+        if let Some(&w) = self.text_width_cache.borrow()[style_id].get(text) {
+            return w;
+        }
+        let Ok(layout) = self.text_layout(text, style, 4096.0, 64.0, TextAlign::Left) else {
+            return 0.0;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: layout is live and metrics is a writable stack value.
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+            return 0.0;
+        }
+        let width = metrics.widthIncludingTrailingWhitespace;
+        let mut cache = self.text_width_cache.borrow_mut();
+        let mut order = self.text_width_order.borrow_mut();
+        let total_len: usize = cache.iter().map(HashMap::len).sum();
+        if (cache[style_id].len() >= 1024 || total_len >= 4096)
+            && let Some(oldest) = order[style_id].pop_front()
+        {
+            cache[style_id].remove(&oldest);
+        }
+        let key = text.to_owned();
+        if !cache[style_id].contains_key(&key) {
+            order[style_id].push_back(key.clone());
+        }
+        cache[style_id].insert(key, width);
+        width
+    }
+
+    pub fn hit_test_text_offset(&self, text: &str, style: FontStyle, rel_x: f32) -> usize {
+        if text.is_empty() || rel_x <= 0.0 {
+            return 0;
+        }
+        let Ok(layout) = self.text_layout(text, style, 4096.0, 64.0, TextAlign::Left) else {
+            return text.len();
+        };
+        // SAFETY: cached layout is left-aligned; output structs are writable stack values.
+        let u16_pos = unsafe {
+            let mut is_trailing = BOOL(0);
+            let mut is_inside = BOOL(0);
+            let mut hit = DWRITE_HIT_TEST_METRICS::default();
+            if layout
+                .HitTestPoint(rel_x, 8.0, &mut is_trailing, &mut is_inside, &mut hit)
+                .is_ok()
+            {
+                hit.textPosition as usize
+                    + if is_trailing.as_bool() {
+                        hit.length as usize
+                    } else {
+                        0
+                    }
+            } else {
+                return text.len();
+            }
+        };
+        let mut seen_u16 = 0usize;
+        for (byte_idx, ch) in text.char_indices() {
+            if seen_u16 >= u16_pos {
+                return byte_idx;
+            }
+            seen_u16 += ch.len_utf16();
+        }
+        text.len()
+    }
+
+    pub fn draw_icon(
+        &mut self,
+        cache_key: &str,
+        pixels: Option<&IconPixels>,
+        rect: Rect,
+        box_bg: D2D1_COLOR_F,
+        box_border: D2D1_COLOR_F,
+        fallback_fg: D2D1_COLOR_F,
+    ) {
+        if !cache_key.is_empty() && !self.bitmap_cache.contains_key(cache_key) {
+            let bmp = pixels.and_then(|px| self.upload_rgba_bitmap(px));
+            if self.bitmap_cache.len() == 512
+                && let Some(oldest) = self.bitmap_order.pop_front()
+            {
+                self.bitmap_cache.remove(&oldest);
+            }
+            self.bitmap_order.push_back(cache_key.to_owned());
+            self.bitmap_cache.insert(cache_key.to_owned(), bmp);
+        }
+
+        if let (Some(target), Some(Some(bmp))) = (&self.target, self.bitmap_cache.get(cache_key)) {
+            let dest = Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, rect.h - 2.0).to_d2d();
+            // SAFETY: bmp was created by this render target; dest is a valid D2D rect.
+            unsafe {
+                target.DrawBitmap(
+                    bmp,
+                    Some(&dest),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
                 );
             }
+            return;
+        }
+
+        self.draw_vector_icon(
+            VectorIcon::Placeholder,
+            rect,
+            [box_bg, box_border, fallback_fg],
+        );
+    }
+
+    fn upload_rgba_bitmap(&self, px: &IconPixels) -> Option<ID2D1Bitmap> {
+        let target = self.target.as_ref()?;
+        let expected = px.width.checked_mul(px.height)?.checked_mul(4)? as usize;
+        if px.width == 0 || px.height == 0 || px.rgba.len() < expected {
+            return None;
+        }
+        let mut bgra = self.bgra_buf.borrow_mut();
+        bgra.clear();
+        bgra.reserve(expected);
+        for chunk in px.rgba[..expected].chunks_exact(4) {
+            let a = chunk[3] as u16;
+            let r = ((chunk[0] as u16 * a + 127) / 255) as u8;
+            let g = ((chunk[1] as u16 * a + 127) / 255) as u8;
+            let b = ((chunk[2] as u16 * a + 127) / 255) as u8;
+            bgra.extend_from_slice(&[b, g, r, chunk[3]]);
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U {
+            width: px.width,
+            height: px.height,
+        };
+        // SAFETY: bgra has exact size width*height*4 matching pitch width*4.
+        unsafe { target.CreateBitmap(size, Some(bgra.as_ptr().cast()), px.width * 4, &props) }.ok()
+    }
+}
+
+impl VectorCanvas<'_> {
+    fn draw_icon(&self, icon: VectorIcon, rect: Rect, colors: [D2D1_COLOR_F; 3]) {
+        match icon {
+            VectorIcon::Sidebar(icon) => self.draw_sidebar_icon(icon, rect, colors[0]),
+            VectorIcon::Placeholder => self.draw_placeholder(rect, colors),
+        }
+    }
+
+    fn draw_placeholder(&self, rect: Rect, colors: [D2D1_COLOR_F; 3]) {
+        let [box_bg, box_border, fallback_fg] = colors;
+        self.fill_rounded_rect(rect, 5.0, box_bg);
+        self.stroke_rounded_rect(rect, 5.0, 1.0, box_border);
+        let inner = Rect::new(rect.x + 4.5, rect.y + 4.5, rect.w - 9.0, rect.h - 9.0);
+        self.stroke_rounded_rect(inner, 2.0, 1.2, fallback_fg);
+        self.fill_circle(
+            rect.x + rect.w * 0.5,
+            rect.y + rect.h * 0.5,
+            1.5,
+            fallback_fg,
+        );
+    }
+    fn fill_rounded_rect(&self, rect: Rect, radius: f32, color: D2D1_COLOR_F) {
+        let target = self.target;
+        let brush = self.brush;
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect.to_d2d(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        // SAFETY: target and brush are live; rr contains finite UI coordinates.
+        unsafe {
+            brush.SetColor(&color);
+            target.FillRoundedRectangle(&rr, brush);
+        }
+    }
+
+    fn stroke_rounded_rect(&self, rect: Rect, radius: f32, width: f32, color: D2D1_COLOR_F) {
+        let target = self.target;
+        let brush = self.brush;
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect.to_d2d(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        // SAFETY: target and brush are live; rr contains finite UI coordinates.
+        unsafe {
+            brush.SetColor(&color);
+            target.DrawRoundedRectangle(&rr, brush, width, None);
+        }
+    }
+
+    fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) {
+        let target = self.target;
+        let brush = self.brush;
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2 { X: cx, Y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        // SAFETY: target and brush are live; ellipse contains UI coordinates.
+        unsafe {
+            brush.SetColor(&color);
+            target.FillEllipse(&ellipse, brush);
+        }
+    }
+
+    fn stroke_circle(&self, cx: f32, cy: f32, r: f32, width: f32, color: D2D1_COLOR_F) {
+        let target = self.target;
+        let brush = self.brush;
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2 { X: cx, Y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        // SAFETY: target and brush are live; ellipse contains UI coordinates.
+        unsafe {
+            brush.SetColor(&color);
+            target.DrawEllipse(&ellipse, brush, width, self.round_style);
+        }
+    }
+
+    fn draw_round_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: D2D1_COLOR_F) {
+        let target = self.target;
+        let brush = self.brush;
+        // SAFETY: target, brush, and optional round_style are live resources from the same factory.
+        unsafe {
+            brush.SetColor(&color);
+            target.DrawLine(
+                Vector2 { X: x0, Y: y0 },
+                Vector2 { X: x1, Y: y1 },
+                brush,
+                width,
+                self.round_style,
+            );
         }
     }
 
@@ -863,30 +1446,30 @@ impl Painter {
         if pts.len() < 2 {
             return;
         }
-        if let Some((target, brush)) = self.set_color(color) {
-            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            // SAFETY: target, brush, and optional round_style are live resources from the same factory.
-            unsafe {
-                for win in pts.windows(2) {
-                    target.DrawLine(
-                        Vector2 {
-                            X: win[0].0,
-                            Y: win[0].1,
-                        },
-                        Vector2 {
-                            X: win[1].0,
-                            Y: win[1].1,
-                        },
-                        brush,
-                        width,
-                        self.round_style.as_ref(),
-                    );
-                }
+        let target = self.target;
+        let brush = self.brush;
+        // SAFETY: target, brush, and optional round_style are live resources from the same factory.
+        unsafe {
+            brush.SetColor(&color);
+            for win in pts.windows(2) {
+                target.DrawLine(
+                    Vector2 {
+                        X: win[0].0,
+                        Y: win[0].1,
+                    },
+                    Vector2 {
+                        X: win[1].0,
+                        Y: win[1].1,
+                    },
+                    brush,
+                    width,
+                    self.round_style,
+                );
             }
         }
     }
 
-    pub fn draw_sidebar_icon(&self, icon: SidebarIcon, rect: Rect, color: D2D1_COLOR_F) {
+    fn draw_sidebar_icon(&self, icon: SidebarIcon, rect: Rect, color: D2D1_COLOR_F) {
         let side = rect.w.min(rect.h).max(1.0);
         let s = side / 16.0;
         let ox = rect.x + (rect.w - side) * 0.5;
@@ -1008,404 +1591,368 @@ impl Painter {
             }
         }
     }
-
-    pub fn draw_text(
-        &self,
-        text: &str,
-        rect: Rect,
-        style: FontStyle,
-        align: TextAlign,
-        color: D2D1_COLOR_F,
-    ) {
-        let Some((target, brush)) = self.set_color(color) else {
-            return;
-        };
-        let fmt = match style {
-            FontStyle::Body => &self.fmt_body,
-            FontStyle::BodyMedium => &self.fmt_body_med,
-            FontStyle::Small => &self.fmt_small,
-            FontStyle::SmallMono => &self.fmt_small_mono,
-            FontStyle::SmallMonoWrap => &self.fmt_small_mono_wrap,
-            FontStyle::KpiValue => &self.fmt_kpi,
-            FontStyle::Brand => &self.fmt_brand,
-            FontStyle::Mono => &self.fmt_mono,
-        };
-        let dwrite_align: DWRITE_TEXT_ALIGNMENT = match align {
-            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
-        };
-        let style_idx = style as usize;
-        let align_code = align as u8;
-        let mut aligns = self.text_aligns.get();
-        if aligns[style_idx] != align_code {
-            aligns[style_idx] = align_code;
-            self.text_aligns.set(aligns);
-            // SAFETY: fmt is a live IDWriteTextFormat owned by self.
-            unsafe {
-                let _ = fmt.SetTextAlignment(dwrite_align);
-            }
-        }
-        let mut wide = self.utf16_buf.borrow_mut();
-        wide.clear();
-        wide.extend(text.encode_utf16());
-        // SAFETY: wide remains borrowed through DrawText; target, format and brush are live.
-        unsafe {
-            target.DrawText(
-                &wide,
-                fmt,
-                &rect.to_d2d(),
-                brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
-    }
-
-    pub fn draw_area_chart(
-        &self,
-        slot: usize,
-        revision: u64,
-        rect: Rect,
-        values: &[f32],
-        max_val: f32,
-        colors: ChartColors,
-    ) {
-        let ChartColors { stroke, fill, grid } = colors;
-        for i in 1..=4 {
-            let y = rect.y + (rect.h / 5.0) * i as f32;
-            self.draw_line(rect.x, y, rect.x + rect.w, y, 1.0, grid);
-        }
-        if values.len() < 2 || max_val <= 0.0 || rect.w <= 1.0 || rect.h <= 1.0 {
-            return;
-        }
-        let Some(target) = self.target.as_ref() else {
-            return;
-        };
-        let Some(brush) = self.brush.as_ref() else {
-            return;
-        };
-
-        let pad_y = 10.0;
-        let usable_h = (rect.h - pad_y * 2.0).max(1.0);
-        let slots = (values.len() - 1).max(1) as f32;
-        let step_x = rect.w / slots;
-
-        let point_at = |idx: usize, val: f32| -> Vector2 {
-            let norm = (val / max_val).clamp(0.0, 1.0);
-            Vector2 {
-                X: rect.x + idx as f32 * step_x,
-                Y: rect.y + rect.h - pad_y - norm * usable_h,
-            }
-        };
-
-        let key = (
-            revision,
-            [
-                rect.x.to_bits(),
-                rect.y.to_bits(),
-                rect.w.to_bits(),
-                rect.h.to_bits(),
-                max_val.to_bits(),
-            ],
-        );
-        let mut charts = self.charts.borrow_mut();
-        let Some(cached) = charts.get_mut(slot) else {
-            return;
-        };
-        if cached.as_ref().is_none_or(|chart| chart.key != key) {
-            // SAFETY: factory owns both paths; sinks close before rendering.
-            let geometry = unsafe {
-                (|| -> windows_core::Result<ChartGeometry> {
-                    let area = self.factory.CreatePathGeometry()?;
-                    let sink = area.Open()?;
-                    let first = point_at(0, values[0]);
-                    sink.BeginFigure(
-                        Vector2 {
-                            X: first.X,
-                            Y: rect.y + rect.h,
-                        },
-                        D2D1_FIGURE_BEGIN_FILLED,
-                    );
-                    for (idx, &v) in values.iter().enumerate() {
-                        sink.AddLine(point_at(idx, v));
-                    }
-                    sink.AddLine(Vector2 {
-                        X: rect.x + rect.w,
-                        Y: rect.y + rect.h,
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    sink.Close()?;
-                    let line = self.factory.CreatePathGeometry()?;
-                    let sink = line.Open()?;
-                    sink.BeginFigure(first, D2D1_FIGURE_BEGIN_HOLLOW);
-                    for (idx, &v) in values.iter().enumerate().skip(1) {
-                        sink.AddLine(point_at(idx, v));
-                    }
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    sink.Close()?;
-                    Ok(ChartGeometry { key, area, line })
-                })()
-            };
-            *cached = geometry.ok();
-        }
-        if let Some(chart) = cached {
-            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            // SAFETY: paths are closed and target/brush belong to this painter.
-            unsafe {
-                if fill.a > 0.0 {
-                    brush.SetColor(&fill);
-                    target.FillGeometry(&chart.area, brush, None);
-                }
-                brush.SetColor(&stroke);
-                target.DrawGeometry(&chart.line, brush, 1.6, None);
-            }
-        }
-    }
-
-    pub fn dwrite(&self) -> &IDWriteFactory {
-        &self.dwrite
-    }
-
-    pub fn has_deferred_work(&self) -> bool {
-        self.deferred_bitmap_uploads.get() || self.deferred_text_measures.get()
-    }
-
-    fn estimate_text_width(&self, text: &str, style: FontStyle) -> f32 {
-        let base_size = match style {
-            FontStyle::Body | FontStyle::BodyMedium => 13.0,
-            FontStyle::Small | FontStyle::SmallMono | FontStyle::SmallMonoWrap => 11.0,
-            FontStyle::KpiValue => 19.0,
-            FontStyle::Brand => 14.0,
-            FontStyle::Mono => 12.0,
-        };
-        let scale = (self.font_scale_pct as f32) / 100.0;
-        let em = base_size * scale;
-        let is_mono = matches!(
-            style,
-            FontStyle::Mono | FontStyle::SmallMono | FontStyle::SmallMonoWrap
-        );
-        let mut w = 0.0f32;
-        for ch in text.chars() {
-            w += if ch.is_ascii() {
-                if is_mono { em * 0.60 } else { em * 0.54 }
-            } else {
-                em * 0.96
-            };
-        }
-        w
-    }
-
-    pub fn measure_text_width(&self, text: &str, style: FontStyle) -> f32 {
-        self.measure_text_width_inner(text, style, false)
-    }
-
-    pub fn measure_text_width_budgeted(&self, text: &str, style: FontStyle) -> f32 {
-        self.measure_text_width_inner(text, style, true)
-    }
-
-    fn measure_text_width_inner(&self, text: &str, style: FontStyle, budgeted: bool) -> f32 {
-        if text.is_empty() {
-            return 0.0;
-        }
-        let style_id = style as usize;
-        if let Some(&w) = self.text_width_cache.borrow()[style_id].get(text) {
-            return w;
-        }
-        if budgeted && self.cold_text_measures_this_frame.get() >= MAX_COLD_TEXT_MEASURES_PER_FRAME
-        {
-            self.deferred_text_measures.set(true);
-            return self.estimate_text_width(text, style);
-        }
-        let fmt = match style {
-            FontStyle::Body => &self.fmt_body,
-            FontStyle::BodyMedium => &self.fmt_body_med,
-            FontStyle::Small => &self.fmt_small,
-            FontStyle::SmallMono => &self.fmt_small_mono,
-            FontStyle::SmallMonoWrap => &self.fmt_small_mono_wrap,
-            FontStyle::KpiValue => &self.fmt_kpi,
-            FontStyle::Brand => &self.fmt_brand,
-            FontStyle::Mono => &self.fmt_mono,
-        };
-        let mut wide = self.utf16_buf.borrow_mut();
-        wide.clear();
-        wide.extend(text.encode_utf16());
-        // SAFETY: wide and fmt are valid; metrics is stack-allocated.
-        let width = unsafe {
-            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, fmt, 4096.0, 64.0) else {
-                return 0.0;
-            };
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut metrics).is_ok() {
-                metrics.widthIncludingTrailingWhitespace
-            } else {
-                0.0
-            }
-        };
-        if budgeted {
-            self.cold_text_measures_this_frame
-                .set(self.cold_text_measures_this_frame.get().saturating_add(1));
-        }
-        let mut cache = self.text_width_cache.borrow_mut();
-        let mut order = self.text_width_order.borrow_mut();
-        let total_len: usize = cache.iter().map(HashMap::len).sum();
-        if (cache[style_id].len() >= 1024 || total_len >= 4096)
-            && let Some(oldest) = order[style_id].pop_front()
-        {
-            cache[style_id].remove(&oldest);
-        }
-        let key = text.to_owned();
-        if !cache[style_id].contains_key(&key) {
-            order[style_id].push_back(key.clone());
-        }
-        cache[style_id].insert(key, width);
-        width
-    }
-
-    pub fn hit_test_text_offset(&self, text: &str, style: FontStyle, rel_x: f32) -> usize {
-        if text.is_empty() || rel_x <= 0.0 {
-            return 0;
-        }
-        let fmt = match style {
-            FontStyle::Body => &self.fmt_body,
-            FontStyle::BodyMedium => &self.fmt_body_med,
-            FontStyle::Small => &self.fmt_small,
-            FontStyle::SmallMono => &self.fmt_small_mono,
-            FontStyle::SmallMonoWrap => &self.fmt_small_mono_wrap,
-            FontStyle::KpiValue => &self.fmt_kpi,
-            FontStyle::Brand => &self.fmt_brand,
-            FontStyle::Mono => &self.fmt_mono,
-        };
-        let mut wide = self.utf16_buf.borrow_mut();
-        wide.clear();
-        wide.extend(text.encode_utf16());
-        // SAFETY: wide and fmt are valid; output structs are stack-allocated.
-        let u16_pos = unsafe {
-            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, fmt, 4096.0, 64.0) else {
-                return text.len();
-            };
-            let mut is_trailing = BOOL(0);
-            let mut is_inside = BOOL(0);
-            let mut hit = DWRITE_HIT_TEST_METRICS::default();
-            if layout
-                .HitTestPoint(rel_x, 8.0, &mut is_trailing, &mut is_inside, &mut hit)
-                .is_ok()
-            {
-                hit.textPosition as usize + usize::from(is_trailing.as_bool())
-            } else {
-                wide.len()
-            }
-        };
-        let mut seen_u16 = 0usize;
-        for (byte_idx, ch) in text.char_indices() {
-            if seen_u16 >= u16_pos {
-                return byte_idx;
-            }
-            seen_u16 += ch.len_utf16();
-        }
-        text.len()
-    }
-
-    pub fn draw_icon(
-        &mut self,
-        cache_key: &str,
-        pixels: Option<&IconPixels>,
-        rect: Rect,
-        box_bg: D2D1_COLOR_F,
-        box_border: D2D1_COLOR_F,
-        fallback_fg: D2D1_COLOR_F,
-    ) {
-        if !cache_key.is_empty() && !self.bitmap_cache.contains_key(cache_key) {
-            if let Some(px) = pixels {
-                if self.bitmap_uploads_this_frame.get() >= MAX_BITMAP_UPLOADS_PER_FRAME {
-                    self.deferred_bitmap_uploads.set(true);
-                } else {
-                    self.bitmap_uploads_this_frame
-                        .set(self.bitmap_uploads_this_frame.get().saturating_add(1));
-                    let bmp = self.upload_rgba_bitmap(px);
-                    if self.bitmap_cache.len() == 512
-                        && let Some(oldest) = self.bitmap_order.pop_front()
-                    {
-                        self.bitmap_cache.remove(&oldest);
-                    }
-                    self.bitmap_order.push_back(cache_key.to_owned());
-                    self.bitmap_cache.insert(cache_key.to_owned(), bmp);
-                }
-            } else {
-                if self.bitmap_cache.len() == 512
-                    && let Some(oldest) = self.bitmap_order.pop_front()
-                {
-                    self.bitmap_cache.remove(&oldest);
-                }
-                self.bitmap_order.push_back(cache_key.to_owned());
-                self.bitmap_cache.insert(cache_key.to_owned(), None);
-            }
-        }
-
-        if let (Some(target), Some(Some(bmp))) = (&self.target, self.bitmap_cache.get(cache_key)) {
-            let dest = Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, rect.h - 2.0).to_d2d();
-            // SAFETY: bmp was created by this render target; dest is a valid D2D rect.
-            unsafe {
-                target.DrawBitmap(
-                    bmp,
-                    Some(&dest),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
-                );
-            }
-            return;
-        }
-
-        self.fill_rounded_rect(rect, 5.0, box_bg);
-        self.stroke_rounded_rect(rect, 5.0, 1.0, box_border);
-        let inner = Rect::new(rect.x + 4.5, rect.y + 4.5, rect.w - 9.0, rect.h - 9.0);
-        self.stroke_rounded_rect(inner, 2.0, 1.2, fallback_fg);
-        self.fill_circle(
-            rect.x + rect.w * 0.5,
-            rect.y + rect.h * 0.5,
-            1.5,
-            fallback_fg,
-        );
-    }
-
-    fn upload_rgba_bitmap(&self, px: &IconPixels) -> Option<ID2D1Bitmap> {
-        let target = self.target.as_ref()?;
-        let expected = px.width.checked_mul(px.height)?.checked_mul(4)? as usize;
-        if px.width == 0 || px.height == 0 || px.rgba.len() < expected {
-            return None;
-        }
-        let mut bgra = self.bgra_buf.borrow_mut();
-        bgra.clear();
-        bgra.reserve(expected);
-        for chunk in px.rgba[..expected].chunks_exact(4) {
-            let a = chunk[3] as u16;
-            let r = ((chunk[0] as u16 * a + 127) / 255) as u8;
-            let g = ((chunk[1] as u16 * a + 127) / 255) as u8;
-            let b = ((chunk[2] as u16 * a + 127) / 255) as u8;
-            bgra.extend_from_slice(&[b, g, r, chunk[3]]);
-        }
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        let size = D2D_SIZE_U {
-            width: px.width,
-            height: px.height,
-        };
-        // SAFETY: bgra has exact size width*height*4 matching pitch width*4.
-        unsafe { target.CreateBitmap(size, Some(bgra.as_ptr().cast()), px.width * 4, &props) }.ok()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+    #[test]
+    fn text_layouts_reuse_keys_evict_fifo_and_reset_with_fonts() -> windows_core::Result<()> {
+        let mut painter = Painter::new(96)?;
+        let first = painter.text_layout("cached", FontStyle::Body, 100.0, 24.0, TextAlign::Left)?;
+        assert_eq!(
+            first,
+            painter.text_layout("cached", FontStyle::Body, 100.0, 24.0, TextAlign::Left)?
+        );
+        for (style, w, h, align) in [
+            (FontStyle::Small, 100.0, 24.0, TextAlign::Left),
+            (FontStyle::Body, 99.0, 24.0, TextAlign::Left),
+            (FontStyle::Body, 100.0, 23.0, TextAlign::Left),
+            (FontStyle::Body, 100.0, 24.0, TextAlign::Center),
+            (FontStyle::Body, 100.0, 24.0, TextAlign::Right),
+        ] {
+            assert_ne!(first, painter.text_layout("cached", style, w, h, align)?);
+        }
+        let oldest = painter.text_layout_cache.borrow().order.front().cloned();
+        for i in 0..TEXT_LAYOUT_CAPACITY - 6 {
+            painter.text_layout(
+                &i.to_string(),
+                FontStyle::Small,
+                100.0,
+                24.0,
+                TextAlign::Left,
+            )?;
+        }
+        assert_eq!(
+            first,
+            painter.text_layout("cached", FontStyle::Body, 100.0, 24.0, TextAlign::Left)?
+        );
+        painter.text_layout("overflow", FontStyle::Small, 100.0, 24.0, TextAlign::Left)?;
+        {
+            let cache = painter.text_layout_cache.borrow();
+            assert_eq!(cache.layouts.len(), TEXT_LAYOUT_CAPACITY);
+            assert_eq!(cache.order.len(), TEXT_LAYOUT_CAPACITY);
+            assert!(oldest.is_some_and(|key| !cache.layouts.contains_key(&key)));
+        }
+        let old_width = painter.measure_text_width("cached", FontStyle::Body);
+        painter.set_font_scale(110);
+        assert!(painter.text_layout_cache.borrow().layouts.is_empty());
+        assert!(painter.text_layout_cache.borrow().order.is_empty());
+        assert!(
+            painter
+                .text_width_order
+                .borrow()
+                .iter()
+                .all(VecDeque::is_empty)
+        );
+        assert!(painter.measure_text_width("cached", FontStyle::Body) > old_width);
+        assert_ne!(
+            first,
+            painter.text_layout("cached", FontStyle::Body, 100.0, 24.0, TextAlign::Left)?
+        );
+        painter.discard_resources();
+        assert!(painter.text_layout_cache.borrow().layouts.is_empty());
+        assert!(painter.text_layout_cache.borrow().order.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn hit_testing_stays_left_aligned_after_center_and_right_layouts() -> windows_core::Result<()> {
+        let painter = Painter::new(96)?;
+        let text = "A???e\u{301}Z";
+        let left = painter.text_layout(text, FontStyle::Small, 4096.0, 64.0, TextAlign::Left)?;
+        let width = painter.measure_text_width(text, FontStyle::Small);
+        assert!(width > 0.0);
+        for align in [TextAlign::Center, TextAlign::Right] {
+            let aligned = painter.text_layout(text, FontStyle::Small, 4096.0, 64.0, align)?;
+            assert_ne!(left, aligned);
+            assert_eq!(
+                painter.hit_test_text_offset(text, FontStyle::Small, width + 1.0),
+                text.len()
+            );
+            assert_eq!(painter.hit_test_text_offset(text, FontStyle::Small, 0.1), 0);
+            let mut position = 0;
+            for ch in text.chars() {
+                for trailing in [false, true] {
+                    let mut x = 0.0;
+                    let mut y = 0.0;
+                    let mut hit = DWRITE_HIT_TEST_METRICS::default();
+                    // SAFETY: position is within text; layout and all output pointers are live.
+                    unsafe {
+                        left.HitTestTextPosition(position, trailing, &mut x, &mut y, &mut hit)?;
+                    }
+                    let offset = painter.hit_test_text_offset(text, FontStyle::Small, x);
+                    assert!(text.is_char_boundary(offset));
+                }
+                position += ch.len_utf16() as u32;
+            }
+        }
+        assert_eq!(painter.text_layout_cache.borrow().layouts.len(), 3);
+        Ok(())
+    }
+
+    fn render_pixels(
+        painter: &Painter,
+        draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush),
+    ) -> windows_core::Result<Vec<u8>> {
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_GDI_COMPATIBLE, D2D1_DC_INITIALIZE_MODE_COPY,
+            ID2D1GdiInteropRenderTarget,
+        };
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, SRCCOPY, SelectObject,
+        };
+        use windows_core::Interface;
+        let Some(target) = painter.target.as_ref() else {
+            return Err(windows_core::Error::from_hresult(
+                windows::Win32::Foundation::E_FAIL,
+            ));
+        };
+        let size = D2D_SIZE_U {
+            width: 640,
+            height: 240,
+        };
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.width as i32,
+                biHeight: -(size.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: all COM resources are live; each acquired DC/bitmap is released after copying.
+        unsafe {
+            let rt = target.CreateCompatibleRenderTarget(
+                None,
+                Some(&size),
+                None,
+                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_GDI_COMPATIBLE,
+            )?;
+            let brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.94,
+                g: 0.94,
+                b: 0.94,
+                a: 1.0,
+            }));
+            draw(&rt, &brush);
+            let interop: ID2D1GdiInteropRenderTarget = rt.cast()?;
+            let dc = interop.GetDC(D2D1_DC_INITIALIZE_MODE_COPY)?;
+            let result = (|| -> windows_core::Result<Vec<u8>> {
+                let mut bits = std::ptr::null_mut();
+                let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+                let copy_dc = CreateCompatibleDC(Some(dc));
+                if copy_dc.is_invalid() {
+                    let _ = DeleteObject(bitmap.into());
+                    return Err(windows_core::Error::from_thread());
+                }
+                let old = SelectObject(copy_dc, bitmap.into());
+                let copied = BitBlt(
+                    copy_dc,
+                    0,
+                    0,
+                    size.width as i32,
+                    size.height as i32,
+                    Some(dc),
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+                let pixels = copied.map(|()| {
+                    // SAFETY: the 32-bit DIB has width*height*4 initialized bytes after BitBlt.
+                    std::slice::from_raw_parts(
+                        bits.cast::<u8>(),
+                        (size.width * size.height * 4) as usize,
+                    )
+                    .to_vec()
+                });
+                SelectObject(copy_dc, old);
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(copy_dc);
+                pixels
+            })();
+            interop.ReleaseDC(None)?;
+            rt.EndDraw(None, None)?;
+            result
+        }
+    }
+
+    #[test]
+    fn cached_icons_and_text_match_direct_rendering() -> Result<(), Box<dyn std::error::Error>> {
+        // SAFETY: STATIC is built in; the hidden window belongs to this test.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("Velt render comparison"),
+                WS_POPUP,
+                0,
+                0,
+                640,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut painter = Painter::new(96)?;
+            painter.set_render_preference(RenderPreference::Software);
+            painter.ensure_target(hwnd)?;
+            let icons = [
+                SidebarIcon::Processes,
+                SidebarIcon::Performance,
+                SidebarIcon::Startup,
+                SidebarIcon::Users,
+                SidebarIcon::Services,
+                SidebarIcon::Hunter,
+                SidebarIcon::MemoryCleaner,
+                SidebarIcon::Settings,
+            ];
+            for dpi in [96, 120, 144] {
+                painter.set_dpi(dpi);
+                for scale in [95, 100, 110] {
+                    painter.set_font_scale(scale);
+                    for intensity in [0.15, 0.75] {
+                        let color = D2D1_COLOR_F {
+                            r: intensity,
+                            g: intensity,
+                            b: intensity,
+                            a: 1.0,
+                        };
+                        let side = 16.0 * painter.font_scale();
+                        let rects = icons.map(|icon| {
+                            Rect::new(10.0 + icon as u8 as f32 * 36.0, 12.5, side, side)
+                        });
+                        for (&icon, &rect) in icons.iter().zip(&rects) {
+                            painter.draw_sidebar_icon(icon, rect, color);
+                        }
+                        painter.draw_vector_icon(
+                            VectorIcon::Placeholder,
+                            Rect::new(10.0, 48.5, 24.0, 24.0),
+                            [color; 3],
+                        );
+                        let direct = render_pixels(&painter, |target, brush| {
+                            let canvas = VectorCanvas {
+                                target,
+                                brush,
+                                round_style: painter.round_style.as_ref(),
+                            };
+                            for (&icon, &rect) in icons.iter().zip(&rects) {
+                                canvas.draw_sidebar_icon(icon, rect, color);
+                            }
+                            canvas.draw_placeholder(Rect::new(10.0, 48.5, 24.0, 24.0), [color; 3]);
+                        })?;
+                        let cached = render_pixels(&painter, |target, _| {
+                            for (key, cached) in painter.vector_icons.borrow().iter() {
+                                let rect = match key.icon {
+                                    VectorIcon::Sidebar(icon) => rects[icon as usize],
+                                    VectorIcon::Placeholder => Rect::new(10.0, 48.5, 24.0, 24.0),
+                                };
+                                let left = rect.x - f32::from_bits(key.rect[0]) + cached.bounds.x;
+                                let top = rect.y - f32::from_bits(key.rect[1]) + cached.bounds.y;
+                                let dest = D2D_RECT_F {
+                                    left,
+                                    top,
+                                    right: left + cached.bounds.w,
+                                    bottom: top + cached.bounds.h,
+                                };
+                                // SAFETY: cached bitmap and target share the same resource domain.
+                                unsafe {
+                                    target.DrawBitmap(
+                                        &cached.bitmap,
+                                        Some(&dest),
+                                        1.0,
+                                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                        None,
+                                    );
+                                }
+                            }
+                        })?;
+                        let max_delta = direct
+                            .iter()
+                            .zip(&cached)
+                            .enumerate()
+                            .filter(|(i, _)| i % 4 != 3)
+                            .map(|(_, (a, b))| a.abs_diff(*b))
+                            .max()
+                            .unwrap_or(0);
+                        assert!(
+                            max_delta <= 40,
+                            "icon raster delta {max_delta}, dpi {dpi}, scale {scale}, color {intensity}"
+                        );
+                        painter.vector_icons.borrow_mut().clear();
+                        painter.vector_icon_order.borrow_mut().clear();
+                    }
+                }
+            }
+            painter.set_dpi(96);
+            let text = "Process ?? ?? ellipsis long label";
+            let color = D2D1_COLOR_F {
+                r: 0.1,
+                g: 0.1,
+                b: 0.1,
+                a: 1.0,
+            };
+            for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+                let layout = painter.text_layout(text, FontStyle::Small, 130.0, 24.0, align)?;
+                let direct = render_pixels(&painter, |target, brush| {
+                    let wide: Vec<_> = text.encode_utf16().collect();
+                    // SAFETY: format and buffer outlive the draw; rect and brush are live.
+                    unsafe {
+                        let alignment = match align {
+                            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                        };
+                        let _ = painter.fmt_small.SetTextAlignment(alignment);
+                        brush.SetColor(&color);
+                        target.DrawText(
+                            &wide,
+                            &painter.fmt_small,
+                            &Rect::new(10.0, 10.0, 130.0, 24.0).to_d2d(),
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                        let _ = painter
+                            .fmt_small
+                            .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    }
+                })?;
+                let cached = render_pixels(&painter, |target, brush| {
+                    // SAFETY: layout and brush are live resources on the test thread.
+                    unsafe {
+                        brush.SetColor(&color);
+                        target.DrawTextLayout(
+                            Vector2 { X: 10.0, Y: 10.0 },
+                            &layout,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                })?;
+                assert_eq!(direct, cached, "text rendering {align:?}");
+            }
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; the test owns hwnd.
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        result
+    }
 
     #[test]
     fn software_resources_are_bounded_reused_and_recreated() -> windows_core::Result<()> {
@@ -1488,6 +2035,21 @@ mod tests {
                 first,
                 painter.charts.borrow()[0].as_ref().map(|c| c.line.clone())
             );
+            painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, color);
+            let layout_count = painter.text_layout_cache.borrow().layouts.len();
+            for y in [2.0, 80.25, 3.75, -10.5] {
+                painter.draw_text(
+                    label,
+                    Rect { y, ..rect },
+                    FontStyle::Body,
+                    TextAlign::Left,
+                    color,
+                );
+            }
+            assert_eq!(
+                painter.text_layout_cache.borrow().layouts.len(),
+                layout_count
+            );
             let width = painter.measure_text_width(label, FontStyle::Body);
             assert!(width > 0.0);
             let buffer_ptr = painter.utf16_buf.borrow().as_ptr();
@@ -1515,7 +2077,6 @@ mod tests {
                 rgba: vec![255; 4],
             };
             for idx in 0..513 {
-                painter.bitmap_uploads_this_frame.set(0);
                 painter.draw_icon(&idx.to_string(), Some(&pixels), rect, color, color, color);
             }
             assert_eq!(painter.bitmap_cache.len(), 512);
@@ -1528,6 +2089,9 @@ mod tests {
             assert!(painter.brush.is_none());
             assert!(painter.bitmap_cache.is_empty());
             assert!(painter.bitmap_order.is_empty());
+            assert!(painter.vector_icons.borrow().is_empty());
+            assert!(painter.vector_icon_order.borrow().is_empty());
+            assert!(painter.text_layout_cache.borrow().layouts.is_empty());
             assert!(
                 painter
                     .text_width_cache
@@ -1542,60 +2106,6 @@ mod tests {
             assert!(painter.bitmap_cache.get("0").is_some_and(Option::is_some));
             painter.end();
 
-            // Verify per-frame bitmap upload budget and cold text-measure budget amortize bursts.
-            painter.discard_resources();
-            painter.begin(hwnd, color)?;
-            for idx in 0..10 {
-                painter.draw_icon(
-                    &format!("burst_{idx}"),
-                    Some(&pixels),
-                    rect,
-                    color,
-                    color,
-                    color,
-                );
-            }
-            assert_eq!(
-                painter.bitmap_cache.len(),
-                MAX_BITMAP_UPLOADS_PER_FRAME as usize
-            );
-            assert!(painter.has_deferred_work());
-            for idx in 0..20 {
-                let w = painter
-                    .measure_text_width_budgeted(&format!("服务宿主_{idx}"), FontStyle::Small);
-                assert!(w > 0.0);
-            }
-            assert_eq!(
-                painter.text_width_cache.borrow()[FontStyle::Small as usize].len(),
-                MAX_COLD_TEXT_MEASURES_PER_FRAME as usize
-            );
-            assert!(painter.has_deferred_work());
-            painter.end();
-
-            for _ in 0..3 {
-                painter.begin(hwnd, color)?;
-                for idx in 0..10 {
-                    painter.draw_icon(
-                        &format!("burst_{idx}"),
-                        Some(&pixels),
-                        rect,
-                        color,
-                        color,
-                        color,
-                    );
-                }
-                for idx in 0..20 {
-                    let _ = painter
-                        .measure_text_width_budgeted(&format!("服务宿主_{idx}"), FontStyle::Small);
-                }
-                painter.end();
-            }
-            assert!(!painter.has_deferred_work());
-            assert_eq!(painter.bitmap_cache.len(), 10);
-            assert_eq!(
-                painter.text_width_cache.borrow()[FontStyle::Small as usize].len(),
-                20
-            );
             Ok(())
         })();
         // SAFETY: hwnd was created above and is no longer used by the painter.

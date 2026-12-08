@@ -1484,7 +1484,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         }
         WM_TIMER => {
             if wparam.0 == ANIM_TIMER_ID {
-                state.handler.on_timer(hwnd);
+                // KillTimer can leave an already queued WM_TIMER behind.
+                if ANIM_PERIOD_ACTIVE.load(Ordering::Relaxed) {
+                    state.handler.on_timer(hwnd);
+                }
             } else if wparam.0 == CARET_TIMER_ID {
                 state.handler.on_caret_timer(hwnd);
             } else if wparam.0 == ICON_TIMER_ID {

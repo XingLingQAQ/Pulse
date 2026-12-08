@@ -2148,15 +2148,12 @@ impl WindowHandler for VeltApp {
         }
         self.sync_port_collection();
         self.sync_caret_timer(hwnd, false);
-        let (missing, deferred) = if let Some(ui) = &mut self.ui {
+        let missing = if let Some(ui) = &mut self.ui {
             ui.paint(hwnd, &self.state);
-            (ui.take_pending_icons(), ui.has_deferred_work())
+            ui.take_pending_icons()
         } else {
-            (Vec::new(), false)
+            Vec::new()
         };
-        if deferred {
-            invalidate(hwnd);
-        }
         if let Some(tx) = &self.icon_tx {
             for path in missing {
                 if self.icon_queued.insert(path.to_lowercase()) {
@@ -5088,9 +5085,6 @@ impl WindowHandler for VeltApp {
             if let Some(ui) = &mut self.ui {
                 ui.floating_pill_enabled = pill_enabled;
                 ui.dock_to_taskbar = dock;
-                if !self.state.paused {
-                    ui.trigger_sampling_pulse();
-                }
             }
             if pill_enabled && pill_hwnd.is_some() {
                 sync_pills_layout(&self.pill_shared);

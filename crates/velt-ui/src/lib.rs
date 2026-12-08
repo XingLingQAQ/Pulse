@@ -616,7 +616,6 @@ pub struct VeltUi {
     kpi_pct_targets: [f32; 4],
     anim_mem_comp: [f32; 2],
     mem_comp_targets: [f32; 2],
-    sampling_pulse: f32,
     switch_anim: [f32; 24],
     switch_targets: [f32; 24],
     switch_init: [bool; 24],
@@ -957,7 +956,6 @@ impl VeltUi {
             kpi_pct_targets: [0.0; 4],
             anim_mem_comp: [0.0; 2],
             mem_comp_targets: [0.0; 2],
-            sampling_pulse: 0.0,
             switch_anim: [0.0; 24],
             switch_targets: [0.0; 24],
             switch_init: [false; 24],
@@ -1316,10 +1314,6 @@ impl VeltUi {
         self.tab_fade = 0.25;
     }
 
-    pub fn trigger_sampling_pulse(&mut self) {
-        self.sampling_pulse = 1.0;
-    }
-
     pub fn is_text_input_at(&self, x: f32, y: f32) -> bool {
         self.text_input_rects.iter().any(|r| r.contains(x, y))
     }
@@ -1651,10 +1645,6 @@ impl VeltUi {
 
     pub fn take_pending_icons(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_icons)
-    }
-
-    pub fn has_deferred_work(&self) -> bool {
-        self.painter.has_deferred_work()
     }
 
     pub fn accept_icon(&mut self, path: &str, pixels: Option<velt_core::IconPixels>) {
@@ -2145,7 +2135,6 @@ impl VeltUi {
             self.settings_anchor_x,
             self.anim_kpi_pct,
             self.anim_mem_comp,
-            self.sampling_pulse,
             self.tab_fade,
             self.scroll_offset,
             self.drawer_scroll_offset,
@@ -2215,12 +2204,6 @@ impl VeltUi {
                 self.mem_comp_targets[i],
                 fast_decay,
             );
-        }
-        if self.sampling_pulse > 0.01 {
-            self.sampling_pulse = (self.sampling_pulse - dt * 1.45).max(0.0);
-            active = true;
-        } else {
-            self.sampling_pulse = 0.0;
         }
         for i in 0..self.switch_anim.len() {
             if self.switch_init[i] {
@@ -2304,7 +2287,6 @@ impl VeltUi {
             self.settings_anchor_x,
             self.anim_kpi_pct,
             self.anim_mem_comp,
-            self.sampling_pulse,
             self.tab_fade,
             self.scroll_offset,
             self.drawer_scroll_offset,
@@ -3901,16 +3883,6 @@ impl VeltUi {
             1.0,
             if state.paused { t.amber } else { t.border },
         );
-        if !state.paused && self.sampling_pulse > 0.01 {
-            let halo_r = 3.0 + (1.0 - self.sampling_pulse) * 4.5;
-            let halo_a = self.sampling_pulse * 0.35;
-            self.painter.fill_circle(
-                pause_r.x + 11.0,
-                pause_r.y + 13.0,
-                halo_r,
-                fade_color(t.accent, halo_a),
-            );
-        }
         self.painter.fill_circle(
             pause_r.x + 11.0,
             pause_r.y + 13.0,
@@ -4411,19 +4383,18 @@ impl VeltUi {
                     secondary_rect: None,
                 }
             } else {
-                let mut primary_measured = self
-                    .painter
-                    .measure_text_width_budgeted(primary_raw, primary_style);
+                let mut primary_measured =
+                    self.painter.measure_text_width(primary_raw, primary_style);
                 if has_group_count {
                     self.label_buf.clear();
                     let _ = write!(self.label_buf, "  ({})", row.child_count);
                     primary_measured += self
                         .painter
-                        .measure_text_width_budgeted(&self.label_buf, primary_style);
+                        .measure_text_width(&self.label_buf, primary_style);
                 }
                 let tag_measured = (!row.semantic_tag.is_empty()).then(|| {
                     self.painter
-                        .measure_text_width_budgeted(&row.semantic_tag, FontStyle::Small)
+                        .measure_text_width(&row.semantic_tag, FontStyle::Small)
                 });
                 layout_name_cell_segments(
                     label_x,
@@ -6713,10 +6684,8 @@ impl VeltUi {
                 let mv = max_val.max(1.0);
                 let py = plot_r.y + plot_r.h - (last_v.clamp(0.0, mv) / mv) * plot_r.h;
                 let px_end = plot_r.x + plot_r.w;
-                let halo_r = 5.5 + (1.0 - self.sampling_pulse) * 4.5;
-                let halo_a = 0.22 + self.sampling_pulse * 0.26;
-                let halo = fade_color(stroke_col, halo_a);
-                self.painter.fill_circle(px_end, py, halo_r, halo);
+                self.painter
+                    .fill_circle(px_end, py, 10.0, fade_color(stroke_col, 0.22));
                 self.painter.fill_circle(px_end, py, 2.8, stroke_col);
             }
         }
