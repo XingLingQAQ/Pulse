@@ -23,6 +23,7 @@ mod semantic;
 mod service;
 mod session;
 mod settings;
+mod smart;
 mod startup;
 mod trust;
 mod updater;
@@ -81,6 +82,10 @@ pub use settings::{
     EXTRA_COL_KERNEL_USER_CPU, EXTRA_COL_NON_PAGED_POOL, EXTRA_COL_PAGED_POOL,
     EXTRA_COL_POWER_USAGE, EXTRA_COL_RUNTIME, TaskbarDockSide, VeltSettings, is_run_at_startup,
     load_settings, save_settings, set_run_at_startup,
+};
+pub use smart::{
+    DiskBusProtocol, DiskSmartHealth, SmartHealthStatus, parse_physical_drive_index,
+    query_disk_smart_health,
 };
 pub use startup::{
     StartupItem, StartupSource, add_startup_item, format_startup_command,

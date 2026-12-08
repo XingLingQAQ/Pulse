@@ -13,20 +13,22 @@ use std::sync::{Arc, Mutex, mpsc};
 use worker::QueryWorker;
 
 use velt_core::{
-    CloseBehavior, CoreError, HistoryPoint, HistoryStore, IconPixels, MAX_CLEAN_LOG_ENTRIES,
-    MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport, MemoryCleanTargets, PaletteCommand,
-    ReleaseInfo, RuleEvaluator, ServiceInfo, ServiceOp, TaskbarDockSide, TrustReport, VeltSettings,
-    WaitChainReport, WatchdogRule, analyze_process_wait_chain, check_latest_release,
-    clean_system_memory, clean_system_memory_with_targets, download_and_apply_update,
-    empty_working_set, extract_exe_icon, find_lockers_for_paths, flush_dns_cache, inspect_process,
+    CloseBehavior, CoreError, DiskSmartHealth, HistoryPoint, HistoryStore, IconPixels,
+    MAX_CLEAN_LOG_ENTRIES, MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport,
+    MemoryCleanTargets, PaletteCommand, ReleaseInfo, RuleEvaluator, ServiceInfo, ServiceOp,
+    TaskbarDockSide, TrustReport, VeltSettings, WaitChainReport, WatchdogRule,
+    analyze_process_wait_chain, check_latest_release, clean_system_memory,
+    clean_system_memory_with_targets, download_and_apply_update, empty_working_set,
+    extract_exe_icon, find_lockers_for_paths, flush_dns_cache, inspect_process,
     inspect_process_for_instance, inspect_process_handles_for_instance,
     inspect_process_modules_for_instance, inspect_process_threads_for_instance, is_elevated,
     is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
     list_startup_items, list_user_sessions, load_clean_history, load_rules, load_settings,
     normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
-    query_memory_overview, restart_service, resume_process, save_clean_history, save_rules,
-    save_settings, set_efficiency_mode, set_taskmgr_replacement, start_service, stop_service,
-    suspend_process, sync_taskmgr_replacement_if_needed, terminate_process, top5_from_processes,
+    parse_physical_drive_index, query_disk_smart_health, query_memory_overview, restart_service,
+    resume_process, save_clean_history, save_rules, save_settings, set_efficiency_mode,
+    set_taskmgr_replacement, start_service, stop_service, suspend_process,
+    sync_taskmgr_replacement_if_needed, terminate_process, top5_from_processes,
     trim_current_working_set, verify_process_trust,
 };
 use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, ViewMode};
@@ -772,6 +774,7 @@ struct VeltApp {
     maintenance_output: Option<mpsc::Sender<MaintenanceResult>>,
     rules: Arc<[WatchdogRule]>,
     wait_worker: Option<QueryWorker<u32, Result<WaitChainReport, String>>>,
+    smart_worker: Option<QueryWorker<u32, DiskSmartHealth>>,
     pending_toast: Arc<Mutex<Option<String>>>,
     pending_clipboard: Arc<Mutex<Option<String>>>,
     pending_clean: PendingCleanQueue,
@@ -896,6 +899,10 @@ impl VeltApp {
             |pid| analyze_process_wait_chain(pid).map_err(|e| e.to_string()),
             move || post_snapshot_ready(raw_hwnd),
         )
+        .ok();
+        self.smart_worker = QueryWorker::start(query_disk_smart_health, move || {
+            post_snapshot_ready(raw_hwnd)
+        })
         .ok();
         self.copy_path_worker = QueryWorker::start(
             |pid| resolve_process_path(pid, String::new()),
@@ -1088,6 +1095,7 @@ impl VeltApp {
             maintenance_output: Some(maintenance_output),
             rules: Arc::from([]),
             wait_worker: None,
+            smart_worker: None,
             pending_toast: Arc::new(Mutex::new(None)),
             pending_clipboard: Arc::new(Mutex::new(None)),
             pending_clean: pending_clean.clone(),
@@ -1475,6 +1483,26 @@ impl VeltApp {
                 ui.memory_overview = query_memory_overview();
             }
             _ => {}
+        }
+    }
+
+    pub(crate) fn request_disk_smart(&mut self) {
+        let drive_index = self
+            .state
+            .latest
+            .as_ref()
+            .and_then(|s| {
+                self.state
+                    .active_disk(&s.summary)
+                    .or_else(|| s.summary.disks.first())
+            })
+            .and_then(|d| parse_physical_drive_index(&d.instance))
+            .unwrap_or(0);
+        if let Some(ui) = &mut self.ui {
+            ui.disk_smart_loading = true;
+        }
+        if let Some(worker) = &self.smart_worker {
+            worker.request(drive_index);
         }
     }
 
@@ -3292,6 +3320,13 @@ impl WindowHandler for VeltApp {
                 Ok(report) => ui.wait_chain_modal = Some(report),
                 Err(e) => ui.show_toast(format!("等待链分析失败: {e}")),
             }
+        }
+        if let Some(health) = self.smart_worker.as_ref().and_then(QueryWorker::take)
+            && let Some(ui) = &mut self.ui
+        {
+            dirty = true;
+            ui.disk_smart_loading = false;
+            ui.disk_smart_health = Some(health);
         }
 
         if let Some(snap) = self.shared.take() {

@@ -1186,6 +1186,57 @@ impl VeltUi {
                 );
             }
             right_r.y + 124.0
+        } else if self.active_metric == PerfMetric::Disk {
+            let bar_y = right_r.y + 74.0;
+            let seg_w = 72.0;
+            let track_r = Rect::new(px, bar_y, seg_w * 2.0 + 4.0, 28.0);
+            self.painter.fill_rounded_rect(track_r, 8.0, t.subtle);
+            self.painter
+                .stroke_rounded_rect(track_r, 8.0, 1.0, t.border);
+            for (idx, (label, is_smart)) in [("概览", false), ("健康详情", true)].iter().enumerate()
+            {
+                let sr = Rect::new(
+                    track_r.x + 2.0 + idx as f32 * seg_w,
+                    track_r.y + 2.0,
+                    seg_w,
+                    track_r.h - 4.0,
+                );
+                let active = self.disk_smart_view == *is_smart;
+                if active {
+                    self.painter.fill_rounded_rect(sr, 6.0, t.panel);
+                    self.painter.stroke_rounded_rect(sr, 6.0, 1.0, t.border);
+                }
+                self.painter.draw_text(
+                    label,
+                    sr,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    if active { t.text_1 } else { t.text_3 },
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: sr,
+                    action: UiAction::SetDiskViewSmart(*is_smart),
+                });
+            }
+            if self.disk_smart_view {
+                let btn_w = 88.0;
+                let btn_r = Rect::new(px + pw - btn_w, bar_y, btn_w, 28.0);
+                self.draw_outline_btn(
+                    btn_r,
+                    if self.disk_smart_loading {
+                        "读取中..."
+                    } else {
+                        "重新读取"
+                    },
+                    false,
+                    self.disk_smart_loading,
+                    UiAction::RefreshDiskSmart,
+                );
+                let panel_r = Rect::new(px, right_r.y + 112.0, pw, (right_r.h - 124.0).max(180.0));
+                self.draw_disk_smart_panel(panel_r);
+                return;
+            }
+            right_r.y + 112.0
         } else {
             right_r.y + 78.0
         };
@@ -1196,6 +1247,8 @@ impl VeltUi {
             gl.chart_r.h
         } else if self.active_metric == PerfMetric::Memory {
             (right_r.h - 124.0 - 98.0).clamp(160.0, 320.0)
+        } else if self.active_metric == PerfMetric::Disk {
+            (right_r.h - 112.0 - 96.0).clamp(160.0, 320.0)
         } else if self.active_metric == PerfMetric::Network {
             (right_r.h - 78.0 - 210.0).clamp(110.0, 240.0)
         } else {
@@ -1678,6 +1731,233 @@ impl VeltUi {
             }
         }
         self.perf_text = Some((title, big_val, max_val, stats));
+    }
+
+    fn draw_disk_smart_panel(&mut self, r: Rect) {
+        let t = self.theme;
+        let summary_h = 92.0;
+        let summary_r = Rect::new(r.x, r.y, r.w, summary_h);
+        self.painter.fill_rounded_rect(summary_r, 12.0, t.panel);
+        self.painter
+            .stroke_rounded_rect(summary_r, 12.0, 1.0, t.border);
+
+        if self.disk_smart_loading && self.disk_smart_health.is_none() {
+            self.painter.draw_text(
+                "正在按需读取磁盘 S.M.A.R.T. 健康信息...",
+                summary_r,
+                FontStyle::Body,
+                TextAlign::Center,
+                t.text_3,
+            );
+            return;
+        }
+
+        let Some(health) = self.disk_smart_health.as_ref() else {
+            self.painter.draw_text(
+                "点击「重新读取」获取当前磁盘 S.M.A.R.T. 健康详情（按需单次读取，不唤醒休眠磁盘）",
+                summary_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                t.text_3,
+            );
+            return;
+        };
+
+        let status_col = match health.status {
+            SmartHealthStatus::Healthy => t.metric_color(MetricKind::Disk),
+            SmartHealthStatus::Warning => t.amber,
+            SmartHealthStatus::Critical => t.danger,
+            SmartHealthStatus::ProtectedSkipped
+            | SmartHealthStatus::Sleeping
+            | SmartHealthStatus::AccessDenied
+            | SmartHealthStatus::Unavailable => t.text_3,
+        };
+
+        let model_txt = format_text(
+            &mut self.fmt_buf,
+            format_args!(
+                "{} · PhysicalDrive{} · {}",
+                health.model,
+                health.drive_index,
+                health.protocol.label()
+            ),
+        );
+        self.painter.draw_text(
+            model_txt,
+            Rect::new(
+                summary_r.x + 16.0,
+                summary_r.y + 14.0,
+                (summary_r.w - 200.0).max(120.0),
+                20.0,
+            ),
+            FontStyle::BodyMedium,
+            TextAlign::Left,
+            t.text_1,
+        );
+
+        let badge_w = 160.0;
+        let badge_r = Rect::new(
+            summary_r.x + summary_r.w - badge_w - 16.0,
+            summary_r.y + 12.0,
+            badge_w,
+            24.0,
+        );
+        self.painter
+            .fill_rounded_rect(badge_r, 6.0, fade_color(status_col, 0.14));
+        self.painter.draw_text(
+            health.status.label(),
+            badge_r,
+            FontStyle::Small,
+            TextAlign::Center,
+            status_col,
+        );
+
+        if let Some(life) = health.remaining_life_percent {
+            let life_txt = format_text(&mut self.fmt_buf, format_args!("剩余寿命 {life}%"));
+            self.painter.draw_text(
+                life_txt,
+                Rect::new(summary_r.x + 16.0, summary_r.y + 42.0, 120.0, 16.0),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                t.text_2,
+            );
+            self.painter.draw_text(
+                &health.status_detail,
+                Rect::new(
+                    summary_r.x + 140.0,
+                    summary_r.y + 42.0,
+                    (summary_r.w - 156.0).max(80.0),
+                    16.0,
+                ),
+                FontStyle::Small,
+                TextAlign::Right,
+                t.text_3,
+            );
+            let bar_r = Rect::new(
+                summary_r.x + 16.0,
+                summary_r.y + 66.0,
+                (summary_r.w - 32.0).max(20.0),
+                8.0,
+            );
+            self.painter.fill_rounded_rect(bar_r, 4.0, t.track);
+            let fill_w = (bar_r.w * (f32::from(life) / 100.0).clamp(0.0, 1.0)).max(2.0);
+            self.painter.fill_rounded_rect(
+                Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h),
+                4.0,
+                status_col,
+            );
+        } else {
+            self.painter.draw_text(
+                &health.status_detail,
+                Rect::new(
+                    summary_r.x + 16.0,
+                    summary_r.y + 48.0,
+                    (summary_r.w - 32.0).max(80.0),
+                    20.0,
+                ),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+        }
+
+        // 3x2 grid of key metric cards.
+        let grid_y = summary_r.y + summary_r.h + 12.0;
+        let col_gap = 10.0;
+        let row_gap = 10.0;
+        let card_w = ((r.w - col_gap * 2.0) / 3.0).max(80.0);
+        let card_h = 68.0;
+
+        for idx in 0..6 {
+            let col = idx % 3;
+            let row = idx / 3;
+            let cr = Rect::new(
+                r.x + col as f32 * (card_w + col_gap),
+                grid_y + row as f32 * (card_h + row_gap),
+                card_w,
+                card_h,
+            );
+            self.painter.fill_rounded_rect(cr, 9.0, t.panel);
+            self.painter.stroke_rounded_rect(cr, 9.0, 1.0, t.border);
+
+            let label = match idx {
+                0 => "健康状态",
+                1 => "当前温度",
+                2 => "剩余寿命",
+                3 => "通电时间 / 次数",
+                4 => "累计读取 / 写入",
+                _ => "媒体错误 / 协议",
+            };
+            self.painter.draw_text(
+                label,
+                Rect::new(cr.x + 12.0, cr.y + 10.0, cr.w - 24.0, 14.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+
+            let val_txt = match idx {
+                0 => health.status.label(),
+                1 => {
+                    if let Some(temp) = health.temperature_celsius {
+                        format_text(&mut self.fmt_buf, format_args!("{temp} °C"))
+                    } else {
+                        "—"
+                    }
+                }
+                2 => {
+                    if let Some(life) = health.remaining_life_percent {
+                        format_text(&mut self.fmt_buf, format_args!("{life}%"))
+                    } else {
+                        "—"
+                    }
+                }
+                3 => match (health.power_on_hours, health.power_cycles) {
+                    (Some(h), Some(c)) => {
+                        format_text(&mut self.fmt_buf, format_args!("{h} 小时 · {c} 次"))
+                    }
+                    (Some(h), None) => format_text(&mut self.fmt_buf, format_args!("{h} 小时")),
+                    (None, Some(c)) => format_text(&mut self.fmt_buf, format_args!("{c} 次")),
+                    (None, None) => "—",
+                },
+                4 => match (health.data_read_bytes, health.data_written_bytes) {
+                    (Some(rb), Some(wb)) => format_text(
+                        &mut self.fmt_buf,
+                        format_args!(
+                            "{} / {}",
+                            format_mem_unit(rb, self.byte_unit),
+                            format_mem_unit(wb, self.byte_unit)
+                        ),
+                    ),
+                    (Some(rb), None) => format_text(
+                        &mut self.fmt_buf,
+                        format_args!("读 {}", format_mem_unit(rb, self.byte_unit)),
+                    ),
+                    (None, Some(wb)) => format_text(
+                        &mut self.fmt_buf,
+                        format_args!("写 {}", format_mem_unit(wb, self.byte_unit)),
+                    ),
+                    (None, None) => "—",
+                },
+                _ => {
+                    if let Some(errs) = health.media_errors {
+                        format_text(
+                            &mut self.fmt_buf,
+                            format_args!("{errs} 次 · {}", health.protocol.label()),
+                        )
+                    } else {
+                        health.protocol.label()
+                    }
+                }
+            };
+            self.painter.draw_text(
+                val_txt,
+                Rect::new(cr.x + 12.0, cr.y + 32.0, cr.w - 24.0, 20.0),
+                FontStyle::Mono,
+                TextAlign::Left,
+                t.text_1,
+            );
+        }
     }
 }
 

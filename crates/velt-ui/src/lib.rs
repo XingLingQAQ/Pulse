@@ -34,10 +34,11 @@ use painter::{FontStyle, Painter, Rect, RenderPreference, SidebarIcon, TextAlign
 use taffy::prelude::*;
 use theme::{AccentColor, Theme};
 use velt_core::{
-    ByteUnit, CloseBehavior, HistoryPoint, IconCache, IoPriority, ListeningPort,
+    ByteUnit, CloseBehavior, DiskSmartHealth, HistoryPoint, IconCache, IoPriority, ListeningPort,
     MemoryCleanLogEntry, MemoryCleanTargets, MemoryOverview, ModuleInfo, ONE_DAY_SECS,
     PortProtocol, PriorityClass, ProcessDetail, ProcessEnvInfo, ProcessHandleItem, SEVEN_DAYS_SECS,
-    ServiceInfo, StartupItem, ThreadInfo, TrustReport, UserSession, WaitChainReport, WatchdogRule,
+    ServiceInfo, SmartHealthStatus, StartupItem, ThreadInfo, TrustReport, UserSession,
+    WaitChainReport, WatchdogRule,
 };
 use velt_state::{
     AppState, DrawerTab, PortDisplayItem, PortProtoFilter, PortStateFilter, ProcessFilter,
@@ -198,6 +199,8 @@ pub enum UiAction {
     SelectNetAdapter(Option<u64>),
     SelectGpu(Option<u64>),
     SelectDisk(Option<usize>),
+    SetDiskViewSmart(bool),
+    RefreshDiskSmart,
     SetMode(ViewMode),
     SetFilter(ProcessFilter),
     ToggleLeakFilter,
@@ -494,6 +497,9 @@ pub struct VeltUi {
     pub page_generation: u64,
     pub active_metric: PerfMetric,
     pub cpu_grid_mode: bool,
+    pub disk_smart_view: bool,
+    pub disk_smart_loading: bool,
+    pub disk_smart_health: Option<DiskSmartHealth>,
     pub focused_input: FocusedInput,
     pub search_caret: usize,
     pub search_sel_anchor: Option<usize>,
@@ -871,6 +877,9 @@ impl VeltUi {
             page_generation: 0,
             active_metric: PerfMetric::Cpu,
             cpu_grid_mode: false,
+            disk_smart_view: false,
+            disk_smart_loading: false,
+            disk_smart_health: None,
             focused_input: FocusedInput::None,
             search_caret: 0,
             search_sel_anchor: None,

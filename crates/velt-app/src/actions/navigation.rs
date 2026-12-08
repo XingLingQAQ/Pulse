@@ -201,6 +201,25 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     .map(|d| d.instance.clone())
             });
             app.state.select_disk(instance);
+            if app.ui.as_ref().is_some_and(|u| u.disk_smart_view) {
+                app.request_disk_smart();
+            }
+            app.ensure_animating(hwnd);
+        }
+        UiAction::SetDiskViewSmart(is_smart) => {
+            let need_query = if let Some(ui) = &mut app.ui {
+                ui.disk_smart_view = *is_smart;
+                *is_smart && ui.disk_smart_health.is_none()
+            } else {
+                false
+            };
+            if need_query {
+                app.request_disk_smart();
+            }
+            app.ensure_animating(hwnd);
+        }
+        UiAction::RefreshDiskSmart => {
+            app.request_disk_smart();
             app.ensure_animating(hwnd);
         }
         UiAction::ToggleColMenu => {
