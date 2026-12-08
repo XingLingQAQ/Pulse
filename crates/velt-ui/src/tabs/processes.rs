@@ -15,6 +15,35 @@ use velt_state::{
     ViewMode,
 };
 
+pub(crate) struct ProcessColumnWidths {
+    pub(crate) name: f32,
+    pub(crate) pid: f32,
+    pub(crate) status: f32,
+    pub(crate) cpu: f32,
+    pub(crate) gpu: f32,
+    pub(crate) mem: f32,
+    pub(crate) disk: f32,
+    pub(crate) net: f32,
+    pub(crate) thr: f32,
+    pub(crate) port: f32,
+}
+
+#[cfg(test)]
+impl ProcessColumnWidths {
+    pub(crate) fn total(&self) -> f32 {
+        self.name
+            + self.pid
+            + self.status
+            + self.cpu
+            + self.gpu
+            + self.mem
+            + self.disk
+            + self.net
+            + self.thr
+            + self.port
+    }
+}
+
 impl VeltUi {
     pub(crate) fn draw_processes_tab(
         &mut self,
@@ -565,6 +594,56 @@ impl VeltUi {
         });
     }
 
+    pub(crate) fn compute_process_column_widths(
+        &self,
+        hdr_w: f32,
+        is_pro: bool,
+    ) -> ProcessColumnWidths {
+        let pid = if is_pro { self.col_w(0, 0, 60.0) } else { 0.0 };
+        let status = if self.show_col_status {
+            self.col_w(0, 1, 78.0)
+        } else {
+            0.0
+        };
+        let cpu = self.col_w(0, 2, if is_pro { 62.0 } else { 66.0 });
+        let gpu = if self.show_col_gpu {
+            self.col_w(0, 3, 56.0)
+        } else {
+            0.0
+        };
+        let mem = self.col_w(0, 4, if is_pro { 82.0 } else { 86.0 });
+        let disk = if self.show_col_disk {
+            self.col_w(0, 5, 76.0)
+        } else {
+            0.0
+        };
+        let net = if self.show_col_net {
+            self.col_w(0, 6, 68.0)
+        } else {
+            0.0
+        };
+        let thr = if self.show_col_threads {
+            self.col_w(0, 7, 78.0)
+        } else {
+            0.0
+        };
+        let port = if is_pro { 58.0 } else { 0.0 };
+        let fixed = pid + status + cpu + gpu + mem + disk + net + thr + port;
+        let name = (hdr_w - fixed).max(90.0);
+        ProcessColumnWidths {
+            name,
+            pid,
+            status,
+            cpu,
+            gpu,
+            mem,
+            disk,
+            net,
+            thr,
+            port,
+        }
+    }
+
     pub(crate) fn draw_process_list(
         &mut self,
         r: Rect,
@@ -580,37 +659,19 @@ impl VeltUi {
             COLHDR_H - 4.0,
         );
 
-        let pid_w = if is_pro { self.col_w(0, 0, 60.0) } else { 0.0 };
-        let status_w = if self.show_col_status {
-            self.col_w(0, 1, 78.0)
-        } else {
-            0.0
-        };
-        let cpu_w = self.col_w(0, 2, if is_pro { 62.0 } else { 66.0 });
-        let gpu_w = if self.show_col_gpu {
-            self.col_w(0, 3, 56.0)
-        } else {
-            0.0
-        };
-        let mem_w = self.col_w(0, 4, if is_pro { 82.0 } else { 86.0 });
-        let disk_w = if self.show_col_disk {
-            self.col_w(0, 5, 76.0)
-        } else {
-            0.0
-        };
-        let net_w = if self.show_col_net {
-            self.col_w(0, 6, 68.0)
-        } else {
-            0.0
-        };
-        let thr_w = if self.show_col_threads {
-            self.col_w(0, 7, 78.0)
-        } else {
-            0.0
-        };
-        let port_w = if is_pro { 58.0 } else { 0.0 };
-        let fixed_w = pid_w + status_w + cpu_w + gpu_w + mem_w + disk_w + net_w + thr_w + port_w;
-        let name_w = (hdr_r.w - fixed_w).max(90.0);
+        let cols = self.compute_process_column_widths(hdr_r.w, is_pro);
+        let (name_w, pid_w, status_w, cpu_w, gpu_w, mem_w, disk_w, net_w, thr_w, port_w) = (
+            cols.name,
+            cols.pid,
+            cols.status,
+            cols.cpu,
+            cols.gpu,
+            cols.mem,
+            cols.disk,
+            cols.net,
+            cols.thr,
+            cols.port,
+        );
 
         self.draw_sortable_col_header(
             state,

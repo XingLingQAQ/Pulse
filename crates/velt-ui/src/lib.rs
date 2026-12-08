@@ -6869,4 +6869,44 @@ mod tests {
         assert_eq!(ui.cached_proc_items[new_top_idx].row.pid, anchored_pid);
         Ok(())
     }
+
+    #[test]
+    fn large_and_maximized_viewports_fill_shell_and_process_table_without_right_gap()
+    -> windows_core::Result<()> {
+        let mut ui = VeltUi::new(96)?;
+        for (phys_w, phys_h, dpi) in [(1920u32, 1080u32, 96u32), (2560, 1440, 144)] {
+            ui.resize(phys_w, phys_h, dpi);
+            let scale = dpi as f32 / 96.0;
+            let expected_w = phys_w as f32 / scale;
+            let expected_h = phys_h as f32 / scale;
+            let (sidebar_r, header_r, body_r) = ui.compute_shell_layout();
+
+            assert!((sidebar_r.w - SIDEBAR_W).abs() < 0.5);
+            assert!((header_r.x - SIDEBAR_W).abs() < 0.5);
+            assert!((header_r.w - (expected_w - SIDEBAR_W)).abs() < 0.5);
+            assert!((body_r.x - SIDEBAR_W).abs() < 0.5);
+            assert!((body_r.w - (expected_w - SIDEBAR_W)).abs() < 0.5);
+            assert!((body_r.h - (expected_h - HEADER_H)).abs() < 0.5);
+
+            let hdr_w = body_r.w - 40.0;
+            for is_pro in [false, true] {
+                let cols = ui.compute_process_column_widths(hdr_w, is_pro);
+                assert!(
+                    (cols.total() - hdr_w).abs() < 0.5,
+                    "table width {} should match hdr_w {} (is_pro={is_pro})",
+                    cols.total(),
+                    hdr_w
+                );
+                assert!(cols.name > 400.0);
+            }
+
+            // Even after user resizes numeric columns, the flexible Name column absorbs remaining width.
+            ui.col_widths[0][2] = Some(120.0);
+            ui.col_widths[0][4] = Some(140.0);
+            let cols_after = ui.compute_process_column_widths(hdr_w, true);
+            assert!((cols_after.total() - hdr_w).abs() < 0.5);
+            ui.col_widths[0] = [None; 8];
+        }
+        Ok(())
+    }
 }
