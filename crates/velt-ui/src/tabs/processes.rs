@@ -525,6 +525,43 @@ impl VeltUi {
         }
 
         let seg_r = Rect::new(cols_r.x - 8.0 - 96.0, ctrl_y, 96.0, 26.0);
+        if state.ctrl_frozen && !state.paused {
+            let freeze_w = 122.0;
+            let freeze_x = seg_r.x - 10.0 - freeze_w;
+            if freeze_x >= x + 6.0 {
+                let freeze_r = Rect::new(freeze_x, ctrl_y + 1.0, freeze_w, 24.0);
+                self.painter.fill_rounded_rect(
+                    freeze_r,
+                    12.0,
+                    D2D1_COLOR_F {
+                        r: t.amber.r,
+                        g: t.amber.g,
+                        b: t.amber.b,
+                        a: 0.10,
+                    },
+                );
+                self.painter.stroke_rounded_rect(
+                    freeze_r,
+                    12.0,
+                    1.0,
+                    D2D1_COLOR_F {
+                        r: t.amber.r,
+                        g: t.amber.g,
+                        b: t.amber.b,
+                        a: 0.35,
+                    },
+                );
+                self.painter
+                    .fill_circle(freeze_r.x + 10.0, freeze_r.y + 12.0, 2.5, t.amber);
+                self.painter.draw_text(
+                    "已按住 Ctrl 冻结",
+                    Rect::new(freeze_r.x + 17.0, freeze_r.y, freeze_r.w - 22.0, freeze_r.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_2,
+                );
+            }
+        }
         self.painter.fill_rounded_rect(seg_r, 7.0, t.track);
         let n_r = Rect::new(seg_r.x + 2.0, seg_r.y + 2.0, 45.0, 22.0);
         let p_r = Rect::new(seg_r.x + 49.0, seg_r.y + 2.0, 45.0, 22.0);

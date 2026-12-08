@@ -84,10 +84,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
     WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYUP,
+    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     WS_THICKFRAME, WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
@@ -191,6 +191,7 @@ pub trait WindowHandler: 'static {
     fn on_capture_lost(&mut self, _hwnd: HWND) {}
     fn on_focus_changed(&mut self, _hwnd: HWND, _focused: bool) {}
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool);
+    fn on_key_up(&mut self, _hwnd: HWND, _vk: u16, _ctrl: bool) {}
     fn on_char(&mut self, hwnd: HWND, ch: char);
     fn on_timer(&mut self, hwnd: HWND);
     fn on_caret_timer(&mut self, _hwnd: HWND) {}
@@ -1791,6 +1792,14 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
             state.with_handler(hwnd, |handler| {
                 handler.on_key_down(hwnd, wparam.0 as u16, ctrl);
+            });
+            LRESULT(0)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            // SAFETY: GetKeyState checks current thread keyboard state for Ctrl.
+            let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+            state.with_handler(hwnd, |handler| {
+                handler.on_key_up(hwnd, wparam.0 as u16, ctrl);
             });
             LRESULT(0)
         }

@@ -1466,3 +1466,42 @@ fn telemetry_pending_snapshot_does_not_push_fake_history_samples() {
     assert_eq!(app.disk_history.len(), 1);
     assert_eq!(app.gpu_history.len(), 1);
 }
+
+#[test]
+fn ctrl_frozen_defers_snapshots_until_unfrozen_without_dropping_latest() {
+    let mut app = AppState::new();
+    app.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 1000,
+        summary: velt_core::SystemSummary::default(),
+        processes: vec![process(10, "first.exe", 1024, 1.0)],
+        ports: Vec::new(),
+    }));
+    let rev_before = app.view_rev;
+
+    assert!(app.set_ctrl_frozen(true));
+    assert!(!app.set_ctrl_frozen(true));
+
+    app.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 2000,
+        summary: velt_core::SystemSummary::default(),
+        processes: vec![process(20, "skipped.exe", 2048, 2.0)],
+        ports: Vec::new(),
+    }));
+    app.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 3000,
+        summary: velt_core::SystemSummary::default(),
+        processes: vec![process(30, "latest.exe", 4096, 3.0)],
+        ports: Vec::new(),
+    }));
+    assert_eq!(app.view_rev, rev_before);
+    assert_eq!(app.latest.as_ref().unwrap().processes[0].pid, 10);
+
+    assert!(app.set_ctrl_frozen(false));
+    assert_eq!(app.view_rev, rev_before + 1);
+    assert_eq!(app.latest.as_ref().unwrap().processes[0].pid, 30);
+
+    app.paused = true;
+    assert!(app.set_ctrl_frozen(true));
+    assert!(app.set_ctrl_frozen(false));
+    assert_eq!(app.view_rev, rev_before + 1);
+}

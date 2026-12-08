@@ -1441,9 +1441,23 @@ impl VeltApp {
             ui.set_active_tab(tab);
             ui.reset_scroll();
         }
+        if tab != ActiveTab::Processes {
+            self.state.set_ctrl_frozen(false);
+        }
         self.refresh_tab_data();
         self.sync_port_collection();
         self.refresh_selected_detail();
+    }
+
+    fn sync_ctrl_freeze(&mut self, hwnd: HWND, ctrl_down: bool) {
+        let should_freeze = ctrl_down
+            && self
+                .ui
+                .as_ref()
+                .is_some_and(|ui| ui.window_focused && ui.active_tab == ActiveTab::Processes);
+        if self.state.set_ctrl_frozen(should_freeze) {
+            invalidate(hwnd);
+        }
     }
 
     fn refresh_tab_data(&mut self) {
@@ -2405,8 +2419,15 @@ impl WindowHandler for VeltApp {
         if let Some(ui) = &mut self.ui {
             ui.window_focused = focused;
         }
+        if !focused {
+            self.sync_ctrl_freeze(hwnd, false);
+        }
         self.sync_caret_timer(hwnd, focused);
         invalidate(hwnd);
+    }
+
+    fn on_key_up(&mut self, hwnd: HWND, _vk: u16, ctrl: bool) {
+        self.sync_ctrl_freeze(hwnd, ctrl);
     }
 
     fn on_mouse_right_up(&mut self, hwnd: HWND, x: f32, y: f32) {
@@ -4333,6 +4354,7 @@ impl WindowHandler for VeltApp {
     }
 
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool) {
+        self.sync_ctrl_freeze(hwnd, ctrl);
         if ctrl && (vk == b'A' as u16) {
             if self.ui.as_ref().is_some_and(VeltUi::has_focused_text_input) {
                 if !self.focused_text_is_empty()
@@ -5275,7 +5297,7 @@ impl WindowHandler for VeltApp {
                 (snap.summary.memory_used_bytes as f64 / snap.summary.memory_total_bytes as f64
                     * 100.0) as f32
             };
-            dirty |= !self.state.paused;
+            dirty |= !self.state.paused && !self.state.ctrl_frozen;
             self.state.apply_snapshot(snap.clone());
             let tray_style = self.pill_shared.borrow().settings.tray_icon_style;
             update_tray_icon_metrics(hwnd, cpu, mem_pct, TrayIconStyle::from_u8(tray_style));

@@ -558,6 +558,7 @@ pub struct AppState {
     pub sort_asc: bool,
     pub search_query: String,
     pub paused: bool,
+    pub ctrl_frozen: bool,
     pub selected_pid: Option<u32>,
     pub drawer_tab: DrawerTab,
     pub selected_gpu_luid: Option<u64>,
@@ -579,6 +580,7 @@ pub struct AppState {
     initialized_lifecycle: bool,
     pub view_rev: u64,
     pub latest: Option<Arc<SystemSnapshot>>,
+    deferred_snapshot: Option<Arc<SystemSnapshot>>,
 }
 
 impl Default for AppState {
@@ -598,6 +600,7 @@ impl AppState {
             sort_asc: SortColumn::Memory.default_asc(),
             search_query: String::new(),
             paused: false,
+            ctrl_frozen: false,
             selected_pid: None,
             drawer_tab: DrawerTab::Overview,
             selected_gpu_luid: None,
@@ -619,7 +622,19 @@ impl AppState {
             initialized_lifecycle: false,
             view_rev: 0,
             latest: None,
+            deferred_snapshot: None,
         }
+    }
+
+    pub fn set_ctrl_frozen(&mut self, frozen: bool) -> bool {
+        if self.ctrl_frozen == frozen {
+            return false;
+        }
+        self.ctrl_frozen = frozen;
+        if !frozen && let Some(snapshot) = self.deferred_snapshot.take() {
+            self.apply_snapshot(snapshot);
+        }
+        true
     }
 
     pub fn toggle_group_expanded(&mut self, name: &str) {
@@ -747,6 +762,10 @@ impl AppState {
 
     pub fn apply_snapshot(&mut self, snapshot: Arc<SystemSnapshot>) {
         if self.paused {
+            return;
+        }
+        if self.ctrl_frozen {
+            self.deferred_snapshot = Some(snapshot);
             return;
         }
         self.view_rev = self.view_rev.wrapping_add(1);
