@@ -262,6 +262,7 @@ fn scrolled_grouped_process_list_frames_do_not_allocate() -> Result<(), Box<dyn 
         // Warm caches across the full scroll range.
         ui.paint(hwnd, &state);
         while ui.scroll(-1.0, 0) {
+            ui.scroll_offset = ui.scroll_target;
             ui.paint(hwnd, &state);
         }
         assert!(ui.scroll_to_edge(false, 0));
@@ -271,6 +272,7 @@ fn scrolled_grouped_process_list_frames_do_not_allocate() -> Result<(), Box<dyn 
         let mut frames = 0usize;
         while ui.scroll(-1.0, 0) {
             COUNT.with(|count| count.set(Some(0)));
+            let _ = ui.tick_animations(&state);
             ui.paint(hwnd, &state);
             let allocations = COUNT.with(|count| count.replace(None)).unwrap_or(0);
             assert_eq!(allocations, 0, "scroll frame {frames}");

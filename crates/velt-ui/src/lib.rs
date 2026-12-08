@@ -1193,10 +1193,9 @@ impl VeltUi {
         if self.active_tab != ActiveTab::Processes {
             return;
         }
-        if !self.proc_cache_key.as_ref().is_some_and(|k| {
-            (k.0, k.1, k.2, k.3, k.4, k.5, k.6.as_str())
+        let same_view_params = self.proc_cache_key.as_ref().is_some_and(|k| {
+            (k.1, k.2, k.3, k.4, k.5, k.6.as_str())
                 == (
-                    state.view_rev,
                     state.mode,
                     state.filter,
                     state.sort,
@@ -1204,20 +1203,65 @@ impl VeltUi {
                     state.tree_view,
                     state.search_query.as_str(),
                 )
-        }) {
-            let key = (
-                state.view_rev,
-                state.mode,
-                state.filter,
-                state.sort,
-                state.sort_asc,
-                state.tree_view,
-                state.search_query.clone(),
-            );
-            self.cached_proc_items = state.visible_process_items();
-            self.selected_row_key = None;
-            self.proc_cache_key = Some(key);
+        });
+        if same_view_params
+            && self
+                .proc_cache_key
+                .as_ref()
+                .is_some_and(|k| k.0 == state.view_rev)
+        {
+            return;
         }
+        let stride = self.row_height() + 1.0;
+        let top_idx = (self.scroll_target / stride).floor().max(0.0) as usize;
+        let anchor = if same_view_params && self.scroll_target > 0.5 && !self.scrollbar_dragging {
+            self.cached_proc_items.get(top_idx).map(|item| {
+                if let Some(hdr) = item.category_header {
+                    (Some(hdr.category), 0, 0, false)
+                } else {
+                    (
+                        None,
+                        item.row.pid,
+                        item.row.create_time,
+                        item.is_group_child,
+                    )
+                }
+            })
+        } else {
+            None
+        };
+        let key = (
+            state.view_rev,
+            state.mode,
+            state.filter,
+            state.sort,
+            state.sort_asc,
+            state.tree_view,
+            state.search_query.clone(),
+        );
+        let next_items = state.visible_process_items();
+        if let Some((cat, pid, create_time, is_child)) = anchor
+            && let Some(new_idx) = next_items.iter().position(|item| {
+                if let Some(c) = cat {
+                    item.category_header.is_some_and(|h| h.category == c)
+                } else {
+                    item.category_header.is_none()
+                        && item.row.pid == pid
+                        && item.row.create_time == create_time
+                        && item.is_group_child == is_child
+                }
+            })
+            && new_idx != top_idx
+        {
+            let max_scroll =
+                (next_items.len() as f32 * stride + 8.0 - self.list_viewport.h).max(0.0);
+            let delta = (new_idx as f32 - top_idx as f32) * stride;
+            self.scroll_target = (self.scroll_target + delta).clamp(0.0, max_scroll);
+            self.scroll_offset = (self.scroll_offset + delta).clamp(0.0, max_scroll);
+        }
+        self.cached_proc_items = next_items;
+        self.selected_row_key = None;
+        self.proc_cache_key = Some(key);
     }
 
     pub fn resize(&mut self, phys_w: u32, phys_h: u32, dpi: u32) {
@@ -1771,11 +1815,11 @@ impl VeltUi {
             .list_content_h
             .max((total_rows as f32) * (self.row_height() + 1.0));
         let max_scroll = (content_h - self.list_viewport.h).max(0.0);
-        let prev = self.scroll_offset;
-        let next = (self.scroll_offset - wheel_steps * 84.0).clamp(0.0, max_scroll);
-        self.scroll_offset = if next <= 0.01 { 0.0 } else { next };
-        self.scroll_target = self.scroll_offset;
-        (self.scroll_offset - prev).abs() > 0.01
+        let prev = self.scroll_target;
+        let next = (self.scroll_target - wheel_steps * 84.0).clamp(0.0, max_scroll);
+        self.scroll_target = if next <= 0.01 { 0.0 } else { next };
+        (self.scroll_target - prev).abs() > 0.01
+            || (self.scroll_offset - self.scroll_target).abs() > 0.01
     }
 
     pub fn scroll_at(&mut self, x: f32, y: f32, wheel_steps: f32, total_rows: usize) -> bool {
@@ -1810,11 +1854,11 @@ impl VeltUi {
         if self.drawer_panel_rect.w > 0.0 && self.drawer_panel_rect.contains(x, y) {
             if self.drawer_viewport.w > 0.0 {
                 let max_scroll = (self.drawer_content_h - self.drawer_viewport.h).max(0.0);
-                let prev = self.drawer_scroll_offset;
-                self.drawer_scroll_offset =
-                    (self.drawer_scroll_offset - wheel_steps * 72.0).clamp(0.0, max_scroll);
-                self.drawer_scroll_target = self.drawer_scroll_offset;
-                return (self.drawer_scroll_offset - prev).abs() > 0.01;
+                let prev = self.drawer_scroll_target;
+                let next = (self.drawer_scroll_target - wheel_steps * 72.0).clamp(0.0, max_scroll);
+                self.drawer_scroll_target = if next <= 0.01 { 0.0 } else { next };
+                return (self.drawer_scroll_target - prev).abs() > 0.01
+                    || (self.drawer_scroll_offset - self.drawer_scroll_target).abs() > 0.01;
             }
             return false;
         }
@@ -2293,17 +2337,26 @@ impl VeltUi {
 
         active |= step_toward(&mut self.tab_fade, 1.0, fast_decay);
 
-        if (self.scroll_offset - self.scroll_target).abs() > 1.5 {
+        let snap_eps = 0.5 / ((self.painter.dpi().max(96) as f32) / 96.0);
+        if (self.scroll_offset - self.scroll_target).abs() > snap_eps {
             self.scroll_offset += (self.scroll_target - self.scroll_offset) * scroll_decay;
-            active = true;
+            if (self.scroll_offset - self.scroll_target).abs() <= snap_eps {
+                self.scroll_offset = self.scroll_target;
+            } else {
+                active = true;
+            }
         } else {
             self.scroll_offset = self.scroll_target;
         }
 
-        if (self.drawer_scroll_offset - self.drawer_scroll_target).abs() > 1.5 {
+        if (self.drawer_scroll_offset - self.drawer_scroll_target).abs() > snap_eps {
             self.drawer_scroll_offset +=
                 (self.drawer_scroll_target - self.drawer_scroll_offset) * scroll_decay;
-            active = true;
+            if (self.drawer_scroll_offset - self.drawer_scroll_target).abs() <= snap_eps {
+                self.drawer_scroll_offset = self.drawer_scroll_target;
+            } else {
+                active = true;
+            }
         } else {
             self.drawer_scroll_offset = self.drawer_scroll_target;
         }
@@ -12783,20 +12836,33 @@ mod tests {
     }
 
     #[test]
-    fn wheel_and_drawer_scroll_apply_immediately_with_fractional_deltas() -> windows_core::Result<()>
-    {
-        let mut ui = VeltUi::new(96)?;
+    fn wheel_and_drawer_scroll_interpolate_smoothly_and_snap_within_half_px()
+    -> windows_core::Result<()> {
+        let mut ui = VeltUi::new(192)?;
+        let state = AppState::new();
         ui.list_viewport = Rect::new(200.0, 100.0, 600.0, 400.0);
         ui.list_content_h = 2000.0;
         assert!(ui.scroll_at(300.0, 200.0, -0.25, 0));
-        assert!((ui.scroll_offset - 21.0).abs() < 0.01);
+        assert!((ui.scroll_target - 21.0).abs() < 0.01);
+        assert_eq!(ui.scroll_offset, 0.0);
+        for _ in 0..600 {
+            if !ui.tick_animations(&state).1 {
+                break;
+            }
+        }
         assert_eq!(ui.scroll_offset, ui.scroll_target);
 
         ui.drawer_panel_rect = Rect::new(840.0, 50.0, 360.0, 600.0);
         ui.drawer_viewport = Rect::new(850.0, 120.0, 340.0, 400.0);
         ui.drawer_content_h = 1200.0;
         assert!(ui.scroll_at(900.0, 200.0, -0.5, 0));
-        assert!((ui.drawer_scroll_offset - 36.0).abs() < 0.01);
+        assert!((ui.drawer_scroll_target - 36.0).abs() < 0.01);
+        assert_eq!(ui.drawer_scroll_offset, 0.0);
+        for _ in 0..600 {
+            if !ui.tick_animations(&state).1 {
+                break;
+            }
+        }
         assert_eq!(ui.drawer_scroll_offset, ui.drawer_scroll_target);
         Ok(())
     }
@@ -13003,6 +13069,11 @@ mod tests {
             for _ in 0..20 {
                 ui.scroll_at(cx, cy, -1.0, 0);
             }
+            for _ in 0..600 {
+                if !ui.tick_animations(&state).1 {
+                    break;
+                }
+            }
             assert!((ui.scroll_offset - max_scroll_0).abs() < 0.01);
             assert_eq!(ui.scroll_offset, ui.scroll_target);
             assert!(!ui.scroll_at(cx, cy, -1.0, 0));
@@ -13016,6 +13087,11 @@ mod tests {
             // 3. Scroll back to top and verify zero bounce.
             for _ in 0..20 {
                 ui.scroll_at(cx, cy, 1.0, 0);
+            }
+            for _ in 0..600 {
+                if !ui.tick_animations(&state).1 {
+                    break;
+                }
             }
             assert_eq!(ui.scroll_offset, 0.0);
             assert_eq!(ui.scroll_target, 0.0);
@@ -13235,6 +13311,8 @@ mod tests {
 
             // Appearance page exceeds 560px height and can scroll smoothly.
             assert!(ui.scroll(-2.0, 0));
+            assert!(ui.scroll_target > 0.0);
+            let _ = ui.tick_animations(&state);
             assert!(ui.scroll_offset > 0.0);
 
             for (idx, expected_action) in [
@@ -13322,6 +13400,11 @@ mod tests {
             let cx = vp.x + vp.w * 0.5;
             let cy = vp.y + vp.h * 0.5;
             assert!(ui.scroll_at(cx, cy, -2.0, 0));
+            for _ in 0..600 {
+                if !ui.tick_animations(&state).1 {
+                    break;
+                }
+            }
             let after_down = ui.scroll_offset;
             assert!(after_down > 0.0);
 
@@ -13332,12 +13415,22 @@ mod tests {
             // Scroll to bottom and verify clamping at max_scroll without bounce.
             let max_scroll = (ui.list_content_h - ui.list_viewport.h).max(0.0);
             assert!(ui.scroll_at(cx, cy, -100.0, 0));
+            for _ in 0..600 {
+                if !ui.tick_animations(&state).1 {
+                    break;
+                }
+            }
             assert!((ui.scroll_offset - max_scroll).abs() < 0.01);
             ui.paint(hwnd, &state);
             assert!((ui.scroll_offset - max_scroll).abs() < 0.01);
 
             // Scroll back up to top.
             assert!(ui.scroll_at(cx, cy, 100.0, 0));
+            for _ in 0..600 {
+                if !ui.tick_animations(&state).1 {
+                    break;
+                }
+            }
             assert_eq!(ui.scroll_offset, 0.0);
             Ok(())
         })();
@@ -14482,5 +14575,92 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
         result
+    }
+
+    #[test]
+    fn refresh_anchors_scroll_to_top_visible_row() -> windows_core::Result<()> {
+        let mut state = AppState::new();
+        state.mode = velt_state::ViewMode::Pro;
+        state.sort = velt_state::SortColumn::Cpu;
+        state.sort_asc = false;
+        let make_proc = |pid: u32, cpu: f32| velt_core::ProcessSample {
+            pid,
+            ppid: 4,
+            name: format!("proc-{pid}.exe"),
+            group: velt_core::ProcessGroup::Background,
+            cpu_percent: cpu,
+            private_working_set: 1024,
+            disk_bytes_per_sec: 0,
+            net_bps: 0,
+            threads: 2,
+            handles: 10,
+            priority_base: 8,
+            is_suspended: false,
+            session_id: 1,
+            commit_bytes: 1024,
+            kernel_percent: 0.0,
+            user_percent: cpu,
+            read_total_bytes: 0,
+            write_total_bytes: 0,
+            create_time: pid as i64 * 10,
+            exe_path: Arc::from(""),
+            file_description: Arc::from(""),
+            window_title: String::new(),
+            subprocess_role: String::new(),
+            semantic_tag: String::new(),
+            user: Arc::from("User"),
+            arch: "x64".to_owned(),
+            integrity: "中".to_owned(),
+            is_efficiency_mode: false,
+            is_hung: false,
+            has_visible_window: false,
+            category: velt_core::ProcessCategory::Background,
+            gpu_percent: 0.0,
+        };
+        let processes: Vec<_> = (1..=40).map(|i| make_proc(i, (41 - i) as f32)).collect();
+        state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+            timestamp_ms: 1_000,
+            summary: velt_core::SystemSummary::default(),
+            processes,
+            ports: Vec::new(),
+        }));
+
+        let mut ui = VeltUi::new(96)?;
+        ui.list_viewport = Rect::new(200.0, 100.0, 600.0, 300.0);
+        ui.set_active_tab(ActiveTab::Processes);
+        ui.prepare_process_items(&state);
+        let stride = ui.row_height() + 1.0;
+        ui.scroll_offset = 10.0 * stride;
+        ui.scroll_target = 10.0 * stride;
+        let anchored_pid = ui.cached_proc_items[10].row.pid;
+
+        // Reorder snapshot so anchored_pid moves down by 3 rows.
+        let mut processes2: Vec<_> = (1..=40)
+            .map(|i| {
+                let cpu = if i == anchored_pid - 1 || i == anchored_pid - 2 || i == anchored_pid - 3
+                {
+                    1.0
+                } else {
+                    (41 - i) as f32
+                };
+                make_proc(i, cpu)
+            })
+            .collect();
+        processes2.push(make_proc(100, 99.0));
+        processes2.push(make_proc(101, 98.0));
+        processes2.push(make_proc(102, 97.0));
+        processes2.push(make_proc(103, 96.0));
+        processes2.push(make_proc(104, 95.0));
+        state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+            timestamp_ms: 2_000,
+            summary: velt_core::SystemSummary::default(),
+            processes: processes2,
+            ports: Vec::new(),
+        }));
+
+        ui.prepare_process_items(&state);
+        let new_top_idx = (ui.scroll_offset / stride).floor() as usize;
+        assert_eq!(ui.cached_proc_items[new_top_idx].row.pid, anchored_pid);
+        Ok(())
     }
 }

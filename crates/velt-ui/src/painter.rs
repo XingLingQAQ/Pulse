@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
     D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DASH_STYLE_CUSTOM,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_HARDWARE,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
@@ -154,17 +154,30 @@ struct TextLayoutKey {
     font_scale_pct: u8,
 }
 
+const LRU_NONE: usize = usize::MAX;
+
+struct TextLayoutNode {
+    key: TextLayoutKey,
+    layout: IDWriteTextLayout,
+    prev: usize,
+    next: usize,
+}
+
 struct TextLayoutCache {
-    layouts: HashMap<TextLayoutKey, IDWriteTextLayout>,
-    order: VecDeque<TextLayoutKey>,
+    index: HashMap<TextLayoutKey, usize>,
+    nodes: Vec<TextLayoutNode>,
+    head: usize,
+    tail: usize,
     lookup: TextLayoutKey,
 }
 
 impl TextLayoutCache {
     fn new() -> Self {
         Self {
-            layouts: HashMap::with_capacity(TEXT_LAYOUT_CAPACITY),
-            order: VecDeque::with_capacity(TEXT_LAYOUT_CAPACITY),
+            index: HashMap::with_capacity(TEXT_LAYOUT_CAPACITY),
+            nodes: Vec::with_capacity(TEXT_LAYOUT_CAPACITY),
+            head: LRU_NONE,
+            tail: LRU_NONE,
             lookup: TextLayoutKey {
                 text: String::with_capacity(512),
                 style: FontStyle::Body,
@@ -177,9 +190,85 @@ impl TextLayoutCache {
     }
 
     fn clear(&mut self) {
-        self.layouts.clear();
-        self.order.clear();
+        self.index.clear();
+        self.nodes.clear();
+        self.head = LRU_NONE;
+        self.tail = LRU_NONE;
         self.lookup.text.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &TextLayoutKey) -> bool {
+        self.index.contains_key(key)
+    }
+
+    fn touch(&mut self, idx: usize) {
+        if idx == self.tail || self.nodes.len() <= 1 {
+            return;
+        }
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        if prev != LRU_NONE {
+            self.nodes[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.nodes[next].prev = prev;
+        }
+        self.nodes[idx].prev = self.tail;
+        self.nodes[idx].next = LRU_NONE;
+        if self.tail != LRU_NONE {
+            self.nodes[self.tail].next = idx;
+        }
+        self.tail = idx;
+        if self.head == LRU_NONE {
+            self.head = idx;
+        }
+    }
+
+    fn get_and_touch(&mut self) -> Option<IDWriteTextLayout> {
+        let idx = *self.index.get(&self.lookup)?;
+        self.touch(idx);
+        Some(self.nodes[idx].layout.clone())
+    }
+
+    fn insert(&mut self, layout: IDWriteTextLayout) {
+        let key = self.lookup.clone();
+        if self.nodes.len() < TEXT_LAYOUT_CAPACITY {
+            let idx = self.nodes.len();
+            let prev = self.tail;
+            self.nodes.push(TextLayoutNode {
+                key: key.clone(),
+                layout,
+                prev,
+                next: LRU_NONE,
+            });
+            if prev != LRU_NONE {
+                self.nodes[prev].next = idx;
+            } else {
+                self.head = idx;
+            }
+            self.tail = idx;
+            self.index.insert(key, idx);
+        } else if self.head != LRU_NONE {
+            let idx = self.head;
+            self.index.remove(&self.nodes[idx].key);
+            self.nodes[idx].key = key.clone();
+            self.nodes[idx].layout = layout;
+            self.index.insert(key, idx);
+            self.touch(idx);
+        }
     }
 }
 
@@ -447,6 +536,10 @@ impl Painter {
         }
     }
 
+    pub fn dpi(&self) -> u32 {
+        self.dpi
+    }
+
     pub fn backend(&self) -> RenderBackend {
         self.backend
     }
@@ -543,7 +636,7 @@ impl Painter {
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
             pixelSize: D2D_SIZE_U { width, height },
-            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };
 
         let make_props = |rt_type| D2D1_RENDER_TARGET_PROPERTIES {
@@ -1163,8 +1256,8 @@ impl Painter {
         cache.lookup.height = height.to_bits();
         cache.lookup.align = align;
         cache.lookup.font_scale_pct = self.font_scale_pct;
-        if let Some(layout) = cache.layouts.get(&cache.lookup) {
-            return Ok(layout.clone());
+        if let Some(layout) = cache.get_and_touch() {
+            return Ok(layout);
         }
         let fmt = match style {
             FontStyle::Body => &self.fmt_body,
@@ -1190,14 +1283,7 @@ impl Painter {
             layout.SetTextAlignment(dwrite_align)?;
             layout
         };
-        if cache.layouts.len() == TEXT_LAYOUT_CAPACITY
-            && let Some(oldest) = cache.order.pop_front()
-        {
-            cache.layouts.remove(&oldest);
-        }
-        let key = cache.lookup.clone();
-        cache.order.push_back(key.clone());
-        cache.layouts.insert(key, layout.clone());
+        cache.insert(layout.clone());
         Ok(layout)
     }
 
@@ -1615,7 +1701,15 @@ mod tests {
         ] {
             assert_ne!(first, painter.text_layout("cached", style, w, h, align)?);
         }
-        let oldest = painter.text_layout_cache.borrow().order.front().cloned();
+        let lru_cold = painter
+            .text_layout_cache
+            .borrow()
+            .head
+            .ne(&usize::MAX)
+            .then(|| {
+                let cache = painter.text_layout_cache.borrow();
+                cache.nodes[cache.nodes[cache.head].next].key.clone()
+            });
         for i in 0..TEXT_LAYOUT_CAPACITY - 6 {
             painter.text_layout(
                 &i.to_string(),
@@ -1625,6 +1719,7 @@ mod tests {
                 TextAlign::Left,
             )?;
         }
+        // Accessing `first` renews it in LRU so subsequent numeric churn does not evict it.
         assert_eq!(
             first,
             painter.text_layout("cached", FontStyle::Body, 100.0, 24.0, TextAlign::Left)?
@@ -1632,14 +1727,21 @@ mod tests {
         painter.text_layout("overflow", FontStyle::Small, 100.0, 24.0, TextAlign::Left)?;
         {
             let cache = painter.text_layout_cache.borrow();
-            assert_eq!(cache.layouts.len(), TEXT_LAYOUT_CAPACITY);
-            assert_eq!(cache.order.len(), TEXT_LAYOUT_CAPACITY);
-            assert!(oldest.is_some_and(|key| !cache.layouts.contains_key(&key)));
+            assert_eq!(cache.len(), TEXT_LAYOUT_CAPACITY);
+            let hot_key = TextLayoutKey {
+                text: "cached".to_string(),
+                style: FontStyle::Body,
+                width: 100.0f32.to_bits(),
+                height: 24.0f32.to_bits(),
+                align: TextAlign::Left,
+                font_scale_pct: 100,
+            };
+            assert!(cache.contains_key(&hot_key));
+            assert!(lru_cold.is_some_and(|key| !cache.contains_key(&key)));
         }
         let old_width = painter.measure_text_width("cached", FontStyle::Body);
         painter.set_font_scale(110);
-        assert!(painter.text_layout_cache.borrow().layouts.is_empty());
-        assert!(painter.text_layout_cache.borrow().order.is_empty());
+        assert!(painter.text_layout_cache.borrow().is_empty());
         assert!(
             painter
                 .text_width_order
@@ -1653,8 +1755,7 @@ mod tests {
             painter.text_layout("cached", FontStyle::Body, 100.0, 24.0, TextAlign::Left)?
         );
         painter.discard_resources();
-        assert!(painter.text_layout_cache.borrow().layouts.is_empty());
-        assert!(painter.text_layout_cache.borrow().order.is_empty());
+        assert!(painter.text_layout_cache.borrow().is_empty());
         Ok(())
     }
 
@@ -1689,7 +1790,7 @@ mod tests {
                 position += ch.len_utf16() as u32;
             }
         }
-        assert_eq!(painter.text_layout_cache.borrow().layouts.len(), 3);
+        assert_eq!(painter.text_layout_cache.borrow().len(), 3);
         Ok(())
     }
 
@@ -2036,7 +2137,7 @@ mod tests {
                 painter.charts.borrow()[0].as_ref().map(|c| c.line.clone())
             );
             painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, color);
-            let layout_count = painter.text_layout_cache.borrow().layouts.len();
+            let layout_count = painter.text_layout_cache.borrow().len();
             for y in [2.0, 80.25, 3.75, -10.5] {
                 painter.draw_text(
                     label,
@@ -2046,10 +2147,7 @@ mod tests {
                     color,
                 );
             }
-            assert_eq!(
-                painter.text_layout_cache.borrow().layouts.len(),
-                layout_count
-            );
+            assert_eq!(painter.text_layout_cache.borrow().len(), layout_count);
             let width = painter.measure_text_width(label, FontStyle::Body);
             assert!(width > 0.0);
             let buffer_ptr = painter.utf16_buf.borrow().as_ptr();
@@ -2091,7 +2189,7 @@ mod tests {
             assert!(painter.bitmap_order.is_empty());
             assert!(painter.vector_icons.borrow().is_empty());
             assert!(painter.vector_icon_order.borrow().is_empty());
-            assert!(painter.text_layout_cache.borrow().layouts.is_empty());
+            assert!(painter.text_layout_cache.borrow().is_empty());
             assert!(
                 painter
                     .text_width_cache

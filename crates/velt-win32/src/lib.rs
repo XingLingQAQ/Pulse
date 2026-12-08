@@ -24,8 +24,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateBitmap, DeleteObject, EndPaint, GetMonitorInfoW, HGDIOBJ, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, ScreenToClient,
+    BeginPaint, CreateBitmap, DEVMODEW, DeleteObject, ENUM_CURRENT_SETTINGS, EndPaint,
+    EnumDisplaySettingsW, GetMonitorInfoW, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{
@@ -214,15 +215,40 @@ pub trait WindowHandler: 'static {
 
 static ANIM_PERIOD_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+fn monitor_frame_interval_ms(hwnd: HWND) -> u32 {
+    // SAFETY: MonitorFromWindow, GetMonitorInfoW, and EnumDisplaySettingsW operate on
+    // stack-allocated MONITORINFOEXW and DEVMODEW structs with size fields initialized.
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+            let mut dm = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm)
+                .as_bool()
+                && dm.dmDisplayFrequency >= 24
+            {
+                let hz = dm.dmDisplayFrequency.clamp(24, 240);
+                return (1000 / hz).max(4);
+            }
+        }
+    }
+    16
+}
+
 pub fn set_animation_timer(hwnd: HWND, active: bool) {
-    // SAFETY: SetTimer/KillTimer manage a 10ms UI timer on the window handle only while animating,
-    // paired with timeBeginPeriod(1)/timeEndPeriod(1) to avoid 15.6ms Windows timer jitter.
+    // SAFETY: SetTimer/KillTimer manage a refresh-aligned UI timer on the window handle only
+    // while animating, paired with timeBeginPeriod(1)/timeEndPeriod(1) to avoid 15.6ms jitter.
     unsafe {
         if active {
             if !ANIM_PERIOD_ACTIVE.swap(true, Ordering::Relaxed) {
                 let _ = timeBeginPeriod(1);
             }
-            let _ = SetTimer(Some(hwnd), ANIM_TIMER_ID, 10, None);
+            let interval_ms = monitor_frame_interval_ms(hwnd);
+            let _ = SetTimer(Some(hwnd), ANIM_TIMER_ID, interval_ms, None);
         } else {
             let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
             if ANIM_PERIOD_ACTIVE.swap(false, Ordering::Relaxed) {

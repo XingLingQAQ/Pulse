@@ -4306,6 +4306,7 @@ impl WindowHandler for VeltApp {
             .as_mut()
             .is_some_and(|ui| ui.scroll_at(x, y, delta, 0));
         if moved {
+            self.ensure_animating(hwnd);
             invalidate(hwnd);
         }
     }

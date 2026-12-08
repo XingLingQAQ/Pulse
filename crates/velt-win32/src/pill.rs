@@ -2,8 +2,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -226,6 +227,10 @@ pub fn create_pill_window<P: PillHandler>(
     }
 }
 
+thread_local! {
+    static PILL_REGION_CACHE: RefCell<Vec<(isize, i32, i32, i32)>> = const { RefCell::new(Vec::new()) };
+}
+
 pub fn apply_pill_region(hwnd: HWND, width: i32, height: i32, radius_px: i32) {
     // SAFETY: Queries actual window rect via GetWindowRect and transfers HRGN ownership to SetWindowRgn.
     unsafe {
@@ -242,9 +247,25 @@ pub fn apply_pill_region(hwnd: HWND, width: i32, height: i32, radius_px: i32) {
             return;
         }
         let d = (radius_px.max(1) * 2).min(h.max(2));
+        let key = (hwnd.0 as isize, w, h, d);
+        let unchanged = PILL_REGION_CACHE.with(|cache| cache.borrow().contains(&key));
+        if unchanged {
+            return;
+        }
         let rgn: HRGN = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
-        if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
-            let _ = DeleteObject(rgn.into());
+        if !rgn.is_invalid() {
+            if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+                let _ = DeleteObject(rgn.into());
+            } else {
+                PILL_REGION_CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    if let Some(slot) = cache.iter_mut().find(|entry| entry.0 == key.0) {
+                        *slot = key;
+                    } else {
+                        cache.push(key);
+                    }
+                });
+            }
         }
     }
 }
@@ -271,6 +292,11 @@ pub fn set_pill_visible(hwnd: HWND, visible: bool) {
 }
 
 pub fn destroy_pill_window(hwnd: HWND) {
+    PILL_REGION_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .retain(|entry| entry.0 != hwnd.0 as isize);
+    });
     // SAFETY: hwnd is checked non-invalid and destroyed on its owning UI thread.
     unsafe {
         if !hwnd.is_invalid() {
@@ -554,6 +580,65 @@ fn query_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT) -> Option<REC
     icons_bounds
 }
 
+#[derive(Default)]
+struct TaskbarUiaCache {
+    tray_hwnd: isize,
+    last_query: Option<Instant>,
+    in_flight: bool,
+    result: Option<(Option<RECT>, RECT)>,
+}
+
+static TASKBAR_UIA_CACHE: Mutex<TaskbarUiaCache> = Mutex::new(TaskbarUiaCache {
+    tray_hwnd: 0,
+    last_query: None,
+    in_flight: false,
+    result: None,
+});
+
+fn cached_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT) -> Option<RECT> {
+    let tray_raw = tray_hwnd.0 as isize;
+    let now = Instant::now();
+    let (cached, should_spawn) = {
+        let mut cache = TASKBAR_UIA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.tray_hwnd != tray_raw {
+            cache.tray_hwnd = tray_raw;
+            cache.last_query = None;
+            cache.result = None;
+        }
+        let stale = cache
+            .last_query
+            .is_none_or(|t| now.duration_since(t).as_millis() >= 2000);
+        let should_spawn = !cache.in_flight && stale;
+        if should_spawn {
+            cache.in_flight = true;
+        }
+        (cache.result, should_spawn)
+    };
+    if should_spawn {
+        let notify_seed = *notify_rc;
+        let _ = std::thread::Builder::new()
+            .name("velt-taskbar-uia".to_string())
+            .spawn(move || {
+                let tray = HWND(tray_raw as *mut c_void);
+                let mut notify_copy = notify_seed;
+                let detected = query_taskbar_uia_bounds(tray, &mut notify_copy);
+                let mut cache = TASKBAR_UIA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.tray_hwnd == tray_raw {
+                    cache.result = Some((detected, notify_copy));
+                    cache.last_query = Some(Instant::now());
+                }
+                cache.in_flight = false;
+            });
+    }
+    if let Some((detected, cached_notify)) = cached {
+        if cached_notify.left < notify_rc.left {
+            notify_rc.left = cached_notify.left;
+        }
+        return detected;
+    }
+    None
+}
+
 pub fn query_taskbar_geometry() -> Option<TaskbarGeometry> {
     // SAFETY: Queries Shell_TrayWnd, TrayNotifyWnd, and UIA/Win32 taskbar icon bounds.
     unsafe {
@@ -578,7 +663,7 @@ pub fn query_taskbar_geometry() -> Option<TaskbarGeometry> {
             }
         }
         let icon_rect = if tray_w >= tray_h {
-            let mut detected = query_taskbar_uia_bounds(tray, &mut notify_rc);
+            let mut detected = cached_taskbar_uia_bounds(tray, &mut notify_rc);
             if detected.is_none()
                 && let Ok(rebar) = FindWindowExW(Some(tray), None, w!("ReBarWindow32"), None)
                 && let Ok(task_sw) = FindWindowExW(Some(rebar), None, w!("MSTaskSwWClass"), None)

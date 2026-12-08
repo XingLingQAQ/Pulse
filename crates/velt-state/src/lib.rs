@@ -827,7 +827,7 @@ impl AppState {
 
         let rows = self.visible_rows();
         let mut primary_ports: HashMap<u32, u16> = HashMap::new();
-        let mut expanded_children: HashMap<String, Vec<&ProcessSample>> = HashMap::new();
+        let mut expanded_children: HashMap<&str, Vec<&ProcessSample>> = HashMap::new();
         if self.mode == ViewMode::Normal && !self.expanded_groups.is_empty() {
             for port in &snapshot.ports {
                 primary_ports
@@ -836,9 +836,15 @@ impl AppState {
                     .or_insert(port.local_port);
             }
             for process in &snapshot.processes {
-                let key = process.name.to_lowercase();
-                if self.expanded_groups.contains(&key) {
-                    expanded_children.entry(key).or_default().push(process);
+                if let Some(group_key) = self
+                    .expanded_groups
+                    .iter()
+                    .find(|g| g.eq_ignore_ascii_case(&process.name))
+                {
+                    expanded_children
+                        .entry(group_key.as_str())
+                        .or_default()
+                        .push(process);
                 }
             }
         }
@@ -846,10 +852,17 @@ impl AppState {
         let push_process_row =
             |items: &mut Vec<ProcessListItem>,
              row: ProcessRow,
-             expanded_children: &mut HashMap<String, Vec<&ProcessSample>>| {
+             expanded_children: &mut HashMap<&str, Vec<&ProcessSample>>| {
                 let has_children = self.mode == ViewMode::Normal && row.child_count > 1;
-                let key = row.name.to_lowercase();
-                let is_expanded = has_children && self.expanded_groups.contains(&key);
+                let expanded_key = if has_children && !self.expanded_groups.is_empty() {
+                    self.expanded_groups
+                        .iter()
+                        .find(|g| g.eq_ignore_ascii_case(&row.name))
+                        .map(String::as_str)
+                } else {
+                    None
+                };
+                let is_expanded = expanded_key.is_some();
                 let lifecycle = if self.new_pids.contains_key(&row.pid) {
                     LifecycleState::New
                 } else {
@@ -863,9 +876,9 @@ impl AppState {
                     is_expanded,
                     lifecycle,
                 });
-                if is_expanded {
+                if let Some(key) = expanded_key {
                     let mut children: Vec<ProcessRow> = expanded_children
-                        .remove(&key)
+                        .remove(key)
                         .into_iter()
                         .flatten()
                         .map(|p| {
