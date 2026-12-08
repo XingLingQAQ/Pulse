@@ -15,6 +15,53 @@ use velt_state::{
     ViewMode,
 };
 
+const KPI_LABEL_OFFSET_X: f32 = 11.0;
+const KPI_LABEL_W: f32 = 41.0;
+const KPI_SPARK_MIN_GAP: f32 = 8.0;
+const KPI_SPARK_MIN_W: f32 = 20.0;
+const KPI_SPARK_MAX_W: f32 = 240.0;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KpiTopLayout {
+    pub(crate) label_rect: Rect,
+    pub(crate) sparkline_rect: Option<Rect>,
+    pub(crate) sample_count: usize,
+}
+
+/// Computes responsive top-row label and sparkline bounds for a process KPI card.
+pub(crate) fn compute_kpi_top_layout(
+    inner_x: f32,
+    card_y: f32,
+    inner_w: f32,
+    card_h: f32,
+) -> KpiTopLayout {
+    let label_w = KPI_LABEL_W.min((inner_w - KPI_LABEL_OFFSET_X).max(0.0));
+    let label_rect = Rect::new(inner_x + KPI_LABEL_OFFSET_X, card_y + 8.0, label_w, 16.0);
+    let left_reserved = KPI_LABEL_OFFSET_X + label_w + KPI_SPARK_MIN_GAP;
+    let available_w = (inner_w - left_reserved).max(0.0);
+    if available_w < KPI_SPARK_MIN_W {
+        return KpiTopLayout {
+            label_rect,
+            sparkline_rect: None,
+            sample_count: 0,
+        };
+    }
+
+    let target_w = (inner_w * 0.42).clamp(KPI_SPARK_MIN_W, KPI_SPARK_MAX_W);
+    let spark_w = target_w.min(available_w).floor();
+    let max_h = (card_h - 48.0).clamp(12.0, 17.0);
+    let spark_h = (12.0 + (spark_w - KPI_SPARK_MIN_W) * 0.024).clamp(12.0, max_h);
+    let spark_y = (card_y + 16.0 - spark_h * 0.5).round();
+    let spark_x = inner_x + inner_w - spark_w;
+    let sample_count = ((spark_w / 6.0).round() as usize).clamp(12, 32);
+
+    KpiTopLayout {
+        label_rect,
+        sparkline_rect: Some(Rect::new(spark_x, spark_y, spark_w, spark_h)),
+        sample_count,
+    }
+}
+
 impl VeltUi {
     pub(crate) fn draw_processes_tab(
         &mut self,
@@ -194,30 +241,24 @@ impl VeltUi {
 
             let inner_x = cell_r.x + 12.0;
             let inner_w = (cell_r.w - 24.0).max(24.0);
+            let top_layout = compute_kpi_top_layout(inner_x, cell_r.y, inner_w, card_h);
             self.painter
                 .fill_circle(inner_x + 3.5, cell_r.y + 15.5, 3.0, mcol);
             self.painter.draw_text(
                 lbl,
-                Rect::new(inner_x + 11.0, cell_r.y + 8.0, 48.0, 16.0),
+                top_layout.label_rect,
                 FontStyle::Small,
                 TextAlign::Left,
                 t.text_3,
             );
             let (s_vals, s_max) = kpi_series[i];
-            let spark_w = 50.0;
-            if inner_w > 104.0 {
-                let tail = if s_vals.len() > 16 {
-                    &s_vals[s_vals.len() - 16..]
+            if let Some(spark_r) = top_layout.sparkline_rect {
+                let tail = if s_vals.len() > top_layout.sample_count {
+                    &s_vals[s_vals.len() - top_layout.sample_count..]
                 } else {
                     s_vals
                 };
-                self.painter.draw_sparkline(
-                    Rect::new(inner_x + inner_w - spark_w, cell_r.y + 9.0, spark_w, 14.0),
-                    tail,
-                    s_max,
-                    1.5,
-                    mcol,
-                );
+                self.painter.draw_sparkline(spark_r, tail, s_max, 1.5, mcol);
             }
             let val_w = (inner_w * 0.58).max(56.0);
             self.painter.draw_text(
@@ -2292,5 +2333,70 @@ impl VeltUi {
         }
         drop(_clip);
         self.draw_drawer_scrollbar(list_r, content_h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kpi_inner_w_for_window(win_w: f32) -> f32 {
+        let content_w = (win_w - SIDEBAR_W).max(200.0);
+        let pad_x = 16.0;
+        let gap = 10.0;
+        let card_w = ((content_w - pad_x * 2.0 - gap * 3.0) / 4.0)
+            .max(60.0)
+            .floor();
+        (card_w - 24.0).max(24.0)
+    }
+
+    #[test]
+    fn kpi_sparkline_scales_monotonically_and_never_overlaps_across_viewports() {
+        let viewports = [720.0_f32, 960.0, 1280.0, 1920.0, 2560.0];
+        let mut prev_w = 0.0_f32;
+        let inner_x = 12.0_f32;
+        let card_y = 6.0_f32;
+        let card_h = (KPI_H - 12.0).max(60.0);
+
+        for win_w in viewports {
+            let inner_w = kpi_inner_w_for_window(win_w);
+            let layout = compute_kpi_top_layout(inner_x, card_y, inner_w, card_h);
+            let spark = layout
+                .sparkline_rect
+                .unwrap_or_else(|| panic!("expected sparkline at window width {win_w}"));
+
+            assert!(
+                spark.w > prev_w,
+                "sparkline width should grow monotonically: {prev_w} -> {} at {win_w}",
+                spark.w
+            );
+            prev_w = spark.w;
+
+            let label_right = layout.label_rect.x + layout.label_rect.w;
+            assert!(
+                spark.x >= label_right + KPI_SPARK_MIN_GAP - 0.01,
+                "sparkline overlaps or crowds label at {win_w}: label_right={label_right}, spark_x={}",
+                spark.x
+            );
+            assert!(
+                (spark.x + spark.w - (inner_x + inner_w)).abs() < 0.01,
+                "sparkline should align to card right padding at {win_w}"
+            );
+            assert!(
+                spark.y >= card_y + 6.0 && spark.y + spark.h <= card_y + 26.0,
+                "sparkline should stay cleanly in top row above value text at {win_w}"
+            );
+            assert!(
+                (12.0..=17.0).contains(&spark.h),
+                "sparkline height out of range at {win_w}: {}",
+                spark.h
+            );
+        }
+
+        let ultra_narrow = compute_kpi_top_layout(inner_x, card_y, 50.0, card_h);
+        assert!(
+            ultra_narrow.sparkline_rect.is_none(),
+            "sparkline must hide gracefully when inner_w is too narrow"
+        );
     }
 }
