@@ -173,7 +173,7 @@ impl VeltUi {
             );
             vx += cpu_w;
             self.painter.draw_text(
-                format_mem_into(&mut self.fmt_buf, u.memory_bytes),
+                format_mem_unit_into(&mut self.fmt_buf, u.memory_bytes, self.byte_unit),
                 Rect::new(vx, rr.y, mem_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Center,

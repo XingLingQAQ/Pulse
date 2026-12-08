@@ -5,6 +5,55 @@ use crate::theme::{MetricKind, ThemeMode};
 use crate::*;
 use velt_state::AppState;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MemoryCompositionLayout {
+    pub(crate) active_used_bytes: u64,
+    pub(crate) compressed_bytes: u64,
+    pub(crate) cache_bytes: u64,
+    pub(crate) avail_bytes: u64,
+    pub(crate) active_used_ratio: f32,
+    pub(crate) compressed_ratio: f32,
+    pub(crate) cache_ratio: f32,
+}
+
+pub(crate) fn compute_memory_composition(
+    total_bytes: u64,
+    used_bytes: u64,
+    compressed_bytes: u64,
+    cache_bytes: u64,
+) -> MemoryCompositionLayout {
+    if total_bytes == 0 {
+        return MemoryCompositionLayout {
+            active_used_bytes: 0,
+            compressed_bytes: 0,
+            cache_bytes: 0,
+            avail_bytes: 0,
+            active_used_ratio: 0.0,
+            compressed_ratio: 0.0,
+            cache_ratio: 0.0,
+        };
+    }
+    let used = used_bytes.min(total_bytes);
+    let compressed = compressed_bytes.min(used);
+    let active_used = used.saturating_sub(compressed);
+    let avail = total_bytes.saturating_sub(used);
+    let cache = cache_bytes.min(avail);
+    let total_f = total_bytes as f32;
+    let active_used_ratio = (active_used as f32 / total_f).clamp(0.0, 1.0);
+    let compressed_ratio = (compressed as f32 / total_f).clamp(0.0, 1.0 - active_used_ratio);
+    let cache_ratio =
+        (cache as f32 / total_f).clamp(0.0, (1.0 - active_used_ratio - compressed_ratio).max(0.0));
+    MemoryCompositionLayout {
+        active_used_bytes: active_used,
+        compressed_bytes: compressed,
+        cache_bytes: cache,
+        avail_bytes: avail,
+        active_used_ratio,
+        compressed_ratio,
+        cache_ratio,
+    }
+}
+
 impl VeltUi {
     pub(crate) fn draw_performance_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
@@ -22,6 +71,7 @@ impl VeltUi {
             self.history_window_7d,
             self.history_points.len(),
             self.sample_interval_ms,
+            self.byte_unit,
         );
         let text_changed = self.perf_text_key != Some(text_key);
         if text_changed {
@@ -56,19 +106,21 @@ impl VeltUi {
                         ),
                         format!("{mem_pct:.0}%"),
                         format!(
-                            "{:.1} / {:.1} GB",
-                            s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                            s.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                            "{} / {}",
+                            format_mem_unit(s.memory_used_bytes, self.byte_unit),
+                            format_mem_unit(s.memory_total_bytes, self.byte_unit),
                         ),
-                        format!(
-                            "{:.1} MB/s",
-                            s.disk_total_bytes_per_sec as f64 / (1024.0 * 1024.0)
+                        format_rate_mbps(
+                            s.disk_total_bytes_per_sec as f64 / (1024.0 * 1024.0),
+                            self.byte_unit,
+                            1,
                         ),
-                        format!(
-                            "{:.1} MB/s",
+                        format_rate_mbps(
                             state
                                 .active_net_history()
-                                .map_or(0.0, |h| h.rx.latest() + h.tx.latest())
+                                .map_or(0.0, |h| (h.rx.latest() + h.tx.latest()) as f64),
+                            self.byte_unit,
+                            1,
                         ),
                         if let Some(adapter) = state.active_net_adapter() {
                             adapter.name.clone()
@@ -316,19 +368,23 @@ impl VeltUi {
                     let big = format!("{:.1}%", state.mem_history.latest());
                     let stats = if let Some(x) = s {
                         [
-                            ("使用中", format_mem(x.memory_used_bytes)),
+                            (
+                                "使用中",
+                                format_mem_unit(x.memory_used_bytes, self.byte_unit),
+                            ),
                             (
                                 "可用内存",
-                                format_mem(
+                                format_mem_unit(
                                     x.memory_total_bytes.saturating_sub(x.memory_used_bytes),
+                                    self.byte_unit,
                                 ),
                             ),
                             (
                                 "已提交",
                                 format!(
                                     "{} / {}",
-                                    format_mem(x.memory_committed_bytes),
-                                    format_mem(x.memory_commit_limit_bytes)
+                                    format_mem_unit(x.memory_committed_bytes, self.byte_unit),
+                                    format_mem_unit(x.memory_commit_limit_bytes, self.byte_unit),
                                 ),
                             ),
                             ("占用率", format!("{:.1}%", state.mem_history.latest())),
@@ -348,7 +404,11 @@ impl VeltUi {
                     let peak = vals.iter().copied().fold(1.0_f32, f32::max);
                     let s = state.latest.as_ref().map(|x| &x.summary);
                     let active_disk = s.and_then(|x| state.active_disk(x));
-                    let big = format!("{:.1} MB/s", state.active_disk_history().latest());
+                    let big = format_rate_mbps(
+                        state.active_disk_history().latest() as f64,
+                        self.byte_unit,
+                        1,
+                    );
                     let title = if let Some(d) = active_disk {
                         format!("磁盘 · {}", d.instance)
                     } else if let Some(x) = s
@@ -363,9 +423,12 @@ impl VeltUi {
                         let write_mb = d.write_bytes_per_sec as f64 / (1024.0 * 1024.0);
                         [
                             ("活动时间", format!("{:.1}%", d.active_percent)),
-                            ("读取", format!("{read_mb:.1} MB/s")),
-                            ("写入", format!("{write_mb:.1} MB/s")),
-                            ("总吞吐", format!("{:.1} MB/s", read_mb + write_mb)),
+                            ("读取", format_rate_mbps(read_mb, self.byte_unit, 1)),
+                            ("写入", format_rate_mbps(write_mb, self.byte_unit, 1)),
+                            (
+                                "总吞吐",
+                                format_rate_mbps(read_mb + write_mb, self.byte_unit, 1),
+                            ),
                         ]
                     } else if let Some(x) = s {
                         let (read_sum, write_sum) = x.disks.iter().fold((0u64, 0u64), |acc, d| {
@@ -377,12 +440,16 @@ impl VeltUi {
                         let read_str = if x.disks.is_empty() {
                             "—".to_owned()
                         } else {
-                            format!("{:.1} MB/s", read_sum as f64 / (1024.0 * 1024.0))
+                            format_rate_mbps(read_sum as f64 / (1024.0 * 1024.0), self.byte_unit, 1)
                         };
                         let write_str = if x.disks.is_empty() {
                             "—".to_owned()
                         } else {
-                            format!("{:.1} MB/s", write_sum as f64 / (1024.0 * 1024.0))
+                            format_rate_mbps(
+                                write_sum as f64 / (1024.0 * 1024.0),
+                                self.byte_unit,
+                                1,
+                            )
                         };
                         [
                             (
@@ -424,7 +491,7 @@ impl VeltUi {
                     };
                     let rx_latest = history.map_or(0.0, |h| h.rx.latest());
                     let tx_latest = history.map_or(0.0, |h| h.tx.latest());
-                    let big = format!("{:.1} MB/s", rx_latest + tx_latest);
+                    let big = format_rate_mbps((rx_latest + tx_latest) as f64, self.byte_unit, 1);
                     let stats = if let Some(x) = s {
                         let fourth = if state.selected_net_adapter.is_some() {
                             (
@@ -435,9 +502,15 @@ impl VeltUi {
                             ("活动网卡", format!("{} 个", x.net_adapters.len()))
                         };
                         [
-                            ("接收", format!("{rx_latest:.2} MB/s")),
-                            ("发送", format!("{tx_latest:.2} MB/s")),
-                            ("60s 峰值", format!("{peak:.2} MB/s")),
+                            (
+                                "接收",
+                                format_rate_mbps(rx_latest as f64, self.byte_unit, 2),
+                            ),
+                            (
+                                "发送",
+                                format_rate_mbps(tx_latest as f64, self.byte_unit, 2),
+                            ),
+                            ("60s 峰值", format_rate_mbps(peak as f64, self.byte_unit, 2)),
                             fourth,
                         ]
                     } else {
@@ -478,13 +551,13 @@ impl VeltUi {
                         let vram_str = if g.vram_total_bytes > 0 {
                             format!(
                                 "{} / {}",
-                                format_mem(g.vram_used_bytes),
-                                format_mem(g.vram_total_bytes)
+                                format_mem_unit(g.vram_used_bytes, self.byte_unit),
+                                format_mem_unit(g.vram_total_bytes, self.byte_unit),
                             )
                         } else {
-                            format_mem(g.vram_used_bytes)
+                            format_mem_unit(g.vram_used_bytes, self.byte_unit)
                         };
-                        let shared_str = format_mem(g.shared_vram_used_bytes);
+                        let shared_str = format_mem_unit(g.shared_vram_used_bytes, self.byte_unit);
                         let nvml_str = match (g.temp_celsius, g.power_watts) {
                             (Some(temp), Some(w)) => format!("{temp}°C · {w:.0}W"),
                             (Some(temp), None) => format!("{temp}°C"),
@@ -506,15 +579,18 @@ impl VeltUi {
                         let vram_str = if x.gpu_vram_total_bytes > 0 {
                             format!(
                                 "{} / {}",
-                                format_mem(x.gpu_vram_used_bytes),
-                                format_mem(x.gpu_vram_total_bytes)
+                                format_mem_unit(x.gpu_vram_used_bytes, self.byte_unit),
+                                format_mem_unit(x.gpu_vram_total_bytes, self.byte_unit),
                             )
                         } else {
                             "—".to_owned()
                         };
                         [
                             ("专用显存", vram_str),
-                            ("共享显存", format_mem(x.gpu_shared_vram_used_bytes)),
+                            (
+                                "共享显存",
+                                format_mem_unit(x.gpu_shared_vram_used_bytes, self.byte_unit),
+                            ),
                             ("温度 / 功耗", "—".to_owned()),
                             ("当前引擎峰值", big.clone()),
                         ]
@@ -914,7 +990,18 @@ impl VeltUi {
             } else {
                 (0, 0, 0)
             };
-            let avail_b = total_b.saturating_sub(used_b);
+            let compressed_b =
+                state
+                    .latest
+                    .as_ref()
+                    .map_or(self.memory_overview.compressed_bytes, |s| {
+                        if s.summary.memory_compressed_bytes > 0 {
+                            s.summary.memory_compressed_bytes
+                        } else {
+                            self.memory_overview.compressed_bytes
+                        }
+                    });
+            let comp = compute_memory_composition(total_b, used_b, compressed_b, cache_b);
             self.painter.draw_text(
                 "内存组成",
                 Rect::new(comp_r.x + 12.0, comp_r.y + 5.0, 72.0, 16.0),
@@ -922,21 +1009,41 @@ impl VeltUi {
                 TextAlign::Left,
                 t.text_2,
             );
-            let used_gb = used_b as f64 / (1024.0 * 1024.0 * 1024.0);
-            let cache_gb = cache_b as f64 / (1024.0 * 1024.0 * 1024.0);
-            let avail_gb = avail_b as f64 / (1024.0 * 1024.0 * 1024.0);
+            let base = self.byte_unit.base();
+            let gb_unit = self.byte_unit.size_units()[3];
+            let gb_div = base * base * base;
+            let active_gb = comp.active_used_bytes as f64 / gb_div;
+            let comp_gb = comp.compressed_bytes as f64 / gb_div;
+            let cache_gb = comp.cache_bytes as f64 / gb_div;
+            let avail_gb = comp.avail_bytes as f64 / gb_div;
             let legend = if total_b > 0 {
-                if cache_b > 0 {
+                if comp.compressed_bytes > 0 && comp.cache_bytes > 0 {
                     format_text(
                         &mut self.fmt_buf,
                         format_args!(
-                            "使用中 {used_gb:.1}G · 缓存 {cache_gb:.1}G · 可用 {avail_gb:.1}G"
+                            "使用中 {active_gb:.1}{gb_unit} · 已压缩 {comp_gb:.1}{gb_unit} · 缓存 {cache_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}"
+                        ),
+                    )
+                } else if comp.compressed_bytes > 0 {
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!(
+                            "使用中 {active_gb:.1}{gb_unit} · 已压缩 {comp_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}"
+                        ),
+                    )
+                } else if comp.cache_bytes > 0 {
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!(
+                            "使用中 {active_gb:.1}{gb_unit} · 缓存 {cache_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}"
                         ),
                     )
                 } else {
                     format_text(
                         &mut self.fmt_buf,
-                        format_args!("使用中 {used_gb:.1}G · 可用 {avail_gb:.1}G"),
+                        format_args!(
+                            "使用中 {active_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}"
+                        ),
                     )
                 }
             } else {
@@ -963,21 +1070,56 @@ impl VeltUi {
             self.painter.fill_rounded_rect(bar_r, 3.0, t.track);
             if total_b > 0 {
                 let mem_col = t.metric_color(MetricKind::Memory);
-                let used_ratio = (used_b as f32 / total_b as f32).clamp(0.0, 1.0);
-                let cache_ratio = (cache_b as f32 / total_b as f32).clamp(0.0, 1.0 - used_ratio);
-                self.mem_comp_targets = [used_ratio, cache_ratio];
-                let anim_used = self.anim_mem_comp[0].clamp(0.0, 1.0);
-                let anim_cache = self.anim_mem_comp[1].clamp(0.0, 1.0 - anim_used);
-                let used_w = (bar_r.w * anim_used).round();
+                self.mem_comp_targets = [
+                    comp.active_used_ratio,
+                    comp.compressed_ratio,
+                    comp.cache_ratio,
+                ];
+                let anim_active = self.anim_mem_comp[0].clamp(0.0, 1.0);
+                let anim_comp = self.anim_mem_comp[1].clamp(0.0, 1.0 - anim_active);
+                let anim_cache = self.anim_mem_comp[2].clamp(0.0, 1.0 - anim_active - anim_comp);
+                let active_w = (bar_r.w * anim_active).round();
+                let comp_w = (bar_r.w * anim_comp).round();
                 let cache_w = (bar_r.w * anim_cache).round();
-                if used_w > 0.0 {
+                if active_w > 0.0 {
                     self.painter.fill_rounded_rect(
-                        Rect::new(bar_r.x, bar_r.y, used_w, bar_r.h),
+                        Rect::new(bar_r.x, bar_r.y, active_w, bar_r.h),
                         3.0,
                         mem_col,
                     );
                 }
+                if comp_w > 1.0 {
+                    let comp_x = bar_r.x + active_w + if active_w > 0.0 { 1.0 } else { 0.0 };
+                    let comp_seg = Rect::new(comp_x, bar_r.y, (comp_w - 1.0).max(2.0), bar_r.h);
+                    let comp_bg = D2D1_COLOR_F {
+                        r: mem_col.r,
+                        g: mem_col.g,
+                        b: mem_col.b,
+                        a: 0.72,
+                    };
+                    self.painter.fill_rounded_rect(comp_seg, 2.0, comp_bg);
+                    let _clip = self.painter.push_clip(comp_seg);
+                    let stripe_col = D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.55,
+                    };
+                    let mut sx = comp_seg.x - comp_seg.h;
+                    while sx < comp_seg.x + comp_seg.w {
+                        self.painter.draw_line(
+                            sx,
+                            comp_seg.y + comp_seg.h,
+                            sx + comp_seg.h,
+                            comp_seg.y,
+                            1.0,
+                            stripe_col,
+                        );
+                        sx += 4.0;
+                    }
+                }
                 if cache_w > 1.0 {
+                    let cache_x = bar_r.x + active_w + comp_w + 1.0;
                     let cache_col = D2D1_COLOR_F {
                         r: mem_col.r,
                         g: mem_col.g,
@@ -985,16 +1127,63 @@ impl VeltUi {
                         a: 0.42,
                     };
                     self.painter.fill_rounded_rect(
-                        Rect::new(
-                            bar_r.x + used_w + 1.0,
-                            bar_r.y,
-                            (cache_w - 1.0).max(1.0),
-                            bar_r.h,
-                        ),
+                        Rect::new(cache_x, bar_r.y, (cache_w - 1.0).max(1.0), bar_r.h),
                         2.0,
                         cache_col,
                     );
                 }
+            }
+            if total_b > 0
+                && !self.any_overlay_open()
+                && comp_r.contains(self.hover_pos.0, self.hover_pos.1)
+            {
+                let tip_w = (comp_r.w).min(360.0);
+                let tip_h = 84.0;
+                let tip_r = Rect::new(
+                    (comp_r.x + comp_r.w - tip_w).max(right_r.x + 12.0),
+                    comp_r.y + comp_r.h + 6.0,
+                    tip_w,
+                    tip_h,
+                );
+                self.painter.draw_shadow_rounded_rect(tip_r, 8.0, 0.9);
+                self.painter.fill_rounded_rect(tip_r, 8.0, t.surface);
+                self.painter
+                    .stroke_rounded_rect(tip_r, 8.0, 1.0, t.border_strong);
+                self.painter.draw_text(
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!(
+                            "使用中(未压缩): {}",
+                            format_mem_unit(comp.active_used_bytes, self.byte_unit)
+                        ),
+                    ),
+                    Rect::new(tip_r.x + 12.0, tip_r.y + 8.0, tip_r.w - 24.0, 16.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                self.painter.draw_text(
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!(
+                            "已压缩内存: {} · 系统缓存: {} · 可用: {}",
+                            format_mem_unit(comp.compressed_bytes, self.byte_unit),
+                            format_mem_unit(comp.cache_bytes, self.byte_unit),
+                            format_mem_unit(comp.avail_bytes, self.byte_unit),
+                        ),
+                    ),
+                    Rect::new(tip_r.x + 12.0, tip_r.y + 28.0, tip_r.w - 24.0, 16.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    t.text_2,
+                );
+                self.painter.draw_text(
+                    "统计口径：物理内存 = 使用中(含已压缩) + 可用；缓存含备用与已修改页",
+                    Rect::new(tip_r.x + 12.0, tip_r.y + 52.0, tip_r.w - 24.0, 20.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
             }
             right_r.y + 124.0
         } else {
@@ -1188,7 +1377,7 @@ impl VeltUi {
                     );
                 }
                 self.painter.draw_text(
-                    format_text(&mut self.fmt_buf, format_args!("{max_val:.2} MB/s")),
+                    format_rate_mbps_into(&mut self.fmt_buf, max_val as f64, self.byte_unit, 2),
                     Rect::new(chart_r.x + chart_r.w - 124.0, chart_r.y + 10.0, 110.0, 16.0),
                     FontStyle::SmallMono,
                     TextAlign::Right,
@@ -1489,5 +1678,34 @@ impl VeltUi {
             }
         }
         self.perf_text = Some((title, big_val, max_val, stats));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_memory_composition;
+
+    #[test]
+    fn memory_composition_splits_active_compressed_cache_and_available() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let layout = compute_memory_composition(16 * gib, 10 * gib, 2 * gib, 4 * gib);
+        assert_eq!(layout.active_used_bytes, 8 * gib);
+        assert_eq!(layout.compressed_bytes, 2 * gib);
+        assert_eq!(layout.cache_bytes, 4 * gib);
+        assert_eq!(layout.avail_bytes, 6 * gib);
+        assert!((layout.active_used_ratio - 0.5).abs() < 1e-5);
+        assert!((layout.compressed_ratio - 0.125).abs() < 1e-5);
+        assert!((layout.cache_ratio - 0.25).abs() < 1e-5);
+
+        let clamped = compute_memory_composition(8 * gib, 3 * gib, 5 * gib, 10 * gib);
+        assert_eq!(clamped.active_used_bytes, 0);
+        assert_eq!(clamped.compressed_bytes, 3 * gib);
+        assert_eq!(clamped.avail_bytes, 5 * gib);
+        assert_eq!(clamped.cache_bytes, 5 * gib);
+
+        let zero = compute_memory_composition(0, 100, 50, 20);
+        assert_eq!(zero.active_used_ratio, 0.0);
+        assert_eq!(zero.compressed_ratio, 0.0);
+        assert_eq!(zero.cache_ratio, 0.0);
     }
 }

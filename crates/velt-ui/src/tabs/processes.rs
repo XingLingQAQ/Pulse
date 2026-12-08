@@ -1485,7 +1485,7 @@ impl VeltUi {
                 vx += gpu_w;
             }
             self.painter.draw_text(
-                format_mem_into(&mut self.fmt_buf, row.memory_bytes),
+                format_mem_unit_into(&mut self.fmt_buf, row.memory_bytes, self.byte_unit),
                 Rect::new(vx, rr.y, mem_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Center,
@@ -1493,12 +1493,11 @@ impl VeltUi {
             );
             vx += mem_w;
             if self.show_col_disk {
-                let dsk_txt = format_text(
+                let dsk_txt = format_rate_mbps_into(
                     &mut self.fmt_buf,
-                    format_args!(
-                        "{:.1} MB/s",
-                        row.disk_bytes_per_sec as f64 / (1024.0 * 1024.0)
-                    ),
+                    row.disk_bytes_per_sec as f64 / (1024.0 * 1024.0),
+                    self.byte_unit,
+                    1,
                 );
                 self.painter.draw_text(
                     dsk_txt,
@@ -1510,18 +1509,8 @@ impl VeltUi {
                 vx += disk_w;
             }
             if self.show_col_net {
-                let net_txt = if row.net_bps >= 1024 * 1024 {
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!("{:.1} MB/s", row.net_bps as f64 / (1024.0 * 1024.0)),
-                    )
-                } else if row.net_bps >= 1024 {
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!("{:.1} KB/s", row.net_bps as f64 / 1024.0),
-                    )
-                } else if row.net_bps > 0 {
-                    format_text(&mut self.fmt_buf, format_args!("{} B/s", row.net_bps))
+                let net_txt = if row.net_bps > 0 {
+                    format_rate_unit_into(&mut self.fmt_buf, row.net_bps, self.byte_unit)
                 } else {
                     "—"
                 };
@@ -1671,14 +1660,22 @@ impl VeltUi {
                     if row.paged_pool_bytes == 0 {
                         "—"
                     } else {
-                        format_mem_into(&mut self.fmt_buf, row.paged_pool_bytes)
+                        format_mem_unit_into(
+                            &mut self.fmt_buf,
+                            row.paged_pool_bytes,
+                            self.byte_unit,
+                        )
                     }
                 }
                 velt_core::EXTRA_COL_NON_PAGED_POOL => {
                     if row.non_paged_pool_bytes == 0 {
                         "—"
                     } else {
-                        format_mem_into(&mut self.fmt_buf, row.non_paged_pool_bytes)
+                        format_mem_unit_into(
+                            &mut self.fmt_buf,
+                            row.non_paged_pool_bytes,
+                            self.byte_unit,
+                        )
                     }
                 }
                 velt_core::EXTRA_COL_GPU_DEDICATED => {
@@ -1686,14 +1683,22 @@ impl VeltUi {
                         "—"
                     } else {
                         color = t.text_2;
-                        format_mem_into(&mut self.fmt_buf, row.gpu_dedicated_bytes)
+                        format_mem_unit_into(
+                            &mut self.fmt_buf,
+                            row.gpu_dedicated_bytes,
+                            self.byte_unit,
+                        )
                     }
                 }
                 velt_core::EXTRA_COL_GPU_SHARED => {
                     if row.gpu_shared_bytes == 0 {
                         "—"
                     } else {
-                        format_mem_into(&mut self.fmt_buf, row.gpu_shared_bytes)
+                        format_mem_unit_into(
+                            &mut self.fmt_buf,
+                            row.gpu_shared_bytes,
+                            self.byte_unit,
+                        )
                     }
                 }
                 velt_core::EXTRA_COL_COMMAND_LINE => {

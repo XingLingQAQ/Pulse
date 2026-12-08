@@ -1931,6 +1931,7 @@ impl WindowHandler for VeltApp {
                 ui.leak_detection_enabled = settings_copy.leak_detection_enabled;
                 ui.leak_ignored_processes = settings_copy.leak_ignored_processes.clone();
                 ui.hover_pause_sort = settings_copy.hover_pause_sort;
+                ui.byte_unit = settings_copy.byte_unit;
                 ui.show_col_status = settings_copy.proc_col_status;
                 ui.show_col_gpu = settings_copy.proc_col_gpu;
                 ui.show_col_disk = settings_copy.proc_col_disk;

@@ -104,6 +104,7 @@ impl VeltUi {
                 let c1_r8_h = 58.0;
                 let c1_r9_h = 58.0;
                 let c1_r10_h = 58.0;
+                let c1_r11_h = Self::setting_seg_row_h(pw, 294.0, 340.0);
                 let c1_r1_custom_h = 54.0;
                 let card1_h = c1_r0_h
                     + c1_r1_h
@@ -116,7 +117,8 @@ impl VeltUi {
                     + c1_r7_h
                     + c1_r8_h
                     + c1_r9_h
-                    + c1_r10_h;
+                    + c1_r10_h
+                    + c1_r11_h;
                 let card1 = Rect::new(px, y, pw, card1_h);
                 self.painter.fill_rounded_rect(card1, 10.0, t.panel);
                 self.painter.stroke_rounded_rect(card1, 10.0, 1.0, t.border);
@@ -445,6 +447,33 @@ impl VeltUi {
                 );
                 let col_btn_r = Rect::new(px + pw - 104.0, cy + 16.0, 88.0, 26.0);
                 self.draw_outline_btn(col_btn_r, "选择列…", false, false, UiAction::OpenColPicker);
+                cy += c1_r10_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_seg(
+                    Rect::new(px, cy, pw, c1_r11_h),
+                    "字节单位显示",
+                    "切换内存、存储容量、传输速率与图表刻度的进制与后缀",
+                    &[
+                        (
+                            "传统 (KB/MB)",
+                            self.byte_unit == ByteUnit::Legacy,
+                            UiAction::SetByteUnit(ByteUnit::Legacy),
+                        ),
+                        (
+                            "二进制 (KiB)",
+                            self.byte_unit == ByteUnit::BinaryIec,
+                            UiAction::SetByteUnit(ByteUnit::BinaryIec),
+                        ),
+                        (
+                            "十进制 (kB)",
+                            self.byte_unit == ByteUnit::DecimalSi,
+                            UiAction::SetByteUnit(ByteUnit::DecimalSi),
+                        ),
+                    ],
+                    294.0,
+                );
                 y += card1_h;
             }
             1 => {
@@ -838,7 +867,13 @@ impl VeltUi {
                 let self_mem = state
                     .latest
                     .as_ref()
-                    .map(|s| format_mem_into(&mut self.fmt_buf, s.summary.self_private_bytes))
+                    .map(|s| {
+                        format_mem_unit_into(
+                            &mut self.fmt_buf,
+                            s.summary.self_private_bytes,
+                            self.byte_unit,
+                        )
+                    })
                     .unwrap_or("—");
                 self.painter.draw_text(
                     "关于 Velt",

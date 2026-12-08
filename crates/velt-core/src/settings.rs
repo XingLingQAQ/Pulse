@@ -27,6 +27,55 @@ pub const EXTRA_COL_POWER_USAGE: u32 = 1 << 12;
 pub const EXTRA_COL_ALL_MASK: u32 = (1 << 13) - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ByteUnit {
+    #[default]
+    Legacy,
+    BinaryIec,
+    DecimalSi,
+}
+
+impl ByteUnit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::BinaryIec => "iec",
+            Self::DecimalSi => "si",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "iec" | "binary" | "binary_iec" => Self::BinaryIec,
+            "si" | "decimal" | "decimal_si" => Self::DecimalSi,
+            _ => Self::Legacy,
+        }
+    }
+
+    pub fn base(self) -> f64 {
+        match self {
+            Self::Legacy | Self::BinaryIec => 1024.0,
+            Self::DecimalSi => 1000.0,
+        }
+    }
+
+    pub fn size_units(self) -> [&'static str; 5] {
+        match self {
+            Self::Legacy => ["B", "KB", "MB", "GB", "TB"],
+            Self::BinaryIec => ["B", "KiB", "MiB", "GiB", "TiB"],
+            Self::DecimalSi => ["B", "kB", "MB", "GB", "TB"],
+        }
+    }
+
+    pub fn rate_units(self) -> [&'static str; 4] {
+        match self {
+            Self::Legacy => ["B/s", "KB/s", "MB/s", "GB/s"],
+            Self::BinaryIec => ["B/s", "KiB/s", "MiB/s", "GiB/s"],
+            Self::DecimalSi => ["B/s", "kB/s", "MB/s", "GB/s"],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TaskbarDockSide {
     #[default]
     Left,
@@ -119,6 +168,7 @@ pub struct VeltSettings {
     pub proc_col_net: bool,
     pub proc_col_threads: bool,
     pub proc_extra_cols: u32,
+    pub byte_unit: ByteUnit,
 }
 
 impl Default for VeltSettings {
@@ -165,6 +215,7 @@ impl Default for VeltSettings {
             proc_col_net: false,
             proc_col_threads: false,
             proc_extra_cols: 0,
+            byte_unit: ByteUnit::Legacy,
         }
     }
 }
@@ -276,7 +327,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
     let ignored_json = serialize_string_array(&s.leak_ignored_processes);
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {},\n  \"byte_unit\": \"{}\"\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -323,7 +374,8 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         s.proc_col_disk,
         s.proc_col_net,
         s.proc_col_threads,
-        s.proc_extra_cols & EXTRA_COL_ALL_MASK
+        s.proc_extra_cols & EXTRA_COL_ALL_MASK,
+        s.byte_unit.as_str()
     )
 }
 
@@ -510,6 +562,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
     let proc_extra_cols = extract_token(content, "proc_extra_cols")
         .and_then(|v| v.parse::<u32>().ok())
         .map_or(def.proc_extra_cols, |v| v & EXTRA_COL_ALL_MASK);
+    let byte_unit = extract_token(content, "byte_unit").map_or(def.byte_unit, ByteUnit::parse);
 
     VeltSettings {
         auto_clean_mem_threshold,
@@ -553,6 +606,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         proc_col_net,
         proc_col_threads,
         proc_extra_cols,
+        byte_unit,
     }
 }
 
@@ -636,6 +690,7 @@ mod tests {
             proc_col_net: true,
             proc_col_threads: true,
             proc_extra_cols: EXTRA_COL_RUNTIME | EXTRA_COL_COMMAND_LINE | EXTRA_COL_POWER_USAGE,
+            byte_unit: ByteUnit::BinaryIec,
         };
         let raw = serialize_settings(&s);
         assert_eq!(parse_settings(&raw), s);
@@ -702,6 +757,7 @@ mod tests {
             proc_col_net: true,
             proc_col_threads: true,
             proc_extra_cols: EXTRA_COL_ALL_MASK,
+            byte_unit: ByteUnit::DecimalSi,
         };
 
         save_settings_to(&path, &custom).expect("save settings");

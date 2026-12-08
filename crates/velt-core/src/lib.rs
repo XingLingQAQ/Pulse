@@ -75,7 +75,7 @@ pub use session::{
     SessionState, UserSession, disconnect_session, list_user_sessions, logoff_session,
 };
 pub use settings::{
-    CloseBehavior, EXTRA_COL_ALL_MASK, EXTRA_COL_ARCH, EXTRA_COL_COMMAND_LINE,
+    ByteUnit, CloseBehavior, EXTRA_COL_ALL_MASK, EXTRA_COL_ARCH, EXTRA_COL_COMMAND_LINE,
     EXTRA_COL_CONTEXT_SWITCHES, EXTRA_COL_ELEVATED, EXTRA_COL_FILE_VERSION,
     EXTRA_COL_GPU_DEDICATED, EXTRA_COL_GPU_SHARED, EXTRA_COL_HARD_FAULTS,
     EXTRA_COL_KERNEL_USER_CPU, EXTRA_COL_NON_PAGED_POOL, EXTRA_COL_PAGED_POOL,
@@ -298,6 +298,7 @@ pub struct SystemSummary {
     pub memory_total_bytes: u64,
     pub memory_committed_bytes: u64,
     pub memory_commit_limit_bytes: u64,
+    pub memory_compressed_bytes: u64,
     pub disk_active_percent: f32,
     pub disk_total_bytes_per_sec: u64,
     pub disks: Vec<DiskSample>,
@@ -563,6 +564,9 @@ impl SystemCollector {
             );
             summary.thread_count = summary.thread_count.saturating_add(process.threads);
             summary.handle_count = summary.handle_count.saturating_add(process.handles);
+            if process.name.eq_ignore_ascii_case("MemCompression") {
+                summary.memory_compressed_bytes = process.private_working_set;
+            }
             if process.pid == std::process::id() {
                 summary.self_private_bytes = process.private_working_set;
             }
@@ -838,6 +842,9 @@ impl SystemCollector {
 
             summary.thread_count = summary.thread_count.saturating_add(process.threads);
             summary.handle_count = summary.handle_count.saturating_add(process.handles);
+            if process.name.eq_ignore_ascii_case("MemCompression") {
+                summary.memory_compressed_bytes = process.private_working_set;
+            }
             if process.pid == std::process::id() {
                 summary.self_private_bytes = process.private_working_set;
             }

@@ -651,6 +651,22 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 });
             }
         }
+        UiAction::SetByteUnit(unit) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.byte_unit = unit;
+                let _ = save_settings(&st.settings);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.byte_unit = unit;
+                let label = match unit {
+                    velt_core::ByteUnit::Legacy => "传统 (KB/MB/GB)",
+                    velt_core::ByteUnit::BinaryIec => "二进制 IEC (KiB/MiB/GiB)",
+                    velt_core::ByteUnit::DecimalSi => "十进制 SI (kB/MB/GB)",
+                };
+                ui.show_toast(format!("字节单位已切换为: {label}"));
+            }
+        }
         UiAction::OpenColPicker => {
             if let Some(ui) = &mut app.ui {
                 ui.col_menu_open = false;

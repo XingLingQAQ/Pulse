@@ -34,10 +34,10 @@ use painter::{FontStyle, Painter, Rect, RenderPreference, SidebarIcon, TextAlign
 use taffy::prelude::*;
 use theme::{AccentColor, Theme};
 use velt_core::{
-    CloseBehavior, HistoryPoint, IconCache, IoPriority, ListeningPort, MemoryCleanLogEntry,
-    MemoryCleanTargets, MemoryOverview, ModuleInfo, ONE_DAY_SECS, PortProtocol, PriorityClass,
-    ProcessDetail, ProcessEnvInfo, ProcessHandleItem, SEVEN_DAYS_SECS, ServiceInfo, StartupItem,
-    ThreadInfo, TrustReport, UserSession, WaitChainReport, WatchdogRule,
+    ByteUnit, CloseBehavior, HistoryPoint, IconCache, IoPriority, ListeningPort,
+    MemoryCleanLogEntry, MemoryCleanTargets, MemoryOverview, ModuleInfo, ONE_DAY_SECS,
+    PortProtocol, PriorityClass, ProcessDetail, ProcessEnvInfo, ProcessHandleItem, SEVEN_DAYS_SECS,
+    ServiceInfo, StartupItem, ThreadInfo, TrustReport, UserSession, WaitChainReport, WatchdogRule,
 };
 use velt_state::{
     AppState, DrawerTab, PortDisplayItem, PortProtoFilter, PortStateFilter, ProcessFilter,
@@ -356,6 +356,7 @@ pub enum UiAction {
     CycleRuleAction,
     FocusRuleInput,
     ToggleHoverPauseSort,
+    SetByteUnit(ByteUnit),
     RequestDeleteService(Arc<str>),
     ConfirmDeleteService(Arc<str>),
     RequestDeleteStartup(Arc<str>),
@@ -479,7 +480,7 @@ pub(crate) type PaletteCache = RefCell<(u64, String, Arc<[(String, String, Strin
 
 /// Top-level Direct2D UI controller managing tabs, hit-testing, scroll state, and overlays.
 pub struct VeltUi {
-    pub(crate) perf_text_key: Option<(u64, PerfMetric, bool, usize, u64)>,
+    pub(crate) perf_text_key: Option<(u64, PerfMetric, bool, usize, u64, ByteUnit)>,
     pub(crate) perf_cards: Option<MetricCards>,
     pub(crate) cpu_labels: (String, String),
     pub(crate) process_time_key: Option<(i64, u64)>,
@@ -609,6 +610,7 @@ pub struct VeltUi {
     pub leak_detection_enabled: bool,
     pub leak_ignored_processes: Vec<String>,
     pub hover_pause_sort: bool,
+    pub byte_unit: ByteUnit,
     pub(crate) hover_sort_paused: bool,
     pub(crate) delete_confirm: Option<DeleteConfirmTarget>,
     pub hunter_mode: HunterMode,
@@ -708,8 +710,8 @@ pub struct VeltUi {
     pub(crate) settings_anchor_target: f32,
     pub(crate) anim_kpi_pct: [f32; 4],
     pub(crate) kpi_pct_targets: [f32; 4],
-    pub(crate) anim_mem_comp: [f32; 2],
-    pub(crate) mem_comp_targets: [f32; 2],
+    pub(crate) anim_mem_comp: [f32; 3],
+    pub(crate) mem_comp_targets: [f32; 3],
     pub(crate) switch_anims: HashMap<u64, SwitchAnimState>,
     pub(crate) switch_anim_gen: u64,
     pub(crate) tab_fade: f32,
@@ -981,6 +983,7 @@ impl VeltUi {
             leak_detection_enabled: true,
             leak_ignored_processes: Vec::new(),
             hover_pause_sort: true,
+            byte_unit: ByteUnit::Legacy,
             hover_sort_paused: false,
             delete_confirm: None,
             hunter_mode: HunterMode::File,
@@ -1079,8 +1082,8 @@ impl VeltUi {
             settings_anchor_target: 0.0,
             anim_kpi_pct: [0.0; 4],
             kpi_pct_targets: [0.0; 4],
-            anim_mem_comp: [0.0; 2],
-            mem_comp_targets: [0.0; 2],
+            anim_mem_comp: [0.0; 3],
+            mem_comp_targets: [0.0; 3],
             switch_anims: HashMap::with_capacity(64),
             switch_anim_gen: 0,
             tab_fade: 1.0,
@@ -2690,7 +2693,7 @@ impl VeltUi {
                 fast_decay,
             );
         }
-        for i in 0..2 {
+        for i in 0..3 {
             active |= step_toward(
                 &mut self.anim_mem_comp[i],
                 self.mem_comp_targets[i],
@@ -5555,26 +5558,87 @@ pub(crate) fn sidebar_icon_rect(btn: Rect, font_scale: f32) -> Rect {
     Rect::new(x, y, side, side)
 }
 
+#[cfg(test)]
 pub(crate) fn format_mem_into(buf: &mut String, bytes: u64) -> &str {
-    buf.clear();
-    write_mem(buf, bytes);
-    buf
+    format_mem_unit_into(buf, bytes, ByteUnit::Legacy)
 }
 
 pub(crate) fn write_mem(buf: &mut String, bytes: u64) {
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 1024.0 {
-        let _ = write!(buf, "{:.2} GB", mb / 1024.0);
+    write_mem_unit(buf, bytes, ByteUnit::Legacy);
+}
+
+pub(crate) fn format_mem_unit_into(buf: &mut String, bytes: u64, unit: ByteUnit) -> &str {
+    buf.clear();
+    write_mem_unit(buf, bytes, unit);
+    buf
+}
+
+pub(crate) fn write_mem_unit(buf: &mut String, bytes: u64, unit: ByteUnit) {
+    let base = unit.base();
+    let units = unit.size_units();
+    let mb = bytes as f64 / (base * base);
+    if mb >= base {
+        let _ = write!(buf, "{:.2} {}", mb / base, units[3]);
     } else if mb >= 50.0 {
-        let _ = write!(buf, "{mb:.0} MB");
+        let _ = write!(buf, "{mb:.0} {}", units[2]);
     } else {
-        let _ = write!(buf, "{mb:.1} MB");
+        let _ = write!(buf, "{mb:.1} {}", units[2]);
     }
 }
 
-pub(crate) fn format_mem(bytes: u64) -> String {
+pub(crate) fn format_mem_unit(bytes: u64, unit: ByteUnit) -> String {
     let mut buf = String::new();
-    format_mem_into(&mut buf, bytes);
+    format_mem_unit_into(&mut buf, bytes, unit);
+    buf
+}
+
+pub(crate) fn format_rate_unit_into(buf: &mut String, bps: u64, unit: ByteUnit) -> &str {
+    buf.clear();
+    write_rate_unit(buf, bps, unit);
+    buf
+}
+
+pub(crate) fn write_rate_unit(buf: &mut String, bps: u64, unit: ByteUnit) {
+    let base = unit.base() as u64;
+    let units = unit.rate_units();
+    if bps >= base * base * base {
+        let _ = write!(
+            buf,
+            "{:.2} {}",
+            bps as f64 / (unit.base() * unit.base() * unit.base()),
+            units[3]
+        );
+    } else if bps >= base * base {
+        let _ = write!(
+            buf,
+            "{:.2} {}",
+            bps as f64 / (unit.base() * unit.base()),
+            units[2]
+        );
+    } else if bps >= base {
+        let _ = write!(buf, "{:.0} {}", bps as f64 / unit.base(), units[1]);
+    } else {
+        let _ = write!(buf, "{bps} {}", units[0]);
+    }
+}
+
+pub(crate) fn format_rate_mbps_into(
+    buf: &mut String,
+    mb_per_sec_1024: f64,
+    unit: ByteUnit,
+    decimals: usize,
+) -> &str {
+    buf.clear();
+    let base = unit.base();
+    let units = unit.rate_units();
+    let val = (mb_per_sec_1024 * 1_048_576.0) / (base * base);
+    let _ = write!(buf, "{val:.decimals$} {}", units[2]);
+    buf
+}
+
+pub(crate) fn format_rate_mbps(mb_per_sec_1024: f64, unit: ByteUnit, decimals: usize) -> String {
+    let mut buf = String::new();
+    format_rate_mbps_into(&mut buf, mb_per_sec_1024, unit, decimals);
     buf
 }
 
@@ -5960,6 +6024,67 @@ mod tests {
         assert_eq!(
             format_text(&mut buf, format_args!("{}  ({})", "浏览器 😀", 12)),
             "浏览器 😀  (12)"
+        );
+        assert_eq!(buf.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn byte_unit_formatting_supports_legacy_iec_and_si() {
+        let mut buf = String::with_capacity(128);
+        let ptr = buf.as_ptr();
+        let gib = 1024_u64 * 1024 * 1024;
+        assert_eq!(
+            format_mem_unit_into(&mut buf, gib, ByteUnit::Legacy),
+            "1.00 GB"
+        );
+        assert_eq!(
+            format_mem_unit_into(&mut buf, gib, ByteUnit::BinaryIec),
+            "1.00 GiB"
+        );
+        assert_eq!(
+            format_mem_unit_into(&mut buf, gib, ByteUnit::DecimalSi),
+            "1.07 GB"
+        );
+
+        let ten_mib = 10_u64 * 1024 * 1024;
+        assert_eq!(
+            format_mem_unit_into(&mut buf, ten_mib, ByteUnit::Legacy),
+            "10.0 MB"
+        );
+        assert_eq!(
+            format_mem_unit_into(&mut buf, ten_mib, ByteUnit::BinaryIec),
+            "10.0 MiB"
+        );
+        assert_eq!(
+            format_mem_unit_into(&mut buf, ten_mib, ByteUnit::DecimalSi),
+            "10.5 MB"
+        );
+
+        let one_mib_s = 1024_u64 * 1024;
+        assert_eq!(
+            format_rate_unit_into(&mut buf, one_mib_s, ByteUnit::Legacy),
+            "1.00 MB/s"
+        );
+        assert_eq!(
+            format_rate_unit_into(&mut buf, one_mib_s, ByteUnit::BinaryIec),
+            "1.00 MiB/s"
+        );
+        assert_eq!(
+            format_rate_unit_into(&mut buf, one_mib_s, ByteUnit::DecimalSi),
+            "1.05 MB/s"
+        );
+
+        assert_eq!(
+            format_rate_mbps_into(&mut buf, 1.0, ByteUnit::Legacy, 2),
+            "1.00 MB/s"
+        );
+        assert_eq!(
+            format_rate_mbps_into(&mut buf, 1.0, ByteUnit::BinaryIec, 2),
+            "1.00 MiB/s"
+        );
+        assert_eq!(
+            format_rate_mbps_into(&mut buf, 1.0, ByteUnit::DecimalSi, 2),
+            "1.05 MB/s"
         );
         assert_eq!(buf.as_ptr(), ptr);
     }

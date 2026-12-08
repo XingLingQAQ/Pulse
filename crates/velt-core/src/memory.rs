@@ -110,6 +110,7 @@ pub struct MemoryOverview {
     pub system_cache_bytes: u64,
     pub kernel_paged_bytes: u64,
     pub kernel_nonpaged_bytes: u64,
+    pub compressed_bytes: u64,
 }
 
 pub const MAX_CLEAN_LOG_ENTRIES: usize = 30;
@@ -254,6 +255,7 @@ pub fn query_memory_overview() -> MemoryOverview {
             system_cache_bytes: (pi.SystemCache as u64).saturating_mul(page),
             kernel_paged_bytes: (pi.KernelPaged as u64).saturating_mul(page),
             kernel_nonpaged_bytes: (pi.KernelNonpaged as u64).saturating_mul(page),
+            compressed_bytes: 0,
         };
     }
     let (used, total) = query_memory_usage();
