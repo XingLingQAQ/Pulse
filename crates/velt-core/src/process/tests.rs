@@ -241,9 +241,10 @@ fn sibling_metadata_shares_paths_descriptions_and_users() -> Result<(), Box<dyn 
 {
     let child = TestChild::spawn()?;
     let mut descriptions = HashMap::new();
+    let mut sids = HashMap::new();
     let mut users = HashSet::new();
-    let parent = query_process_meta(std::process::id(), &mut descriptions, &mut users);
-    let sibling = query_process_meta(child.pid(), &mut descriptions, &mut users);
+    let parent = query_process_meta(std::process::id(), &mut descriptions, &mut sids, &mut users);
+    let sibling = query_process_meta(child.pid(), &mut descriptions, &mut sids, &mut users);
     assert!(!parent.exe_path.is_empty());
     assert!(!parent.user.is_empty());
     assert!(Arc::ptr_eq(&parent.exe_path, &sibling.exe_path));

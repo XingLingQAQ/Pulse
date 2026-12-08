@@ -303,6 +303,7 @@ pub struct SystemSummary {
     pub gpus: Vec<GpuAdapterSample>,
     pub self_private_bytes: u64,
     pub uptime_secs: u64,
+    pub telemetry_pending: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -393,23 +394,31 @@ pub struct SystemCollector {
     current: HashMap<u32, ProcessCounters>,
     meta_cache: HashMap<(u32, i64), process::ProcessMeta>,
     desc_cache: HashMap<Arc<str>, Arc<str>>,
+    sid_cache: HashMap<Vec<u8>, Arc<str>>,
     user_cache: HashSet<Arc<str>>,
     last_sample: Option<Instant>,
     logical_cpus: u32,
     cpu_name: String,
     cpu_mhz: u32,
     previous_cores: Vec<nt::CorePerfCounters>,
-    cpu: cpu::CpuCollector,
-    disk: disk::DiskCollector,
-    gpu: gpu::GpuCollector,
+    cpu: Option<cpu::CpuCollector>,
+    disk: Option<disk::DiskCollector>,
+    gpu: Option<gpu::GpuCollector>,
     previous_net_adapters: HashMap<u64, net::NetworkCounters>,
     selected_net_adapter: Option<u64>,
     net_tracker: net::ProcessNetTracker,
     etw: Option<etw::EtwCollector>,
+    telemetry_ready: bool,
 }
 
 impl SystemCollector {
     pub fn new() -> Result<Self, CoreError> {
+        let mut collector = Self::new_fast()?;
+        collector.init_telemetry();
+        Ok(collector)
+    }
+
+    pub fn new_fast() -> Result<Self, CoreError> {
         let mut info = SYSTEM_INFO::default();
         // SAFETY: info is writable storage for SYSTEM_INFO.
         unsafe { GetSystemInfo(&mut info) };
@@ -421,20 +430,33 @@ impl SystemCollector {
             current: HashMap::new(),
             meta_cache: HashMap::new(),
             desc_cache: HashMap::new(),
+            sid_cache: HashMap::new(),
             user_cache: HashSet::new(),
             last_sample: None,
             logical_cpus: info.dwNumberOfProcessors,
             cpu_name,
             cpu_mhz,
             previous_cores: Vec::new(),
-            cpu: cpu::CpuCollector::new(),
-            disk: disk::DiskCollector::new(),
-            gpu: gpu::GpuCollector::new(),
+            cpu: None,
+            disk: None,
+            gpu: None,
             previous_net_adapters: HashMap::new(),
             selected_net_adapter: None,
             net_tracker: net::ProcessNetTracker::default(),
-            etw: etw::EtwCollector::try_start(),
+            etw: None,
+            telemetry_ready: false,
         })
+    }
+
+    pub fn init_telemetry(&mut self) {
+        if self.telemetry_ready {
+            return;
+        }
+        self.cpu = Some(cpu::CpuCollector::new());
+        self.disk = Some(disk::DiskCollector::new());
+        self.gpu = Some(gpu::GpuCollector::new());
+        self.etw = etw::EtwCollector::try_start();
+        self.telemetry_ready = true;
     }
 
     pub fn set_net_adapter(&mut self, luid: Option<u64>) {
@@ -442,14 +464,107 @@ impl SystemCollector {
     }
 
     pub fn set_cpu_use_utility(&mut self, use_utility: bool) {
-        self.cpu.set_use_utility(use_utility);
+        if let Some(cpu) = &mut self.cpu {
+            cpu.set_use_utility(use_utility);
+        }
+    }
+
+    pub fn collect_fast_initial(&mut self) -> Result<SystemSnapshot, CoreError> {
+        let length = nt::query_processes(&mut self.buffer)?;
+        let sampled_at = Instant::now();
+        // SAFETY: GetTickCount64 has no pointer arguments or preconditions.
+        let timestamp_ms = unsafe { GetTickCount64() };
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: memory is initialized and dwLength matches its layout.
+        unsafe { GlobalMemoryStatusEx(&mut memory) }.map_err(win32_error)?;
+        let records = nt::parse_processes(&self.buffer[..length])?;
+        nt::shrink_process_buffer(&mut self.buffer, length);
+
+        let mut summary = SystemSummary {
+            memory_used_bytes: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
+            memory_total_bytes: memory.ullTotalPhys,
+            memory_committed_bytes: memory
+                .ullTotalPageFile
+                .saturating_sub(memory.ullAvailPageFile),
+            memory_commit_limit_bytes: memory.ullTotalPageFile,
+            process_count: records.len() as u32,
+            logical_cpus: self.logical_cpus,
+            cpu_name: self.cpu_name.clone(),
+            cpu_mhz: self.cpu_mhz,
+            uptime_secs: timestamp_ms / 1000,
+            telemetry_pending: true,
+            ..Default::default()
+        };
+        self.current.clear();
+        let mut window_info = process::collect_window_info();
+        let mut processes = Vec::with_capacity(records.len());
+        for (mut process, counters) in records {
+            if process.pid > 4 {
+                process.has_visible_window = window_info.visible_pids.contains(&process.pid);
+                if let Some((title, hung)) = window_info.titles.remove(&process.pid) {
+                    process.window_title = title;
+                    process.is_hung = hung;
+                }
+                process.arch = "x64".to_owned();
+                process.integrity = "中".to_owned();
+            } else {
+                process.semantic_tag =
+                    semantic::extract_semantic_tag(&process.name, None, None).unwrap_or_default();
+                process.user = "SYSTEM".into();
+                process.arch = "x64".to_owned();
+                process.integrity = "系统".to_owned();
+            }
+            process.category = classify_process_category(
+                process.pid,
+                &process.name,
+                &process.exe_path,
+                process.has_visible_window,
+            );
+            summary.thread_count = summary.thread_count.saturating_add(process.threads);
+            summary.handle_count = summary.handle_count.saturating_add(process.handles);
+            if process.pid == std::process::id() {
+                summary.self_private_bytes = process.private_working_set;
+            }
+            self.current.insert(process.pid, counters);
+            process.name.shrink_to_fit();
+            process.window_title.shrink_to_fit();
+            processes.push(process);
+        }
+        std::mem::swap(&mut self.previous, &mut self.current);
+        self.last_sample = Some(sampled_at);
+        Ok(SystemSnapshot {
+            timestamp_ms,
+            summary,
+            processes,
+            ports: Vec::new(),
+        })
     }
 
     pub fn collect(&mut self) -> Result<SystemSnapshot, CoreError> {
-        self.collect_with_ports(true)
+        self.collect_with_options(true, None)
     }
 
     pub fn collect_with_ports(&mut self, include_ports: bool) -> Result<SystemSnapshot, CoreError> {
+        self.collect_with_options(include_ports, None)
+    }
+
+    pub fn collect_with_ports_batched(
+        &mut self,
+        include_ports: bool,
+        meta_batch_limit: Option<usize>,
+    ) -> Result<SystemSnapshot, CoreError> {
+        self.collect_with_options(include_ports, meta_batch_limit)
+    }
+
+    fn collect_with_options(
+        &mut self,
+        include_ports: bool,
+        meta_batch_limit: Option<usize>,
+    ) -> Result<SystemSnapshot, CoreError> {
+        self.init_telemetry();
         if !include_ports {
             self.port_buffer = Vec::new();
         }
@@ -491,12 +606,21 @@ impl SystemCollector {
         let curr_cores = nt::query_core_counters(self.logical_cpus);
         let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
         self.previous_cores = curr_cores;
-        let (total_cpu_percent, live_cpu_mhz) = self.cpu.sample(self.cpu_mhz);
-        let (disk_active_percent, disks) = self.disk.sample_disks();
+        let (total_cpu_percent, live_cpu_mhz) = self
+            .cpu
+            .as_mut()
+            .map_or((0.0, self.cpu_mhz), |c| c.sample(self.cpu_mhz));
+        let (disk_active_percent, disks) = self
+            .disk
+            .as_mut()
+            .map_or((0.0, Vec::new()), |d| d.sample_disks());
         let disk_total_bytes_per_sec = disks.iter().fold(0_u64, |acc, d| {
             acc.saturating_add(d.read_bytes_per_sec.saturating_add(d.write_bytes_per_sec))
         });
-        let gpu_sample = self.gpu.sample();
+        let gpu_sample = self
+            .gpu
+            .as_mut()
+            .map_or_else(Default::default, |g| g.sample());
         let etw_rates = self
             .etw
             .as_ref()
@@ -529,8 +653,12 @@ impl SystemCollector {
             process_count: records.len() as u32,
             logical_cpus: self.logical_cpus,
             per_core_cpu,
-            gpu_name: self.gpu.name.clone(),
-            gpu_vram_total_bytes: self.gpu.dedicated_vram_bytes,
+            gpu_name: self
+                .gpu
+                .as_ref()
+                .map(|g| g.name.clone())
+                .unwrap_or_default(),
+            gpu_vram_total_bytes: self.gpu.as_ref().map_or(0, |g| g.dedicated_vram_bytes),
             gpu_vram_used_bytes: gpu_sample.dedicated_vram_used_bytes,
             gpu_shared_vram_used_bytes: gpu_sample.shared_vram_used_bytes,
             gpu_utilization_percent: gpu_sample.utilization_percent,
@@ -540,6 +668,7 @@ impl SystemCollector {
         };
         self.current.clear();
         let mut window_info = process::collect_window_info();
+        let mut meta_enriched = 0usize;
         let mut processes = Vec::with_capacity(records.len());
         for (mut process, counters) in records {
             let (cpu, kernel_pct, user_pct, disk) = counters.rates(
@@ -575,26 +704,38 @@ impl SystemCollector {
 
             if process.pid > 4 {
                 let key = (process.pid, process.create_time);
-                let meta = self.meta_cache.entry(key).or_insert_with(|| {
-                    process::query_process_meta(
+                if !self.meta_cache.contains_key(&key)
+                    && meta_batch_limit.is_none_or(|limit| meta_enriched < limit)
+                {
+                    let meta = process::query_process_meta(
                         process.pid,
                         &mut self.desc_cache,
+                        &mut self.sid_cache,
                         &mut self.user_cache,
-                    )
-                });
-                process.exe_path = meta.exe_path.clone();
-                process.file_description = meta.file_description.clone();
-                process.subprocess_role = meta.subprocess_role.clone();
-                process.semantic_tag = meta.semantic_tag.clone();
-                process.user = meta.user.clone();
-                process.arch = meta.arch.clone();
-                process.integrity = meta.integrity.clone();
+                    );
+                    if !meta.exe_path.is_empty() || !meta.user.is_empty() {
+                        meta_enriched += 1;
+                    }
+                    self.meta_cache.insert(key, meta);
+                }
+                if let Some(meta) = self.meta_cache.get(&key) {
+                    process.exe_path = meta.exe_path.clone();
+                    process.file_description = meta.file_description.clone();
+                    process.subprocess_role = meta.subprocess_role.clone();
+                    process.semantic_tag = meta.semantic_tag.clone();
+                    process.user = meta.user.clone();
+                    process.arch = meta.arch.clone();
+                    process.integrity = meta.integrity.clone();
+                    process.is_efficiency_mode = process::query_efficiency_mode(process.pid);
+                } else {
+                    process.arch = "x64".to_owned();
+                    process.integrity = "中".to_owned();
+                }
                 process.has_visible_window = window_info.visible_pids.contains(&process.pid);
                 if let Some((title, hung)) = window_info.titles.remove(&process.pid) {
                     process.window_title = title;
                     process.is_hung = hung;
                 }
-                process.is_efficiency_mode = process::query_efficiency_mode(process.pid);
             } else {
                 process.semantic_tag =
                     semantic::extract_semantic_tag(&process.name, None, None).unwrap_or_default();
@@ -626,6 +767,7 @@ impl SystemCollector {
         });
         self.desc_cache
             .retain(|path, _| Arc::strong_count(path) > 1);
+        self.sid_cache.retain(|_, user| Arc::strong_count(user) > 1);
         self.user_cache.retain(|user| Arc::strong_count(user) > 1);
         let ports = if include_ports {
             ports::collect(&mut self.port_buffer, &processes)?

@@ -1241,3 +1241,36 @@ fn category_grouping_orders_sorts_collapses_and_hides_empty_groups() {
             .all(|i| i.category_header.is_none())
     );
 }
+
+#[test]
+fn telemetry_pending_snapshot_does_not_push_fake_history_samples() {
+    let mut app = AppState::new();
+    let mut pending_summary = velt_core::SystemSummary {
+        telemetry_pending: true,
+        memory_total_bytes: 16 * 1024 * 1024 * 1024,
+        memory_used_bytes: 8 * 1024 * 1024 * 1024,
+        ..Default::default()
+    };
+    app.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 1000,
+        summary: pending_summary.clone(),
+        processes: vec![process(10, "app.exe", 1024, 0.0)],
+        ports: Vec::new(),
+    }));
+    assert!(app.latest.is_some());
+    assert_eq!(app.cpu_history.len(), 0);
+    assert_eq!(app.disk_history.len(), 0);
+    assert_eq!(app.gpu_history.len(), 0);
+
+    pending_summary.telemetry_pending = false;
+    pending_summary.total_cpu_percent = 12.5;
+    app.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 2000,
+        summary: pending_summary,
+        processes: vec![process(10, "app.exe", 1024, 5.0)],
+        ports: Vec::new(),
+    }));
+    assert_eq!(app.cpu_history.len(), 1);
+    assert_eq!(app.disk_history.len(), 1);
+    assert_eq!(app.gpu_history.len(), 1);
+}

@@ -428,7 +428,11 @@ fn build_formats(
 }
 
 impl Painter {
-    pub fn new(dpi: u32) -> windows_core::Result<Self> {
+    pub fn new(dpi: u32, font_scale_pct: u8) -> windows_core::Result<Self> {
+        let clamped_scale = match font_scale_pct {
+            95 | 100 | 110 => font_scale_pct,
+            _ => 100,
+        };
         // SAFETY: Standard D2D1 & DirectWrite factory initialization.
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -445,7 +449,7 @@ impl Painter {
                 fmt_kpi,
                 fmt_brand,
                 fmt_mono,
-            ) = build_formats(&dwrite, ui_font, mono_font, 100)?;
+            ) = build_formats(&dwrite, ui_font, mono_font, clamped_scale)?;
 
             let dashed_props = D2D1_STROKE_STYLE_PROPERTIES {
                 dashStyle: D2D1_DASH_STYLE_CUSTOM,
@@ -485,7 +489,7 @@ impl Painter {
                 backend: RenderBackend::Hardware,
                 render_pref: RenderPreference::Auto,
                 dpi: dpi.max(96),
-                font_scale_pct: 100,
+                font_scale_pct: clamped_scale,
                 fmt_body,
                 fmt_body_med,
                 fmt_small,
@@ -1686,7 +1690,7 @@ mod tests {
 
     #[test]
     fn text_layouts_reuse_keys_evict_fifo_and_reset_with_fonts() -> windows_core::Result<()> {
-        let mut painter = Painter::new(96)?;
+        let mut painter = Painter::new(96, 100)?;
         let first = painter.text_layout("cached", FontStyle::Body, 100.0, 24.0, TextAlign::Left)?;
         assert_eq!(
             first,
@@ -1761,7 +1765,7 @@ mod tests {
 
     #[test]
     fn hit_testing_stays_left_aligned_after_center_and_right_layouts() -> windows_core::Result<()> {
-        let painter = Painter::new(96)?;
+        let painter = Painter::new(96, 100)?;
         let text = "A???e\u{301}Z";
         let left = painter.text_layout(text, FontStyle::Small, 4096.0, 64.0, TextAlign::Left)?;
         let width = painter.measure_text_width(text, FontStyle::Small);
@@ -1908,7 +1912,7 @@ mod tests {
             )?
         };
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            let mut painter = Painter::new(96)?;
+            let mut painter = Painter::new(96, 100)?;
             painter.set_render_preference(RenderPreference::Software);
             painter.ensure_target(hwnd)?;
             let icons = [
@@ -2075,7 +2079,7 @@ mod tests {
             )?
         };
         let result = (|| -> windows_core::Result<()> {
-            let mut painter = Painter::new(96)?;
+            let mut painter = Painter::new(96, 100)?;
             painter.set_render_preference(RenderPreference::Software);
             let color = D2D1_COLOR_F {
                 r: 0.3,

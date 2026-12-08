@@ -52,10 +52,10 @@ use velt_win32::{
     create_pill_window, end_window_spy_at_cursor, force_close_window, get_window_bounds,
     hide_to_tray, invalidate, is_foreground_fullscreen, is_shift_down, launch_native_taskmgr,
     open_file_location, pick_files_dialog, pick_folder_dialog, pick_startup_file_dialog,
-    post_icon_ready, post_snapshot_ready, read_from_clipboard, relaunch_elevated,
-    relaunch_elevated_with_args, release_capture, resize_pill_window, restore_and_focus_window,
-    run_window, set_animation_timer, set_capture, set_caret_timer, set_pill_opacity,
-    set_pill_visible, set_window_topmost, show_message_box, show_popup_menu,
+    post_deferred_init, post_icon_ready, post_snapshot_ready, read_from_clipboard,
+    relaunch_elevated, relaunch_elevated_with_args, release_capture, resize_pill_window,
+    restore_and_focus_window, run_window, set_animation_timer, set_capture, set_caret_timer,
+    set_pill_opacity, set_pill_visible, set_window_topmost, show_message_box, show_popup_menu,
     sync_pill_dock_position, sync_pill_exact_rect, toggle_main_window_visibility,
     toggle_maximize_window, try_acquire_single_instance, update_tray_icon_metrics,
 };
@@ -793,6 +793,7 @@ struct VeltApp {
     dpi: u32,
     animating: bool,
     caret_timer_on: bool,
+    post_first_paint_pending: bool,
     window_spy_active: bool,
     takeover_pid: Option<u32>,
     initial_tab: Option<u8>,
@@ -1123,6 +1124,7 @@ impl VeltApp {
             dpi: 96,
             animating: false,
             caret_timer_on: false,
+            post_first_paint_pending: true,
             window_spy_active: false,
             takeover_pid,
             initial_tab,
@@ -2160,7 +2162,7 @@ impl WindowHandler for VeltApp {
         if settings_copy.always_on_top {
             set_window_topmost(hwnd, true);
         }
-        match VeltUi::new(dpi) {
+        match VeltUi::new_with_font_scale(dpi, settings_copy.font_scale_pct) {
             Ok(mut ui) => {
                 let accent = AccentColor::from_u8(settings_copy.accent_color);
                 let mode = if settings_copy.theme_dark {
@@ -2171,7 +2173,6 @@ impl WindowHandler for VeltApp {
                 ui.set_custom_accent(accent, settings_copy.custom_accent_hex);
                 ui.theme = Theme::with_custom_accent(mode, accent, settings_copy.custom_accent_hex);
                 ui.row_density = settings_copy.row_density;
-                ui.set_font_scale_pct(settings_copy.font_scale_pct);
                 ui.sample_interval_ms = settings_copy.sample_interval_ms;
                 ui.cpu_use_utility = settings_copy.cpu_use_utility;
                 ui.selected_net_adapter = settings_copy.selected_net_adapter_luid;
@@ -2200,11 +2201,6 @@ impl WindowHandler for VeltApp {
                 ui.mem_targets = settings_copy.mem_clean_targets;
                 ui.auto_clean_mem_threshold = settings_copy.auto_clean_mem_threshold;
                 ui.auto_clean_interval_mins = settings_copy.auto_clean_interval_mins;
-                ui.memory_overview = query_memory_overview();
-                ui.mem_clean_logs = load_clean_history();
-                if let Some(latest) = ui.mem_clean_logs.first() {
-                    ui.mem_last_freed_bytes = Some(latest.freed_bytes);
-                }
                 ui.active_tab = if let Some(tab_idx) = self.initial_tab {
                     ActiveTab::from_nav_index(tab_idx)
                 } else {
@@ -2212,11 +2208,9 @@ impl WindowHandler for VeltApp {
                 };
                 ui.ifeo_enabled = is_taskmgr_replaced();
                 ui.is_elevated = is_elevated();
-                ui.rules = load_rules();
                 if settings_copy.auto_clean_interval_mins.is_some() {
                     self.last_interval_clean = Some(std::time::Instant::now());
                 }
-                self.rules = ui.rules.clone().into();
                 self.ui = Some(ui);
             }
             Err(_) => {
@@ -2227,13 +2221,6 @@ impl WindowHandler for VeltApp {
                 force_close_window(hwnd);
                 return;
             }
-        }
-        if settings_copy.floating_pill_enabled
-            && let Some(ph) = self.ensure_pill_created()
-        {
-            let hide_fs = settings_copy.floating_pill_auto_hide_fullscreen
-                && is_foreground_fullscreen(hwnd, ph);
-            set_pill_visible(ph, !hide_fs);
         }
         self.start_workers(hwnd.0 as isize);
         self.refresh_tab_data();
@@ -2293,6 +2280,37 @@ impl WindowHandler for VeltApp {
         {
             self.instance_guard = Some(guard);
         }
+        if self.post_first_paint_pending {
+            self.post_first_paint_pending = false;
+            post_deferred_init(hwnd.0 as isize);
+        }
+    }
+
+    fn on_deferred_init(&mut self, hwnd: HWND) {
+        let pill_cfg = self.pill_shared.borrow().settings.clone();
+        if let Some(ui) = &mut self.ui {
+            ui.memory_overview = query_memory_overview();
+            ui.mem_clean_logs = load_clean_history();
+            if let Some(latest) = ui.mem_clean_logs.first() {
+                ui.mem_last_freed_bytes = Some(latest.freed_bytes);
+            }
+            ui.rules = load_rules();
+            self.rules = ui.rules.clone().into();
+        }
+        if pill_cfg.floating_pill_enabled
+            && let Some(ph) = self.ensure_pill_created()
+        {
+            let hide_fs =
+                pill_cfg.floating_pill_auto_hide_fullscreen && is_foreground_fullscreen(hwnd, ph);
+            set_pill_visible(ph, !hide_fs);
+        }
+        if let Some(snap) = &self.state.latest
+            && !self.rules.is_empty()
+            && let Some(tx) = self.pill_shared.borrow().maintenance.as_ref()
+        {
+            let _ = tx.send(Maintenance::Snapshot(snap.clone(), self.rules.clone()));
+        }
+        invalidate(hwnd);
     }
 
     fn on_resize(&mut self, hwnd: HWND, width: u32, height: u32) {
@@ -5315,12 +5333,14 @@ impl WindowHandler for VeltApp {
                 st.rx_bps = snap.summary.net_rx_bytes_per_sec;
                 st.tx_bps = snap.summary.net_tx_bytes_per_sec;
                 st.cpu_spark = cpu_spark;
-                st.gpu_pct =
-                    if !st.settings.floating_pill_show_gpu || snap.summary.gpu_name.is_empty() {
-                        None
-                    } else {
-                        Some(snap.summary.gpu_utilization_percent)
-                    };
+                st.gpu_pct = if !st.settings.floating_pill_show_gpu
+                    || snap.summary.telemetry_pending
+                    || snap.summary.gpu_name.is_empty()
+                {
+                    None
+                } else {
+                    Some(snap.summary.gpu_utilization_percent)
+                };
                 if let Some(ui) = &self.ui {
                     st.theme = ui.theme;
                 }

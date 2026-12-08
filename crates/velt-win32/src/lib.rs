@@ -97,6 +97,7 @@ pub const WM_APP_ICON_READY: u32 = WM_APP + 3;
 const WM_APP_VISIBILITY: u32 = WM_APP + 4;
 const FORCE_CLOSE_WPARAM: usize = 0x5055_4C53;
 pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP + 5;
+pub const WM_APP_DEFERRED_INIT: u32 = WM_APP + 6;
 const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 const ICON_TIMER_ID: usize = 3;
@@ -195,6 +196,9 @@ pub trait WindowHandler: 'static {
     fn on_files_dropped(&mut self, hwnd: HWND, paths: Vec<String>);
     fn on_snapshot_ready(&mut self, hwnd: HWND);
     fn on_icon_ready(&mut self, hwnd: HWND) {
+        let _ = hwnd;
+    }
+    fn on_deferred_init(&mut self, hwnd: HWND) {
         let _ = hwnd;
     }
     fn on_hidden_to_tray(&mut self);
@@ -486,6 +490,16 @@ pub fn post_icon_ready(raw_hwnd: isize) {
         // SAFETY: PostMessageW with WM_APP_ICON_READY is thread-safe for a live window handle.
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_APP_ICON_READY, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn post_deferred_init(raw_hwnd: isize) {
+    let hwnd = HWND(raw_hwnd as *mut c_void);
+    if !hwnd.0.is_null() {
+        // SAFETY: PostMessageW with WM_APP_DEFERRED_INIT is thread-safe for a live window handle.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_DEFERRED_INIT, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -1772,6 +1786,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             }
             restore_from_tray(hwnd);
             invalidate(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_DEFERRED_INIT => {
+            state.with_handler(hwnd, |handler| handler.on_deferred_init(hwnd));
             LRESULT(0)
         }
         WM_APP_TRAY => {

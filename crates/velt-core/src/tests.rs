@@ -575,3 +575,38 @@ fn process_category_classifies_apps_background_and_windows() {
         ProcessCategory::Background
     );
 }
+
+#[test]
+fn fast_initial_snapshot_skips_heavy_telemetry_and_sid_cache_dedups() -> Result<(), CoreError> {
+    let mut collector = SystemCollector::new_fast()?;
+    assert!(!collector.telemetry_ready);
+    let fast = collector.collect_fast_initial()?;
+    assert!(fast.summary.telemetry_pending);
+    assert!(fast.summary.memory_total_bytes > 0);
+    assert!(!fast.processes.is_empty());
+    assert!(fast.ports.is_empty());
+    assert!(!collector.telemetry_ready);
+
+    // Phase 2 initializes telemetry and caches raw SID bytes -> Arc<str>.
+    let first_full = collector.collect_with_ports_batched(false, Some(32))?;
+    assert!(!first_full.summary.telemetry_pending);
+    assert!(collector.telemetry_ready);
+    assert!(!collector.sid_cache.is_empty());
+
+    // Subsequent collect completes remaining metadata and shares SID Arc<str> instances.
+    let second_full = collector.collect_with_ports(false)?;
+    let self_pid = std::process::id();
+    let self_proc = second_full
+        .processes
+        .iter()
+        .find(|p| p.pid == self_pid)
+        .expect("current process must appear in snapshot");
+    assert!(!self_proc.user.is_empty());
+    assert!(
+        collector
+            .sid_cache
+            .values()
+            .any(|cached| Arc::ptr_eq(cached, &self_proc.user))
+    );
+    Ok(())
+}

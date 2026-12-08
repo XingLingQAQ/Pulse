@@ -391,9 +391,33 @@ impl CollectorLoop {
         let thread = thread::Builder::new()
             .name("velt-collector".to_owned())
             .spawn(move || {
-                let Ok(mut collector) = SystemCollector::new() else {
+                let Ok(mut collector) = SystemCollector::new_fast() else {
                     return;
                 };
+                if let Ok(snapshot) = collector.collect_fast_initial() {
+                    shared.publish(snapshot);
+                    on_update();
+                }
+                loop {
+                    match command_receiver.try_recv() {
+                        Ok(CollectorCommand::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
+                            return;
+                        }
+                        Ok(CollectorCommand::Ports(enabled)) => collect_ports = enabled,
+                        Ok(CollectorCommand::SetInterval(ms)) => {
+                            interval = Duration::from_millis(ms.max(100));
+                        }
+                        Ok(CollectorCommand::SetNetAdapter(luid)) => {
+                            collector.set_net_adapter(luid);
+                        }
+                        Ok(CollectorCommand::SetCpuUseUtility(use_utility)) => {
+                            collector.set_cpu_use_utility(use_utility);
+                        }
+                        Ok(CollectorCommand::Refresh) => {}
+                        Err(mpsc::TryRecvError::Empty) => break,
+                    }
+                }
+                collector.init_telemetry();
                 loop {
                     loop {
                         match command_receiver.try_recv() {
@@ -414,7 +438,9 @@ impl CollectorLoop {
                             Err(mpsc::TryRecvError::Empty) => break,
                         }
                     }
-                    if let Ok(snapshot) = collector.collect_with_ports(collect_ports) {
+                    if let Ok(snapshot) =
+                        collector.collect_with_ports_batched(collect_ports, Some(64))
+                    {
                         shared.publish(snapshot);
                         on_update();
                     }
@@ -662,37 +688,40 @@ impl AppState {
         }
         self.view_rev = self.view_rev.wrapping_add(1);
         let summary = &snapshot.summary;
-        let memory_percent = if summary.memory_total_bytes == 0 {
-            0.0
-        } else {
-            (summary.memory_used_bytes as f64 / summary.memory_total_bytes as f64 * 100.0) as f32
-        };
-        self.cpu_history.push(summary.total_cpu_percent);
-        self.mem_history.push(memory_percent);
-        self.disk_history
-            .push(summary.disk_total_bytes_per_sec as f32 / (1024.0 * 1024.0));
-        self.net_history.push(
-            summary
-                .net_rx_bytes_per_sec
-                .saturating_add(summary.net_tx_bytes_per_sec) as f32
-                / (1024.0 * 1024.0),
-        );
-        self.gpu_history.push(summary.gpu_utilization_percent);
-        for gpu in &summary.gpus {
-            self.gpu_histories
-                .entry(gpu.luid)
-                .or_default()
-                .push(gpu.utilization_percent);
-        }
-        for disk in &summary.disks {
-            let mb_per_sec = disk
-                .read_bytes_per_sec
-                .saturating_add(disk.write_bytes_per_sec) as f32
-                / (1024.0 * 1024.0);
-            self.disk_histories
-                .entry(disk.instance.clone())
-                .or_default()
-                .push(mb_per_sec);
+        if !summary.telemetry_pending {
+            let memory_percent = if summary.memory_total_bytes == 0 {
+                0.0
+            } else {
+                (summary.memory_used_bytes as f64 / summary.memory_total_bytes as f64 * 100.0)
+                    as f32
+            };
+            self.cpu_history.push(summary.total_cpu_percent);
+            self.mem_history.push(memory_percent);
+            self.disk_history
+                .push(summary.disk_total_bytes_per_sec as f32 / (1024.0 * 1024.0));
+            self.net_history.push(
+                summary
+                    .net_rx_bytes_per_sec
+                    .saturating_add(summary.net_tx_bytes_per_sec) as f32
+                    / (1024.0 * 1024.0),
+            );
+            self.gpu_history.push(summary.gpu_utilization_percent);
+            for gpu in &summary.gpus {
+                self.gpu_histories
+                    .entry(gpu.luid)
+                    .or_default()
+                    .push(gpu.utilization_percent);
+            }
+            for disk in &summary.disks {
+                let mb_per_sec =
+                    disk.read_bytes_per_sec
+                        .saturating_add(disk.write_bytes_per_sec) as f32
+                        / (1024.0 * 1024.0);
+                self.disk_histories
+                    .entry(disk.instance.clone())
+                    .or_default()
+                    .push(mb_per_sec);
+            }
         }
 
         let now = snapshot.timestamp_ms;

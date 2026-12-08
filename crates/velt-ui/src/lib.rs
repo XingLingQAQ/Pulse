@@ -709,6 +709,14 @@ const MENU_ITEM_H: f32 = 30.0;
 
 impl VeltUi {
     pub fn new(dpi: u32) -> windows_core::Result<Self> {
+        Self::new_with_font_scale(dpi, 100)
+    }
+
+    pub fn new_with_font_scale(dpi: u32, font_scale_pct: u8) -> windows_core::Result<Self> {
+        let clamped_scale = match font_scale_pct {
+            95 | 100 | 110 => font_scale_pct,
+            _ => 100,
+        };
         let mut shell_tree = TaffyTree::new();
         let shell_nodes = (|| -> Result<_, taffy::TaffyError> {
             let sidebar = shell_tree.new_leaf(Style {
@@ -832,7 +840,7 @@ impl VeltUi {
             custom_accent_focused: false,
             settings_category: 0,
             row_density: 1,
-            font_scale_pct: 100,
+            font_scale_pct: clamped_scale,
             sample_interval_ms: 1000,
             cpu_use_utility: false,
             selected_net_adapter: None,
@@ -898,7 +906,7 @@ impl VeltUi {
             hunter_port_input: String::new(),
             hunter_port_focused: false,
             icon_cache: IconCache::new(),
-            painter: Painter::new(dpi)?,
+            painter: Painter::new(dpi, clamped_scale)?,
             fmt_buf: String::with_capacity(256),
             label_buf: String::with_capacity(256),
             context_titles: String::with_capacity(2048),
@@ -3627,9 +3635,21 @@ impl VeltUi {
                         format!("{:.2} GHz", s.cpu_mhz as f64 / 1000.0),
                         format!("{mem_used_gb:.1} GB"),
                         format!("/ {mem_tot_gb:.1} GB"),
-                        format!("{:.1}%", s.disk_active_percent),
-                        format!("{dsk_mb:.1} MB/s"),
-                        format!("{net_mb:.1} MB/s"),
+                        if s.telemetry_pending {
+                            "待采样".to_owned()
+                        } else {
+                            format!("{:.1}%", s.disk_active_percent)
+                        },
+                        if s.telemetry_pending {
+                            "—".to_owned()
+                        } else {
+                            format!("{dsk_mb:.1} MB/s")
+                        },
+                        if s.telemetry_pending {
+                            "—".to_owned()
+                        } else {
+                            format!("{net_mb:.1} MB/s")
+                        },
                     )
                 } else {
                     (
@@ -3659,7 +3679,11 @@ impl VeltUi {
             } else {
                 0.0
             };
-            let dp = s.disk_active_percent.clamp(0.0, 100.0);
+            let dp = if s.telemetry_pending {
+                0.0
+            } else {
+                s.disk_active_percent.clamp(0.0, 100.0)
+            };
             let np = ((s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f32
                 / (20.0 * 1024.0 * 1024.0)
                 * 100.0)
@@ -5705,12 +5729,16 @@ impl VeltUi {
                     } else {
                         s.memory_used_bytes as f64 / s.memory_total_bytes as f64 * 100.0
                     };
-                    let gpu_v = if s.gpu_name.is_empty() {
+                    let gpu_v = if s.telemetry_pending {
+                        "待采样".to_owned()
+                    } else if s.gpu_name.is_empty() {
                         "—".to_owned()
                     } else {
                         format!("{:.0}%", s.gpu_utilization_percent)
                     };
-                    let gpu_sub = if s.gpu_name.is_empty() {
+                    let gpu_sub = if s.telemetry_pending {
+                        "初始化中".to_owned()
+                    } else if s.gpu_name.is_empty() {
                         "无独立 GPU".to_owned()
                     } else {
                         s.gpu_name.clone()
@@ -6035,7 +6063,14 @@ impl VeltUi {
                             format!("{:.1} MB/s", write_sum as f64 / (1024.0 * 1024.0))
                         };
                         [
-                            ("活动时间", format!("{:.1}%", x.disk_active_percent)),
+                            (
+                                "活动时间",
+                                if x.telemetry_pending {
+                                    "待采样".to_owned()
+                                } else {
+                                    format!("{:.1}%", x.disk_active_percent)
+                                },
+                            ),
                             ("读取", read_str),
                             ("写入", write_str),
                             ("总吞吐", big.clone()),
@@ -6111,7 +6146,9 @@ impl VeltUi {
                     } else {
                         "GPU · 未检测到独立适配器".to_owned()
                     };
-                    let big = if let Some(g) = active_gpu {
+                    let big = if s.is_some_and(|x| x.telemetry_pending) {
+                        "待采样".to_owned()
+                    } else if let Some(g) = active_gpu {
                         format!("{:.1}%", g.utilization_percent)
                     } else if let Some(x) = s
                         && !x.gpu_name.is_empty()

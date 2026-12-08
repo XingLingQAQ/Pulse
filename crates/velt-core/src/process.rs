@@ -10,8 +10,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LookupAccountSidW,
-    SID_NAME_USE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
+    GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+    LookupAccountSidW, SID_NAME_USE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+    TokenIntegrityLevel, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -651,6 +652,7 @@ pub fn classify_subprocess_role(cmd_line: &str) -> Option<&'static str> {
 pub(crate) fn query_process_meta(
     pid: u32,
     desc_cache: &mut HashMap<Arc<str>, Arc<str>>,
+    sid_cache: &mut HashMap<Vec<u8>, Arc<str>>,
     user_cache: &mut HashSet<Arc<str>>,
 ) -> ProcessMeta {
     let Ok(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
@@ -687,14 +689,7 @@ pub(crate) fn query_process_meta(
         (exe_path, desc)
     };
 
-    let (user, integrity) = query_token_info(handle);
-    let user = if let Some(cached) = user_cache.get(user.as_str()) {
-        cached.clone()
-    } else {
-        let user: Arc<str> = user.into();
-        user_cache.insert(user.clone());
-        user
-    };
+    let (user, integrity) = query_token_info(handle, sid_cache, user_cache);
     let arch = query_process_arch(handle);
     let cmd_line = nt::command_line(handle).ok();
     let subprocess_role = cmd_line
@@ -735,11 +730,15 @@ fn query_process_arch(handle: HANDLE) -> String {
     }
 }
 
-fn query_token_info(handle: HANDLE) -> (String, String) {
+fn query_token_info(
+    handle: HANDLE,
+    sid_cache: &mut HashMap<Vec<u8>, Arc<str>>,
+    user_cache: &mut HashSet<Arc<str>>,
+) -> (Arc<str>, String) {
     let mut token = HANDLE::default();
     // SAFETY: handle is open; token receives a new token handle closed below.
     if unsafe { OpenProcessToken(handle, TOKEN_QUERY, &mut token) }.is_err() || token.is_invalid() {
-        return (String::new(), String::new());
+        return (Arc::default(), String::new());
     }
     // SAFETY: token was just opened by OpenProcessToken.
     let _token_guard = unsafe { OwnedHandle::from_raw_handle(token.0) };
@@ -747,7 +746,7 @@ fn query_token_info(handle: HANDLE) -> (String, String) {
     let mut needed = 0u32;
     // SAFETY: token is valid; passing None/0 queries the required buffer size into needed.
     let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
-    let user = if needed > 0 {
+    let user: Arc<str> = if needed > 0 {
         let mut buf = vec![0u8; needed as usize];
         // SAFETY: token is valid and buf is sized to needed bytes for TokenUser.
         if unsafe {
@@ -764,34 +763,68 @@ fn query_token_info(handle: HANDLE) -> (String, String) {
         {
             // SAFETY: buf holds TOKEN_USER returned by GetTokenInformation.
             let tu = unsafe { buf.as_ptr().cast::<TOKEN_USER>().read_unaligned() };
-            let mut name = [0u16; 128];
-            let mut name_len = name.len() as u32;
-            let mut domain = [0u16; 128];
-            let mut dom_len = domain.len() as u32;
-            let mut sid_use = SID_NAME_USE::default();
-            // SAFETY: tu.User.Sid points inside buf; output buffers are writable.
-            if unsafe {
-                LookupAccountSidW(
-                    PCWSTR::null(),
-                    tu.User.Sid,
-                    Some(PWSTR(name.as_mut_ptr())),
-                    &mut name_len,
-                    Some(PWSTR(domain.as_mut_ptr())),
-                    &mut dom_len,
-                    &mut sid_use,
-                )
-            }
-            .is_ok()
+            // SAFETY: tu.User.Sid points inside buf; IsValidSid and GetLengthSid validate and bound it.
+            let sid_bytes = unsafe {
+                if IsValidSid(tu.User.Sid).as_bool() {
+                    let len = GetLengthSid(tu.User.Sid) as usize;
+                    let ptr = tu.User.Sid.0.cast::<u8>();
+                    let buf_start = buf.as_ptr() as usize;
+                    let buf_end = buf_start + buf.len();
+                    let sid_start = ptr as usize;
+                    if len > 0 && sid_start >= buf_start && sid_start + len <= buf_end {
+                        Some(std::slice::from_raw_parts(ptr, len))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(bytes) = sid_bytes
+                && let Some(cached) = sid_cache.get(bytes)
             {
-                decode_utf16_nul(&name[..(name_len as usize).min(name.len())])
+                Arc::clone(cached)
             } else {
-                String::new()
+                let mut name = [0u16; 128];
+                let mut name_len = name.len() as u32;
+                let mut domain = [0u16; 128];
+                let mut dom_len = domain.len() as u32;
+                let mut sid_use = SID_NAME_USE::default();
+                // SAFETY: tu.User.Sid points inside buf; output buffers are writable.
+                let resolved = if unsafe {
+                    LookupAccountSidW(
+                        PCWSTR::null(),
+                        tu.User.Sid,
+                        Some(PWSTR(name.as_mut_ptr())),
+                        &mut name_len,
+                        Some(PWSTR(domain.as_mut_ptr())),
+                        &mut dom_len,
+                        &mut sid_use,
+                    )
+                }
+                .is_ok()
+                {
+                    decode_utf16_nul(&name[..(name_len as usize).min(name.len())])
+                } else {
+                    String::new()
+                };
+                let user: Arc<str> = if let Some(cached) = user_cache.get(resolved.as_str()) {
+                    Arc::clone(cached)
+                } else {
+                    let user: Arc<str> = resolved.into();
+                    user_cache.insert(Arc::clone(&user));
+                    user
+                };
+                if let Some(bytes) = sid_bytes {
+                    sid_cache.insert(bytes.to_vec(), Arc::clone(&user));
+                }
+                user
             }
         } else {
-            String::new()
+            Arc::default()
         }
     } else {
-        String::new()
+        Arc::default()
     };
 
     let mut ineeded = 0u32;

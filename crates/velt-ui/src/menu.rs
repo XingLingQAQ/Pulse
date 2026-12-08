@@ -77,7 +77,7 @@ impl PopupMenuView {
         entries: Vec<PopupMenuEntry>,
         render_pref: RenderPreference,
     ) -> windows_core::Result<Self> {
-        let mut painter = Painter::new(dpi)?;
+        let mut painter = Painter::new(dpi, 100)?;
         painter.set_render_preference(render_pref);
         let layout = PopupMenuLayout::compute(&entries, POPUP_MENU_WIDTH);
         Ok(Self {

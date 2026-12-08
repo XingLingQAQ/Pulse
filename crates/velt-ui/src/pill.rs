@@ -201,7 +201,7 @@ pub struct FloatingPillView {
 impl FloatingPillView {
     pub fn new(dpi: u32, theme: Theme) -> windows_core::Result<Self> {
         Ok(Self {
-            painter: Painter::new(dpi)?,
+            painter: Painter::new(dpi, 100)?,
             theme,
             width: 296.0,
             height: PILL_COMPACT_H,
