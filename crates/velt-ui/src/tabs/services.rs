@@ -40,14 +40,24 @@ impl VeltUi {
         let matching_indices = std::mem::take(&mut self.cached_svc_indices);
 
         let running = self.cached_svc_running;
-        let body = self.draw_page_header(
-            r,
-            "Windows 服务",
-            "查看与控制本机系统服务（SCM）",
+        let body = self.draw_page_header(r, "Windows 服务", "查看与控制本机系统服务（SCM）", "");
+        let export_btn = Rect::new(r.x + r.w - 110.0, r.y + 13.0, 88.0, 28.0);
+        self.painter.draw_text(
             format_text(
                 &mut label_buf,
                 format_args!("{running} / {} 运行中", matching_indices.len()),
             ),
+            Rect::new(export_btn.x - 132.0, r.y + 18.0, 120.0, 20.0),
+            FontStyle::SmallMono,
+            TextAlign::Right,
+            t.text_3,
+        );
+        self.draw_outline_btn(
+            export_btn,
+            "导出 CSV…",
+            false,
+            false,
+            UiAction::ExportCsv(ActiveTab::Services),
         );
 
         let hdr = Rect::new(

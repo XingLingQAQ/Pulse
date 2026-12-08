@@ -21,15 +21,23 @@ impl VeltUi {
             "",
         );
         let add_btn = Rect::new(r.x + r.w - 126.0, r.y + 13.0, 104.0, 28.0);
+        let export_btn = Rect::new(add_btn.x - 96.0, r.y + 13.0, 88.0, 28.0);
         self.painter.draw_text(
             format_text(
                 &mut label_buf,
                 format_args!("{enabled_cnt} / {} 已启用", startups.len()),
             ),
-            Rect::new(add_btn.x - 132.0, r.y + 18.0, 120.0, 20.0),
+            Rect::new(export_btn.x - 132.0, r.y + 18.0, 120.0, 20.0),
             FontStyle::SmallMono,
             TextAlign::Right,
             t.text_3,
+        );
+        self.draw_outline_btn(
+            export_btn,
+            "导出 CSV…",
+            false,
+            false,
+            UiAction::ExportCsv(ActiveTab::Startup),
         );
         self.draw_outline_btn(
             add_btn,

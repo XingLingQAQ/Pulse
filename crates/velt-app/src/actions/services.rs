@@ -229,6 +229,54 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.show_toast("未找到目标服务（列表已更新）");
             }
         }
+        UiAction::CopyStartupName(id) => {
+            let name = app
+                .ui
+                .as_ref()
+                .and_then(|u| u.startups.iter().find(|s| s.id.as_str() == id.as_ref()))
+                .map(|s| s.name.clone());
+            match name {
+                Some(name) => {
+                    let ok = !name.is_empty() && copy_to_clipboard(hwnd, &name);
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast(if ok {
+                            format!("已复制名称 {name}")
+                        } else {
+                            "复制失败".to_owned()
+                        });
+                    }
+                }
+                None => {
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast("未找到目标启动项（列表已更新）");
+                    }
+                }
+            }
+        }
+        UiAction::CopyStartupRow(id) => {
+            let detail = app
+                .ui
+                .as_ref()
+                .and_then(|u| u.startups.iter().find(|s| s.id.as_str() == id.as_ref()))
+                .map(velt_state::format_startup_row_detail);
+            match detail {
+                Some(text) => {
+                    let ok = copy_to_clipboard(hwnd, &text);
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast(if ok {
+                            "已复制启动项整行详情"
+                        } else {
+                            "复制失败"
+                        });
+                    }
+                }
+                None => {
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast("未找到目标启动项（列表已更新）");
+                    }
+                }
+            }
+        }
         UiAction::CopyServiceName(name) => {
             let svc_name = app
                 .ui
@@ -241,6 +289,30 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(if ok {
                             "已复制服务名"
+                        } else {
+                            "复制失败"
+                        });
+                    }
+                }
+                None => {
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast("未找到目标服务（列表已更新）");
+                    }
+                }
+            }
+        }
+        UiAction::CopyServiceRow(name) => {
+            let detail = app
+                .ui
+                .as_ref()
+                .and_then(|u| u.services.iter().find(|s| s.name.as_str() == name.as_ref()))
+                .map(velt_state::format_service_row_detail);
+            match detail {
+                Some(text) => {
+                    let ok = copy_to_clipboard(hwnd, &text);
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast(if ok {
+                            "已复制服务整行详情"
                         } else {
                             "复制失败"
                         });

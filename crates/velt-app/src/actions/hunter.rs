@@ -151,6 +151,62 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.show_toast("未找到目标端口条目（列表已更新）");
             }
         }
+        UiAction::CopyHunterPortName(key) => {
+            let name = app
+                .state
+                .latest
+                .as_ref()
+                .and_then(|s| s.ports.iter().find(|p| key.matches(p)))
+                .map(|p| {
+                    if p.process_name.is_empty() {
+                        format!("{}:{}", p.local_addr, p.local_port)
+                    } else {
+                        p.process_name.clone()
+                    }
+                });
+            match name {
+                Some(name) => {
+                    let ok = copy_to_clipboard(hwnd, &name);
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast(if ok {
+                            format!("已复制名称 {name}")
+                        } else {
+                            "复制失败".to_owned()
+                        });
+                    }
+                }
+                None => {
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast("未找到目标端口条目（列表已更新）");
+                    }
+                }
+            }
+        }
+        UiAction::CopyHunterPortRow(key) => {
+            let detail = app
+                .state
+                .latest
+                .as_ref()
+                .and_then(|s| s.ports.iter().find(|p| key.matches(p)))
+                .map(velt_state::format_port_row_detail);
+            match detail {
+                Some(text) => {
+                    let ok = copy_to_clipboard(hwnd, &text);
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast(if ok {
+                            "已复制端口整行详情"
+                        } else {
+                            "复制失败"
+                        });
+                    }
+                }
+                None => {
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast("未找到目标端口条目（列表已更新）");
+                    }
+                }
+            }
+        }
         UiAction::FlushDnsCache => {
             app.run_flush_dns();
         }

@@ -503,6 +503,50 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
             }
         }
+        UiAction::CopyProcessNamePid(pid) => {
+            let name = app
+                .state
+                .latest
+                .as_ref()
+                .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            let ok = !name.is_empty() && copy_to_clipboard(hwnd, &name);
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(if ok {
+                    format!("已复制名称 {name}")
+                } else {
+                    "复制失败".to_owned()
+                });
+            }
+        }
+        UiAction::CopyProcessRowPid(pid) => {
+            let detail = app
+                .state
+                .visible_process_items()
+                .into_iter()
+                .find(|item| item.category_header.is_none() && item.row.pid == pid)
+                .map(|item| velt_state::format_process_row_detail(&item.row))
+                .or_else(|| {
+                    app.state
+                        .latest
+                        .as_ref()
+                        .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                        .map(|p| {
+                            velt_state::format_process_row_detail(&velt_state::ProcessRow::from(p))
+                        })
+                });
+            let ok = detail
+                .as_deref()
+                .is_some_and(|text| copy_to_clipboard(hwnd, text));
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(if ok {
+                    "已复制进程整行详情"
+                } else {
+                    "复制失败"
+                });
+            }
+        }
         UiAction::CenterWindowPid(pid) => {
             app.run_task(move || match center_process_window(pid) {
                 Ok(()) => "已将窗口拉回屏幕居中".to_owned(),

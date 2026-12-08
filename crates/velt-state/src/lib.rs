@@ -7,7 +7,13 @@ use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+pub mod csv;
 pub mod leak;
+pub use csv::{
+    ProcessCsvColumns, UTF8_BOM, export_ports_csv, export_processes_csv, export_services_csv,
+    export_startup_csv, format_port_row_detail, format_process_row_detail,
+    format_service_row_detail, format_startup_row_detail, write_csv_field,
+};
 pub use leak::{LeakAlert, LeakDetector, LeakKind};
 
 use velt_core::{

@@ -142,18 +142,29 @@ impl VeltUi {
                 );
             }
         } else {
-            self.painter.draw_text(
-                "支持 :8080 / 8080 / 协议关键字实时过滤",
-                Rect::new(
-                    seg_r.x + seg_r.w + 12.0,
-                    seg_r.y,
-                    (pw - 210.0).max(80.0),
-                    28.0,
-                ),
-                FontStyle::Small,
-                TextAlign::Right,
-                t.text_3,
+            let export_r = Rect::new(
+                (card_r.x + card_r.w - 14.0 - 88.0).round(),
+                (card_r.y + 13.0).round(),
+                88.0,
+                26.0,
             );
+            self.draw_outline_btn(
+                export_r,
+                "导出 CSV…",
+                false,
+                false,
+                UiAction::ExportCsv(ActiveTab::Hunter),
+            );
+            let hint_w = (export_r.x - (seg_r.x + seg_r.w + 20.0)).max(0.0);
+            if hint_w > 120.0 {
+                self.painter.draw_text(
+                    "支持 :8080 / 8080 / 协议关键字实时过滤",
+                    Rect::new(seg_r.x + seg_r.w + 10.0, seg_r.y, hint_w, 28.0),
+                    FontStyle::Small,
+                    TextAlign::Right,
+                    t.text_3,
+                );
+            }
         }
 
         let row_y = (card_r.y + 48.0).round();

@@ -239,6 +239,85 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::ConfirmRestartExplorer => confirm_restart_explorer(app),
+        UiAction::ExportCsv(tab) => {
+            let default_name = match tab {
+                ActiveTab::Processes => "velt-processes.csv",
+                ActiveTab::Services => "velt-services.csv",
+                ActiveTab::Startup => "velt-startup.csv",
+                ActiveTab::Hunter => "velt-ports.csv",
+                _ => "velt-export.csv",
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.col_menu_open = false;
+            }
+            if let Some(path) = crate::pick_save_csv_dialog(hwnd, default_name) {
+                let csv_data = match tab {
+                    ActiveTab::Processes => {
+                        let cols = app.ui.as_ref().map_or(
+                            velt_state::ProcessCsvColumns {
+                                show_pid: app.state.mode == ViewMode::Pro,
+                                show_status: true,
+                                show_gpu: false,
+                                show_disk: true,
+                                show_net: true,
+                                show_threads: false,
+                            },
+                            |u| velt_state::ProcessCsvColumns {
+                                show_pid: app.state.mode == ViewMode::Pro,
+                                show_status: u.show_col_status,
+                                show_gpu: u.show_col_gpu,
+                                show_disk: u.show_col_disk,
+                                show_net: u.show_col_net,
+                                show_threads: u.show_col_threads,
+                            },
+                        );
+                        let items = app.state.visible_process_items();
+                        velt_state::export_processes_csv(&items, cols)
+                    }
+                    ActiveTab::Services => {
+                        let q = app.state.search_query.to_lowercase();
+                        let list: Vec<&velt_core::ServiceInfo> = app
+                            .ui
+                            .as_ref()
+                            .map(|u| {
+                                u.services
+                                    .iter()
+                                    .filter(|s| {
+                                        q.is_empty()
+                                            || s.name.to_lowercase().contains(&q)
+                                            || s.display_name.to_lowercase().contains(&q)
+                                            || s.description.to_lowercase().contains(&q)
+                                            || s.pid.is_some_and(|p| p.to_string().contains(&q))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        velt_state::export_services_csv(&list)
+                    }
+                    ActiveTab::Startup => {
+                        let empty = Vec::new();
+                        let startups = app.ui.as_ref().map_or(&empty, |u| &u.startups);
+                        velt_state::export_startup_csv(startups)
+                    }
+                    ActiveTab::Hunter => {
+                        let ports = app
+                            .ui
+                            .as_ref()
+                            .map(|u| u.hunter_filtered_ports(&app.state))
+                            .unwrap_or_default();
+                        velt_state::export_ports_csv(&ports)
+                    }
+                    _ => String::new(),
+                };
+                let msg = match std::fs::write(&path, csv_data.as_bytes()) {
+                    Ok(()) => format!("已导出 CSV: {path}"),
+                    Err(e) => format!("导出 CSV 失败: {e}"),
+                };
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast(msg);
+                }
+            }
+        }
         UiAction::CloseRunModal => {
             if let Some(ui) = &mut app.ui {
                 ui.run_modal_open = false;

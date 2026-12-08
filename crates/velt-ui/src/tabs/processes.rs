@@ -1409,7 +1409,7 @@ impl VeltUi {
             action: UiAction::ToggleColMenu,
         });
         let pop_w = 168.0;
-        let pop_h = 268.0;
+        let pop_h = 298.0;
         let pop_x =
             (cols_r.x + cols_r.w - pop_w).clamp(12.0, (self.width - pop_w - 12.0).max(12.0));
         let pop_r = Rect::new(pop_x, cols_r.y + cols_r.h + 4.0, pop_w, pop_h);
@@ -1505,6 +1505,11 @@ impl VeltUi {
         let ops = [
             (0usize, "运行新任务...", UiAction::OpenRunModal),
             (1, "重启资源管理器...", UiAction::RequestRestartExplorer),
+            (
+                2,
+                "导出当前页为 CSV…",
+                UiAction::ExportCsv(ActiveTab::Processes),
+            ),
         ];
         for (idx, lbl, action) in ops {
             let ir = Rect::new(

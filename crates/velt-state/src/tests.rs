@@ -1616,3 +1616,72 @@ fn leak_detector_detects_memory_handle_child_leaks_and_respects_ignore() {
     c_detector.set_enabled(false);
     assert!(c_detector.alerts().is_empty());
 }
+
+#[test]
+fn csv_escaping_and_export_formatting_follow_rfc4180_with_utf8_bom() {
+    let mut out = String::new();
+    write_csv_field(&mut out, "plain");
+    out.push(',');
+    write_csv_field(&mut out, "a,b");
+    out.push(',');
+    write_csv_field(&mut out, "say \"hi\"");
+    out.push(',');
+    write_csv_field(&mut out, "line1\nline2");
+    assert_eq!(out, "plain,\"a,b\",\"say \"\"hi\"\"\",\"line1\nline2\"");
+
+    let mut snap = snapshot(vec![process(
+        42,
+        "app, \"test\".exe",
+        64 * 1024 * 1024,
+        12.5,
+    )]);
+    snap.processes[0].threads = 8;
+    let mut app = AppState::new();
+    app.mode = ViewMode::Pro;
+    app.apply_snapshot(Arc::new(snap));
+    let items = app.visible_process_items();
+    let csv = export_processes_csv(
+        &items,
+        ProcessCsvColumns {
+            show_pid: true,
+            show_status: true,
+            show_gpu: false,
+            show_disk: false,
+            show_net: false,
+            show_threads: true,
+        },
+    );
+    assert!(csv.starts_with(UTF8_BOM));
+    let body = csv.trim_start_matches(UTF8_BOM);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines[0], "名称,PID,状态,CPU,内存,线程");
+    assert!(lines[1].starts_with("\"app, \"\"test\"\".exe\",42,运行中,12.5%,64.0 MB,8"));
+
+    let svc = velt_core::ServiceInfo {
+        name: "Spooler".to_owned(),
+        display_name: "Print, Spooler".to_owned(),
+        pid: Some(1234),
+        status: velt_core::ServiceStatus::Running,
+        start_type: velt_core::ServiceStartType::Auto,
+        description: "Manages \"print\" jobs".to_owned(),
+    };
+    let svc_csv = export_services_csv(&[&svc]);
+    assert!(svc_csv.starts_with(UTF8_BOM));
+    assert!(svc_csv.contains("\"Print, Spooler\",1234,运行中,自动,\"Manages \"\"print\"\" jobs\""));
+
+    let startup = velt_core::StartupItem {
+        id: "hkcu:demo".to_owned(),
+        name: "Demo".to_owned(),
+        command: "\"C:\\Program Files\\Demo\\demo.exe\" --min".to_owned(),
+        source: velt_core::StartupSource::RegistryCurrentUser,
+        enabled: true,
+    };
+    let st_csv = export_startup_csv(&[startup]);
+    assert!(st_csv.starts_with(UTF8_BOM));
+    assert!(st_csv.contains("Demo,HKCU Run,已启用"));
+
+    let p = port(42, "web.exe", 8080);
+    let p_csv = export_ports_csv(&[&p]);
+    assert!(p_csv.starts_with(UTF8_BOM));
+    assert!(p_csv.contains("TCP,127.0.0.1,8080"));
+}

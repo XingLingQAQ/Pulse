@@ -48,13 +48,13 @@ use velt_win32::{
     create_pill_window, end_window_spy_at_cursor, force_close_window, get_window_bounds,
     hide_to_tray, init_dpi_awareness, invalidate, is_foreground_fullscreen, is_shift_down,
     is_window_maximized, launch_native_taskmgr, open_file_location, pick_files_dialog,
-    pick_folder_dialog, pick_startup_file_dialog, post_deferred_init, post_icon_ready,
-    post_snapshot_ready, read_from_clipboard, relaunch_elevated, relaunch_elevated_with_args,
-    release_capture, resize_pill_window, restore_and_focus_window, run_window, set_animation_timer,
-    set_capture, set_caret_timer, set_pill_opacity, set_pill_visible, set_window_topmost,
-    show_message_box, show_popup_menu, sync_pill_dock_position, sync_pill_exact_rect,
-    toggle_main_window_visibility, toggle_maximize_window, try_acquire_single_instance,
-    update_tray_icon_metrics,
+    pick_folder_dialog, pick_save_csv_dialog, pick_startup_file_dialog, post_deferred_init,
+    post_icon_ready, post_snapshot_ready, read_from_clipboard, relaunch_elevated,
+    relaunch_elevated_with_args, release_capture, resize_pill_window, restore_and_focus_window,
+    run_window, set_animation_timer, set_capture, set_caret_timer, set_pill_opacity,
+    set_pill_visible, set_window_topmost, show_message_box, show_popup_menu,
+    sync_pill_dock_position, sync_pill_exact_rect, toggle_main_window_visibility,
+    toggle_maximize_window, try_acquire_single_instance, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -2393,6 +2393,21 @@ impl WindowHandler for VeltApp {
                     self.sync_caret_timer(hwnd, true);
                     invalidate(hwnd);
                 }
+                return;
+            }
+            if !cut
+                && let Some(ui) = &self.ui
+                && !ui.any_input_focused()
+                && ui.active_tab == ActiveTab::Processes
+                && let Some(pid) = self.state.selected_pid
+            {
+                let action = if is_shift_down() {
+                    UiAction::CopyProcessRowPid(pid)
+                } else {
+                    UiAction::CopyProcessNamePid(pid)
+                };
+                actions::dispatch(self, hwnd, &action);
+                invalidate(hwnd);
                 return;
             }
         }

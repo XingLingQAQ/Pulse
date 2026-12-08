@@ -256,6 +256,8 @@ pub enum UiAction {
     CopyProcessSha256Pid(u32),
     LookupProcessFileHashPid(u32),
     CopyProcessPid(u32),
+    CopyProcessNamePid(u32),
+    CopyProcessRowPid(u32),
     SetEfficiencyModePid(u32, bool),
     EmptyWorkingSetPid(u32),
     WriteMinidumpPid(u32),
@@ -265,13 +267,19 @@ pub enum UiAction {
     ToggleStartup(Arc<str>),
     OpenStartupLocation(Arc<str>),
     CopyStartupCommand(Arc<str>),
+    CopyStartupName(Arc<str>),
+    CopyStartupRow(Arc<str>),
     DisconnectSession(u32),
     LogoffSession(u32),
     ToggleService(Arc<str>),
     RestartService(Arc<str>),
     CopyServiceName(Arc<str>),
+    CopyServiceRow(Arc<str>),
     LocatePortPid(u32),
     KillPortPid(u32),
+    CopyHunterPortName(PortKey),
+    CopyHunterPortRow(PortKey),
+    ExportCsv(ActiveTab),
     SetThemeDark(bool),
     SetAccentColor(u8),
     SetRowDensity(u8),
@@ -1053,6 +1061,10 @@ impl VeltUi {
 
     pub fn is_input_focused(&self, input: FocusedInput) -> bool {
         self.focused_input == input
+    }
+
+    pub fn any_input_focused(&self) -> bool {
+        self.focused_input != FocusedInput::None
     }
 
     pub fn set_focused_input(&mut self, input: FocusedInput) {
@@ -2949,6 +2961,22 @@ impl VeltUi {
                     action: UiAction::LookupProcessFileHashPid(pid),
                 });
                 list.push(ContextMenuItem {
+                    label: "复制名称",
+                    hint: "Ctrl+C",
+                    enabled: true,
+                    danger: false,
+                    separator_before: true,
+                    action: UiAction::CopyProcessNamePid(pid),
+                });
+                list.push(ContextMenuItem {
+                    label: "复制整行详情",
+                    hint: "Ctrl+Shift+C",
+                    enabled: true,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::CopyProcessRowPid(pid),
+                });
+                list.push(ContextMenuItem {
                     label: "复制 PID",
                     hint: "",
                     enabled: true,
@@ -3001,12 +3029,20 @@ impl VeltUi {
                         action: UiAction::RestartService(Arc::clone(&name)),
                     },
                     ContextMenuItem {
-                        label: "复制服务名",
+                        label: "复制名称",
                         hint: "",
                         enabled: true,
                         danger: false,
                         separator_before: true,
-                        action: UiAction::CopyServiceName(name),
+                        action: UiAction::CopyServiceName(Arc::clone(&name)),
+                    },
+                    ContextMenuItem {
+                        label: "复制整行详情",
+                        hint: "",
+                        enabled: true,
+                        danger: false,
+                        separator_before: false,
+                        action: UiAction::CopyServiceRow(name),
                     },
                 ]
             }
@@ -3036,6 +3072,22 @@ impl VeltUi {
                         danger: false,
                         separator_before: true,
                         action: UiAction::OpenStartupLocation(Arc::clone(&id)),
+                    },
+                    ContextMenuItem {
+                        label: "复制名称",
+                        hint: "",
+                        enabled: true,
+                        danger: false,
+                        separator_before: true,
+                        action: UiAction::CopyStartupName(Arc::clone(&id)),
+                    },
+                    ContextMenuItem {
+                        label: "复制整行详情",
+                        hint: "",
+                        enabled: true,
+                        danger: false,
+                        separator_before: false,
+                        action: UiAction::CopyStartupRow(Arc::clone(&id)),
                     },
                     ContextMenuItem {
                         label: "复制命令",
@@ -3094,6 +3146,22 @@ impl VeltUi {
                         danger: false,
                         separator_before: false,
                         action: UiAction::LocatePortPid(pid),
+                    },
+                    ContextMenuItem {
+                        label: "复制名称",
+                        hint: "",
+                        enabled: true,
+                        danger: false,
+                        separator_before: true,
+                        action: UiAction::CopyHunterPortName(key.clone()),
+                    },
+                    ContextMenuItem {
+                        label: "复制整行详情",
+                        hint: "",
+                        enabled: true,
+                        danger: false,
+                        separator_before: false,
+                        action: UiAction::CopyHunterPortRow(key.clone()),
                     },
                     ContextMenuItem {
                         label: "复制本地地址",

@@ -46,8 +46,8 @@ use windows::Win32::System::Threading::{
     CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
-    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
@@ -340,6 +340,35 @@ pub fn pick_startup_file_dialog(hwnd: HWND) -> Option<String> {
     };
     // SAFETY: ofn points to valid NUL-terminated strings and a writable 32K UTF-16 buffer.
     let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..len]);
+    (!path.is_empty()).then_some(path)
+}
+
+pub fn pick_save_csv_dialog(hwnd: HWND, default_name: &str) -> Option<String> {
+    let mut buf = vec![0u16; 32768];
+    for (dst, src) in buf.iter_mut().zip(default_name.encode_utf16()) {
+        *dst = src;
+    }
+    let filter = to_wide("CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*\0");
+    let title = to_wide("导出当前页为 CSV");
+    let def_ext = to_wide("csv");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: ofn points to valid NUL-terminated strings and a writable 32K UTF-16 buffer.
+    let ok = unsafe { GetSaveFileNameW(&mut ofn).as_bool() };
     if !ok {
         return None;
     }
