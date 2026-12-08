@@ -61,9 +61,8 @@ impl VeltUi {
         {
             let dock_clip = Rect::new(r.x, list_r.y + list_r.h, list_w, dock_h);
             let dock_r = Rect::new(r.x, list_r.y + list_r.h, list_w, 40.0);
-            self.painter.push_clip(dock_clip);
+            let _clip = self.painter.push_clip(dock_clip);
             self.draw_process_context_dock(dock_r, &items[idx].row, is_pro);
-            self.painter.pop_clip();
         }
 
         if anim_drawer_w >= 8.0 {
@@ -891,7 +890,7 @@ impl VeltUi {
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(self.list_scroll.viewport);
+        let _clip = self.painter.push_clip(self.list_scroll.viewport);
 
         for (offset_i, item) in items.iter().enumerate().skip(first_idx).take(visible_cnt) {
             let ry = (list_y + 2.0 + (offset_i as f32) * stride - self.list_scroll.offset).round();
@@ -1334,7 +1333,7 @@ impl VeltUi {
                 },
             });
         }
-        self.painter.pop_clip();
+        drop(_clip);
         self.clip_regions_since(
             hit_start,
             dbl_start,
@@ -1706,7 +1705,7 @@ impl VeltUi {
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(r);
+        let _clip = self.painter.push_clip(r);
 
         let mut y = r.y - self.drawer_scroll.offset;
         let mut buf = std::mem::take(&mut self.fmt_buf);
@@ -2042,7 +2041,7 @@ impl VeltUi {
                 action: UiAction::ToggleCoreAffinity(c),
             });
         }
-        self.painter.pop_clip();
+        drop(_clip);
         self.clip_regions_since(hit_start, dbl_start, rclick_start, r);
         self.draw_drawer_scrollbar(r, content_h);
         self.label_buf = label_buf;
@@ -2081,7 +2080,7 @@ impl VeltUi {
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(r);
+        let _clip = self.painter.push_clip(r);
 
         let mut y = (r.y - self.drawer_scroll.offset).round();
         if y + 16.0 >= r.y && y <= r.y + r.h {
@@ -2210,7 +2209,7 @@ impl VeltUi {
             }
         }
 
-        self.painter.pop_clip();
+        drop(_clip);
         self.clip_regions_since(hit_start, dbl_start, rclick_start, r);
         self.draw_drawer_scrollbar(r, content_h);
     }
@@ -2258,7 +2257,7 @@ impl VeltUi {
         let first_idx = (self.drawer_scroll.offset / stride).floor().max(0.0) as usize;
         let visible_cnt = ((list_r.h / stride).ceil() as usize) + 2;
 
-        self.painter.push_clip(list_r);
+        let _clip = self.painter.push_clip(list_r);
         for (idx, m) in self
             .selected_modules
             .iter()
@@ -2291,7 +2290,7 @@ impl VeltUi {
                 t.text_3,
             );
         }
-        self.painter.pop_clip();
+        drop(_clip);
         self.draw_drawer_scrollbar(list_r, content_h);
     }
 }

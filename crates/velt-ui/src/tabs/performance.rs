@@ -1053,7 +1053,7 @@ impl VeltUi {
                 self.list_scroll.content_h = grid_h;
                 self.clamp_list_scroll(chart_r.h, grid_h);
 
-                self.painter.push_clip(chart_r);
+                let _clip = self.painter.push_clip(chart_r);
                 let first =
                     (self.list_scroll.offset / (cell_h + gap)).floor().max(0.0) as usize * cols;
                 let count = ((chart_r.h / (cell_h + gap)).ceil() as usize + 2) * cols;
@@ -1111,7 +1111,6 @@ impl VeltUi {
                         );
                     }
                 }
-                self.painter.pop_clip();
             }
         } else {
             let mkind = match self.active_metric {
@@ -1365,7 +1364,7 @@ impl VeltUi {
                 self.list_scroll.viewport = list_r;
                 self.list_scroll.content_h = content_h;
                 self.clamp_list_scroll(list_r.h, content_h);
-                self.painter.push_clip(list_r);
+                let _clip = self.painter.push_clip(list_r);
                 let overlay_open = self.any_overlay_open();
                 for (idx, adapter) in adapters.iter().enumerate() {
                     let ry =
@@ -1487,7 +1486,6 @@ impl VeltUi {
                         action: UiAction::SelectNetAdapter(Some(adapter.luid)),
                     });
                 }
-                self.painter.pop_clip();
             }
         }
         self.perf_text = Some((title, big_val, max_val, stats));

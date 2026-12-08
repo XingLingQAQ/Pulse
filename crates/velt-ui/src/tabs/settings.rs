@@ -80,7 +80,7 @@ impl VeltUi {
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(scroll_body);
+        let _clip = self.painter.push_clip(scroll_body);
 
         match active_sec {
             0 => {
@@ -1269,7 +1269,7 @@ impl VeltUi {
         }
         self.list_scroll.content_h = (y + 24.0) - (scroll_body.y - self.list_scroll.offset);
         self.clamp_list_scroll(scroll_body.h, self.list_scroll.content_h);
-        self.painter.pop_clip();
+        drop(_clip);
         self.clip_regions_since(hit_start, dbl_start, rclick_start, scroll_body);
         self.label_buf = label_buf;
     }

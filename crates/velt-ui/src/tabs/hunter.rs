@@ -474,7 +474,7 @@ impl VeltUi {
                 let hit_start = self.hit_regions.len();
                 let dbl_start = self.dbl_regions.len();
                 let rclick_start = self.rclick_regions.len();
-                self.painter.push_clip(self.list_scroll.viewport);
+                let _clip = self.painter.push_clip(self.list_scroll.viewport);
                 let lockers = std::mem::take(&mut self.hunter_lockers);
 
                 for (idx, row) in lockers.iter().enumerate().skip(first_idx).take(visible_cnt) {
@@ -610,7 +610,7 @@ impl VeltUi {
                         },
                     });
                 }
-                self.painter.pop_clip();
+                drop(_clip);
                 self.clip_regions_since(
                     hit_start,
                     dbl_start,
@@ -716,7 +716,7 @@ impl VeltUi {
                 let hit_start = self.hit_regions.len();
                 let dbl_start = self.dbl_regions.len();
                 let rclick_start = self.rclick_regions.len();
-                self.painter.push_clip(self.list_scroll.viewport);
+                let _clip = self.painter.push_clip(self.list_scroll.viewport);
 
                 for (idx, &index) in filtered_ports
                     .iter()
@@ -890,7 +890,7 @@ impl VeltUi {
                     self.close_context_menu();
                     self.show_toast("目标端口已不存在，已取消菜单");
                 }
-                self.painter.pop_clip();
+                drop(_clip);
                 self.clip_regions_since(
                     hit_start,
                     dbl_start,

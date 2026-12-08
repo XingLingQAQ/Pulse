@@ -282,7 +282,7 @@ pub fn draw_text_with_caret_sel(
     alpha: f32,
     search_state: Option<(usize, Option<(usize, usize)>)>,
 ) {
-    painter.push_clip(rect);
+    let _clip = painter.push_clip(rect);
     let mut overflow = 0.0_f32;
     let caret_pos = search_state.map_or(text.len(), |(c, _)| c.min(text.len()));
     let sel_range = search_state.map(|(_, s)| s).unwrap_or_else(|| {
@@ -385,5 +385,4 @@ pub fn draw_text_with_caret_sel(
             );
         }
     }
-    painter.pop_clip();
 }

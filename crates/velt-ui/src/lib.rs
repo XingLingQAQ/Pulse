@@ -2823,17 +2823,19 @@ impl VeltUi {
 
         let tab_fading = self.tab_fade < 0.999;
         let tab_t = 1.0 - (1.0 - self.tab_fade.clamp(0.0, 1.0)).powi(2);
-        let tab_body = if tab_fading {
+        let (_tab_clip, tab_body) = if tab_fading {
             let slide_y = ((1.0 - tab_t) * 8.0).round();
-            self.painter.push_clip(body_r);
-            Rect::new(
-                body_r.x,
-                body_r.y + slide_y,
-                body_r.w,
-                (body_r.h - slide_y).max(1.0),
+            (
+                Some(self.painter.push_clip(body_r)),
+                Rect::new(
+                    body_r.x,
+                    body_r.y + slide_y,
+                    body_r.w,
+                    (body_r.h - slide_y).max(1.0),
+                ),
             )
         } else {
-            body_r
+            (None, body_r)
         };
 
         match self.active_tab {
@@ -2852,8 +2854,8 @@ impl VeltUi {
                 self.painter
                     .fill_rect(body_r, fade_color(t.surface, veil_a));
             }
-            self.painter.pop_clip();
         }
+        drop(_tab_clip);
         self.cached_proc_items = proc_items;
 
         self.draw_scrollbar();
@@ -4345,7 +4347,7 @@ impl VeltUi {
         }
         let items_clip = Rect::new(mx, iy, MENU_W, (menu_r.y + menu_r.h - 6.0 - iy).max(1.0));
         let hit_start = self.hit_regions.len();
-        self.painter.push_clip(items_clip);
+        let _clip = self.painter.push_clip(items_clip);
         iy -= self.context_menu_scroll;
         for item in &self.context_menu.items {
             if item.separator_before {
@@ -4421,7 +4423,7 @@ impl VeltUi {
             }
             iy += MENU_ITEM_H;
         }
-        self.painter.pop_clip();
+        drop(_clip);
         let dbl_len = self.dbl_regions.len();
         let rc_len = self.rclick_regions.len();
         self.clip_regions_since(hit_start, dbl_len, rc_len, items_clip);

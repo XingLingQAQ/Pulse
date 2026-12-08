@@ -42,7 +42,7 @@ impl VeltUi {
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(body);
+        let _clip = self.painter.push_clip(body);
 
         let ov = self.memory_overview;
         let phys_pct = if ov.phys_total_bytes > 0 {
@@ -532,7 +532,7 @@ impl VeltUi {
         }
         let _ = log_card_h;
 
-        self.painter.pop_clip();
+        drop(_clip);
         self.clip_regions_since(hit_start, dbl_start, rclick_start, body);
     }
 

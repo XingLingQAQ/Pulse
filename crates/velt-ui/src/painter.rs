@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 
 use velt_core::IconPixels;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -293,6 +294,26 @@ struct IconBitmap {
     bounds: Rect,
 }
 
+#[must_use = "ClipGuard pops the clip when dropped"]
+pub struct ClipGuard {
+    target: Option<ID2D1HwndRenderTarget>,
+    clip_depth: Rc<Cell<u32>>,
+}
+
+impl Drop for ClipGuard {
+    fn drop(&mut self) {
+        if let Some(target) = &self.target {
+            let depth = self.clip_depth.get();
+            debug_assert!(depth > 0, "D2D clip stack underflow");
+            self.clip_depth.set(depth.saturating_sub(1));
+            // SAFETY: Paired with push_clip() on the active render target.
+            unsafe {
+                target.PopAxisAlignedClip();
+            }
+        }
+    }
+}
+
 struct VectorCanvas<'a> {
     target: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
@@ -318,6 +339,7 @@ pub struct Painter {
     utf16_buf: RefCell<Vec<u16>>,
     bgra_buf: RefCell<Vec<u8>>,
     aa_mode: Cell<Option<D2D1_ANTIALIAS_MODE>>,
+    clip_depth: Rc<Cell<u32>>,
     backend: RenderBackend,
     render_pref: RenderPreference,
     dpi: u32,
@@ -486,6 +508,7 @@ impl Painter {
                 utf16_buf: RefCell::new(Vec::with_capacity(512)),
                 bgra_buf: RefCell::new(Vec::with_capacity(4096)),
                 aa_mode: Cell::new(None),
+                clip_depth: Rc::new(Cell::new(0)),
                 backend: RenderBackend::Hardware,
                 render_pref: RenderPreference::Auto,
                 dpi: dpi.max(96),
@@ -592,6 +615,7 @@ impl Painter {
         *self.charts.get_mut() = std::array::from_fn(|_| None);
         self.pixel_size = (0, 0);
         self.aa_mode.set(None);
+        self.clip_depth.set(0);
         self.brush = None;
         self.target = None;
     }
@@ -727,6 +751,7 @@ impl Painter {
             }
         }
         self.aa_mode.set(None);
+        self.clip_depth.set(0);
         if let Some(target) = &self.target {
             let (mut dx, mut dy) = (0.0f32, 0.0f32);
             // SAFETY: target is a live ID2D1HwndRenderTarget; BeginDraw/Clear are paired with end().
@@ -744,6 +769,11 @@ impl Painter {
     }
 
     pub fn end(&mut self) {
+        debug_assert_eq!(
+            self.clip_depth.get(),
+            0,
+            "unbalanced D2D clip stack at end()"
+        );
         if let Some(target) = &self.target {
             // SAFETY: target is a live ID2D1HwndRenderTarget with an active BeginDraw frame.
             let res = unsafe { target.EndDraw(None, None) };
@@ -985,9 +1015,10 @@ impl Painter {
         }
     }
 
-    pub fn push_clip(&self, rect: Rect) {
-        if let Some(target) = &self.target {
-            // SAFETY: target is active between begin() and end(); paired with pop_clip().
+    pub fn push_clip(&self, rect: Rect) -> ClipGuard {
+        let target = if let Some(target) = &self.target {
+            self.clip_depth.set(self.clip_depth.get() + 1);
+            // SAFETY: target is active between begin() and end(); popped by ClipGuard::drop().
             unsafe {
                 target.PushAxisAlignedClip(
                     &D2D_RECT_F {
@@ -999,16 +1030,18 @@ impl Painter {
                     D2D1_ANTIALIAS_MODE_ALIASED,
                 );
             }
+            Some(target.clone())
+        } else {
+            None
+        };
+        ClipGuard {
+            target,
+            clip_depth: Rc::clone(&self.clip_depth),
         }
     }
 
-    pub fn pop_clip(&self) {
-        if let Some(target) = &self.target {
-            // SAFETY: Paired with push_clip() on the active render target.
-            unsafe {
-                target.PopAxisAlignedClip();
-            }
-        }
+    pub fn clip_depth(&self) -> u32 {
+        self.clip_depth.get()
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) {
