@@ -395,6 +395,58 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 Err(e) => format!("置顶窗口失败: {e}"),
             });
         }
+        UiAction::ToggleLeakFilter => {
+            let active = app.state.toggle_leak_filter();
+            if let Some(ui) = &mut app.ui {
+                ui.reset_scroll();
+                if active {
+                    ui.show_toast("已筛选资源异常进程");
+                }
+            }
+            app.refresh_selected_detail();
+        }
+        UiAction::IgnoreLeakProcessPid(pid) => {
+            let name = app
+                .state
+                .leak_alert_for(pid)
+                .map(|a| a.name.clone())
+                .or_else(|| {
+                    app.state
+                        .latest
+                        .as_ref()
+                        .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                        .map(|p| p.name.clone())
+                });
+            if let Some(name) = name {
+                app.state.leak_detector.ignore_process(&name);
+                if app.state.leak_filter_only && app.state.leak_alerts().is_empty() {
+                    app.state.leak_filter_only = false;
+                }
+                app.state.view_rev = app.state.view_rev.wrapping_add(1);
+                {
+                    let mut st = app.pill_shared.borrow_mut();
+                    if !st
+                        .settings
+                        .leak_ignored_processes
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&name))
+                    {
+                        st.settings.leak_ignored_processes.push(name.clone());
+                        let _ = velt_core::save_settings(&st.settings);
+                    }
+                }
+                if let Some(ui) = &mut app.ui {
+                    if !ui
+                        .leak_ignored_processes
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&name))
+                    {
+                        ui.leak_ignored_processes.push(name.clone());
+                    }
+                    ui.show_toast(format!("已忽略 {name} 的资源异常提示"));
+                }
+            }
+        }
         UiAction::CenterWindowPid(pid) => {
             app.run_task(move || match center_process_window(pid) {
                 Ok(()) => "已将窗口拉回屏幕居中".to_owned(),

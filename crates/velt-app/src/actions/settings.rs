@@ -614,6 +614,62 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.show_toast(format!("已删除规则: {}", removed.process_pattern));
             }
         }
+        UiAction::ToggleLeakDetection => {
+            let enabled = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.leak_detection_enabled = !st.settings.leak_detection_enabled;
+                let _ = save_settings(&st.settings);
+                st.settings.leak_detection_enabled
+            };
+            app.state.leak_detector.set_enabled(enabled);
+            if !enabled {
+                app.state.leak_filter_only = false;
+            }
+            app.state.view_rev = app.state.view_rev.wrapping_add(1);
+            if let Some(ui) = &mut app.ui {
+                ui.leak_detection_enabled = enabled;
+                ui.show_toast(if enabled {
+                    "已开启资源泄漏检测"
+                } else {
+                    "已关闭资源泄漏检测"
+                });
+            }
+        }
+        UiAction::RestoreLeakIgnored(idx) => {
+            let removed = {
+                let mut st = app.pill_shared.borrow_mut();
+                if idx < st.settings.leak_ignored_processes.len() {
+                    let name = st.settings.leak_ignored_processes.remove(idx);
+                    let _ = save_settings(&st.settings);
+                    Some(name)
+                } else {
+                    None
+                }
+            };
+            if let Some(name) = removed {
+                app.state.leak_detector.unignore_process(&name);
+                app.state.view_rev = app.state.view_rev.wrapping_add(1);
+                if let Some(ui) = &mut app.ui {
+                    if idx < ui.leak_ignored_processes.len() {
+                        ui.leak_ignored_processes.remove(idx);
+                    }
+                    ui.show_toast(format!("已恢复监测 {name}"));
+                }
+            }
+        }
+        UiAction::RestoreAllLeakIgnored => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.leak_ignored_processes.clear();
+                let _ = save_settings(&st.settings);
+            }
+            app.state.leak_detector.set_ignored_names(Vec::new());
+            app.state.view_rev = app.state.view_rev.wrapping_add(1);
+            if let Some(ui) = &mut app.ui {
+                ui.leak_ignored_processes.clear();
+                ui.show_toast("已清空资源泄漏忽略列表");
+            }
+        }
         UiAction::WinMinimize => {
             // SAFETY: hwnd is the live main window; SW_MINIMIZE preserves its state.
             unsafe {

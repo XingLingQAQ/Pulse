@@ -1557,3 +1557,62 @@ fn reveal_process_clears_occluding_filters_and_expands_collapsed_groups_and_tree
 
     assert!(!app.reveal_process(999_999));
 }
+
+#[test]
+fn leak_detector_detects_memory_handle_child_leaks_and_respects_ignore() {
+    let mut detector = LeakDetector::new();
+
+    // 1. Memory leak: 10 monotonic samples from 80 MB to 125 MB (+5 MB/tick)
+    for i in 0..10u64 {
+        let mut p = process(101, "leaky_mem.exe", (80 + i * 5) * 1024 * 1024, 2.0);
+        p.handles = 200;
+        detector.update(&[p]);
+    }
+    assert_eq!(detector.alerts().len(), 1);
+    assert_eq!(detector.alerts()[0].pid, 101);
+    assert_eq!(detector.alerts()[0].kind, LeakKind::Memory);
+    assert_eq!(detector.alerts()[0].delta_value, 45 * 1024 * 1024);
+
+    // Ignoring by name clears the alert immediately
+    assert!(detector.ignore_process("LEAKY_MEM.EXE"));
+    assert!(detector.alerts().is_empty());
+
+    // Unignoring restores detection on next tick
+    assert!(detector.unignore_process("leaky_mem.exe"));
+    let mut p = process(101, "leaky_mem.exe", 130 * 1024 * 1024, 2.0);
+    p.handles = 200;
+    detector.update(&[p]);
+    assert_eq!(detector.alerts().len(), 1);
+
+    // 2. Handle leak: 10 monotonic samples from 900 to 1260 (+40/tick)
+    let mut h_detector = LeakDetector::new();
+    for i in 0..10u32 {
+        let mut p = process(202, "leaky_handles.exe", 20 * 1024 * 1024, 1.0);
+        p.handles = 900 + i * 40;
+        h_detector.update(&[p]);
+    }
+    assert_eq!(h_detector.alerts().len(), 1);
+    assert_eq!(h_detector.alerts()[0].pid, 202);
+    assert_eq!(h_detector.alerts()[0].kind, LeakKind::Handles);
+    assert_eq!(h_detector.alerts()[0].delta_value, 360);
+
+    // 3. Child process accumulation: parent spawns increasing children
+    let mut c_detector = LeakDetector::new();
+    for step in 0..6u32 {
+        let mut list = vec![process(300, "spawner.exe", 30 * 1024 * 1024, 1.0)];
+        let child_count = 4 + step * 2; // 4, 6, 8, 10, 12, 14
+        for c in 0..child_count {
+            let mut child = process(1000 + c, "worker.exe", 10 * 1024 * 1024, 0.2);
+            child.ppid = 300;
+            list.push(child);
+        }
+        c_detector.update(&list);
+    }
+    assert_eq!(c_detector.alerts().len(), 1);
+    assert_eq!(c_detector.alerts()[0].pid, 300);
+    assert_eq!(c_detector.alerts()[0].kind, LeakKind::ChildProcesses);
+
+    // Disabling detector clears state and alerts
+    c_detector.set_enabled(false);
+    assert!(c_detector.alerts().is_empty());
+}

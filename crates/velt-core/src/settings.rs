@@ -95,6 +95,8 @@ pub struct VeltSettings {
     pub auto_update: bool,
     pub selected_net_adapter_luid: Option<u64>,
     pub cpu_use_utility: bool,
+    pub leak_detection_enabled: bool,
+    pub leak_ignored_processes: Vec<String>,
 }
 
 impl Default for VeltSettings {
@@ -132,6 +134,8 @@ impl Default for VeltSettings {
             auto_update: false,
             selected_net_adapter_luid: None,
             cpu_use_utility: false,
+            leak_detection_enabled: true,
+            leak_ignored_processes: Vec::new(),
         }
     }
 }
@@ -229,9 +233,10 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
     let custom_hex = s
         .custom_accent_hex
         .map_or_else(|| "null".to_owned(), |v| v.to_string());
+    let ignored_json = serialize_string_array(&s.leak_ignored_processes);
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -269,8 +274,68 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         s.auto_check_update,
         s.auto_update,
         net_luid,
-        s.cpu_use_utility
+        s.cpu_use_utility,
+        s.leak_detection_enabled,
+        ignored_json
     )
+}
+
+fn serialize_string_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push('"');
+        for ch in item.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out
+}
+
+fn parse_string_array(content: &str, key: &str) -> Option<Vec<String>> {
+    let needle = format!("\"{key}\":");
+    let start = content.find(&needle)? + needle.len();
+    let rest = content[start..].trim_start();
+    if !rest.starts_with('[') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut chars = rest[1..].chars();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut cur = String::new();
+    for ch in chars.by_ref() {
+        if in_str {
+            if escaped {
+                cur.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+                cur.clear();
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            in_str = true;
+        } else if ch == ']' {
+            break;
+        }
+    }
+    Some(out)
 }
 
 fn extract_token<'a>(content: &'a str, key: &str) -> Option<&'a str> {
@@ -379,6 +444,10 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         extract_token(content, "selected_net_adapter_luid").and_then(|v| v.parse::<u64>().ok());
     let cpu_use_utility =
         extract_token(content, "cpu_use_utility").map_or(def.cpu_use_utility, |v| v == "true");
+    let leak_detection_enabled = extract_token(content, "leak_detection_enabled")
+        .map_or(def.leak_detection_enabled, |v| v == "true");
+    let leak_ignored_processes =
+        parse_string_array(content, "leak_ignored_processes").unwrap_or(def.leak_ignored_processes);
 
     VeltSettings {
         auto_clean_mem_threshold,
@@ -413,6 +482,8 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         auto_update,
         selected_net_adapter_luid,
         cpu_use_utility,
+        leak_detection_enabled,
+        leak_ignored_processes,
     }
 }
 
@@ -487,6 +558,8 @@ mod tests {
             auto_update: true,
             selected_net_adapter_luid: Some(0x0006_0000_0001_0000),
             cpu_use_utility: true,
+            leak_detection_enabled: false,
+            leak_ignored_processes: vec!["chrome.exe".to_owned(), "node.exe".to_owned()],
         };
         let raw = serialize_settings(&s);
         assert_eq!(parse_settings(&raw), s);
@@ -544,6 +617,8 @@ mod tests {
             auto_update: true,
             selected_net_adapter_luid: Some(123456789),
             cpu_use_utility: true,
+            leak_detection_enabled: false,
+            leak_ignored_processes: vec!["foo.exe".to_owned()],
         };
 
         save_settings_to(&path, &custom).expect("save settings");

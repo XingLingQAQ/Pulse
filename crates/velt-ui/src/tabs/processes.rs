@@ -11,8 +11,8 @@ use velt_core::{
     now_unix_secs,
 };
 use velt_state::{
-    AppState, DrawerTab, LifecycleState, ProcessFilter, ProcessListItem, ProcessRow, SortColumn,
-    ViewMode,
+    AppState, DrawerTab, LeakKind, LifecycleState, ProcessFilter, ProcessListItem, ProcessRow,
+    SortColumn, ViewMode,
 };
 
 const KPI_LABEL_OFFSET_X: f32 = 11.0;
@@ -565,10 +565,12 @@ impl VeltUi {
         }
 
         let seg_r = Rect::new(cols_r.x - 8.0 - 96.0, ctrl_y, 96.0, 26.0);
+        let mut left_cluster_x = seg_r.x;
         if state.ctrl_frozen && !state.paused {
             let freeze_w = 122.0;
-            let freeze_x = seg_r.x - 10.0 - freeze_w;
+            let freeze_x = left_cluster_x - 10.0 - freeze_w;
             if freeze_x >= x + 6.0 {
+                left_cluster_x = freeze_x;
                 let freeze_r = Rect::new(freeze_x, ctrl_y + 1.0, freeze_w, 24.0);
                 self.painter.fill_rounded_rect(
                     freeze_r,
@@ -600,6 +602,59 @@ impl VeltUi {
                     TextAlign::Left,
                     t.text_2,
                 );
+            }
+        }
+        let leak_count = state.leak_alerts().len();
+        if leak_count > 0 {
+            let badge_w = 104.0;
+            let badge_x = left_cluster_x - 8.0 - badge_w;
+            if badge_x >= x + 6.0 {
+                let badge_r = Rect::new(badge_x, ctrl_y + 1.0, badge_w, 24.0);
+                let hovered = !self.any_overlay_open()
+                    && !self.col_menu_open
+                    && badge_r.contains(self.hover_pos.0, self.hover_pos.1);
+                let active = state.leak_filter_only;
+                self.painter.fill_rounded_rect(
+                    badge_r,
+                    12.0,
+                    D2D1_COLOR_F {
+                        r: t.amber.r,
+                        g: t.amber.g,
+                        b: t.amber.b,
+                        a: if active {
+                            0.22
+                        } else if hovered {
+                            0.16
+                        } else {
+                            0.10
+                        },
+                    },
+                );
+                self.painter.stroke_rounded_rect(
+                    badge_r,
+                    12.0,
+                    1.0,
+                    D2D1_COLOR_F {
+                        r: t.amber.r,
+                        g: t.amber.g,
+                        b: t.amber.b,
+                        a: if active { 0.65 } else { 0.38 },
+                    },
+                );
+                self.painter
+                    .fill_circle(badge_r.x + 10.0, badge_r.y + 12.0, 2.5, t.amber);
+                let lbl = format_text(&mut self.fmt_buf, format_args!("{leak_count} 项资源异常"));
+                self.painter.draw_text(
+                    lbl,
+                    Rect::new(badge_r.x + 17.0, badge_r.y, badge_r.w - 22.0, badge_r.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    if active { t.amber } else { t.text_1 },
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: badge_r,
+                    action: UiAction::ToggleLeakFilter,
+                });
             }
         }
         self.painter.fill_rounded_rect(seg_r, 7.0, t.track);
@@ -1670,7 +1725,7 @@ impl VeltUi {
             return;
         }
         match state.drawer_tab {
-            DrawerTab::Overview => self.draw_drawer_overview(body_r, row),
+            DrawerTab::Overview => self.draw_drawer_overview(body_r, state, row),
             DrawerTab::Modules => self.draw_drawer_modules(body_r),
             DrawerTab::ThreadsHandles => self.draw_drawer_threads_and_handles(body_r, row),
         }
@@ -1681,7 +1736,7 @@ impl VeltUi {
             .draw_drawer_scrollbar(&self.painter, self.theme, list_r, content_h);
     }
 
-    pub(crate) fn draw_drawer_overview(&mut self, r: Rect, row: &ProcessRow) {
+    pub(crate) fn draw_drawer_overview(&mut self, r: Rect, state: &AppState, row: &ProcessRow) {
         let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
         let time_key = (row.create_time, now_unix_secs());
@@ -1700,8 +1755,10 @@ impl VeltUi {
             .map(|d| d.system_affinity_mask.count_ones().min(16) as usize)
             .unwrap_or(8);
         let core_rows = cores.div_ceil(4);
+        let leak_alert = state.leak_alert_for(row.pid);
+        let leak_card_h = if leak_alert.is_some() { 94.0 } else { 0.0 };
         let cw = (r.w - 16.0).max(80.0);
-        let content_h = 466.0 + core_rows as f32 * 30.0 + 16.0;
+        let content_h = 466.0 + leak_card_h + core_rows as f32 * 30.0 + 16.0;
         self.drawer_scroll.viewport = r;
         self.drawer_scroll.content_h = content_h;
         self.clamp_drawer_scroll(r.h, content_h);
@@ -1713,6 +1770,97 @@ impl VeltUi {
 
         let mut y = r.y - self.drawer_scroll.offset;
         let mut buf = std::mem::take(&mut self.fmt_buf);
+
+        if let Some(alert) = leak_alert {
+            let card_r = Rect::new(r.x, y, cw, 84.0);
+            self.painter.fill_rounded_rect(
+                card_r,
+                8.0,
+                D2D1_COLOR_F {
+                    r: t.amber.r,
+                    g: t.amber.g,
+                    b: t.amber.b,
+                    a: 0.09,
+                },
+            );
+            self.painter.stroke_rounded_rect(
+                card_r,
+                8.0,
+                1.0,
+                D2D1_COLOR_F {
+                    r: t.amber.r,
+                    g: t.amber.g,
+                    b: t.amber.b,
+                    a: 0.35,
+                },
+            );
+            let title_txt =
+                format_text(&mut buf, format_args!("资源异常 · {}", alert.kind.label()));
+            self.painter.draw_text(
+                title_txt,
+                Rect::new(card_r.x + 10.0, card_r.y + 8.0, card_r.w - 20.0, 16.0),
+                FontStyle::BodyMedium,
+                TextAlign::Left,
+                t.amber,
+            );
+            label_buf.clear();
+            match alert.kind {
+                LeakKind::Memory => {
+                    let _ = write!(label_buf, "{} 次采样单调上升 · ", alert.consecutive_samples);
+                    write_mem(&mut label_buf, alert.baseline_value);
+                    label_buf.push_str(" → ");
+                    write_mem(&mut label_buf, alert.current_value);
+                    label_buf.push_str(" (+");
+                    write_mem(&mut label_buf, alert.delta_value);
+                    label_buf.push(')');
+                }
+                LeakKind::Handles => {
+                    let _ = write!(
+                        label_buf,
+                        "{} 次采样单调上升 · {} → {} (+{} 句柄)",
+                        alert.consecutive_samples,
+                        alert.baseline_value,
+                        alert.current_value,
+                        alert.delta_value
+                    );
+                }
+                LeakKind::ChildProcesses => {
+                    let _ = write!(
+                        label_buf,
+                        "{} 次采样累积 · {} → {} (+{} 个子进程)",
+                        alert.consecutive_samples,
+                        alert.baseline_value,
+                        alert.current_value,
+                        alert.delta_value
+                    );
+                }
+            }
+            self.painter.draw_text(
+                &label_buf,
+                Rect::new(card_r.x + 10.0, card_r.y + 27.0, card_r.w - 20.0, 16.0),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                t.text_2,
+            );
+            let btn_w = ((card_r.w - 28.0) * 0.5).max(80.0);
+            let trim_r = Rect::new(card_r.x + 10.0, card_r.y + 50.0, btn_w, 24.0);
+            let ignore_r = Rect::new(trim_r.x + btn_w + 8.0, card_r.y + 50.0, btn_w, 24.0);
+            self.draw_outline_btn(
+                trim_r,
+                "一键修剪内存",
+                false,
+                false,
+                UiAction::EmptyWorkingSetPid(row.pid),
+            );
+            self.draw_outline_btn(
+                ignore_r,
+                "忽略此程序",
+                false,
+                false,
+                UiAction::IgnoreLeakProcessPid(row.pid),
+            );
+            y += leak_card_h;
+        }
 
         let c3_w = cw / 3.0;
         let user_str = if row.user.is_empty() {

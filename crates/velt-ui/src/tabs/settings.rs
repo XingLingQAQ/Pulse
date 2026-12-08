@@ -1262,7 +1262,96 @@ impl VeltUi {
                     ry = rows_y + rules.len() as f32 * 46.0;
                     self.rules = rules;
                 }
-                y = ry;
+                y = ry + 18.0;
+
+                self.painter.draw_text(
+                    "资源与内存泄漏检测",
+                    Rect::new(px, y, pw, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_3,
+                );
+                y += 22.0;
+
+                let ignored_rows_h = if self.leak_ignored_processes.is_empty() {
+                    44.0
+                } else {
+                    self.leak_ignored_processes.len() as f32 * 42.0
+                };
+                let leak_card_h = 58.0 + 42.0 + ignored_rows_h;
+                let leak_card = Rect::new(px, y, pw, leak_card_h);
+                self.painter.fill_rounded_rect(leak_card, 10.0, t.panel);
+                self.painter
+                    .stroke_rounded_rect(leak_card, 10.0, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, y, pw, 58.0),
+                    "开启资源泄漏检测",
+                    "持续监测内存、句柄单调增长与子进程异常堆积，并在进程页提示",
+                    self.leak_detection_enabled,
+                    UiAction::ToggleLeakDetection,
+                );
+                let mut ly = y + 58.0;
+                self.painter
+                    .draw_line(px, ly + 0.5, px + pw, ly + 0.5, 1.0, t.border);
+
+                self.painter.draw_text(
+                    "已忽略程序列表",
+                    Rect::new(px + 16.0, ly, pw - 130.0, 42.0),
+                    FontStyle::BodyMedium,
+                    TextAlign::Left,
+                    t.text_1,
+                );
+                if !self.leak_ignored_processes.is_empty() {
+                    let restore_all_r = Rect::new(px + pw - 96.0, ly + 8.0, 80.0, 26.0);
+                    self.draw_outline_btn(
+                        restore_all_r,
+                        "全部恢复",
+                        false,
+                        false,
+                        UiAction::RestoreAllLeakIgnored,
+                    );
+                }
+                ly += 42.0;
+                self.painter
+                    .draw_line(px, ly + 0.5, px + pw, ly + 0.5, 1.0, t.border);
+
+                if self.leak_ignored_processes.is_empty() {
+                    self.painter.draw_text(
+                        "暂无已忽略程序 · 可在异常进程详情页点击「忽略此程序」",
+                        Rect::new(px, ly, pw, 44.0),
+                        FontStyle::Small,
+                        TextAlign::Center,
+                        t.text_3,
+                    );
+                    ly += 44.0;
+                } else {
+                    let ignored = std::mem::take(&mut self.leak_ignored_processes);
+                    for (idx, proc_name) in ignored.iter().enumerate() {
+                        if idx > 0 {
+                            self.painter
+                                .draw_line(px, ly + 0.5, px + pw, ly + 0.5, 1.0, t.border);
+                        }
+                        self.painter.draw_text(
+                            proc_name,
+                            Rect::new(px + 16.0, ly, pw - 120.0, 42.0),
+                            FontStyle::Mono,
+                            TextAlign::Left,
+                            t.text_1,
+                        );
+                        let restore_r = Rect::new(px + pw - 78.0, ly + 8.0, 62.0, 26.0);
+                        self.draw_outline_btn(
+                            restore_r,
+                            "恢复",
+                            false,
+                            false,
+                            UiAction::RestoreLeakIgnored(idx),
+                        );
+                        ly += 42.0;
+                    }
+                    self.leak_ignored_processes = ignored;
+                }
+                y = ly;
             }
         }
         self.list_scroll.content_h = (y + 24.0) - (scroll_body.y - self.list_scroll.offset);

@@ -7,6 +7,9 @@ use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+pub mod leak;
+pub use leak::{LeakAlert, LeakDetector, LeakKind};
+
 use velt_core::{
     CoreError, DiskSample, GpuAdapterSample, ListeningPort, NetworkAdapterSample, ProcessCategory,
     ProcessGroup, ProcessSample, ServiceInfo, SessionState, SystemCollector, SystemSnapshot,
@@ -581,6 +584,8 @@ pub struct AppState {
     pub view_rev: u64,
     pub latest: Option<Arc<SystemSnapshot>>,
     deferred_snapshot: Option<Arc<SystemSnapshot>>,
+    pub leak_detector: LeakDetector,
+    pub leak_filter_only: bool,
 }
 
 impl Default for AppState {
@@ -623,7 +628,29 @@ impl AppState {
             view_rev: 0,
             latest: None,
             deferred_snapshot: None,
+            leak_detector: LeakDetector::new(),
+            leak_filter_only: false,
         }
+    }
+
+    pub fn leak_alerts(&self) -> &[LeakAlert] {
+        self.leak_detector.alerts()
+    }
+
+    pub fn leak_alert_for(&self, pid: u32) -> Option<&LeakAlert> {
+        self.leak_detector.alert_for(pid)
+    }
+
+    pub fn toggle_leak_filter(&mut self) -> bool {
+        self.leak_filter_only = !self.leak_filter_only;
+        if self.leak_filter_only {
+            self.filter = ProcessFilter::All;
+            if let Some(first_pid) = self.leak_detector.alerts().first().map(|a| a.pid) {
+                self.reveal_process(first_pid);
+            }
+        }
+        self.view_rev = self.view_rev.wrapping_add(1);
+        self.leak_filter_only
     }
 
     pub fn set_ctrl_frozen(&mut self, frozen: bool) -> bool {
@@ -898,6 +925,12 @@ impl AppState {
             self.initialized_lifecycle = true;
         }
 
+        if !self.latest.as_ref().is_some_and(|_| false) {
+            self.leak_detector.update(&snapshot.processes);
+        }
+        if self.leak_filter_only && self.leak_detector.alerts().is_empty() {
+            self.leak_filter_only = false;
+        }
         self.latest = Some(snapshot);
     }
 
@@ -951,7 +984,15 @@ impl AppState {
                         .primary_port
                         .is_some_and(|p| p.to_string().contains(&query))
             };
-            matches_filter && matches_query
+            let matches_leak = !self.leak_filter_only
+                || self.leak_detector.alert_for(row.pid).is_some()
+                || (self.mode == ViewMode::Normal
+                    && self
+                        .leak_detector
+                        .alerts()
+                        .iter()
+                        .any(|a| a.name.eq_ignore_ascii_case(&row.name)));
+            matches_filter && matches_query && matches_leak
         });
         sort_rows(&mut rows, self.sort, self.sort_asc);
         if self.mode == ViewMode::Pro && self.tree_view {

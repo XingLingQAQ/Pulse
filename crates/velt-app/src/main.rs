@@ -1928,6 +1928,14 @@ impl WindowHandler for VeltApp {
                 ui.row_density = settings_copy.row_density;
                 ui.sample_interval_ms = settings_copy.sample_interval_ms;
                 ui.cpu_use_utility = settings_copy.cpu_use_utility;
+                ui.leak_detection_enabled = settings_copy.leak_detection_enabled;
+                ui.leak_ignored_processes = settings_copy.leak_ignored_processes.clone();
+                self.state
+                    .leak_detector
+                    .set_enabled(settings_copy.leak_detection_enabled);
+                self.state
+                    .leak_detector
+                    .set_ignored_names(settings_copy.leak_ignored_processes.clone());
                 self.state
                     .select_net_adapter(settings_copy.selected_net_adapter_luid);
                 ui.close_behavior = settings_copy.close_behavior;

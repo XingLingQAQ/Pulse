@@ -83,6 +83,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::SetFilter(filter) => {
             app.state.filter = *filter;
+            app.state.leak_filter_only = false;
             if let Some(ui) = &mut app.ui {
                 ui.reset_scroll();
             }
