@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
     D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DASH_STYLE_CUSTOM,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_HARDWARE,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
@@ -640,7 +640,7 @@ impl Painter {
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
             pixelSize: D2D_SIZE_U { width, height },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
 
         let make_props = |rt_type| D2D1_RENDER_TARGET_PROPERTIES {
@@ -716,10 +716,26 @@ impl Painter {
 
     pub fn begin(&mut self, hwnd: HWND, clear_color: D2D1_COLOR_F) -> windows_core::Result<()> {
         self.ensure_target(hwnd)?;
+        let mut rc = RECT::default();
+        // SAFETY: hwnd is a valid window handle and rc is stack-allocated.
+        if unsafe { GetClientRect(hwnd, &mut rc).is_ok() } {
+            let cw = (rc.right - rc.left).max(0) as u32;
+            let ch = (rc.bottom - rc.top).max(0) as u32;
+            if cw > 0 && ch > 0 && self.pixel_size != (cw, ch) {
+                self.resize(cw, ch);
+                self.ensure_target(hwnd)?;
+            }
+        }
         self.aa_mode.set(None);
         if let Some(target) = &self.target {
+            let (mut dx, mut dy) = (0.0f32, 0.0f32);
             // SAFETY: target is a live ID2D1HwndRenderTarget; BeginDraw/Clear are paired with end().
             unsafe {
+                target.GetDpi(&mut dx, &mut dy);
+                let target_dpi = self.dpi.max(96) as f32;
+                if (dx - target_dpi).abs() > 0.01 || (dy - target_dpi).abs() > 0.01 {
+                    target.SetDpi(target_dpi, target_dpi);
+                }
                 target.BeginDraw();
                 target.Clear(Some(&clear_color));
             }
@@ -822,6 +838,45 @@ impl Painter {
                     width,
                     None,
                 );
+            }
+        }
+    }
+
+    pub fn draw_chevron(&self, rect: Rect, expanded: bool, color: D2D1_COLOR_F) {
+        if let Some((target, brush)) = self.set_color(color) {
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let cx = (rect.x + rect.w * 0.5).round();
+            let cy = (rect.y + rect.h * 0.5).round();
+            let stroke_style = self.round_style.as_ref();
+            let (p0, p1, p2) = if expanded {
+                (
+                    Vector2 {
+                        X: cx - 4.2,
+                        Y: cy - 2.0,
+                    },
+                    Vector2 { X: cx, Y: cy + 2.4 },
+                    Vector2 {
+                        X: cx + 4.2,
+                        Y: cy - 2.0,
+                    },
+                )
+            } else {
+                (
+                    Vector2 {
+                        X: cx - 2.0,
+                        Y: cy - 4.2,
+                    },
+                    Vector2 { X: cx + 2.4, Y: cy },
+                    Vector2 {
+                        X: cx - 2.0,
+                        Y: cy + 4.2,
+                    },
+                )
+            };
+            // SAFETY: target, brush, and optional round_style are live resources from the same factory/target.
+            unsafe {
+                target.DrawLine(p0, p1, brush, 1.75, stroke_style);
+                target.DrawLine(p1, p2, brush, 1.75, stroke_style);
             }
         }
     }

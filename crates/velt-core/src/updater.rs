@@ -19,6 +19,7 @@ const GITHUB_LATEST_RELEASE_URL: &str =
 const GITHUB_LATEST_WEB_URL: &str = "https://github.com/XingLingQAQ/Velt/releases/latest";
 const GITHUB_TAGS_URL: &str = "https://api.github.com/repos/XingLingQAQ/Velt/tags?per_page=5";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -462,7 +463,12 @@ pub fn download_and_apply_update(download_url: &str) -> Result<PathBuf, String> 
 const TASKMGR_IFEO_REG_PATH: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
 
-fn build_self_replace_script(current_exe: &Path, new_exe: &Path, sync_ifeo: bool) -> String {
+fn build_self_replace_script(
+    current_exe: &Path,
+    new_exe: &Path,
+    sync_ifeo: bool,
+    old_pid: u32,
+) -> String {
     let cur = current_exe.display();
     let new = new_exe.display();
     let bak = format!("{cur}.bak");
@@ -496,9 +502,10 @@ fn build_self_replace_script(current_exe: &Path, new_exe: &Path, sync_ifeo: bool
          :replace\r\n\
          move /Y \"{new}\" \"{cur}\" >nul 2>&1\r\n\
          if errorlevel 1 goto rollback\r\n\
-         del /F /Q \"{bak}\" >nul 2>&1\r\n\
          {ifeo_sync_cmd}\
-         start \"\" \"{cur}\"\r\n\
+         start \"\" \"{cur}\" --takeover-pid {old_pid}\r\n\
+         ping -n 2 127.0.0.1 >nul\r\n\
+         del /F /Q \"{bak}\" >nul 2>&1\r\n\
          del \"%~f0\" >nul 2>&1\r\n\
          exit /b 0\r\n\
          :rollback\r\n\
@@ -516,12 +523,12 @@ fn schedule_self_replace(
 ) -> Result<(), String> {
     let script_path = update_dir.join("apply-update.cmd");
     let sync_ifeo = crate::ifeo::is_taskmgr_replaced_by_any_velt();
-    let script = build_self_replace_script(current_exe, new_exe, sync_ifeo);
+    let script = build_self_replace_script(current_exe, new_exe, sync_ifeo, std::process::id());
     fs::write(&script_path, script).map_err(|e| e.to_string())?;
 
     Command::new("cmd.exe")
         .args(["/C", &script_path.to_string_lossy()])
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -608,12 +615,16 @@ mod tests {
             Path::new(r"C:\Program Files\Velt\velt.exe"),
             Path::new(r"C:\Temp\velt-new.exe"),
             false,
+            4242,
         );
         assert!(script.contains(
             r#"move /Y "C:\Program Files\Velt\velt.exe" "C:\Program Files\Velt\velt.exe.bak""#
         ));
         assert!(
             script.contains(r#"move /Y "C:\Temp\velt-new.exe" "C:\Program Files\Velt\velt.exe""#)
+        );
+        assert!(
+            script.contains(r#"start "" "C:\Program Files\Velt\velt.exe" --takeover-pid 4242"#)
         );
         assert!(script.contains("if errorlevel 1 goto rollback"));
         assert!(script.contains(
@@ -630,10 +641,14 @@ mod tests {
             Path::new(r"C:\Program Files\Velt\velt.exe"),
             Path::new(r"C:\Temp\velt-new.exe"),
             true,
+            9001,
         );
         assert!(script.contains(
             r#"reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe" /v Debugger /t REG_SZ /d "\"C:\Program Files\Velt\velt.exe\"" /f >nul 2>&1"#
         ));
+        assert!(
+            script.contains(r#"start "" "C:\Program Files\Velt\velt.exe" --takeover-pid 9001"#)
+        );
         assert!(script.contains(
             r#"if not exist "C:\Program Files\Velt\velt.exe" reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe" /v Debugger /f >nul 2>&1"#
         ));

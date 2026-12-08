@@ -351,7 +351,7 @@ fn scrolled_grouped_process_list_frames_do_not_allocate() -> Result<(), Box<dyn 
         // Warm caches across the full scroll range.
         ui.paint(hwnd, &state);
         while ui.scroll(-1.0, 0) {
-            ui.scroll_offset = ui.scroll_target;
+            ui.list_scroll.offset = ui.list_scroll.target;
             ui.paint(hwnd, &state);
         }
         assert!(ui.scroll_to_edge(false, 0));

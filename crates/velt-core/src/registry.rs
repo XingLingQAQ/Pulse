@@ -110,17 +110,14 @@ pub(super) fn wide_name(name: &str) -> Result<Vec<u16>, CoreError> {
     Ok(name.encode_utf16().chain(Some(0)).collect())
 }
 
-pub(super) fn decode_string(data: &[u8]) -> Result<String, CoreError> {
-    if !data.len().is_multiple_of(2) {
-        return Err(CoreError::Win32(ERROR_INVALID_DATA.0));
-    }
+pub(super) fn decode_string(data: &[u8]) -> String {
     let units: Vec<_> = data
         .as_chunks::<2>()
         .0
         .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect();
-    Ok(decode_utf16_nul(&units))
+    decode_utf16_nul(&units)
 }
 
 pub(super) fn is_missing(status: WIN32_ERROR) -> bool {

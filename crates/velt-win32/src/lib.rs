@@ -26,7 +26,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, DEVMODEW, DeleteObject, ENUM_CURRENT_SETTINGS, EndPaint,
     EnumDisplaySettingsW, GetMonitorInfoW, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    ScreenToClient,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{
@@ -77,8 +78,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON,
     IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_SHARED,
     LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, MSGFLT_ALLOW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SC_MAXIMIZE, SC_RESTORE,
-    SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
+    MessageBoxW, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW, SC_MAXIMIZE,
+    SC_RESTORE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
@@ -546,6 +547,28 @@ pub fn restore_and_focus_window(hwnd: HWND) {
     }
 }
 
+pub fn init_dpi_awareness() {
+    // SAFETY: Setting Per-Monitor V2 DPI awareness before any window/DPI query is safe and idempotent.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub(crate) fn physical_to_dip(coord: i16, dpi: u32) -> f32 {
+    let scale = dpi.max(96) as f32 / 96.0;
+    coord as f32 / scale
+}
+
+pub(crate) fn dip_to_physical(dip: f32, dpi: u32) -> i32 {
+    let scale = dpi.max(96) as f32 / 96.0;
+    (dip * scale).round() as i32
+}
+
+pub fn is_window_maximized(hwnd: HWND) -> bool {
+    // SAFETY: hwnd is a valid window handle on the UI thread.
+    unsafe { IsZoomed(hwnd).as_bool() }
+}
+
 pub fn toggle_maximize_window(hwnd: HWND) {
     // SAFETY: hwnd is a valid window handle on the UI thread.
     unsafe {
@@ -755,16 +778,18 @@ pub fn close_and_wait_takeover(old_pid: u32) -> Option<SingleInstanceGuard> {
         windows_core::BOOL(1)
     }
 
-    // SAFETY: EnumWindows + OpenProcess(PROCESS_SYNCHRONIZE) + WaitForSingleObject are safe on valid PIDs.
-    unsafe {
-        let _ = EnumWindows(Some(enum_close_cb), LPARAM(old_pid as isize));
-        if let Ok(proc_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) {
-            let _ = WaitForSingleObject(proc_handle, 3000);
-            let _ = CloseHandle(proc_handle);
+    if old_pid != 0 && old_pid != std::process::id() {
+        // SAFETY: EnumWindows + OpenProcess(PROCESS_SYNCHRONIZE) + WaitForSingleObject are safe on valid PIDs.
+        unsafe {
+            let _ = EnumWindows(Some(enum_close_cb), LPARAM(old_pid as isize));
+            if let Ok(proc_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) {
+                let _ = WaitForSingleObject(proc_handle, 5000);
+                let _ = CloseHandle(proc_handle);
+            }
         }
     }
 
-    for _ in 0..10 {
+    for _ in 0..20 {
         if let Some(guard) = try_acquire_single_instance() {
             return Some(guard);
         }
@@ -1179,7 +1204,29 @@ pub fn launch_native_taskmgr() -> bool {
 
 /// Computes the centered `(x, y)` origin inside `work` for a window of size `(win_w, win_h)`,
 /// clamping to `work.left`/`work.top` when the window exceeds the work area.
-pub fn center_in_work_area(work: RECT, win_w: i32, win_h: i32) -> (i32, i32) {
+pub(crate) fn compute_maximized_minmax(monitor: RECT, work: RECT) -> (POINT, POINT) {
+    (
+        POINT {
+            x: work.left - monitor.left,
+            y: work.top - monitor.top,
+        },
+        POINT {
+            x: (work.right - work.left).max(1),
+            y: (work.bottom - work.top).max(1),
+        },
+    )
+}
+
+pub(crate) fn clamp_maximized_client_rect(proposed: RECT, work: RECT) -> RECT {
+    RECT {
+        left: proposed.left.max(work.left),
+        top: proposed.top.max(work.top),
+        right: proposed.right.min(work.right),
+        bottom: proposed.bottom.min(work.bottom),
+    }
+}
+
+fn center_in_work_area(work: RECT, win_w: i32, win_h: i32) -> (i32, i32) {
     let work_w = (work.right - work.left).max(0);
     let work_h = (work.bottom - work.top).max(0);
     let x = work.left + ((work_w - win_w) / 2).max(0);
@@ -1189,10 +1236,9 @@ pub fn center_in_work_area(work: RECT, win_w: i32, win_h: i32) -> (i32, i32) {
 
 /// Creates the borderless main window, initializes DWM/tray/IME, and runs the Win32 message loop.
 pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows_core::Result<()> {
-    // SAFETY: Standard Win32 process DPI awareness and window class registration.
+    init_dpi_awareness();
+    // SAFETY: Standard Win32 window class registration and message loop.
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
         let hinstance = GetModuleHandleW(None)?;
         let class_name = to_wide("VeltMainWindowClass");
         let title_wide = to_wide(&config.title);
@@ -1408,7 +1454,26 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
     };
 
     match msg {
-        WM_NCCALCSIZE => LRESULT(0),
+        WM_NCCALCSIZE => {
+            // SAFETY: hwnd is valid; when wparam != 0 Win32 passes a valid NCCALCSIZE_PARAMS pointer.
+            if wparam.0 != 0 && unsafe { IsZoomed(hwnd).as_bool() } {
+                // SAFETY: wparam != 0 guarantees lparam points to a valid NCCALCSIZE_PARAMS struct.
+                let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+                // SAFETY: params.rgrc[0] is a valid RECT initialized by Win32.
+                let hmon = unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST) };
+                if !hmon.is_invalid() {
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    // SAFETY: mi.cbSize is initialized above.
+                    if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+                        params.rgrc[0] = clamp_maximized_client_rect(params.rgrc[0], mi.rcWork);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_GETMINMAXINFO => {
             // SAFETY: Win32 passes a valid MINMAXINFO pointer in lparam for WM_GETMINMAXINFO.
@@ -1418,6 +1483,21 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             let scale = state.dpi.get().max(96) as f32 / 96.0;
             mmi.ptMinTrackSize.x = (state.min_width as f32 * scale).round() as i32;
             mmi.ptMinTrackSize.y = (state.min_height as f32 * scale).round() as i32;
+            // SAFETY: hwnd is a valid window handle and mi.cbSize is initialized.
+            unsafe {
+                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if !hmon.is_invalid() {
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                        let (max_pos, max_size) = compute_maximized_minmax(mi.rcMonitor, mi.rcWork);
+                        mmi.ptMaxPosition = max_pos;
+                        mmi.ptMaxSize = max_size;
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_NCHITTEST => {
@@ -1482,9 +1562,19 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             if wparam.0 != SIZE_MINIMIZED as usize {
                 let width = (lparam.0 & 0xFFFF) as u32;
                 let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                let dpi = state.dpi.get();
-                if width > 0 && height > 0 && state.size.get() != (width, height, dpi) {
-                    state.size.set((width, height, dpi));
+                // SAFETY: hwnd is a valid window handle on the UI thread.
+                let live_dpi = unsafe { GetDpiForWindow(hwnd) };
+                let resolved_dpi = if live_dpi >= 96 {
+                    live_dpi
+                } else {
+                    state.dpi.get().max(96)
+                };
+                if resolved_dpi != state.dpi.get() {
+                    state.dpi.set(resolved_dpi);
+                    state.with_handler(hwnd, |handler| handler.on_dpi_changed(hwnd, resolved_dpi));
+                }
+                if width > 0 && height > 0 && state.size.get() != (width, height, resolved_dpi) {
+                    state.size.set((width, height, resolved_dpi));
                     state.with_handler(hwnd, |handler| handler.on_resize(hwnd, width, height));
                 }
             }
@@ -1551,8 +1641,8 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             if let Ok(handler) = state.handler.try_borrow()
                 && let Some((lx, ly)) = handler.ime_position()
             {
-                let scale = state.dpi.get() as f32 / 96.0;
-                update_ime_candidate_pos(hwnd, (lx * scale) as i32, (ly * scale) as i32);
+                let dpi = state.dpi.get();
+                update_ime_candidate_pos(hwnd, dip_to_physical(lx, dpi), dip_to_physical(ly, dpi));
             }
             // SAFETY: Standard Win32 IME default processing after positioning the candidate window.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1579,37 +1669,37 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let scale = state.dpi.get() as f32 / 96.0;
-            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
-            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            let dpi = state.dpi.get();
+            let x = physical_to_dip((lparam.0 & 0xFFFF) as i16, dpi);
+            let y = physical_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16, dpi);
             state.with_handler(hwnd, |handler| handler.on_mouse_move(hwnd, x, y));
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let scale = state.dpi.get() as f32 / 96.0;
-            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
-            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            let dpi = state.dpi.get();
+            let x = physical_to_dip((lparam.0 & 0xFFFF) as i16, dpi);
+            let y = physical_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16, dpi);
             state.with_handler(hwnd, |handler| handler.on_mouse_down(hwnd, x, y));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let scale = state.dpi.get() as f32 / 96.0;
-            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
-            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            let dpi = state.dpi.get();
+            let x = physical_to_dip((lparam.0 & 0xFFFF) as i16, dpi);
+            let y = physical_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16, dpi);
             state.with_handler(hwnd, |handler| handler.on_mouse_up(hwnd, x, y));
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let scale = state.dpi.get() as f32 / 96.0;
-            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
-            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            let dpi = state.dpi.get();
+            let x = physical_to_dip((lparam.0 & 0xFFFF) as i16, dpi);
+            let y = physical_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16, dpi);
             state.with_handler(hwnd, |handler| handler.on_mouse_right_up(hwnd, x, y));
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            let scale = state.dpi.get() as f32 / 96.0;
-            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
-            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            let dpi = state.dpi.get();
+            let x = physical_to_dip((lparam.0 & 0xFFFF) as i16, dpi);
+            let y = physical_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16, dpi);
             state.with_handler(hwnd, |handler| handler.on_mouse_double_click(hwnd, x, y));
             LRESULT(0)
         }
@@ -2016,5 +2106,73 @@ mod tests {
             bottom: 648,
         };
         assert_eq!(center_in_work_area(small_work, 1240, 780), (100, 48));
+    }
+
+    #[test]
+    fn maximized_minmax_respects_work_area_on_primary_and_secondary_monitors() {
+        let primary_mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let primary_work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let (pos, size) = compute_maximized_minmax(primary_mon, primary_work);
+        assert_eq!((pos.x, pos.y), (0, 0));
+        assert_eq!((size.x, size.y), (1920, 1032));
+
+        let left_top_taskbar_mon = RECT {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1440,
+        };
+        let left_top_taskbar_work = RECT {
+            left: -2560,
+            top: 48,
+            right: -60,
+            bottom: 1440,
+        };
+        let (pos2, size2) = compute_maximized_minmax(left_top_taskbar_mon, left_top_taskbar_work);
+        assert_eq!((pos2.x, pos2.y), (0, 48));
+        assert_eq!((size2.x, size2.y), (2500, 1392));
+    }
+
+    #[test]
+    fn clamp_maximized_client_rect_trims_invisible_resize_frame() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let proposed_with_frame = RECT {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 1040,
+        };
+        let clamped = clamp_maximized_client_rect(proposed_with_frame, work);
+        assert_eq!(clamped.left, 0);
+        assert_eq!(clamped.top, 0);
+        assert_eq!(clamped.right, 1920);
+        assert_eq!(clamped.bottom, 1032);
+    }
+
+    #[test]
+    fn dpi_coordinate_conversions_round_trip_across_scales() {
+        for dpi in [96u32, 120, 144, 192] {
+            let dip = physical_to_dip(1500, dpi);
+            let phys = dip_to_physical(dip, dpi);
+            assert_eq!(phys, 1500);
+        }
+        assert!((physical_to_dip(144, 144) - 96.0).abs() < 0.01);
+        assert!((physical_to_dip(192, 192) - 96.0).abs() < 0.01);
+        assert!((physical_to_dip(120, 120) - 96.0).abs() < 0.01);
     }
 }

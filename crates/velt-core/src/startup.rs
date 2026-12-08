@@ -40,16 +40,20 @@ pub fn list_startup_items() -> Result<Vec<StartupItem>, CoreError> {
         (HKEY_CURRENT_USER, StartupSource::RegistryCurrentUser),
         (HKEY_LOCAL_MACHINE, StartupSource::RegistryLocalMachine),
     ] {
-        if let Some(run) = RegistryKey::open(root, RUN, KEY_QUERY_VALUE)? {
-            let approved = RegistryKey::open(root, APPROVED_RUN, KEY_QUERY_VALUE)?;
-            collect_registry_items(&run, approved.as_ref(), source, &mut items)?;
+        if let Ok(Some(run)) = RegistryKey::open(root, RUN, KEY_QUERY_VALUE) {
+            let approved = RegistryKey::open(root, APPROVED_RUN, KEY_QUERY_VALUE)
+                .ok()
+                .flatten();
+            let _ = collect_registry_items(&run, approved.as_ref(), source, &mut items);
         }
     }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let folder =
             PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup");
-        let approved = RegistryKey::open(HKEY_CURRENT_USER, APPROVED_FOLDER, KEY_QUERY_VALUE)?;
-        collect_folder_items(&folder, approved.as_ref(), &mut items)?;
+        let approved = RegistryKey::open(HKEY_CURRENT_USER, APPROVED_FOLDER, KEY_QUERY_VALUE)
+            .ok()
+            .flatten();
+        let _ = collect_folder_items(&folder, approved.as_ref(), &mut items);
     }
     sort_items(&mut items);
     Ok(items)
@@ -86,22 +90,29 @@ fn collect_registry_items(
             name.resize(name.len() * 2, 0);
             continue;
         }
+        if status == ERROR_INVALID_DATA {
+            index += 1;
+            continue;
+        }
         status.ok().map_err(|_| registry::error(status))?;
-        let units = name
-            .get(..length as usize)
-            .ok_or(CoreError::Win32(ERROR_INVALID_DATA.0))?;
+        let Some(units) = name.get(..length as usize) else {
+            index += 1;
+            continue;
+        };
         let name = String::from_utf16_lossy(units);
-        if let Some((kind, data)) = run.value(&name)?
-            && (kind == REG_SZ || kind == REG_EXPAND_SZ)
-        {
+        let Ok(Some((kind, data))) = run.value(&name) else {
+            index += 1;
+            continue;
+        };
+        if kind == REG_SZ || kind == REG_EXPAND_SZ {
             let hive = match source {
                 StartupSource::RegistryLocalMachine => "HKLM",
                 _ => "HKCU",
             };
             items.push(StartupItem {
                 id: format!("{hive}\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\{name}"),
-                command: decode_string(&data)?,
-                enabled: read_enabled(approved, &name)?,
+                command: decode_string(&data),
+                enabled: read_enabled(approved, &name),
                 name,
                 source,
             });
@@ -121,18 +132,24 @@ fn collect_folder_items(
         Err(error) => return Err(io_error(error)),
     };
     for entry in entries {
-        let entry = entry.map_err(io_error)?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.eq_ignore_ascii_case("desktop.ini")
-            || !entry.file_type().map_err(io_error)?.is_file()
-        {
+        if name.eq_ignore_ascii_case("desktop.ini") {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
             continue;
         }
         let path = entry.path().to_string_lossy().into_owned();
         items.push(StartupItem {
             id: path.clone(),
             command: path,
-            enabled: read_enabled(approved, &name)?,
+            enabled: read_enabled(approved, &name),
             name,
             source: StartupSource::StartupFolder,
         });
@@ -140,13 +157,10 @@ fn collect_folder_items(
     Ok(())
 }
 
-fn read_enabled(approved: Option<&RegistryKey>, name: &str) -> Result<bool, CoreError> {
-    let Some(approved) = approved else {
-        return Ok(true);
-    };
-    Ok(approved
-        .value(name)?
-        .is_none_or(|(kind, data)| approval_enabled(kind, &data)))
+fn read_enabled(approved: Option<&RegistryKey>, name: &str) -> bool {
+    approved
+        .and_then(|key| key.value(name).ok().flatten())
+        .is_none_or(|(kind, data)| approval_enabled(kind, &data))
 }
 
 fn approval_enabled(kind: REG_VALUE_TYPE, data: &[u8]) -> bool {
