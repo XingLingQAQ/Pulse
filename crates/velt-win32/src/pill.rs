@@ -1,5 +1,6 @@
 //! Win32 floating pill window management, monitor edge snapping, and taskbar docking.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,14 +72,33 @@ pub trait PillHandler: 'static {
 }
 
 struct PillState<P: PillHandler> {
-    handler: P,
-    dpi: u32,
-    dragging: bool,
-    moved_during_drag: bool,
-    tracking_leave: bool,
-    drag_start_cursor: POINT,
-    drag_start_win: POINT,
+    handler: RefCell<P>,
+    dpi: Cell<u32>,
+    dragging: Cell<bool>,
+    moved_during_drag: Cell<bool>,
+    tracking_leave: Cell<bool>,
+    drag_start_cursor: Cell<POINT>,
+    drag_start_win: Cell<POINT>,
     adopted: Arc<AtomicBool>,
+    deferred_repaint: Cell<bool>,
+}
+
+impl<P: PillHandler> PillState<P> {
+    fn try_with_handler<R>(&self, f: impl FnOnce(&mut P) -> R) -> Option<R> {
+        let Ok(mut handler) = self.handler.try_borrow_mut() else {
+            return None;
+        };
+        Some(f(&mut handler))
+    }
+
+    fn with_handler(&self, hwnd: HWND, f: impl FnOnce(&mut P)) {
+        if let Ok(mut handler) = self.handler.try_borrow_mut() {
+            f(&mut handler);
+        }
+        if self.handler.try_borrow_mut().is_ok() && self.deferred_repaint.replace(false) {
+            super::invalidate(hwnd);
+        }
+    }
 }
 
 fn clamp_pos_to_nearest_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
@@ -132,14 +152,15 @@ pub fn create_pill_window<P: PillHandler>(
         };
         let adopted = Arc::new(AtomicBool::new(false));
         let state = Box::new(PillState {
-            handler,
-            dpi: 96,
-            dragging: false,
-            moved_during_drag: false,
-            tracking_leave: false,
-            drag_start_cursor: POINT::default(),
-            drag_start_win: POINT::default(),
+            handler: RefCell::new(handler),
+            dpi: Cell::new(96),
+            dragging: Cell::new(false),
+            moved_during_drag: Cell::new(false),
+            tracking_leave: Cell::new(false),
+            drag_start_cursor: Cell::new(POINT::default()),
+            drag_start_win: Cell::new(POINT::default()),
             adopted: Arc::clone(&adopted),
+            deferred_repaint: Cell::new(false),
         });
         let state_ptr = Box::into_raw(state);
 
@@ -170,17 +191,17 @@ pub fn create_pill_window<P: PillHandler>(
         set_pill_opacity(hwnd, opacity_pct);
 
         let dpi = GetDpiForWindow(hwnd);
-        if let Some(st) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PillState<P>).as_mut() {
+        if let Some(st) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PillState<P>).as_ref() {
             if dpi > 0 {
-                st.dpi = dpi;
-                st.handler.on_pill_dpi_changed(hwnd, dpi);
+                st.dpi.set(dpi);
+                st.with_handler(hwnd, |h| h.on_pill_dpi_changed(hwnd, dpi));
             }
             let mut client = RECT::default();
             if GetClientRect(hwnd, &mut client).is_ok() {
                 let cw = (client.right - client.left).max(0) as u32;
                 let ch = (client.bottom - client.top).max(0) as u32;
                 if cw > 0 && ch > 0 {
-                    st.handler.on_pill_size(hwnd, cw, ch);
+                    st.with_handler(hwnd, |h| h.on_pill_size(hwnd, cw, ch));
                 }
             }
         }
@@ -831,8 +852,9 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
         // SAFETY: state_ptr is null before WM_CREATE / after WM_DESTROY; forward to DefWindowProcW.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    // SAFETY: state_ptr is non-null and exclusively accessed on the UI thread until WM_DESTROY.
-    let state = unsafe { &mut *state_ptr };
+    // SAFETY: state_ptr is non-null on the UI thread until WM_DESTROY; shared ref + RefCell<P>
+    // prevents aliasing &mut UB across nested modal popup loops.
+    let state = unsafe { &*state_ptr };
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -841,7 +863,7 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
                 let w = (lparam.0 & 0xFFFF) as u32;
                 let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
                 if w > 0 && h > 0 {
-                    state.handler.on_pill_size(hwnd, w, h);
+                    state.with_handler(hwnd, |handler| handler.on_pill_size(hwnd, w, h));
                 }
             }
             LRESULT(0)
@@ -852,7 +874,12 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
             unsafe {
                 BeginPaint(hwnd, &mut ps);
             }
-            state.handler.on_pill_paint(hwnd);
+            if state
+                .try_with_handler(|handler| handler.on_pill_paint(hwnd))
+                .is_none()
+            {
+                state.deferred_repaint.set(true);
+            }
             // SAFETY: ps was initialized by BeginPaint for hwnd above.
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
@@ -878,18 +905,25 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
             // SAFETY: hwnd is a valid window handle on the UI thread.
             let actual_dpi = unsafe { GetDpiForWindow(hwnd) };
             let final_dpi = if actual_dpi > 0 { actual_dpi } else { dpi };
-            state.dpi = final_dpi;
-            state.handler.on_pill_dpi_changed(hwnd, final_dpi);
+            state.dpi.set(final_dpi);
+            state.with_handler(hwnd, |handler| handler.on_pill_dpi_changed(hwnd, final_dpi));
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let scale = state.dpi.max(96) as f32 / 96.0;
+            let scale = state.dpi.get().max(96) as f32 / 96.0;
             let lx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-            if state.handler.on_pill_quick_action(lx, ly) {
+            if state
+                .try_with_handler(|handler| handler.on_pill_quick_action(lx, ly))
+                .unwrap_or(false)
+            {
                 return LRESULT(0);
             }
-            if !state.handler.is_pill_locked() {
+            let locked = state
+                .handler
+                .try_borrow()
+                .is_ok_and(|handler| handler.is_pill_locked());
+            if !locked {
                 let mut cursor = POINT::default();
                 let mut rect = RECT::default();
                 // SAFETY: hwnd is valid and cursor/rect are stack-allocated Win32 structs.
@@ -898,18 +932,18 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
                     let _ = GetWindowRect(hwnd, &mut rect);
                     SetCapture(hwnd);
                 }
-                state.dragging = true;
-                state.moved_during_drag = false;
-                state.drag_start_cursor = cursor;
-                state.drag_start_win = POINT {
+                state.dragging.set(true);
+                state.moved_during_drag.set(false);
+                state.drag_start_cursor.set(cursor);
+                state.drag_start_win.set(POINT {
                     x: rect.left,
                     y: rect.top,
-                };
+                });
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            if !state.tracking_leave {
+            if !state.tracking_leave.get() {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -919,27 +953,29 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
                 // SAFETY: hwnd is valid and tme.cbSize matches TRACKMOUSEEVENT.
                 unsafe {
                     if TrackMouseEvent(&mut tme).is_ok() {
-                        state.tracking_leave = true;
+                        state.tracking_leave.set(true);
                     }
                 }
             }
-            let scale = state.dpi.max(96) as f32 / 96.0;
+            let scale = state.dpi.get().max(96) as f32 / 96.0;
             let lx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-            state.handler.on_pill_hover(hwnd, lx, ly);
+            state.with_handler(hwnd, |handler| handler.on_pill_hover(hwnd, lx, ly));
 
-            if state.dragging {
+            if state.dragging.get() {
                 let mut cursor = POINT::default();
                 // SAFETY: hwnd is valid and cursor is a stack-allocated POINT.
                 unsafe {
                     let _ = GetCursorPos(&mut cursor);
-                    let dx = cursor.x - state.drag_start_cursor.x;
-                    let dy = cursor.y - state.drag_start_cursor.y;
+                    let start_cursor = state.drag_start_cursor.get();
+                    let start_win = state.drag_start_win.get();
+                    let dx = cursor.x - start_cursor.x;
+                    let dy = cursor.y - start_cursor.y;
                     if dx.abs() > 2 || dy.abs() > 2 {
-                        state.moved_during_drag = true;
+                        state.moved_during_drag.set(true);
                     }
-                    let nx = state.drag_start_win.x + dx;
-                    let ny = state.drag_start_win.y + dy;
+                    let nx = start_win.x + dx;
+                    let ny = start_win.y + dy;
                     let _ = SetWindowPos(
                         hwnd,
                         None,
@@ -954,31 +990,29 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            state.tracking_leave = false;
-            state.handler.on_pill_mouse_leave(hwnd);
+            state.tracking_leave.set(false);
+            state.with_handler(hwnd, |handler| handler.on_pill_mouse_leave(hwnd));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if state.dragging {
-                state.dragging = false;
+            if state.dragging.get() {
+                state.dragging.set(false);
                 // SAFETY: Releases mouse capture acquired in WM_LBUTTONDOWN.
                 unsafe {
                     let _ = ReleaseCapture();
                 }
-                if state.moved_during_drag {
+                if state.moved_during_drag.get() {
                     let mut rect = RECT::default();
                     // SAFETY: hwnd is valid and rect is a stack-allocated RECT.
                     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
                         let w = rect.right - rect.left;
                         let h = rect.bottom - rect.top;
-                        let (sx, sy) = snap_to_monitor_edges(
-                            hwnd,
-                            rect.left,
-                            rect.top,
-                            w,
-                            h,
-                            state.handler.pill_snap_edge(),
-                        );
+                        let snap_edge = state
+                            .handler
+                            .try_borrow()
+                            .map_or(true, |handler| handler.pill_snap_edge());
+                        let (sx, sy) =
+                            snap_to_monitor_edges(hwnd, rect.left, rect.top, w, h, snap_edge);
                         // SAFETY: hwnd is a valid window handle on the UI thread.
                         unsafe {
                             let _ = SetWindowPos(
@@ -991,33 +1025,33 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                             );
                         }
-                        state.handler.on_pill_moved(sx, sy);
+                        state.with_handler(hwnd, |handler| handler.on_pill_moved(sx, sy));
                     }
                 }
             }
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            if state.dragging {
-                state.dragging = false;
+            if state.dragging.get() {
+                state.dragging.set(false);
                 // SAFETY: Releases mouse capture if a drag was active before double-click.
                 unsafe {
                     let _ = ReleaseCapture();
                 }
             }
-            state.handler.on_pill_double_click();
+            state.with_handler(hwnd, |handler| handler.on_pill_double_click());
             LRESULT(0)
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
-            state.dragging = false;
+            state.dragging.set(false);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            state.handler.on_pill_right_click(hwnd);
+            state.with_handler(hwnd, |handler| handler.on_pill_right_click(hwnd));
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-            state.handler.on_pill_workarea_changed(hwnd);
+            state.with_handler(hwnd, |handler| handler.on_pill_workarea_changed(hwnd));
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1032,7 +1066,6 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

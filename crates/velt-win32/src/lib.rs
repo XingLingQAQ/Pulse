@@ -11,7 +11,7 @@ pub use pill::{
 };
 pub use popup_menu::{PopupMenuHandler, show_popup_menu};
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -365,16 +365,83 @@ pub fn open_file_location(exe_path: &str) -> bool {
 }
 
 struct WindowState<H: WindowHandler> {
-    handler: H,
+    handler: RefCell<H>,
     min_width: i32,
     min_height: i32,
-    dpi: u32,
-    tray_added: bool,
-    resources_released: bool,
-    pending_surrogate: Option<u16>,
+    dpi: Cell<u32>,
+    tray_added: Cell<bool>,
+    resources_released: Cell<bool>,
+    pending_surrogate: Cell<Option<u16>>,
     adopted: Arc<AtomicBool>,
-    icon_pending: bool,
-    size: (u32, u32, u32),
+    icon_pending: Cell<bool>,
+    size: Cell<(u32, u32, u32)>,
+    deferred_snapshot: Cell<bool>,
+    deferred_icon_ready: Cell<bool>,
+    deferred_anim_timer: Cell<bool>,
+    deferred_caret_timer: Cell<bool>,
+    deferred_repaint: Cell<bool>,
+    deferred_activate: Cell<bool>,
+    deferred_hidden: Cell<Option<bool>>,
+}
+
+impl<H: WindowHandler> WindowState<H> {
+    fn try_with_handler<R>(&self, f: impl FnOnce(&mut H) -> R) -> Option<R> {
+        let Ok(mut handler) = self.handler.try_borrow_mut() else {
+            return None;
+        };
+        Some(f(&mut handler))
+    }
+
+    fn with_handler(&self, hwnd: HWND, f: impl FnOnce(&mut H)) {
+        if let Ok(mut handler) = self.handler.try_borrow_mut() {
+            f(&mut handler);
+        }
+        self.flush_deferred(hwnd);
+    }
+
+    fn flush_deferred(&self, hwnd: HWND) {
+        if self.handler.try_borrow_mut().is_err() {
+            return;
+        }
+        if self.deferred_activate.replace(false) {
+            restore_from_tray(hwnd);
+            self.deferred_repaint.set(true);
+        }
+        if let Some(hidden) = self.deferred_hidden.take() {
+            if !hidden {
+                self.resources_released.set(false);
+            } else if !self.resources_released.get() {
+                self.resources_released.set(true);
+                if let Ok(mut handler) = self.handler.try_borrow_mut() {
+                    handler.on_hidden_to_tray();
+                }
+            }
+        }
+        if self.deferred_snapshot.replace(false)
+            && let Ok(mut handler) = self.handler.try_borrow_mut()
+        {
+            handler.on_snapshot_ready(hwnd);
+        }
+        if self.deferred_icon_ready.replace(false)
+            && let Ok(mut handler) = self.handler.try_borrow_mut()
+        {
+            handler.on_icon_ready(hwnd);
+        }
+        if self.deferred_anim_timer.replace(false)
+            && ANIM_PERIOD_ACTIVE.load(Ordering::Relaxed)
+            && let Ok(mut handler) = self.handler.try_borrow_mut()
+        {
+            handler.on_timer(hwnd);
+        }
+        if self.deferred_caret_timer.replace(false)
+            && let Ok(mut handler) = self.handler.try_borrow_mut()
+        {
+            handler.on_caret_timer(hwnd);
+        }
+        if self.deferred_repaint.replace(false) {
+            invalidate(hwnd);
+        }
+    }
 }
 
 pub fn post_snapshot_ready(raw_hwnd: isize) {
@@ -1107,16 +1174,23 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
 
         let adopted = Arc::new(AtomicBool::new(false));
         let state = Box::new(WindowState {
-            handler,
+            handler: RefCell::new(handler),
             min_width: config.min_width,
             min_height: config.min_height,
-            dpi: 96,
-            tray_added: false,
-            resources_released: true,
-            pending_surrogate: None,
+            dpi: Cell::new(96),
+            tray_added: Cell::new(false),
+            resources_released: Cell::new(true),
+            pending_surrogate: Cell::new(None),
             adopted: Arc::clone(&adopted),
-            icon_pending: false,
-            size: (0, 0, 0),
+            icon_pending: Cell::new(false),
+            size: Cell::new((0, 0, 0)),
+            deferred_snapshot: Cell::new(false),
+            deferred_icon_ready: Cell::new(false),
+            deferred_anim_timer: Cell::new(false),
+            deferred_caret_timer: Cell::new(false),
+            deferred_repaint: Cell::new(false),
+            deferred_activate: Cell::new(false),
+            deferred_hidden: Cell::new(None),
         });
         let state_ptr = Box::into_raw(state);
 
@@ -1271,13 +1345,14 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         // SAFETY: state_ptr was allocated via Box::into_raw in run_window and stored in GWLP_USERDATA.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-            if let Some(state) = state_ptr.as_mut() {
+            if let Some(state) = state_ptr.as_ref() {
                 state.adopted.store(true, Ordering::Release);
                 let dpi = GetDpiForWindow(hwnd);
-                state.dpi = if dpi == 0 { 96 } else { dpi };
-                state.tray_added = add_tray_icon(hwnd);
+                let resolved_dpi = if dpi == 0 { 96 } else { dpi };
+                state.dpi.set(resolved_dpi);
+                state.tray_added.set(add_tray_icon(hwnd));
                 DragAcceptFiles(hwnd, true);
-                state.handler.on_create(hwnd, state.dpi);
+                state.with_handler(hwnd, |handler| handler.on_create(hwnd, resolved_dpi));
             }
         }
         return LRESULT(0);
@@ -1285,8 +1360,9 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
 
     // SAFETY: GWLP_USERDATA holds the WindowState pointer from WM_CREATE until WM_DESTROY.
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState<H> };
-    // SAFETY: state_ptr is null before WM_CREATE / after WM_DESTROY, otherwise valid on the UI thread.
-    let Some(state) = (unsafe { state_ptr.as_mut() }) else {
+    // SAFETY: state_ptr is null before WM_CREATE / after WM_DESTROY, otherwise valid on the UI thread;
+    // using a shared reference with RefCell<H> prevents aliasing &mut UB across nested modal loops.
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
         // SAFETY: No WindowState attached yet or already destroyed; forward to DefWindowProcW.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
@@ -1299,7 +1375,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             let mmi = unsafe {
                 &mut *(lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO)
             };
-            let scale = state.dpi.max(96) as f32 / 96.0;
+            let scale = state.dpi.get().max(96) as f32 / 96.0;
             mmi.ptMinTrackSize.x = (state.min_width as f32 * scale).round() as i32;
             mmi.ptMinTrackSize.y = (state.min_height as f32 * scale).round() as i32;
             LRESULT(0)
@@ -1315,7 +1391,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 let _ = ScreenToClient(hwnd, &mut pt);
                 let _ = GetClientRect(hwnd, &mut rect);
             }
-            let border = ((6.0 * state.dpi as f32) / 96.0).round() as i32;
+            let border = ((6.0 * state.dpi.get() as f32) / 96.0).round() as i32;
             // SAFETY: hwnd is a valid window handle on the UI thread.
             let maximized = unsafe { IsZoomed(hwnd).as_bool() };
 
@@ -1340,10 +1416,11 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 }
             }
 
-            let scale = state.dpi as f32 / 96.0;
+            let scale = state.dpi.get() as f32 / 96.0;
             if state
                 .handler
-                .is_drag_region(pt.x as f32 / scale, pt.y as f32 / scale)
+                .try_borrow()
+                .is_ok_and(|h| h.is_drag_region(pt.x as f32 / scale, pt.y as f32 / scale))
             {
                 LRESULT(HTCAPTION as isize)
             } else {
@@ -1365,9 +1442,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             if wparam.0 != SIZE_MINIMIZED as usize {
                 let width = (lparam.0 & 0xFFFF) as u32;
                 let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                if width > 0 && height > 0 && state.size != (width, height, state.dpi) {
-                    state.size = (width, height, state.dpi);
-                    state.handler.on_resize(hwnd, width, height);
+                let dpi = state.dpi.get();
+                if width > 0 && height > 0 && state.size.get() != (width, height, dpi) {
+                    state.size.set((width, height, dpi));
+                    state.with_handler(hwnd, |handler| handler.on_resize(hwnd, width, height));
                 }
             }
             LRESULT(0)
@@ -1386,18 +1464,24 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_APP_VISIBILITY => {
-            if wparam.0 == 0 {
-                state.resources_released = false;
-            } else if !state.resources_released {
-                state.resources_released = true;
-                state.handler.on_hidden_to_tray();
+            let hidden = wparam.0 != 0;
+            if state.handler.try_borrow_mut().is_err() {
+                state.deferred_hidden.set(Some(hidden));
+                return LRESULT(0);
+            }
+            if !hidden {
+                state.resources_released.set(false);
+            } else if !state.resources_released.get() {
+                state.resources_released.set(true);
+                state.with_handler(hwnd, |handler| handler.on_hidden_to_tray());
             }
             LRESULT(0)
         }
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xFFFF) as u32;
-            state.dpi = if dpi == 0 { 96 } else { dpi };
-            state.handler.on_dpi_changed(hwnd, state.dpi);
+            let resolved_dpi = if dpi == 0 { 96 } else { dpi };
+            state.dpi.set(resolved_dpi);
+            state.with_handler(hwnd, |handler| handler.on_dpi_changed(hwnd, resolved_dpi));
             // SAFETY: Win32 passes a valid suggested RECT pointer in lparam for WM_DPICHANGED.
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
             // SAFETY: hwnd is a valid window handle and suggested bounds are finite screen coordinates.
@@ -1415,17 +1499,19 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 if GetClientRect(hwnd, &mut rc).is_ok() {
                     let cw = (rc.right - rc.left).max(0) as u32;
                     let ch = (rc.bottom - rc.top).max(0) as u32;
-                    if cw > 0 && ch > 0 && state.size != (cw, ch, state.dpi) {
-                        state.size = (cw, ch, state.dpi);
-                        state.handler.on_resize(hwnd, cw, ch);
+                    if cw > 0 && ch > 0 && state.size.get() != (cw, ch, resolved_dpi) {
+                        state.size.set((cw, ch, resolved_dpi));
+                        state.with_handler(hwnd, |handler| handler.on_resize(hwnd, cw, ch));
                     }
                 }
             }
             LRESULT(0)
         }
         WM_IME_STARTCOMPOSITION => {
-            if let Some((lx, ly)) = state.handler.ime_position() {
-                let scale = state.dpi as f32 / 96.0;
+            if let Ok(handler) = state.handler.try_borrow()
+                && let Some((lx, ly)) = handler.ime_position()
+            {
+                let scale = state.dpi.get() as f32 / 96.0;
                 update_ime_candidate_pos(hwnd, (lx * scale) as i32, (ly * scale) as i32);
             }
             // SAFETY: Standard Win32 IME default processing after positioning the candidate window.
@@ -1438,66 +1524,86 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 let _ = BeginPaint(hwnd, &mut ps);
             }
             // SAFETY: only a visible, restored window needs a render target.
-            if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
-                state.handler.on_paint(hwnd);
+            if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+                && state
+                    .try_with_handler(|handler| handler.on_paint(hwnd))
+                    .is_none()
+            {
+                state.deferred_repaint.set(true);
             }
             // SAFETY: ps was initialized by BeginPaint for hwnd above.
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
+            state.flush_deferred(hwnd);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let scale = state.dpi as f32 / 96.0;
+            let scale = state.dpi.get() as f32 / 96.0;
             let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
             let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
-            state.handler.on_mouse_move(hwnd, x, y);
+            state.with_handler(hwnd, |handler| handler.on_mouse_move(hwnd, x, y));
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let scale = state.dpi as f32 / 96.0;
+            let scale = state.dpi.get() as f32 / 96.0;
             let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
             let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
-            state.handler.on_mouse_down(hwnd, x, y);
+            state.with_handler(hwnd, |handler| handler.on_mouse_down(hwnd, x, y));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let scale = state.dpi as f32 / 96.0;
+            let scale = state.dpi.get() as f32 / 96.0;
             let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
             let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
-            state.handler.on_mouse_up(hwnd, x, y);
+            state.with_handler(hwnd, |handler| handler.on_mouse_up(hwnd, x, y));
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let scale = state.dpi as f32 / 96.0;
+            let scale = state.dpi.get() as f32 / 96.0;
             let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
             let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
-            state.handler.on_mouse_right_up(hwnd, x, y);
+            state.with_handler(hwnd, |handler| handler.on_mouse_right_up(hwnd, x, y));
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            let scale = state.dpi as f32 / 96.0;
+            let scale = state.dpi.get() as f32 / 96.0;
             let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
             let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
-            state.handler.on_mouse_double_click(hwnd, x, y);
+            state.with_handler(hwnd, |handler| handler.on_mouse_double_click(hwnd, x, y));
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == ANIM_TIMER_ID {
                 // KillTimer can leave an already queued WM_TIMER behind.
-                if ANIM_PERIOD_ACTIVE.load(Ordering::Relaxed) {
-                    state.handler.on_timer(hwnd);
+                if ANIM_PERIOD_ACTIVE.load(Ordering::Relaxed)
+                    && state
+                        .try_with_handler(|handler| handler.on_timer(hwnd))
+                        .is_none()
+                {
+                    state.deferred_anim_timer.set(true);
                 }
             } else if wparam.0 == CARET_TIMER_ID {
-                state.handler.on_caret_timer(hwnd);
+                if state
+                    .try_with_handler(|handler| handler.on_caret_timer(hwnd))
+                    .is_none()
+                {
+                    state.deferred_caret_timer.set(true);
+                }
             } else if wparam.0 == ICON_TIMER_ID {
                 // SAFETY: this window owns the one-shot icon timer.
                 unsafe {
                     let _ = KillTimer(Some(hwnd), ICON_TIMER_ID);
                 }
-                state.icon_pending = false;
-                state.handler.on_icon_ready(hwnd);
+                state.icon_pending.set(false);
+                if state
+                    .try_with_handler(|handler| handler.on_icon_ready(hwnd))
+                    .is_none()
+                {
+                    state.deferred_icon_ready.set(true);
+                }
             }
+            state.flush_deferred(hwnd);
             LRESULT(0)
         }
         WM_DROPFILES => {
@@ -1514,88 +1620,88 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 }
             }
             // SAFETY: hdrop ownership ends here.
-            unsafe { DragFinish(hdrop) };
-            if !paths.is_empty() {
-                state.handler.on_files_dropped(hwnd, paths);
+            unsafe {
+                DragFinish(hdrop);
             }
+            state.with_handler(hwnd, |handler| handler.on_files_dropped(hwnd, paths));
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+            let delta = ((wparam.0 >> 16) as i16 as f32) / 120.0;
             let mut pt = POINT {
                 x: (lparam.0 & 0xFFFF) as i16 as i32,
                 y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
             };
-            // SAFETY: hwnd is valid and pt is a stack-allocated POINT.
+            // SAFETY: hwnd is valid and pt is stack-allocated.
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
-            let scale = state.dpi as f32 / 96.0;
-            state
-                .handler
-                .on_mouse_wheel(hwnd, pt.x as f32 / scale, pt.y as f32 / scale, delta);
+            let scale = state.dpi.get() as f32 / 96.0;
+            state.with_handler(hwnd, |handler| {
+                handler.on_mouse_wheel(hwnd, pt.x as f32 / scale, pt.y as f32 / scale, delta);
+            });
             LRESULT(0)
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
-            state.handler.on_capture_lost(hwnd);
+            state.with_handler(hwnd, |handler| handler.on_capture_lost(hwnd));
             LRESULT(0)
         }
         WM_SETFOCUS => {
-            state.pending_surrogate = None;
-            state.handler.on_focus_changed(hwnd, true);
+            state.pending_surrogate.set(None);
+            state.with_handler(hwnd, |handler| handler.on_focus_changed(hwnd, true));
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            state.pending_surrogate = None;
-            state.handler.on_focus_changed(hwnd, false);
+            state.pending_surrogate.set(None);
+            state.with_handler(hwnd, |handler| handler.on_focus_changed(hwnd, false));
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            // SAFETY: GetKeyState reads the thread message queue key state for VK_CONTROL.
+            // SAFETY: GetKeyState checks current thread keyboard state for Ctrl.
             let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
-            state.handler.on_key_down(hwnd, wparam.0 as u16, ctrl);
+            state.with_handler(hwnd, |handler| {
+                handler.on_key_down(hwnd, wparam.0 as u16, ctrl);
+            });
             LRESULT(0)
         }
         WM_CHAR => {
             let unit = wparam.0 as u32;
             if (0xD800..=0xDBFF).contains(&unit) {
-                state.pending_surrogate = Some(unit as u16);
+                state.pending_surrogate.set(Some(unit as u16));
             } else if (0xDC00..=0xDFFF).contains(&unit) {
                 if let Some(hi) = state.pending_surrogate.take() {
                     let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (unit - 0xDC00));
                     if let Some(ch) = char::from_u32(cp) {
-                        state.handler.on_char(hwnd, ch);
+                        state.with_handler(hwnd, |handler| handler.on_char(hwnd, ch));
                     }
                 }
             } else {
-                state.pending_surrogate = None;
+                state.pending_surrogate.set(None);
                 if let Some(ch) = char::from_u32(unit) {
-                    state.handler.on_char(hwnd, ch);
+                    state.with_handler(hwnd, |handler| handler.on_char(hwnd, ch));
                 }
             }
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            let hit = (lparam.0 & 0xFFFF) as u16 as isize;
-            if hit == HTCLIENT as isize {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
                 let mut pt = POINT::default();
-                // SAFETY: hwnd is valid and pt is a stack-allocated POINT.
-                let kind = unsafe {
-                    if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
-                        let scale = state.dpi as f32 / 96.0;
-                        state
-                            .handler
-                            .cursor_at(pt.x as f32 / scale, pt.y as f32 / scale)
-                    } else {
-                        CursorKind::Arrow
+                // SAFETY: hwnd is valid and pt is stack-allocated.
+                unsafe {
+                    if GetCursorPos(&mut pt).is_ok() {
+                        let _ = ScreenToClient(hwnd, &mut pt);
                     }
-                };
-                let cursor_id = match kind {
+                }
+                let scale = state.dpi.get() as f32 / 96.0;
+                let cursor = state.handler.try_borrow().map_or(CursorKind::Arrow, |h| {
+                    h.cursor_at(pt.x as f32 / scale, pt.y as f32 / scale)
+                });
+                let cursor_id = match cursor {
                     CursorKind::Arrow => IDC_ARROW,
                     CursorKind::Hand => IDC_HAND,
                     CursorKind::IBeam => IDC_IBEAM,
-                    CursorKind::Cross => IDC_CROSS,
                     CursorKind::SizeWE => IDC_SIZEWE,
+                    CursorKind::Cross => IDC_CROSS,
                 };
                 // SAFETY: cursor_id is a standard system cursor resource ID.
                 unsafe {
@@ -1609,12 +1715,23 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_APP_SNAPSHOT => {
-            state.handler.on_snapshot_ready(hwnd);
+            if state
+                .try_with_handler(|handler| handler.on_snapshot_ready(hwnd))
+                .is_none()
+            {
+                state.deferred_snapshot.set(true);
+            } else {
+                state.flush_deferred(hwnd);
+            }
             LRESULT(0)
         }
         WM_APP_ICON_READY => {
-            if !state.icon_pending {
-                state.icon_pending = true;
+            if state.handler.try_borrow_mut().is_err() {
+                state.deferred_icon_ready.set(true);
+                return LRESULT(0);
+            }
+            if !state.icon_pending.get() {
+                state.icon_pending.set(true);
                 // SAFETY: coalesces queued icon completions on this window's UI thread.
                 unsafe {
                     SetTimer(Some(hwnd), ICON_TIMER_ID, 32, None);
@@ -1623,6 +1740,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_APP_ACTIVATE_INSTANCE => {
+            if state.handler.try_borrow_mut().is_err() {
+                state.deferred_activate.set(true);
+                return LRESULT(0);
+            }
             restore_from_tray(hwnd);
             invalidate(hwnd);
             LRESULT(0)
@@ -1635,14 +1756,19 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     invalidate(hwnd);
                 }
                 WM_RBUTTONUP => {
-                    state.handler.on_tray_right_click(hwnd);
+                    state.with_handler(hwnd, |handler| handler.on_tray_right_click(hwnd));
                 }
                 _ => {}
             }
             LRESULT(0)
         }
         WM_CLOSE => {
-            if wparam.0 == FORCE_CLOSE_WPARAM || state.handler.on_close_requested(hwnd) {
+            let should_close = wparam.0 == FORCE_CLOSE_WPARAM
+                || state
+                    .try_with_handler(|handler| handler.on_close_requested(hwnd))
+                    .unwrap_or(false);
+            state.flush_deferred(hwnd);
+            if should_close {
                 // SAFETY: hwnd is a valid live main window and close is approved or forced.
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -1657,7 +1783,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     let _ = timeEndPeriod(1);
                 }
             }
-            if state.tray_added {
+            if state.tray_added.get() {
                 remove_tray_icon(hwnd);
             }
             // SAFETY: state_ptr was allocated via Box::into_raw in run_window; zero GWLP_USERDATA before freeing.
@@ -1672,10 +1798,140 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC;
+
+    #[test]
+    fn reentrant_snapshot_and_timer_messages_defer_until_handler_returns()
+    -> windows_core::Result<()> {
+        struct ReentrantHandler {
+            snapshots: usize,
+            timers: usize,
+            active_borrows: usize,
+            max_concurrent_borrows: usize,
+        }
+        impl WindowHandler for ReentrantHandler {
+            fn on_create(&mut self, _hwnd: HWND, _dpi: u32) {}
+            fn on_resize(&mut self, _hwnd: HWND, _width: u32, _height: u32) {}
+            fn on_dpi_changed(&mut self, _hwnd: HWND, _dpi: u32) {}
+            fn on_paint(&mut self, _hwnd: HWND) {}
+            fn is_drag_region(&self, _x: f32, _y: f32) -> bool {
+                false
+            }
+            fn on_mouse_move(&mut self, _hwnd: HWND, _x: f32, _y: f32) {}
+            fn on_mouse_down(&mut self, _hwnd: HWND, _x: f32, _y: f32) {}
+            fn on_mouse_up(&mut self, _hwnd: HWND, _x: f32, _y: f32) {}
+            fn on_mouse_right_up(&mut self, _hwnd: HWND, _x: f32, _y: f32) {}
+            fn on_mouse_double_click(&mut self, _hwnd: HWND, _x: f32, _y: f32) {}
+            fn on_mouse_wheel(&mut self, _hwnd: HWND, _x: f32, _y: f32, _delta: f32) {}
+            fn on_key_down(&mut self, _hwnd: HWND, _vk: u16, _ctrl: bool) {}
+            fn on_char(&mut self, _hwnd: HWND, _ch: char) {}
+            fn on_files_dropped(&mut self, _hwnd: HWND, _paths: Vec<String>) {}
+            fn on_hidden_to_tray(&mut self) {}
+            fn ime_position(&self) -> Option<(f32, f32)> {
+                None
+            }
+            fn on_snapshot_ready(&mut self, _hwnd: HWND) {
+                self.active_borrows += 1;
+                self.max_concurrent_borrows = self.max_concurrent_borrows.max(self.active_borrows);
+                self.snapshots += 1;
+                self.active_borrows -= 1;
+            }
+            fn on_timer(&mut self, _hwnd: HWND) {
+                self.active_borrows += 1;
+                self.max_concurrent_borrows = self.max_concurrent_borrows.max(self.active_borrows);
+                self.timers += 1;
+                self.active_borrows -= 1;
+            }
+            fn on_tray_right_click(&mut self, hwnd: HWND) {
+                self.active_borrows += 1;
+                self.max_concurrent_borrows = self.max_concurrent_borrows.max(self.active_borrows);
+                ANIM_PERIOD_ACTIVE.store(true, Ordering::Relaxed);
+                // Simulate nested modal message loop dispatching WM_APP_SNAPSHOT and WM_TIMER back to hwnd.
+                // SAFETY: hwnd is a valid test window with WindowState attached in GWLP_USERDATA.
+                unsafe {
+                    let _ = SendMessageW(hwnd, WM_APP_SNAPSHOT, Some(WPARAM(0)), Some(LPARAM(0)));
+                    let _ =
+                        SendMessageW(hwnd, WM_TIMER, Some(WPARAM(ANIM_TIMER_ID)), Some(LPARAM(0)));
+                }
+                assert_eq!(self.snapshots, 0);
+                assert_eq!(self.timers, 0);
+                self.active_borrows -= 1;
+            }
+        }
+
+        // SAFETY: STATIC is a built-in window class; this test owns the hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("Velt reentrancy test"),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let state = Box::new(WindowState {
+            handler: RefCell::new(ReentrantHandler {
+                snapshots: 0,
+                timers: 0,
+                active_borrows: 0,
+                max_concurrent_borrows: 0,
+            }),
+            min_width: 100,
+            min_height: 100,
+            dpi: Cell::new(96),
+            tray_added: Cell::new(false),
+            resources_released: Cell::new(false),
+            pending_surrogate: Cell::new(None),
+            adopted: Arc::new(AtomicBool::new(true)),
+            icon_pending: Cell::new(false),
+            size: Cell::new((0, 0, 0)),
+            deferred_snapshot: Cell::new(false),
+            deferred_icon_ready: Cell::new(false),
+            deferred_anim_timer: Cell::new(false),
+            deferred_caret_timer: Cell::new(false),
+            deferred_repaint: Cell::new(false),
+            deferred_activate: Cell::new(false),
+            deferred_hidden: Cell::new(None),
+        });
+        let state_ptr = Box::into_raw(state);
+        // SAFETY: Test owns hwnd and state_ptr; GWLP_WNDPROC and GWLP_USERDATA are restored before DestroyWindow.
+        unsafe {
+            let prev_proc = SetWindowLongPtrW(
+                hwnd,
+                GWLP_WNDPROC,
+                wnd_proc::<ReentrantHandler> as *const () as isize,
+            );
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            let _ = SendMessageW(
+                hwnd,
+                WM_APP_TRAY,
+                Some(WPARAM(0)),
+                Some(LPARAM(WM_RBUTTONUP as isize)),
+            );
+            ANIM_PERIOD_ACTIVE.store(false, Ordering::Relaxed);
+            let st = &*state_ptr;
+            let h = st.handler.borrow();
+            assert_eq!(h.max_concurrent_borrows, 1, "handler was never called");
+            assert_eq!(h.snapshots, 1);
+            assert_eq!(h.timers, 1);
+            drop(h);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev_proc);
+            drop(Box::from_raw(state_ptr));
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn center_in_work_area_primary_monitor() {
