@@ -165,7 +165,6 @@ pub enum UiAction {
     SetMode(ViewMode),
     SetFilter(ProcessFilter),
     ToggleTreeView,
-    ToggleGroupByCategory,
     ToggleCategory(velt_core::ProcessCategory),
     ToggleCpuGrid,
     SetCpuGrid(bool),
@@ -3755,10 +3754,11 @@ impl VeltUi {
             .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, t.border);
 
         // Left: borderless underline filter tabs with zero-alloc live counts
-        let (has_snap, all_cnt, app_cnt, bg_cnt, high_cnt) =
+        let (has_snap, all_cnt, app_cnt, bg_cnt, sys_cnt, high_cnt) =
             if let Some(snap) = state.latest.as_ref() {
                 let mut app = 0usize;
                 let mut bg = 0usize;
+                let mut sys = 0usize;
                 let mut high = 0usize;
                 for p in &snap.processes {
                     if p.group == velt_core::ProcessGroup::App {
@@ -3766,13 +3766,18 @@ impl VeltUi {
                     } else if p.group == velt_core::ProcessGroup::Background {
                         bg += 1;
                     }
+                    if p.category == velt_core::ProcessCategory::Windows
+                        || p.group == velt_core::ProcessGroup::System
+                    {
+                        sys += 1;
+                    }
                     if p.cpu_percent >= 3.0 || p.private_working_set >= 512 * 1024 * 1024 {
                         high += 1;
                     }
                 }
-                (true, snap.processes.len(), app, bg, high)
+                (true, snap.processes.len(), app, bg, sys, high)
             } else {
-                (false, 0, 0, 0, 0)
+                (false, 0, 0, 0, 0, 0)
             };
         let show_counts = has_snap && r.w >= 680.0;
         let filters = [
@@ -3793,6 +3798,12 @@ impl VeltUi {
                 "后台",
                 bg_cnt,
                 if show_counts { 68.0 } else { 48.0 },
+            ),
+            (
+                ProcessFilter::System,
+                "系统应用",
+                sys_cnt,
+                if show_counts { 88.0 } else { 64.0 },
             ),
             (
                 ProcessFilter::HighUsage,
@@ -3930,18 +3941,6 @@ impl VeltUi {
         }
 
         let seg_r = Rect::new(cols_r.x - 8.0 - 96.0, ctrl_y, 96.0, 26.0);
-        let group_r = Rect::new(seg_r.x - 8.0 - 48.0, ctrl_y, 48.0, 26.0);
-        if group_r.x >= x + 8.0 {
-            let group_active =
-                state.group_by_category && !(state.mode == ViewMode::Pro && state.tree_view);
-            self.draw_outline_btn(
-                group_r,
-                "分组",
-                group_active,
-                false,
-                UiAction::ToggleGroupByCategory,
-            );
-        }
         self.painter.fill_rounded_rect(seg_r, 7.0, t.track);
         let n_r = Rect::new(seg_r.x + 2.0, seg_r.y + 2.0, 45.0, 22.0);
         let p_r = Rect::new(seg_r.x + 49.0, seg_r.y + 2.0, 45.0, 22.0);
@@ -14185,9 +14184,19 @@ mod tests {
                 category: velt_core::ProcessCategory::Background,
                 ..app_proc.clone()
             };
+            let sys_proc = velt_core::ProcessSample {
+                pid: 1003,
+                name: "svchost.exe".to_owned(),
+                group: velt_core::ProcessGroup::System,
+                window_title: String::new(),
+                has_visible_window: false,
+                category: velt_core::ProcessCategory::Windows,
+                ..app_proc.clone()
+            };
             app_proc.private_working_set = 300 * 1024 * 1024;
             snap.processes.push(app_proc);
             snap.processes.push(bg_proc);
+            snap.processes.push(sys_proc);
             state.apply_snapshot(Arc::new(snap));
 
             let mut ui = VeltUi::new(96)?;
@@ -14196,18 +14205,18 @@ mod tests {
             ui.set_active_tab(ActiveTab::Processes);
             ui.paint(hwnd, &state);
 
-            let group_btn = ui
+            let sys_filter_btn = ui
                 .hit_regions
                 .iter()
-                .find(|h| h.action == UiAction::ToggleGroupByCategory)
+                .find(|h| h.action == UiAction::SetFilter(ProcessFilter::System))
                 .map(|h| h.rect)
-                .ok_or("missing ToggleGroupByCategory hit region")?;
+                .ok_or("missing SetFilter(System) hit region")?;
             assert_eq!(
                 ui.hit_test(
-                    group_btn.x + group_btn.w * 0.5,
-                    group_btn.y + group_btn.h * 0.5
+                    sys_filter_btn.x + sys_filter_btn.w * 0.5,
+                    sys_filter_btn.y + sys_filter_btn.h * 0.5
                 ),
-                UiAction::ToggleGroupByCategory
+                UiAction::SetFilter(ProcessFilter::System)
             );
 
             let app_hdr = ui
@@ -14223,6 +14232,11 @@ mod tests {
             state.toggle_category_collapsed(velt_core::ProcessCategory::App);
             ui.paint(hwnd, &state);
             assert!(ui.cached_proc_items.iter().all(|i| i.row.pid != 1001));
+
+            state.filter = ProcessFilter::System;
+            ui.paint(hwnd, &state);
+            assert_eq!(ui.cached_proc_items.len(), 2);
+            assert_eq!(ui.cached_proc_items[1].row.pid, 1003);
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.

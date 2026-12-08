@@ -649,6 +649,9 @@ fn group_filters_and_case_insensitive_name_or_pid_search_compose() {
     assert!(pids(&state).is_empty());
     state.search_query = "WORK".to_owned();
     assert_eq!(pids(&state), vec![456]);
+    state.search_query.clear();
+    state.filter = ProcessFilter::System;
+    assert_eq!(pids(&state), vec![4]);
     state.filter = ProcessFilter::All;
     state.search_query = "4".to_owned();
     assert_eq!(pids(&state), vec![4, 456]);
@@ -727,22 +730,22 @@ fn normal_mode_group_expansion_inserts_sorted_children_and_collapses() {
         process(20, "chrome.exe", 300, 3.0),
         process(30, "notepad.exe", 50, 0.5),
     ]);
-    app.group_by_category = false;
     assert!(matches!(app.drawer_tab, DrawerTab::Overview));
     let collapsed = app.visible_process_items();
-    assert_eq!(collapsed.len(), 2);
-    assert!(collapsed[0].has_children && !collapsed[0].is_expanded);
+    assert_eq!(collapsed.len(), 3);
+    assert!(collapsed[0].category_header.is_some());
+    assert!(collapsed[1].has_children && !collapsed[1].is_expanded);
 
     app.toggle_group_expanded("Chrome.exe");
     let expanded = app.visible_process_items();
-    assert_eq!(expanded.len(), 4);
-    assert!(expanded[0].is_expanded && !expanded[0].is_group_child);
-    assert!(expanded[1].is_group_child && expanded[1].row.pid == 20);
-    assert!(expanded[2].is_group_child && expanded[2].row.pid == 10);
-    assert!(!expanded[3].is_group_child && expanded[3].row.pid == 30);
+    assert_eq!(expanded.len(), 5);
+    assert!(expanded[1].is_expanded && !expanded[1].is_group_child);
+    assert!(expanded[2].is_group_child && expanded[2].row.pid == 20);
+    assert!(expanded[3].is_group_child && expanded[3].row.pid == 10);
+    assert!(!expanded[4].is_group_child && expanded[4].row.pid == 30);
 
     app.toggle_group_expanded("chrome.exe");
-    assert_eq!(app.visible_process_items().len(), 2);
+    assert_eq!(app.visible_process_items().len(), 3);
 }
 
 #[test]
@@ -854,11 +857,11 @@ fn lifecycle_flash_tracks_new_and_exited_processes_for_two_seconds() {
 
     let mut s3 = snapshot(vec![process(20, "b.exe", 200, 2.0)]);
     s3.timestamp_ms = 5000;
-    app.group_by_category = false;
     app.apply_snapshot(Arc::new(s3));
     let later = app.visible_process_items();
-    assert_eq!(later.len(), 1);
-    assert_eq!(later[0].lifecycle, LifecycleState::Normal);
+    assert_eq!(later.len(), 2);
+    assert!(later[0].category_header.is_some());
+    assert_eq!(later[1].lifecycle, LifecycleState::Normal);
 }
 
 #[test]
@@ -1124,7 +1127,6 @@ fn multi_gpu_and_multi_disk_selection_keep_independent_histories() {
 #[test]
 fn category_grouping_orders_sorts_collapses_and_hides_empty_groups() {
     let mut app = AppState::new();
-    assert!(app.group_by_category);
 
     let mut chrome = process(100, "chrome.exe", 500, 10.0);
     chrome.category = ProcessCategory::App;
@@ -1214,17 +1216,23 @@ fn category_grouping_orders_sorts_collapses_and_hides_empty_groups() {
     assert_eq!(expanded_filtered.len(), 2);
     assert_eq!(expanded_filtered[1].row.pid, 201);
 
-    // Turning off group_by_category or switching to Pro+tree_view returns a flat/tree list.
+    // System filter keeps only Windows/System category and hides empty App/Background groups.
     app.search_query.clear();
-    app.toggle_group_by_category();
-    assert!(!app.group_by_category);
-    assert!(
-        app.visible_process_items()
-            .iter()
-            .all(|i| i.category_header.is_none())
+    app.filter = ProcessFilter::System;
+    let sys_items = app.visible_process_items();
+    assert_eq!(sys_items.len(), 2);
+    assert_eq!(
+        sys_items[0].category_header,
+        Some(CategoryHeader {
+            category: ProcessCategory::Windows,
+            count: 1,
+            collapsed: false,
+        })
     );
+    assert_eq!(sys_items[1].row.pid, 300);
 
-    app.toggle_group_by_category();
+    // Switching to Pro+tree_view returns a flat/tree list without category headers.
+    app.filter = ProcessFilter::All;
     app.mode = ViewMode::Pro;
     app.tree_view = true;
     assert!(

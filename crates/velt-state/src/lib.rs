@@ -24,6 +24,7 @@ pub enum ProcessFilter {
     All,
     App,
     Background,
+    System,
     HighUsage,
 }
 
@@ -494,7 +495,6 @@ impl Drop for CollectorLoop {
 pub struct AppState {
     pub mode: ViewMode,
     pub tree_view: bool,
-    pub group_by_category: bool,
     pub collapsed_categories: [bool; 3],
     pub filter: ProcessFilter,
     pub sort: SortColumn,
@@ -532,7 +532,6 @@ impl AppState {
         Self {
             mode: ViewMode::Normal,
             tree_view: false,
-            group_by_category: true,
             collapsed_categories: [false; 3],
             filter: ProcessFilter::All,
             sort: SortColumn::Memory,
@@ -584,11 +583,6 @@ impl AppState {
         if !self.collapsed_tree_pids.remove(&pid) {
             self.collapsed_tree_pids.insert(pid);
         }
-        self.view_rev = self.view_rev.wrapping_add(1);
-    }
-
-    pub fn toggle_group_by_category(&mut self) {
-        self.group_by_category = !self.group_by_category;
         self.view_rev = self.view_rev.wrapping_add(1);
     }
 
@@ -764,6 +758,9 @@ impl AppState {
                 ProcessFilter::All => true,
                 ProcessFilter::App => row.group == ProcessGroup::App,
                 ProcessFilter::Background => row.group == ProcessGroup::Background,
+                ProcessFilter::System => {
+                    row.category == ProcessCategory::Windows || row.group == ProcessGroup::System
+                }
                 ProcessFilter::HighUsage => {
                     row.cpu_percent >= 3.0 || row.memory_bytes >= 512 * 1024 * 1024
                 }
@@ -897,37 +894,31 @@ impl AppState {
             };
 
         let mut items = Vec::with_capacity(rows.len() + 3);
-        if self.group_by_category {
-            let mut buckets: [Vec<ProcessRow>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-            for row in rows {
-                buckets[row.category.index()].push(row);
+        let mut buckets: [Vec<ProcessRow>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for row in rows {
+            buckets[row.category.index()].push(row);
+        }
+        for (cat, bucket) in ProcessCategory::ALL.into_iter().zip(buckets) {
+            if bucket.is_empty() {
+                continue;
             }
-            for (cat, bucket) in ProcessCategory::ALL.into_iter().zip(buckets) {
-                if bucket.is_empty() {
-                    continue;
+            let collapsed = self.is_category_collapsed(cat);
+            items.push(ProcessListItem {
+                row: ProcessRow::empty_header(),
+                category_header: Some(CategoryHeader {
+                    category: cat,
+                    count: bucket.len(),
+                    collapsed,
+                }),
+                is_group_child: false,
+                has_children: false,
+                is_expanded: false,
+                lifecycle: LifecycleState::Normal,
+            });
+            if !collapsed {
+                for row in bucket {
+                    push_process_row(&mut items, row, &mut expanded_children);
                 }
-                let collapsed = self.is_category_collapsed(cat);
-                items.push(ProcessListItem {
-                    row: ProcessRow::empty_header(),
-                    category_header: Some(CategoryHeader {
-                        category: cat,
-                        count: bucket.len(),
-                        collapsed,
-                    }),
-                    is_group_child: false,
-                    has_children: false,
-                    is_expanded: false,
-                    lifecycle: LifecycleState::Normal,
-                });
-                if !collapsed {
-                    for row in bucket {
-                        push_process_row(&mut items, row, &mut expanded_children);
-                    }
-                }
-            }
-        } else {
-            for row in rows {
-                push_process_row(&mut items, row, &mut expanded_children);
             }
         }
         for (exited, _) in &self.exited_rows {

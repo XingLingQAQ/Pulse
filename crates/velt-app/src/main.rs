@@ -2392,12 +2392,6 @@ impl WindowHandler for VeltApp {
                     ui.reset_scroll();
                 }
             }
-            UiAction::ToggleGroupByCategory => {
-                self.state.toggle_group_by_category();
-                if let Some(ui) = &mut self.ui {
-                    ui.reset_scroll();
-                }
-            }
             UiAction::ToggleCategory(category) => {
                 self.state.toggle_category_collapsed(category);
             }
