@@ -52,12 +52,14 @@ pub use net::flush_dns_cache;
 pub use peb::{ProcessEnvInfo, inspect_process_env};
 pub use ports::{ListeningPort, PortProtocol, disconnect_tcp_port_connections};
 pub use process::{
-    ModuleInfo, PriorityClass, ProcessDetail, ProcessHandleItem, ThreadInfo, ThreadState,
-    default_minidump_path, empty_working_set, explorer_pids, inspect_process,
+    IoPriority, ModuleInfo, PriorityClass, ProcessDetail, ProcessHandleItem, ThreadInfo,
+    ThreadState, attach_debugger, default_minidump_path, empty_working_set, explorer_pids,
+    format_aedebug_command, get_process_io_priority, get_process_memory_priority, inspect_process,
     inspect_process_for_instance, inspect_process_handles, inspect_process_handles_for_instance,
     inspect_process_modules, inspect_process_modules_for_instance, inspect_process_threads,
-    inspect_process_threads_for_instance, restart_explorer, resume_process, resume_thread,
-    run_new_task, set_efficiency_mode, set_process_affinity, set_process_priority, suspend_process,
+    inspect_process_threads_for_instance, query_aedebug_command, restart_explorer, resume_process,
+    resume_thread, run_new_task, set_efficiency_mode, set_process_affinity,
+    set_process_io_priority, set_process_memory_priority, set_process_priority, suspend_process,
     suspend_thread, terminate_process_tree, trim_current_working_set, write_minidump,
 };
 pub use rules::{

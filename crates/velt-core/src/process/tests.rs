@@ -486,3 +486,53 @@ fn process_instance_create_time_verification_rejects_pid_reuse()
     ));
     Ok(())
 }
+
+#[test]
+fn io_priority_memory_priority_and_aedebug_formatting_work() -> Result<(), CoreError> {
+    let mut child = Command::new("cmd.exe")
+        .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+        .spawn()
+        .expect("spawn child");
+    let pid = child.id();
+
+    let res = (|| -> Result<(), CoreError> {
+        let initial_io = get_process_io_priority(pid)?;
+        assert_eq!(initial_io, IoPriority::Normal);
+        set_process_io_priority(pid, IoPriority::Low)?;
+        assert_eq!(get_process_io_priority(pid)?, IoPriority::Low);
+        set_process_io_priority(pid, IoPriority::VeryLow)?;
+        assert_eq!(get_process_io_priority(pid)?, IoPriority::VeryLow);
+
+        let initial_mp = get_process_memory_priority(pid)?;
+        assert!((1..=5).contains(&initial_mp));
+        set_process_memory_priority(pid, 2)?;
+        assert_eq!(get_process_memory_priority(pid)?, 2);
+        assert!(matches!(
+            set_process_memory_priority(pid, 6),
+            Err(CoreError::Win32(87))
+        ));
+        Ok(())
+    })();
+
+    let _ = child.kill();
+    let _ = child.wait();
+    res?;
+
+    let dump_path = default_minidump_path("sample app", 1234);
+    let dump_str = dump_path.to_string_lossy();
+    assert!(dump_str.contains("Velt\\dumps") || dump_str.contains("Velt/dumps"));
+    assert!(dump_str.ends_with(".dmp"));
+
+    let (exe, args) = format_aedebug_command(
+        r#""C:\Program Files\WinDbg\windbg.exe" -p %ld -e %ld -g"#,
+        4321,
+    )
+    .expect("format aedebug");
+    assert_eq!(exe, r"C:\Program Files\WinDbg\windbg.exe");
+    assert_eq!(args, "-p 4321 -e 0 -g");
+
+    let (exe2, args2) = format_aedebug_command("x64dbg.exe", 999).expect("format bare exe");
+    assert_eq!(exe2, "x64dbg.exe");
+    assert_eq!(args2, "999");
+    Ok(())
+}

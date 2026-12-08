@@ -7,8 +7,8 @@ use crate::painter::{FontStyle, Rect, TextAlign};
 use crate::theme::{MetricKind, ThemeMode};
 use crate::*;
 use velt_core::{
-    PriorityClass, SignatureStatus, ThreadState, format_filetime_local, format_process_uptime,
-    now_unix_secs,
+    IoPriority, PriorityClass, SignatureStatus, ThreadState, format_filetime_local,
+    format_process_uptime, now_unix_secs,
 };
 use velt_state::{
     AppState, DrawerTab, LeakKind, LifecycleState, ProcessFilter, ProcessListItem, ProcessRow,
@@ -1758,7 +1758,7 @@ impl VeltUi {
         let leak_alert = state.leak_alert_for(row.pid);
         let leak_card_h = if leak_alert.is_some() { 94.0 } else { 0.0 };
         let cw = (r.w - 16.0).max(80.0);
-        let content_h = 466.0 + leak_card_h + core_rows as f32 * 30.0 + 16.0;
+        let content_h = 466.0 + 172.0 + leak_card_h + core_rows as f32 * 30.0 + 16.0;
         self.drawer_scroll.viewport = r;
         self.drawer_scroll.content_h = content_h;
         self.clamp_drawer_scroll(r.h, content_h);
@@ -2130,6 +2130,129 @@ impl VeltUi {
             });
         }
         y += 40.0;
+
+        let cur_io = self
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.pid == row.pid)
+            .and_then(|d| d.io_priority);
+        self.painter.draw_text(
+            "I/O 优先级",
+            Rect::new(r.x, y, 120.0, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        self.painter.draw_text(
+            cur_io.map_or("—", IoPriority::label),
+            Rect::new(r.x + cw - 80.0, y, 80.0, 16.0),
+            FontStyle::SmallMono,
+            TextAlign::Right,
+            t.text_2,
+        );
+        y += 22.0;
+
+        let io_seg = Rect::new(r.x, y, cw, 26.0);
+        self.painter.fill_rounded_rect(io_seg, 7.0, t.track);
+        let ios = [
+            (IoPriority::VeryLow, "极低"),
+            (IoPriority::Low, "低"),
+            (IoPriority::Normal, "正常"),
+            (IoPriority::High, "高"),
+        ];
+        let iow = (cw - 4.0) / 4.0;
+        for (i, (io, lbl)) in ios.into_iter().enumerate() {
+            let ir = Rect::new(io_seg.x + 2.0 + i as f32 * iow, io_seg.y + 2.0, iow, 22.0);
+            let active = cur_io == Some(io);
+            if active {
+                self.painter.fill_rounded_rect(ir, 5.0, t.surface);
+            }
+            self.painter.draw_text(
+                lbl,
+                ir,
+                FontStyle::Small,
+                TextAlign::Center,
+                if active { t.text_1 } else { t.text_2 },
+            );
+            self.hit_regions.push(HitRegion {
+                rect: ir,
+                action: UiAction::SetIoPrioritySelected(io),
+            });
+        }
+        y += 40.0;
+
+        let cur_mp = self
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.pid == row.pid)
+            .and_then(|d| d.memory_priority);
+        self.painter.draw_text(
+            "内存优先级 (1–5)",
+            Rect::new(r.x, y, 140.0, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_3,
+        );
+        let mp_lbl = match cur_mp {
+            Some(1) => "1 (极低)",
+            Some(2) => "2 (低)",
+            Some(3) => "3 (中)",
+            Some(4) => "4 (高)",
+            Some(5) => "5 (正常)",
+            _ => "—",
+        };
+        self.painter.draw_text(
+            mp_lbl,
+            Rect::new(r.x + cw - 80.0, y, 80.0, 16.0),
+            FontStyle::SmallMono,
+            TextAlign::Right,
+            t.text_2,
+        );
+        y += 22.0;
+
+        let mp_seg = Rect::new(r.x, y, cw, 26.0);
+        self.painter.fill_rounded_rect(mp_seg, 7.0, t.track);
+        let mpw = (cw - 4.0) / 5.0;
+        let mp_labels = ["1", "2", "3", "4", "5"];
+        for (i, lbl) in mp_labels.into_iter().enumerate() {
+            let level = (i + 1) as u32;
+            let mr = Rect::new(mp_seg.x + 2.0 + i as f32 * mpw, mp_seg.y + 2.0, mpw, 22.0);
+            let active = cur_mp == Some(level);
+            if active {
+                self.painter.fill_rounded_rect(mr, 5.0, t.surface);
+            }
+            self.painter.draw_text(
+                lbl,
+                mr,
+                FontStyle::SmallMono,
+                TextAlign::Center,
+                if active { t.text_1 } else { t.text_2 },
+            );
+            self.hit_regions.push(HitRegion {
+                rect: mr,
+                action: UiAction::SetMemoryPrioritySelected(level),
+            });
+        }
+        y += 40.0;
+
+        let diag_w = ((cw - 8.0) * 0.5).max(88.0);
+        let dump_r = Rect::new(r.x, y, diag_w, 26.0);
+        let dbg_r = Rect::new(r.x + diag_w + 8.0, y, diag_w, 26.0);
+        self.draw_outline_btn(
+            dump_r,
+            "创建转储 (.dmp)",
+            false,
+            false,
+            UiAction::WriteMinidumpPid(row.pid),
+        );
+        self.draw_outline_btn(
+            dbg_r,
+            "附加调试器",
+            false,
+            false,
+            UiAction::AttachDebuggerPid(row.pid),
+        );
+        y += 38.0;
 
         self.painter.draw_text(
             "核心亲和性",

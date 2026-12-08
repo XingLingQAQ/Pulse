@@ -28,6 +28,12 @@ unsafe extern "system" {
         information_length: u32,
         return_length: *mut u32,
     ) -> i32;
+    fn NtSetInformationProcess(
+        process: HANDLE,
+        information_class: u32,
+        information: *const c_void,
+        information_length: u32,
+    ) -> i32;
     fn NtSuspendProcess(process: HANDLE) -> i32;
     fn NtResumeProcess(process: HANDLE) -> i32;
     fn NtQuerySystemInformation(
@@ -124,6 +130,43 @@ pub(super) fn suspend(handle: HANDLE) -> Result<(), CoreError> {
 pub(super) fn resume(handle: HANDLE) -> Result<(), CoreError> {
     // SAFETY: caller holds a live process handle with PROCESS_SUSPEND_RESUME rights.
     process_status(unsafe { NtResumeProcess(handle) })
+}
+
+pub(crate) const PROCESS_IO_PRIORITY: u32 = 33;
+pub(crate) const PROCESS_PAGE_PRIORITY: u32 = 39;
+
+pub(crate) fn query_process_u32_info(handle: HANDLE, info_class: u32) -> Result<u32, CoreError> {
+    let mut value: u32 = 0;
+    let mut ret_len: u32 = 0;
+    // SAFETY: handle is a live process handle with query rights; value and ret_len are valid writable 4-byte targets.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            info_class,
+            (&raw mut value).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+    };
+    process_status(status)?;
+    Ok(value)
+}
+
+pub(crate) fn set_process_u32_info(
+    handle: HANDLE,
+    info_class: u32,
+    value: u32,
+) -> Result<(), CoreError> {
+    // SAFETY: handle is a live process handle with PROCESS_SET_INFORMATION rights; value is a 4-byte stack scalar.
+    let status = unsafe {
+        NtSetInformationProcess(
+            handle,
+            info_class,
+            (&raw const value).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    process_status(status)
 }
 
 pub(super) fn command_line(handle: HANDLE) -> Result<String, CoreError> {

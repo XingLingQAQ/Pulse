@@ -1,6 +1,7 @@
 use velt_core::{
-    center_process_window, compute_file_sha256, default_minidump_path, empty_working_set,
-    inspect_process, resume_thread, run_new_task, set_efficiency_mode, set_process_affinity,
+    attach_debugger, center_process_window, compute_file_sha256, default_minidump_path,
+    empty_working_set, inspect_process, resume_thread, run_new_task, set_efficiency_mode,
+    set_process_affinity, set_process_io_priority, set_process_memory_priority,
     set_process_priority, suspend_thread, terminate_process_tree, toggle_window_topmost,
     virustotal_file_url, write_minidump,
 };
@@ -208,15 +209,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             std::thread::spawn(move || {
                 let path = default_minidump_path(&name, pid);
                 let msg = match write_minidump(pid, &path) {
-                    Ok(()) => {
-                        let _ = open_file_location(&path.to_string_lossy());
-                        format!(
-                            "已生成转储: {}",
-                            path.file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("dump.dmp")
-                        )
-                    }
+                    Ok(()) => format!("已生成转储: {}", path.display()),
                     Err(e) => format!("创建转储失败: {e}"),
                 };
                 if let Ok(mut g) = toast_slot.lock() {
@@ -304,6 +297,69 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.show_toast(msg);
             }
+        }
+        UiAction::SetIoPrioritySelected(io) => {
+            if let Some(pid) = app.state.selected_pid {
+                let msg = match set_process_io_priority(pid, io) {
+                    Ok(()) => {
+                        app.detail_request = None;
+                        app.refresh_selected_detail();
+                        format!("已将 PID {pid} I/O 优先级设为{}", io.label())
+                    }
+                    Err(e) => format!("设置 I/O 优先级失败: {e}"),
+                };
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast(msg);
+                }
+            }
+        }
+        UiAction::SetProcessIoPriorityPid(pid, io) => {
+            let msg = match set_process_io_priority(pid, io) {
+                Ok(()) => {
+                    app.detail_request = None;
+                    app.refresh_selected_detail();
+                    format!("已将 PID {pid} I/O 优先级设为{}", io.label())
+                }
+                Err(e) => format!("设置 I/O 优先级失败: {e}"),
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(msg);
+            }
+        }
+        UiAction::SetMemoryPrioritySelected(level) => {
+            if let Some(pid) = app.state.selected_pid {
+                let msg = match set_process_memory_priority(pid, level) {
+                    Ok(()) => {
+                        app.detail_request = None;
+                        app.refresh_selected_detail();
+                        format!("已将 PID {pid} 内存优先级设为 {level}")
+                    }
+                    Err(e) => format!("设置内存优先级失败: {e}"),
+                };
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast(msg);
+                }
+            }
+        }
+        UiAction::SetProcessMemoryPriorityPid(pid, level) => {
+            let msg = match set_process_memory_priority(pid, level) {
+                Ok(()) => {
+                    app.detail_request = None;
+                    app.refresh_selected_detail();
+                    format!("已将 PID {pid} 内存优先级设为 {level}")
+                }
+                Err(e) => format!("设置内存优先级失败: {e}"),
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(msg);
+            }
+        }
+        UiAction::AttachDebuggerPid(pid) => {
+            app.run_task(move || match attach_debugger(pid) {
+                Ok(()) => format!("已启动调试器附加到 PID {pid}"),
+                Err(velt_core::CoreError::NotFound) => "未配置即时调试器 (AeDebug)".to_owned(),
+                Err(e) => format!("附加调试器失败: {e}"),
+            });
         }
         UiAction::ToggleCoreAffinity(core_idx) => {
             if let Some(pid) = app.state.selected_pid {

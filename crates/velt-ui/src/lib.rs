@@ -34,10 +34,10 @@ use painter::{FontStyle, Painter, Rect, RenderPreference, SidebarIcon, TextAlign
 use taffy::prelude::*;
 use theme::{AccentColor, Theme};
 use velt_core::{
-    CloseBehavior, HistoryPoint, IconCache, ListeningPort, MemoryCleanLogEntry, MemoryCleanTargets,
-    MemoryOverview, ModuleInfo, ONE_DAY_SECS, PortProtocol, PriorityClass, ProcessDetail,
-    ProcessEnvInfo, ProcessHandleItem, SEVEN_DAYS_SECS, ServiceInfo, StartupItem, ThreadInfo,
-    TrustReport, UserSession, WaitChainReport, WatchdogRule,
+    CloseBehavior, HistoryPoint, IconCache, IoPriority, ListeningPort, MemoryCleanLogEntry,
+    MemoryCleanTargets, MemoryOverview, ModuleInfo, ONE_DAY_SECS, PortProtocol, PriorityClass,
+    ProcessDetail, ProcessEnvInfo, ProcessHandleItem, SEVEN_DAYS_SECS, ServiceInfo, StartupItem,
+    ThreadInfo, TrustReport, UserSession, WaitChainReport, WatchdogRule,
 };
 use velt_state::{
     AppState, DrawerTab, ProcessFilter, ProcessListItem, SortColumn, UserSessionRow, ViewMode,
@@ -239,6 +239,8 @@ pub enum UiAction {
     EndTreeSelected,
     JumpToPpid(u32),
     SetPrioritySelected(PriorityClass),
+    SetIoPrioritySelected(IoPriority),
+    SetMemoryPrioritySelected(u32),
     ToggleCoreAffinity(usize),
     SetAffinityPreset(AffinityPreset),
     CopyCommandLine,
@@ -247,6 +249,8 @@ pub enum UiAction {
     KillProcessTreePid(u32),
     ToggleSuspendPid(u32),
     SetProcessPriorityPid(u32, PriorityClass),
+    SetProcessIoPriorityPid(u32, IoPriority),
+    SetProcessMemoryPriorityPid(u32, u32),
     OpenProcessLocationPid(u32),
     CopyProcessPathPid(u32),
     CopyProcessSha256Pid(u32),
@@ -255,6 +259,7 @@ pub enum UiAction {
     SetEfficiencyModePid(u32, bool),
     EmptyWorkingSetPid(u32),
     WriteMinidumpPid(u32),
+    AttachDebuggerPid(u32),
     AnalyzeWaitChainPid(u32),
     CloseWaitChainModal,
     ToggleStartup(Arc<str>),
@@ -2801,6 +2806,54 @@ impl VeltUi {
                     action: UiAction::SetProcessPriorityPid(pid, PriorityClass::Idle),
                 });
                 list.push(ContextMenuItem {
+                    label: "I/O 优先级: 极低",
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: false,
+                    separator_before: true,
+                    action: UiAction::SetProcessIoPriorityPid(pid, IoPriority::VeryLow),
+                });
+                list.push(ContextMenuItem {
+                    label: "I/O 优先级: 低",
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::SetProcessIoPriorityPid(pid, IoPriority::Low),
+                });
+                list.push(ContextMenuItem {
+                    label: "I/O 优先级: 正常",
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::SetProcessIoPriorityPid(pid, IoPriority::Normal),
+                });
+                list.push(ContextMenuItem {
+                    label: "I/O 优先级: 高",
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::SetProcessIoPriorityPid(pid, IoPriority::High),
+                });
+                list.push(ContextMenuItem {
+                    label: "内存优先级: 1 (极低)",
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: false,
+                    separator_before: true,
+                    action: UiAction::SetProcessMemoryPriorityPid(pid, 1),
+                });
+                list.push(ContextMenuItem {
+                    label: "内存优先级: 5 (正常)",
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::SetProcessMemoryPriorityPid(pid, 5),
+                });
+                list.push(ContextMenuItem {
                     label: "效率模式 (EcoQoS)",
                     hint: "",
                     enabled: pid > 4,
@@ -2823,6 +2876,14 @@ impl VeltUi {
                     danger: false,
                     separator_before: false,
                     action: UiAction::WriteMinidumpPid(pid),
+                });
+                list.push(ContextMenuItem {
+                    label: "附加调试器",
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::AttachDebuggerPid(pid),
                 });
                 list.push(ContextMenuItem {
                     label: "分析等待链",

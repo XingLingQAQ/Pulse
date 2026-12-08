@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,6 +22,9 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, EnumProcessModulesEx, GetModuleBaseNameW, GetModuleFileNameExW,
     GetModuleInformation, LIST_MODULES_ALL, MODULEINFO,
+};
+use windows::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_SZ,
 };
 use windows::Win32::System::SystemInformation::{
     IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
@@ -47,6 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, s, w};
 
+use crate::registry::{RegistryKey, decode_string};
 use crate::{
     CoreError, ListeningPort, ProcessSample, decode_utf16_nul, nt, terminate_process, win32_error,
 };
@@ -86,6 +91,35 @@ impl PriorityClass {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoPriority {
+    VeryLow = 0,
+    Low = 1,
+    Normal = 2,
+    High = 3,
+}
+
+impl IoPriority {
+    pub const fn from_raw(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::VeryLow),
+            1 => Some(Self::Low),
+            2 => Some(Self::Normal),
+            3 => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VeryLow => "极低",
+            Self::Low => "低",
+            Self::Normal => "正常",
+            Self::High => "高",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessDetail {
     pub pid: u32,
@@ -94,6 +128,8 @@ pub struct ProcessDetail {
     pub affinity_mask: usize,
     pub system_affinity_mask: usize,
     pub priority_class: PriorityClass,
+    pub io_priority: Option<IoPriority>,
+    pub memory_priority: Option<u32>,
 }
 
 fn open_process(pid: u32, rights: PROCESS_ACCESS_RIGHTS) -> Result<OwnedHandle, CoreError> {
@@ -178,7 +214,121 @@ pub fn inspect_process_for_instance(
         affinity_mask,
         system_affinity_mask,
         priority_class: PriorityClass::from_windows(priority)?,
+        io_priority: nt::query_process_u32_info(handle, nt::PROCESS_IO_PRIORITY)
+            .ok()
+            .and_then(IoPriority::from_raw),
+        memory_priority: nt::query_process_u32_info(handle, nt::PROCESS_PAGE_PRIORITY)
+            .ok()
+            .filter(|&p| (1..=5).contains(&p)),
     })
+}
+
+pub fn get_process_io_priority(pid: u32) -> Result<IoPriority, CoreError> {
+    let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let raw = nt::query_process_u32_info(HANDLE(process.as_raw_handle()), nt::PROCESS_IO_PRIORITY)?;
+    IoPriority::from_raw(raw).ok_or(CoreError::Win32(ERROR_INVALID_DATA.0))
+}
+
+pub fn set_process_io_priority(pid: u32, priority: IoPriority) -> Result<(), CoreError> {
+    check_control_pid(pid)?;
+    let process = open_process(pid, PROCESS_SET_INFORMATION)?;
+    nt::set_process_u32_info(
+        HANDLE(process.as_raw_handle()),
+        nt::PROCESS_IO_PRIORITY,
+        priority as u32,
+    )
+}
+
+pub fn get_process_memory_priority(pid: u32) -> Result<u32, CoreError> {
+    let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let raw =
+        nt::query_process_u32_info(HANDLE(process.as_raw_handle()), nt::PROCESS_PAGE_PRIORITY)?;
+    if (1..=5).contains(&raw) {
+        Ok(raw)
+    } else {
+        Err(CoreError::Win32(ERROR_INVALID_DATA.0))
+    }
+}
+
+pub fn set_process_memory_priority(pid: u32, priority: u32) -> Result<(), CoreError> {
+    check_control_pid(pid)?;
+    if !(1..=5).contains(&priority) {
+        return Err(CoreError::Win32(ERROR_INVALID_PARAMETER.0));
+    }
+    let process = open_process(pid, PROCESS_SET_INFORMATION)?;
+    nt::set_process_u32_info(
+        HANDLE(process.as_raw_handle()),
+        nt::PROCESS_PAGE_PRIORITY,
+        priority,
+    )
+}
+
+pub fn query_aedebug_command() -> Option<String> {
+    let key = RegistryKey::open(
+        HKEY_LOCAL_MACHINE,
+        w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug"),
+        KEY_QUERY_VALUE,
+    )
+    .ok()??;
+    let (ty, data) = key.value("Debugger").ok()??;
+    if ty != REG_SZ && ty != REG_EXPAND_SZ {
+        return None;
+    }
+    let decoded = decode_string(&data);
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+pub fn format_aedebug_command(template: &str, pid: u32) -> Option<(String, String)> {
+    let (exe, raw_args) = split_command_and_args(template)?;
+    let mut args = String::with_capacity(raw_args.len() + 16);
+    let mut rest = raw_args.as_str();
+    let mut pid_substituted = false;
+    while let Some(pos) = rest.find('%') {
+        args.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let spec_len = if after.starts_with("ld") || after.starts_with("lu") {
+            2
+        } else if after.starts_with('d') || after.starts_with('u') {
+            1
+        } else {
+            0
+        };
+        if spec_len > 0 {
+            if !pid_substituted {
+                args.push_str(&pid.to_string());
+                pid_substituted = true;
+            } else {
+                args.push('0');
+            }
+            rest = &after[spec_len..];
+        } else {
+            args.push('%');
+            rest = after;
+        }
+    }
+    args.push_str(rest);
+    if !pid_substituted {
+        if !args.is_empty() {
+            args.push(' ');
+        }
+        args.push_str(&pid.to_string());
+    }
+    Some((exe, args.trim().to_owned()))
+}
+
+pub fn attach_debugger(pid: u32) -> Result<(), CoreError> {
+    check_control_pid(pid)?;
+    let template = query_aedebug_command().ok_or(CoreError::NotFound)?;
+    let (exe, args) =
+        format_aedebug_command(&template, pid).ok_or(CoreError::Win32(ERROR_INVALID_DATA.0))?;
+    let mut cmd = std::process::Command::new(&exe);
+    if !args.is_empty() {
+        cmd.raw_arg(&args);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(2) as u32))
 }
 
 pub fn suspend_process(pid: u32) -> Result<(), CoreError> {
@@ -270,7 +420,7 @@ impl Drop for OwnedLibrary {
 }
 
 pub fn default_minidump_path(name: &str, pid: u32) -> PathBuf {
-    let dir = std::env::temp_dir().join("VeltDumps");
+    let dir = std::env::temp_dir().join("Velt").join("dumps");
     let clean: String = name
         .chars()
         .map(|c| {
