@@ -637,6 +637,52 @@ impl AppState {
         true
     }
 
+    /// Ensures `pid` is visible in `visible_process_items()` by clearing occluding
+    /// filters/search and expanding any collapsed category, Normal-mode group, or Pro-mode
+    /// tree ancestors, then selects `pid`. Returns `true` if `pid` exists in `latest`.
+    pub fn reveal_process(&mut self, pid: u32) -> bool {
+        let Some(snapshot) = self.latest.as_ref() else {
+            return false;
+        };
+        let Some(target) = snapshot.processes.iter().find(|p| p.pid == pid) else {
+            return false;
+        };
+        let target_name = target.name.clone();
+        let target_category = target.category;
+
+        self.selected_pid = Some(pid);
+
+        if self.mode == ViewMode::Normal {
+            self.collapsed_categories[target_category.index()] = false;
+            self.expanded_groups.insert(target_name.to_lowercase());
+        } else if self.tree_view {
+            let mut cur_ppid = target.ppid;
+            let mut hops = 0usize;
+            while cur_ppid != 0 && hops < 64 {
+                self.collapsed_tree_pids.remove(&cur_ppid);
+                let Some(parent) = snapshot.processes.iter().find(|p| p.pid == cur_ppid) else {
+                    break;
+                };
+                if parent.ppid == cur_ppid {
+                    break;
+                }
+                cur_ppid = parent.ppid;
+                hops += 1;
+            }
+        }
+
+        if !self
+            .visible_process_items()
+            .iter()
+            .any(|item| item.row.pid == pid)
+        {
+            self.search_query.clear();
+            self.filter = ProcessFilter::All;
+        }
+        self.view_rev = self.view_rev.wrapping_add(1);
+        true
+    }
+
     pub fn toggle_group_expanded(&mut self, name: &str) {
         let key = name.to_lowercase();
         if !self.expanded_groups.remove(&key) {

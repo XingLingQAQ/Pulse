@@ -1505,3 +1505,55 @@ fn ctrl_frozen_defers_snapshots_until_unfrozen_without_dropping_latest() {
     assert!(app.set_ctrl_frozen(false));
     assert_eq!(app.view_rev, rev_before + 1);
 }
+
+#[test]
+fn reveal_process_clears_occluding_filters_and_expands_collapsed_groups_and_tree() {
+    let mut app = AppState::new();
+    let mut parent = process(100, "parent.exe", 2048, 1.0);
+    parent.category = ProcessCategory::Background;
+    let mut child_a = process(200, "worker.exe", 4096, 2.0);
+    child_a.ppid = 100;
+    child_a.category = ProcessCategory::Background;
+    let mut child_b = process(201, "worker.exe", 1024, 0.5);
+    child_b.ppid = 100;
+    child_b.category = ProcessCategory::Background;
+
+    app.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 1000,
+        summary: velt_core::SystemSummary::default(),
+        processes: vec![parent, child_a, child_b],
+        ports: Vec::new(),
+    }));
+
+    // Normal mode: collapsed category + collapsed group + occluding search/filter
+    app.mode = ViewMode::Normal;
+    app.collapsed_categories[ProcessCategory::Background.index()] = true;
+    app.filter = ProcessFilter::App;
+    app.search_query = "unrelated".to_owned();
+    assert!(app.reveal_process(201));
+    assert_eq!(app.selected_pid, Some(201));
+    assert_eq!(app.filter, ProcessFilter::All);
+    assert!(app.search_query.is_empty());
+    assert!(!app.collapsed_categories[ProcessCategory::Background.index()]);
+    assert!(
+        app.visible_process_items()
+            .iter()
+            .any(|item| item.row.pid == 201)
+    );
+
+    // Pro tree mode: collapsed parent + occluding filter
+    app.mode = ViewMode::Pro;
+    app.tree_view = true;
+    app.collapsed_tree_pids.insert(100);
+    app.filter = ProcessFilter::HighUsage;
+    assert!(app.reveal_process(200));
+    assert_eq!(app.filter, ProcessFilter::All);
+    assert!(!app.collapsed_tree_pids.contains(&100));
+    assert!(
+        app.visible_process_items()
+            .iter()
+            .any(|item| item.row.pid == 200)
+    );
+
+    assert!(!app.reveal_process(999_999));
+}

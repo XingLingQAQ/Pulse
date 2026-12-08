@@ -2370,11 +2370,10 @@ impl WindowHandler for VeltApp {
             self.window_spy_active = false;
             if let Some(ui) = &mut self.ui {
                 ui.mouse_down = false;
+                ui.window_spy_active = false;
             }
             if let Some(pid) = end_window_spy_at_cursor(hwnd) {
-                self.state.selected_pid = Some(pid);
-                self.state.mode = ViewMode::Pro;
-                self.state.search_query.clear();
+                self.state.reveal_process(pid);
                 if let Some(ui) = &mut self.ui {
                     ui.drawer_open = true;
                     ui.set_active_tab(ActiveTab::Processes);
@@ -2408,6 +2407,7 @@ impl WindowHandler for VeltApp {
         self.window_spy_active = false;
         if let Some(ui) = &mut self.ui {
             ui.mouse_down = false;
+            ui.window_spy_active = false;
             ui.stop_search_drag();
             ui.stop_scrollbar_drag();
             ui.stop_resize_drag();
@@ -2491,6 +2491,7 @@ impl WindowHandler for VeltApp {
         if action == UiAction::StartWindowSpy {
             self.window_spy_active = true;
             if let Some(ui) = &mut self.ui {
+                ui.window_spy_active = true;
                 ui.close_context_menu();
                 ui.show_toast("按住准星拖拽到目标桌面窗口后松手...");
             }
