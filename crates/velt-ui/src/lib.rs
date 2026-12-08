@@ -42,7 +42,6 @@ pub enum ActiveTab {
     Performance,
     Startup,
     Users,
-    Details,
     Services,
     Hunter,
     MemoryCleaner,
@@ -56,7 +55,6 @@ impl ActiveTab {
             Self::Performance => "性能",
             Self::Startup => "启动应用",
             Self::Users => "用户",
-            Self::Details => "详细信息",
             Self::Services => "服务",
             Self::Hunter => "占用与端口",
             Self::MemoryCleaner => "内存清理",
@@ -70,11 +68,10 @@ impl ActiveTab {
             Self::Performance => 1,
             Self::Startup => 2,
             Self::Users => 3,
-            Self::Details => 4,
-            Self::Services => 5,
-            Self::Hunter => 6,
-            Self::MemoryCleaner => 7,
-            Self::Settings => 8,
+            Self::Services => 4,
+            Self::Hunter => 5,
+            Self::MemoryCleaner => 6,
+            Self::Settings => 7,
         }
     }
 
@@ -83,11 +80,10 @@ impl ActiveTab {
             1 => Self::Performance,
             2 => Self::Startup,
             3 => Self::Users,
-            4 => Self::Details,
-            5 => Self::Services,
-            6 => Self::Hunter,
-            7 => Self::MemoryCleaner,
-            8 => Self::Settings,
+            4 => Self::Services,
+            5 => Self::Hunter,
+            6 => Self::MemoryCleaner,
+            7 => Self::Settings,
             _ => Self::Processes,
         }
     }
@@ -548,8 +544,6 @@ pub struct VeltUi {
     cached_proc_items: Vec<ProcessListItem>,
     port_cache_key: Option<(u64, String)>,
     cached_ports: Vec<usize>,
-    detail_cache_key: Option<(u64, SortColumn, bool, String)>,
-    cached_details: Vec<usize>,
     svc_cache_key: Option<(usize, String)>,
     cached_svc_indices: Vec<usize>,
     cached_svc_running: usize,
@@ -891,8 +885,6 @@ impl VeltUi {
             cached_proc_items: Vec::new(),
             port_cache_key: None,
             cached_ports: Vec::new(),
-            detail_cache_key: None,
-            cached_details: Vec::new(),
             svc_cache_key: None,
             cached_svc_indices: Vec::new(),
             cached_svc_running: 0,
@@ -1015,10 +1007,6 @@ impl VeltUi {
             self.selected_handles = Vec::new();
             self.selected_modules = Vec::new();
         }
-        if self.active_tab != ActiveTab::Details {
-            self.cached_details = Vec::new();
-            self.detail_cache_key = None;
-        }
         if self.active_tab != ActiveTab::Services {
             self.services = Vec::new();
             self.cached_svc_indices = Vec::new();
@@ -1069,86 +1057,46 @@ impl VeltUi {
     }
 
     pub fn adjacent_process(&mut self, state: &AppState, previous: bool) -> Option<(usize, u32)> {
-        if self.active_tab == ActiveTab::Details {
-            if !self.detail_cache_key.as_ref().is_some_and(|k| {
-                (k.0, k.1, k.2, k.3.as_str())
-                    == (
-                        state.view_rev,
-                        state.sort,
-                        state.sort_asc,
-                        state.search_query.as_str(),
-                    )
-            }) {
-                self.cached_details = state.visible_detail_indices();
-                self.detail_cache_key = Some((
-                    state.view_rev,
-                    state.sort,
-                    state.sort_asc,
-                    state.search_query.clone(),
-                ));
-            }
-            let snapshot = state.latest.as_ref()?;
-            let position = self
-                .cached_details
-                .iter()
-                .position(|&i| {
-                    snapshot
-                        .processes
-                        .get(i)
-                        .is_some_and(|p| Some(p.pid) == state.selected_pid)
-                })
-                .unwrap_or(0);
-            let next = if previous {
-                position.saturating_sub(1)
-            } else {
-                (position + 1).min(self.cached_details.len().saturating_sub(1))
-            };
-            Some((
-                next,
-                snapshot.processes.get(*self.cached_details.get(next)?)?.pid,
-            ))
+        self.prepare_process_items(state);
+        let len = self.cached_proc_items.len();
+        if len == 0 {
+            return None;
+        }
+        let position = self
+            .cached_proc_items
+            .iter()
+            .position(|item| {
+                item.category_header.is_none() && Some(item.row.pid) == state.selected_pid
+            })
+            .unwrap_or(0);
+        let mut next = if previous {
+            position.saturating_sub(1)
         } else {
-            self.prepare_process_items(state);
-            let len = self.cached_proc_items.len();
-            if len == 0 {
-                return None;
-            }
-            let position = self
-                .cached_proc_items
-                .iter()
-                .position(|item| {
-                    item.category_header.is_none() && Some(item.row.pid) == state.selected_pid
-                })
-                .unwrap_or(0);
-            let mut next = if previous {
-                position.saturating_sub(1)
+            (position + 1).min(len - 1)
+        };
+        if self
+            .cached_proc_items
+            .get(next)
+            .is_some_and(|i| i.category_header.is_some())
+        {
+            if previous {
+                while next > 0 && self.cached_proc_items[next].category_header.is_some() {
+                    next -= 1;
+                }
+                if self.cached_proc_items[next].category_header.is_some() {
+                    next = position;
+                }
             } else {
-                (position + 1).min(len - 1)
-            };
-            if self
-                .cached_proc_items
-                .get(next)
-                .is_some_and(|i| i.category_header.is_some())
-            {
-                if previous {
-                    while next > 0 && self.cached_proc_items[next].category_header.is_some() {
-                        next -= 1;
-                    }
-                    if self.cached_proc_items[next].category_header.is_some() {
-                        next = position;
-                    }
-                } else {
-                    while next + 1 < len && self.cached_proc_items[next].category_header.is_some() {
-                        next += 1;
-                    }
+                while next + 1 < len && self.cached_proc_items[next].category_header.is_some() {
+                    next += 1;
                 }
             }
-            let item = self.cached_proc_items.get(next)?;
-            if item.category_header.is_some() {
-                return None;
-            }
-            Some((next, item.row.pid))
         }
+        let item = self.cached_proc_items.get(next)?;
+        if item.category_header.is_some() {
+            return None;
+        }
+        Some((next, item.row.pid))
     }
 
     pub fn first_process_pid(&mut self, state: &AppState) -> Option<u32> {
@@ -1181,7 +1129,6 @@ impl VeltUi {
             ActiveTab::Processes => {
                 state.mode == ViewMode::Pro || !state.search_query.trim().is_empty()
             }
-            ActiveTab::Details => state.search_query.trim().starts_with(':'),
             _ => false,
         }
     }
@@ -1237,9 +1184,6 @@ impl VeltUi {
         self.cached_proc_items.clear();
         self.cached_proc_items.shrink_to_fit();
         self.proc_cache_key = None;
-        self.cached_details.clear();
-        self.cached_details.shrink_to_fit();
-        self.detail_cache_key = None;
     }
 
     pub fn set_render_preference(&mut self, pref: RenderPreference) {
@@ -2369,12 +2313,12 @@ impl VeltUi {
 
     fn target_nav_indicator_y(&self) -> f32 {
         let idx = self.active_tab.nav_index();
-        if idx <= 5 {
+        if idx <= 4 {
             68.0 + idx as f32 * 35.0 + 7.5
+        } else if idx == 5 {
+            68.0 + 5.0 * 35.0 + 30.0 + 7.5
         } else if idx == 6 {
-            68.0 + 6.0 * 35.0 + 30.0 + 7.5
-        } else if idx == 7 {
-            68.0 + 6.0 * 35.0 + 30.0 + 35.0 + 7.5
+            68.0 + 5.0 * 35.0 + 30.0 + 35.0 + 7.5
         } else {
             (self.height - 68.0).round() + 0.5 + 8.0 + 7.5
         }
@@ -2880,7 +2824,6 @@ impl VeltUi {
             ActiveTab::Performance => self.draw_performance_tab(tab_body, state),
             ActiveTab::Startup => self.draw_startup_tab(tab_body),
             ActiveTab::Users => self.draw_users_tab(tab_body, state),
-            ActiveTab::Details => self.draw_details_tab(tab_body, state),
             ActiveTab::Services => self.draw_services_tab(tab_body, state),
             ActiveTab::Hunter => self.draw_hunter_tab(tab_body, state),
             ActiveTab::MemoryCleaner => self.draw_memory_cleaner_tab(tab_body, state),
@@ -3047,7 +2990,6 @@ impl VeltUi {
             ),
             (ActiveTab::Startup, SidebarIcon::Startup, "启动应用", None),
             (ActiveTab::Users, SidebarIcon::Users, "用户", user_count),
-            (ActiveTab::Details, SidebarIcon::Details, "详细信息", None),
             (
                 ActiveTab::Services,
                 SidebarIcon::Services,
@@ -7831,313 +7773,6 @@ impl VeltUi {
         self.cached_users = rows;
     }
 
-    fn draw_details_tab(&mut self, r: Rect, state: &AppState) {
-        let mut label_buf = std::mem::take(&mut self.label_buf);
-        let t = self.theme;
-        if !self.detail_cache_key.as_ref().is_some_and(|k| {
-            (k.0, k.1, k.2, k.3.as_str())
-                == (
-                    state.view_rev,
-                    state.sort,
-                    state.sort_asc,
-                    state.search_query.as_str(),
-                )
-        }) {
-            let dkey = (
-                state.view_rev,
-                state.sort,
-                state.sort_asc,
-                state.search_query.clone(),
-            );
-            self.cached_details = state.visible_detail_indices();
-            self.detail_cache_key = Some(dkey);
-        }
-        let rows = std::mem::take(&mut self.cached_details);
-        let body = self.draw_page_header(
-            r,
-            "详细信息",
-            "高密度平铺视图 · 双击或右键任意行进入专业详情",
-            format_text(&mut label_buf, format_args!("{} 个进程", rows.len())),
-        );
-
-        let hdr = Rect::new(
-            body.x + 20.0,
-            body.y + 4.0,
-            (body.w - 40.0).max(40.0),
-            COLHDR_H - 4.0,
-        );
-        let default_name_w = (hdr.w * 0.22).clamp(160.0, 280.0);
-        let name_w = self.col_w(1, 0, default_name_w);
-        let pid_w = self.col_w(1, 1, 62.0);
-        let st_w = self.col_w(1, 2, 72.0);
-        let user_w = self.col_w(1, 3, 115.0);
-        let (cpu_w, mem_w, arch_w) = (62.0, 86.0, 52.0);
-        let desc_w = (hdr.w - name_w - pid_w - st_w - user_w - cpu_w - mem_w - arch_w).max(60.0);
-
-        self.draw_sortable_col_header(
-            state,
-            SortColumn::Name,
-            "名称",
-            Rect::new(hdr.x, hdr.y, name_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Left,
-            false,
-            true,
-        );
-        let c0 = ColSide {
-            col_idx: 0,
-            default_w: default_name_w,
-            min_w: 120.0,
-            max_w: 720.0,
-        };
-        let c1 = ColSide {
-            col_idx: 1,
-            default_w: 62.0,
-            min_w: 56.0,
-            max_w: 320.0,
-        };
-        let c2 = ColSide {
-            col_idx: 2,
-            default_w: 72.0,
-            min_w: 56.0,
-            max_w: 320.0,
-        };
-        let c3 = ColSide {
-            col_idx: 3,
-            default_w: 115.0,
-            min_w: 80.0,
-            max_w: 320.0,
-        };
-        let mut cx = hdr.x + name_w;
-        self.push_col_divider(cx, hdr, 1, Some(c0), Some(c1));
-        self.draw_sortable_col_header(
-            state,
-            SortColumn::Pid,
-            "PID",
-            Rect::new(cx, hdr.y, pid_w, hdr.h),
-            FontStyle::SmallMono,
-            TextAlign::Center,
-            true,
-            true,
-        );
-        cx += pid_w;
-        self.push_col_divider(cx, hdr, 1, Some(c1), Some(c2));
-        self.draw_sortable_col_header(
-            state,
-            SortColumn::Status,
-            "状态",
-            Rect::new(cx, hdr.y, st_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Center,
-            true,
-            true,
-        );
-        cx += st_w;
-        self.push_col_divider(cx, hdr, 1, Some(c2), Some(c3));
-        self.draw_sortable_col_header(
-            state,
-            SortColumn::User,
-            "用户名",
-            Rect::new(cx, hdr.y, user_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Center,
-            true,
-            true,
-        );
-        cx += user_w;
-        self.push_col_divider(cx, hdr, 1, Some(c3), None);
-        self.draw_sortable_col_header(
-            state,
-            SortColumn::Cpu,
-            "CPU",
-            Rect::new(cx, hdr.y, cpu_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Center,
-            true,
-            true,
-        );
-        cx += cpu_w;
-        self.draw_static_col_divider(cx, hdr);
-        self.draw_sortable_col_header(
-            state,
-            SortColumn::Memory,
-            "工作集",
-            Rect::new(cx, hdr.y, mem_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Center,
-            true,
-            true,
-        );
-        cx += mem_w;
-        self.draw_static_col_divider(cx, hdr);
-        self.draw_sortable_col_header(
-            state,
-            SortColumn::Arch,
-            "架构",
-            Rect::new(cx, hdr.y, arch_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Center,
-            true,
-            true,
-        );
-        cx += arch_w;
-        self.draw_static_col_divider(cx, hdr);
-        self.draw_sortable_col_header(
-            state,
-            SortColumn::Description,
-            "描述",
-            Rect::new(cx, hdr.y, desc_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Left,
-            true,
-            false,
-        );
-
-        let list_y = body.y + COLHDR_H;
-        self.list_viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
-        let stride = self.row_height() + 1.0;
-        self.list_content_h = rows.len() as f32 * stride + 8.0;
-        self.clamp_list_scroll(self.list_viewport.h, self.list_content_h);
-        let first_idx = (self.scroll_offset / stride).floor().max(0.0) as usize;
-        let visible_cnt = ((self.list_viewport.h / stride).ceil() as usize) + 2;
-        let hit_start = self.hit_regions.len();
-        let dbl_start = self.dbl_regions.len();
-        let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(self.list_viewport);
-
-        for (idx, &index) in rows.iter().enumerate().skip(first_idx).take(visible_cnt) {
-            let Some(row) = state.latest.as_ref().and_then(|s| s.processes.get(index)) else {
-                continue;
-            };
-            let ry = (list_y + 2.0 + idx as f32 * stride - self.scroll_offset).round();
-            if ry + self.row_height() < list_y || ry > body.y + body.h {
-                continue;
-            }
-            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
-            let ctx_selected = self.is_context_pid(row.pid);
-            let selected = state.selected_pid == Some(row.pid) || ctx_selected;
-            let hovered = !self.run_modal_open
-                && !self.context_menu.open
-                && rr.contains(self.hover_pos.0, self.hover_pos.1);
-            if selected {
-                self.painter.fill_rounded_rect(rr, 8.0, t.selected);
-                if ctx_selected {
-                    self.draw_row_accent(rr);
-                }
-            } else if hovered {
-                self.painter.fill_rounded_rect(rr, 8.0, t.hover);
-            }
-
-            self.draw_process_icon(
-                &row.exe_path,
-                Rect::new(rr.x + 10.0, rr.y + 9.0, 18.0, 18.0),
-            );
-            self.painter.draw_text(
-                &row.name,
-                Rect::new(rr.x + 36.0, rr.y, name_w - 40.0, rr.h),
-                FontStyle::Body,
-                TextAlign::Left,
-                t.text_1,
-            );
-
-            let mut vx = rr.x + 10.0 + name_w;
-            self.painter.draw_text(
-                format_text(&mut label_buf, format_args!("{}", row.pid)),
-                Rect::new(vx, rr.y, pid_w, rr.h),
-                FontStyle::Mono,
-                TextAlign::Center,
-                t.text_3,
-            );
-            vx += pid_w;
-            self.painter.draw_text(
-                if row.is_suspended {
-                    "已挂起"
-                } else {
-                    "正在运行"
-                },
-                Rect::new(vx, rr.y, st_w, rr.h),
-                FontStyle::Small,
-                TextAlign::Center,
-                t.text_2,
-            );
-            vx += st_w;
-            self.painter.draw_text(
-                if row.user.is_empty() {
-                    "—"
-                } else {
-                    &row.user
-                },
-                Rect::new(vx + 4.0, rr.y, (user_w - 8.0).max(16.0), rr.h),
-                FontStyle::Small,
-                TextAlign::Center,
-                t.text_3,
-            );
-            vx += user_w;
-            self.painter.draw_text(
-                format_text(&mut label_buf, format_args!("{:.1}%", row.cpu_percent)),
-                Rect::new(vx, rr.y, cpu_w, rr.h),
-                FontStyle::Mono,
-                TextAlign::Center,
-                t.text_2,
-            );
-            vx += cpu_w;
-            self.painter.draw_text(
-                format_mem_into(&mut self.fmt_buf, row.private_working_set),
-                Rect::new(vx, rr.y, mem_w, rr.h),
-                FontStyle::Mono,
-                TextAlign::Center,
-                t.text_2,
-            );
-            vx += mem_w;
-            self.painter.draw_text(
-                if row.arch.is_empty() {
-                    "—"
-                } else {
-                    &row.arch
-                },
-                Rect::new(vx, rr.y, arch_w, rr.h),
-                FontStyle::SmallMono,
-                TextAlign::Center,
-                t.text_3,
-            );
-            vx += arch_w;
-            self.painter.draw_text(
-                &row.file_description,
-                Rect::new(vx + 12.0, rr.y, desc_w - 18.0, rr.h),
-                FontStyle::Small,
-                TextAlign::Left,
-                t.text_3,
-            );
-
-            self.hit_regions.push(HitRegion {
-                rect: rr,
-                action: UiAction::SelectProcess(row.pid),
-            });
-            self.dbl_regions.push(DoubleClickRegion {
-                rect: rr,
-                action: DoubleClickAction::OpenProInspector(row.pid),
-            });
-            let title_start = self.context_titles.len();
-            let _ = write!(self.context_titles, "{} · PID {}", row.name, row.pid);
-            self.rclick_regions.push(RClickRegion {
-                rect: rr,
-                title: title_start..self.context_titles.len(),
-                target: ContextTarget::Process {
-                    pid: row.pid,
-                    has_children: false,
-                    is_expanded: false,
-                    is_suspended: row.is_suspended,
-                    has_exe: !row.exe_path.is_empty(),
-                    has_window: !row.window_title.is_empty(),
-                },
-            });
-        }
-        self.painter.pop_clip();
-        self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
-        self.cached_details = rows;
-        self.label_buf = label_buf;
-    }
-
     fn draw_services_tab(&mut self, r: Rect, state: &AppState) {
         let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
@@ -10124,11 +9759,10 @@ impl VeltUi {
                     1 => "性能",
                     2 => "启动应用",
                     3 => "用户",
-                    4 => "详细信息",
-                    5 => "服务",
-                    6 => "占用与端口",
-                    7 => "内存清理",
-                    8 => "个性化设置",
+                    4 => "服务",
+                    5 => "占用与端口",
+                    6 => "内存清理",
+                    7 => "个性化设置",
                     _ => "进程",
                 };
                 let dt_row = Rect::new(px, cy, pw, c1_r6_h);
@@ -12804,7 +12438,6 @@ mod tests {
         let mut ui = VeltUi::new(96)?;
         for tab in [
             ActiveTab::Processes,
-            ActiveTab::Details,
             ActiveTab::Services,
             ActiveTab::Users,
             ActiveTab::Startup,
@@ -12822,8 +12455,6 @@ mod tests {
                 false,
                 String::new(),
             ));
-            ui.cached_details = vec![0; 256];
-            ui.detail_cache_key = Some((1, SortColumn::Memory, false, String::new()));
             ui.services = Vec::with_capacity(256);
             ui.cached_svc_indices = vec![0; 256];
             ui.svc_cache_key = Some((256, String::new()));
@@ -12840,7 +12471,6 @@ mod tests {
             ui.selected_modules = Vec::with_capacity(256);
             ui.set_active_tab(ActiveTab::Settings);
             assert_eq!(ui.cached_proc_items.capacity(), 0);
-            assert_eq!(ui.cached_details.capacity(), 0);
             assert_eq!(ui.services.capacity(), 0);
             assert_eq!(ui.cached_svc_indices.capacity(), 0);
             assert_eq!(ui.sessions.capacity(), 0);
@@ -12854,7 +12484,6 @@ mod tests {
             assert_eq!(ui.selected_modules.capacity(), 0);
             assert!(
                 ui.proc_cache_key.is_none()
-                    && ui.detail_cache_key.is_none()
                     && ui.svc_cache_key.is_none()
                     && ui.user_cache_key.is_none()
                     && ui.port_cache_key.is_none()
@@ -12877,8 +12506,6 @@ mod tests {
         assert!(ui.needs_ports(&state));
         state.mode = ViewMode::Normal;
         state.search_query = ":8080".to_owned();
-        assert!(ui.needs_ports(&state));
-        ui.set_active_tab(ActiveTab::Details);
         assert!(ui.needs_ports(&state));
         ui.set_active_tab(ActiveTab::Services);
         assert!(!ui.needs_ports(&state));
@@ -12925,7 +12552,6 @@ mod tests {
             for _ in 0..2 {
                 for tab in [
                     ActiveTab::Processes,
-                    ActiveTab::Details,
                     ActiveTab::Services,
                     ActiveTab::Users,
                     ActiveTab::Hunter,
@@ -12944,13 +12570,9 @@ mod tests {
                     ui.paint(hwnd, &state);
                     assert!(!ui.hit_regions.is_empty());
                     assert_eq!(ui.proc_cache_key.is_some(), tab == ActiveTab::Processes);
-                    assert_eq!(ui.detail_cache_key.is_some(), tab == ActiveTab::Details);
                     assert_eq!(ui.port_cache_key.is_some(), tab == ActiveTab::Hunter);
                     if tab != ActiveTab::Processes {
                         assert_eq!(ui.cached_proc_items.capacity(), 0);
-                    }
-                    if tab == ActiveTab::Details {
-                        assert_eq!(ui.cached_details, state.visible_detail_indices());
                     }
                     if tab == ActiveTab::Hunter {
                         assert_eq!(ui.cached_ports, ui.hunter_filtered_port_indices(&state));
@@ -13036,7 +12658,6 @@ mod tests {
         ui.discard_resources();
         assert!(!ui.open_context_menu_at(10.0, 10.0));
         assert!(ui.proc_cache_key.is_none());
-        assert!(ui.detail_cache_key.is_none());
         Ok(())
     }
 
@@ -13201,10 +12822,12 @@ mod tests {
         ui.row_density = 2;
         assert_eq!(ui.row_height(), 40.0);
 
-        for idx in 0..=8 {
+        for idx in 0..=7 {
             let tab = ActiveTab::from_nav_index(idx);
             assert_eq!(tab.nav_index(), idx as usize);
         }
+        assert_eq!(ActiveTab::from_nav_index(8), ActiveTab::Processes);
+        assert_eq!(ActiveTab::from_nav_index(99), ActiveTab::Processes);
     }
 
     #[test]
@@ -14255,33 +13878,6 @@ mod tests {
             assert!(ui.is_resize_hover(d0.x, div_y));
             assert_eq!(ui.hit_test(d0.x, div_y), UiAction::None);
 
-            // Details tab exposes all 8 sortable column headers.
-            ui.set_active_tab(ActiveTab::Details);
-            ui.paint(hwnd, &state);
-            for expected_col in [
-                SortColumn::Name,
-                SortColumn::Pid,
-                SortColumn::Status,
-                SortColumn::User,
-                SortColumn::Cpu,
-                SortColumn::Memory,
-                SortColumn::Arch,
-                SortColumn::Description,
-            ] {
-                let rect = ui
-                    .hit_regions
-                    .iter()
-                    .find(|r| r.action == UiAction::SortBy(expected_col))
-                    .map(|r| r.rect)
-                    .unwrap_or_else(|| {
-                        panic!("missing details header hit region for {expected_col:?}")
-                    });
-                assert_eq!(
-                    ui.hit_test(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
-                    UiAction::SortBy(expected_col)
-                );
-            }
-
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.
@@ -14325,7 +13921,6 @@ mod tests {
                 ActiveTab::Performance,
                 ActiveTab::Startup,
                 ActiveTab::Users,
-                ActiveTab::Details,
                 ActiveTab::Services,
                 ActiveTab::Hunter,
                 ActiveTab::MemoryCleaner,

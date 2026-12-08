@@ -71,7 +71,6 @@ pub enum SidebarIcon {
     Performance,
     Startup,
     Users,
-    Details,
     Services,
     Hunter,
     MemoryCleaner,
@@ -894,12 +893,6 @@ impl Painter {
                     (px(13.2), py(13.4)),
                 ];
                 self.draw_round_polyline(&shoulders, stroke, color);
-            }
-            SidebarIcon::Details => {
-                for (y, end_x) in [(4.0, 13.5), (8.0, 13.5), (12.0, 11.5)] {
-                    self.fill_circle(px(3.0), py(y), 1.0 * s, color);
-                    self.draw_round_line(px(5.8), py(y), px(end_x), py(y), stroke, color);
-                }
             }
             SidebarIcon::Services => {
                 self.stroke_rounded_rect(

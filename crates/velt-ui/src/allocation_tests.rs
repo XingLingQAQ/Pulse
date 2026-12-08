@@ -68,7 +68,6 @@ fn warmed_frames_do_not_allocate_rust_heap_storage() -> Result<(), Box<dyn std::
         state.search_query = "a".into();
         for tab in [
             ActiveTab::Processes,
-            ActiveTab::Details,
             ActiveTab::Services,
             ActiveTab::Startup,
             ActiveTab::Users,

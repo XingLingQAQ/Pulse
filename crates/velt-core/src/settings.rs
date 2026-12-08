@@ -345,7 +345,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         extract_token(content, "always_on_top").map_or(def.always_on_top, |v| v == "true");
     let default_tab = extract_token(content, "default_tab")
         .and_then(|v| v.parse::<u8>().ok())
-        .filter(|&v| v <= 8)
+        .filter(|&v| v <= 7)
         .unwrap_or(def.default_tab);
     let tray_icon_style = extract_token(content, "tray_icon_style")
         .and_then(|v| v.parse::<u8>().ok())
@@ -475,7 +475,7 @@ mod tests {
             launch_at_startup: true,
             close_behavior: CloseBehavior::Exit,
             always_on_top: true,
-            default_tab: 8,
+            default_tab: 7,
             tray_icon_style: 2,
             theme_dark: true,
             accent_color: 6,
@@ -494,6 +494,8 @@ mod tests {
         let def = VeltSettings::default();
         assert_eq!(parse_settings(&serialize_settings(&def)), def);
         assert_eq!(parse_settings("{}"), def);
+        assert_eq!(parse_settings(r#"{"default_tab": 8}"#).default_tab, 0);
+        assert_eq!(parse_settings(r#"{"default_tab": 99}"#).default_tab, 0);
     }
 
     #[test]

@@ -1672,7 +1672,6 @@ impl VeltApp {
                         "performance" | "perf" | "性能" => Some(ActiveTab::Performance),
                         "startup" | "启动" => Some(ActiveTab::Startup),
                         "users" | "用户" => Some(ActiveTab::Users),
-                        "details" | "详细" => Some(ActiveTab::Details),
                         "services" | "服务" => Some(ActiveTab::Services),
                         "network" | "网络" | "hunter" | "占用" | "端口" => {
                             Some(ActiveTab::Hunter)
@@ -3397,7 +3396,7 @@ impl WindowHandler for VeltApp {
             UiAction::CycleDefaultTab => {
                 let next = {
                     let mut st = self.pill_shared.borrow_mut();
-                    st.settings.default_tab = (st.settings.default_tab + 1) % 9;
+                    st.settings.default_tab = (st.settings.default_tab + 1) % 8;
                     let _ = save_settings(&st.settings);
                     st.settings.default_tab
                 };
@@ -4547,10 +4546,7 @@ impl WindowHandler for VeltApp {
                 } else if !query.is_empty()
                     && let Some(ui) = &mut self.ui
                 {
-                    if !matches!(
-                        ui.active_tab,
-                        ActiveTab::Processes | ActiveTab::Services | ActiveTab::Details
-                    ) {
+                    if !matches!(ui.active_tab, ActiveTab::Processes | ActiveTab::Services) {
                         ui.set_active_tab(ActiveTab::Processes);
                     }
                     ui.search_focused = false;
@@ -4642,10 +4638,7 @@ impl WindowHandler for VeltApp {
             }
             return;
         }
-        if matches!(
-            active_tab,
-            Some(ActiveTab::Processes) | Some(ActiveTab::Details)
-        ) {
+        if active_tab == Some(ActiveTab::Processes) {
             match vk {
                 // Up / Down arrow selection
                 0x26 | 0x28 => {

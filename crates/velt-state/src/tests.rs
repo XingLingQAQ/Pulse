@@ -70,34 +70,32 @@ fn collector_demand_changes_wake_worker_and_drop_ports() -> Result<(), Box<dyn s
 }
 
 #[test]
-fn detail_indices_preserve_sorting_filtering_and_shared_row_strings() {
+fn process_rows_preserve_sorting_filtering_and_shared_row_strings() {
     let mut app = state(vec![
         process(1, "zebra", 30, 1.0),
         process(2, "Beta", 20, 3.0),
         process(3, "alpha", 10, 2.0),
     ]);
-    for (sort, expected) in [
-        (SortColumn::Memory, vec![0, 1, 2]),
-        (SortColumn::Cpu, vec![1, 2, 0]),
-        (SortColumn::Name, vec![2, 1, 0]),
+    for (sort, expected_pids) in [
+        (SortColumn::Memory, vec![1, 2, 3]),
+        (SortColumn::Cpu, vec![2, 3, 1]),
+        (SortColumn::Name, vec![3, 2, 1]),
     ] {
         app.sort = sort;
         app.sort_asc = sort.default_asc();
-        assert_eq!(app.visible_detail_indices(), expected);
-        let rows = app.visible_detail_rows();
+        let rows = app.visible_rows();
         let snap = app.latest.as_ref().unwrap();
-        for (row, index) in rows.iter().zip(expected) {
-            assert_eq!(row.pid, snap.processes[index].pid);
-            assert!(Arc::ptr_eq(&row.exe_path, &snap.processes[index].exe_path));
-            assert!(Arc::ptr_eq(
-                &row.desc,
-                &snap.processes[index].file_description
-            ));
-            assert!(Arc::ptr_eq(&row.user, &snap.processes[index].user));
+        let got_pids: Vec<u32> = rows.iter().map(|r| r.pid).collect();
+        assert_eq!(got_pids, expected_pids);
+        for row in &rows {
+            let sample = snap.processes.iter().find(|p| p.pid == row.pid).unwrap();
+            assert!(Arc::ptr_eq(&row.exe_path, &sample.exe_path));
+            assert!(Arc::ptr_eq(&row.desc, &sample.file_description));
+            assert!(Arc::ptr_eq(&row.user, &sample.user));
         }
     }
     app.search_query = "beta".to_owned();
-    assert_eq!(app.visible_detail_indices(), vec![1]);
+    assert_eq!(pids(&app), vec![2]);
 }
 
 fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSample {
@@ -764,13 +762,13 @@ fn pro_tree_collapse_hides_descendants() {
 }
 
 #[test]
-fn detail_rows_user_session_aggregation_and_service_filtering_work() {
+fn user_session_aggregation_and_service_filtering_work() {
     let mut p1 = process(10, "app.exe", 1000, 4.0);
     p1.session_id = 1;
     let mut p2 = process(20, "bg.exe", 2000, 6.0);
     p2.session_id = 2;
     let mut app = state(vec![p1, p2]);
-    assert_eq!(app.visible_detail_rows().len(), 2);
+    assert_eq!(app.visible_rows().len(), 2);
 
     let sessions = vec![
         UserSession {
@@ -828,7 +826,7 @@ fn colon_port_search_filters_processes_by_primary_port() {
     let rows = app.visible_rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].pid, 10);
-    assert_eq!(app.visible_detail_rows().len(), 1);
+    assert_eq!(app.visible_rows().len(), 1);
 }
 
 #[test]
@@ -1029,23 +1027,15 @@ fn all_process_and_detail_columns_sort_accurately_in_both_directions() {
     app.toggle_sort(SortColumn::Port);
     assert_eq!(pids(&app), vec![100, 200, 300]);
 
-    // Details tab index sorting.
-    let detail_pids = |s: &AppState| -> Vec<u32> {
-        let snap = s.latest.as_ref().unwrap();
-        s.visible_detail_indices()
-            .into_iter()
-            .map(|i| snap.processes[i].pid)
-            .collect()
-    };
     app.toggle_sort(SortColumn::User);
-    assert_eq!(detail_pids(&app), vec![300, 200, 100]); // Alice, Bob, SYSTEM
+    assert_eq!(pids(&app), vec![300, 200, 100]); // Alice, Bob, SYSTEM
     app.toggle_sort(SortColumn::User);
-    assert_eq!(detail_pids(&app), vec![100, 200, 300]);
+    assert_eq!(pids(&app), vec![100, 200, 300]);
 
     app.toggle_sort(SortColumn::Arch);
-    assert_eq!(detail_pids(&app), vec![300, 100, 200]); // ARM64, x64, x86
+    assert_eq!(pids(&app), vec![300, 100, 200]); // ARM64, x64, x86
     app.toggle_sort(SortColumn::Description);
-    assert_eq!(detail_pids(&app), vec![300, 200, 100]); // Alpha, Mid, Zeta
+    assert_eq!(pids(&app), vec![300, 200, 100]); // Alpha, Mid, Zeta
 }
 
 #[test]
