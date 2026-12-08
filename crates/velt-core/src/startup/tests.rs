@@ -81,3 +81,119 @@ fn remove_startup_item_rejects_non_hkcu_sources() {
     };
     assert!(remove_startup_item(&hklm).is_err());
 }
+
+#[test]
+fn decode_string_handles_odd_byte_lengths_empty_and_invalid_utf16() {
+    assert_eq!(decode_string(&[]), "");
+    assert_eq!(decode_string(&[0x00]), "");
+    assert_eq!(decode_string(&[b'C', 0, b':', 0, 0]), "C:");
+    assert_eq!(decode_string(&[b'a', 0, b'b', 0, 0xFF]), "ab");
+    assert_eq!(decode_string(&[0x00, 0xD8, 0x00, 0x00]), "\u{FFFD}");
+}
+
+#[test]
+fn collect_registry_items_handles_odd_reg_sz_non_string_types_and_corrupt_approvals() {
+    use windows::Win32::System::Registry::{REG_DWORD, RegDeleteTreeW};
+
+    struct TempRegKey(Vec<u16>);
+    impl Drop for TempRegKey {
+        fn drop(&mut self) {
+            // SAFETY: self.0 is NUL-terminated UTF-16 subkey path under HKCU.
+            let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(self.0.as_ptr())) };
+        }
+    }
+
+    let base = format!("Software\\VeltTestStartup_{}", std::process::id());
+    let run_path = format!("{base}\\Run");
+    let approved_path = format!("{base}\\Approved");
+    let _guard = TempRegKey(base.encode_utf16().chain(Some(0)).collect());
+
+    let run_wide: Vec<u16> = run_path.encode_utf16().chain(Some(0)).collect();
+    let approved_wide: Vec<u16> = approved_path.encode_utf16().chain(Some(0)).collect();
+
+    let run_create = RegistryKey::create(HKEY_CURRENT_USER, PCWSTR(run_wide.as_ptr()))
+        .expect("create temp Run key");
+    let approved_create = RegistryKey::create(HKEY_CURRENT_USER, PCWSTR(approved_wide.as_ptr()))
+        .expect("create temp Approved key");
+
+    let utf16_bytes = |s: &str| -> Vec<u8> {
+        s.encode_utf16()
+            .chain(Some(0))
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+
+    run_create
+        .set_value("ValidSz", REG_SZ, &utf16_bytes(r"C:\Tools\app.exe"))
+        .expect("write ValidSz");
+    run_create
+        .set_value(
+            "ValidExpandSz",
+            REG_EXPAND_SZ,
+            &utf16_bytes(r"%SystemRoot%\System32\notepad.exe"),
+        )
+        .expect("write ValidExpandSz");
+    run_create
+        .set_value("OddLengthSz", REG_SZ, &[b'D', 0, b':', 0, 0])
+        .expect("write OddLengthSz");
+    run_create
+        .set_value("OneByteSz", REG_SZ, &[0x00])
+        .expect("write OneByteSz");
+    run_create
+        .set_value("DwordEntry", REG_DWORD, &1u32.to_le_bytes())
+        .expect("write DwordEntry");
+    run_create
+        .set_value("BinaryEntry", REG_BINARY, &[1, 2, 3])
+        .expect("write BinaryEntry");
+
+    approved_create
+        .set_value("ValidSz", REG_BINARY, &[0x03, 0, 0, 0])
+        .expect("write ValidSz approval");
+    approved_create
+        .set_value("ValidExpandSz", REG_BINARY, &[])
+        .expect("write ValidExpandSz empty approval");
+    approved_create
+        .set_value("OddLengthSz", REG_DWORD, &1u32.to_le_bytes())
+        .expect("write OddLengthSz non-binary approval");
+
+    drop(run_create);
+    drop(approved_create);
+
+    let run_query = RegistryKey::open(
+        HKEY_CURRENT_USER,
+        PCWSTR(run_wide.as_ptr()),
+        KEY_QUERY_VALUE,
+    )
+    .expect("open temp Run key")
+    .expect("temp Run key exists");
+    let approved_query = RegistryKey::open(
+        HKEY_CURRENT_USER,
+        PCWSTR(approved_wide.as_ptr()),
+        KEY_QUERY_VALUE,
+    )
+    .expect("open temp Approved key");
+
+    let mut items = Vec::new();
+    collect_registry_items(
+        &run_query,
+        approved_query.as_ref(),
+        StartupSource::RegistryCurrentUser,
+        &mut items,
+    )
+    .expect("enumeration should not fail with error 13");
+    sort_items(&mut items);
+
+    let summary: Vec<(&str, &str, bool)> = items
+        .iter()
+        .map(|i| (i.name.as_str(), i.command.as_str(), i.enabled))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("OddLengthSz", "D:", true),
+            ("OneByteSz", "", true),
+            ("ValidExpandSz", r"%SystemRoot%\System32\notepad.exe", true),
+            ("ValidSz", r"C:\Tools\app.exe", false),
+        ]
+    );
+}

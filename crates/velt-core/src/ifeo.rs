@@ -46,7 +46,7 @@ fn query_ifeo_debugger() -> Option<String> {
     if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ {
         return None;
     }
-    decode_string(&data).ok()
+    Some(decode_string(&data))
 }
 
 pub fn is_taskmgr_replaced() -> bool {

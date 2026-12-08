@@ -175,7 +175,7 @@ pub fn is_run_at_startup() -> bool {
     };
     for value_name in ["Velt", "Pulse"] {
         if let Ok(Some((REG_SZ, data))) = key.value(value_name)
-            && decode_string(&data).is_ok_and(|s| !s.trim().is_empty())
+            && !decode_string(&data).trim().is_empty()
         {
             return true;
         }
