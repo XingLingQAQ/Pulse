@@ -309,6 +309,9 @@ pub enum UiAction {
     SubmitRunModal,
     ToggleRunAsAdmin,
     FocusRunInput,
+    RequestRestartExplorer,
+    ConfirmRestartExplorer,
+    CancelRestartExplorer,
     FocusSearch,
     JumpPerfMetric(PerfMetric),
     ClearSearch,
@@ -539,6 +542,7 @@ pub struct VeltUi {
     pub show_col_threads: bool,
     pub drawer_width: f32,
     pub run_modal_open: bool,
+    pub restart_explorer_modal_open: bool,
     pub run_input: String,
     pub run_as_admin: bool,
     pub run_input_focused: bool,
@@ -882,6 +886,7 @@ impl VeltUi {
             show_col_threads: false,
             drawer_width: DRAWER_W,
             run_modal_open: false,
+            restart_explorer_modal_open: false,
             run_input: String::new(),
             run_as_admin: false,
             run_input_focused: false,
@@ -1447,6 +1452,7 @@ impl VeltUi {
 
     pub fn any_overlay_open(&self) -> bool {
         self.run_modal_open
+            || self.restart_explorer_modal_open
             || self.palette_open
             || self.context_menu.open
             || self.wait_chain_modal.is_some()
@@ -2845,6 +2851,10 @@ impl VeltUi {
             self.draw_run_modal();
         }
 
+        if self.restart_explorer_modal_open {
+            self.draw_restart_explorer_modal();
+        }
+
         if self.wait_chain_modal.is_some() {
             self.draw_wait_chain_modal();
         }
@@ -3527,6 +3537,16 @@ impl VeltUi {
                 "theme light".to_owned(),
             ),
             (
+                "run".to_owned(),
+                "运行新任务（支持管理员身份）".to_owned(),
+                "run".to_owned(),
+            ),
+            (
+                "restart explorer".to_owned(),
+                "重启 Windows 资源管理器 (explorer.exe)".to_owned(),
+                "restart explorer".to_owned(),
+            ),
+            (
                 "elevate".to_owned(),
                 "以管理员身份重启 Velt".to_owned(),
                 "elevate".to_owned(),
@@ -3912,6 +3932,68 @@ impl VeltUi {
             },
             self.run_modal_open,
             alpha,
+        );
+    }
+
+    fn draw_restart_explorer_modal(&mut self) {
+        let t = self.theme;
+        let overlay = D2D1_COLOR_F {
+            r: 0.06,
+            g: 0.09,
+            b: 0.16,
+            a: 0.28,
+        };
+        self.painter
+            .fill_rect(Rect::new(0.0, 0.0, self.width, self.height), overlay);
+        self.hit_regions.push(HitRegion {
+            rect: Rect::new(0.0, 0.0, self.width, self.height),
+            action: UiAction::CancelRestartExplorer,
+        });
+
+        let mw = 390.0;
+        let mh = 152.0;
+        let card = Rect::new((self.width - mw) * 0.5, (self.height - mh) * 0.5, mw, mh);
+        self.painter.draw_shadow_rounded_rect(card, 12.0, 1.0);
+        self.painter.fill_rounded_rect(card, 12.0, t.surface);
+        self.painter
+            .stroke_rounded_rect(card, 12.0, 1.0, t.border_strong);
+        self.hit_regions.push(HitRegion {
+            rect: card,
+            action: UiAction::None,
+        });
+
+        let px = card.x + 18.0;
+        let pw = card.w - 36.0;
+        self.painter.draw_text(
+            "重启资源管理器",
+            Rect::new(px, card.y + 18.0, pw, 22.0),
+            FontStyle::Brand,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            "将结束当前 explorer.exe 并重新启动桌面与任务栏。",
+            Rect::new(px, card.y + 44.0, pw, 36.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_2,
+        );
+
+        let cancel_r = Rect::new(card.x + card.w - 178.0, card.y + card.h - 46.0, 74.0, 30.0);
+        self.draw_outline_btn(
+            cancel_r,
+            "取消",
+            false,
+            false,
+            UiAction::CancelRestartExplorer,
+        );
+        let ok_r = Rect::new(card.x + card.w - 96.0, card.y + card.h - 46.0, 78.0, 30.0);
+        self.draw_primary_btn_inner(
+            ok_r,
+            "确认重启",
+            UiAction::ConfirmRestartExplorer,
+            true,
+            1.0,
         );
     }
 

@@ -1350,8 +1350,8 @@ impl VeltUi {
             rect: Rect::new(0.0, 0.0, self.width, self.height),
             action: UiAction::ToggleColMenu,
         });
-        let pop_w = 164.0;
-        let pop_h = 200.0;
+        let pop_w = 168.0;
+        let pop_h = 268.0;
         let pop_x =
             (cols_r.x + cols_r.w - pop_w).clamp(12.0, (self.width - pop_w - 12.0).max(12.0));
         let pop_r = Rect::new(pop_x, cols_r.y + cols_r.h + 4.0, pop_w, pop_h);
@@ -1433,6 +1433,39 @@ impl VeltUi {
                 rect: ir,
                 action: UiAction::ToggleProcCol(idx),
             });
+        }
+
+        let sep2_y = (pop_r.y + 198.0).round() + 0.5;
+        self.painter.draw_line(
+            pop_r.x + 10.0,
+            sep2_y,
+            pop_r.x + pop_w - 10.0,
+            sep2_y,
+            1.0,
+            t.border,
+        );
+        let ops = [
+            (0usize, "运行新任务...", UiAction::OpenRunModal),
+            (1, "重启资源管理器...", UiAction::RequestRestartExplorer),
+        ];
+        for (idx, lbl, action) in ops {
+            let ir = Rect::new(
+                pop_r.x + 6.0,
+                pop_r.y + 204.0 + idx as f32 * 30.0,
+                pop_w - 12.0,
+                28.0,
+            );
+            if ir.contains(self.hover_pos.0, self.hover_pos.1) {
+                self.painter.fill_rounded_rect(ir, 6.0, t.hover);
+            }
+            self.painter.draw_text(
+                lbl,
+                Rect::new(ir.x + 10.0, ir.y, ir.w - 16.0, ir.h),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.hit_regions.push(HitRegion { rect: ir, action });
         }
     }
 

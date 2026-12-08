@@ -18,18 +18,18 @@ use velt_core::{
     TaskbarDockSide, TrustReport, VeltSettings, WaitChainReport, WatchdogRule, add_startup_item,
     analyze_process_wait_chain, center_process_window, check_latest_release, clean_system_memory,
     clean_system_memory_with_targets, default_minidump_path, disconnect_session,
-    disconnect_tcp_port_connections, download_and_apply_update, empty_working_set,
+    disconnect_tcp_port_connections, download_and_apply_update, empty_working_set, explorer_pids,
     extract_exe_icon, find_lockers_for_paths, flush_dns_cache, inspect_process,
     inspect_process_for_instance, inspect_process_handles_for_instance,
     inspect_process_modules_for_instance, inspect_process_threads_for_instance, is_elevated,
     is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
     list_startup_items, list_user_sessions, load_clean_history, load_rules, load_settings,
     logoff_session, normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
-    query_memory_overview, remove_startup_item, restart_service, resume_process, resume_thread,
-    run_new_task, save_clean_history, save_rules, save_settings, set_efficiency_mode,
-    set_process_affinity, set_process_priority, set_run_at_startup, set_startup_enabled,
-    set_taskmgr_replacement, start_service, stop_service, suspend_process, suspend_thread,
-    sync_taskmgr_replacement_if_needed, terminate_process, terminate_process_tree,
+    query_memory_overview, remove_startup_item, restart_explorer, restart_service, resume_process,
+    resume_thread, run_new_task, save_clean_history, save_rules, save_settings,
+    set_efficiency_mode, set_process_affinity, set_process_priority, set_run_at_startup,
+    set_startup_enabled, set_taskmgr_replacement, start_service, stop_service, suspend_process,
+    suspend_thread, sync_taskmgr_replacement_if_needed, terminate_process, terminate_process_tree,
     toggle_window_topmost, top5_from_processes, trim_current_working_set, verify_process_trust,
     write_minidump,
 };
@@ -1806,6 +1806,17 @@ impl VeltApp {
                     } else {
                         "已取消或未能发起 UAC 提权"
                     });
+                }
+            }
+            PaletteCommand::RunTask => {
+                if let Some(ui) = &mut self.ui {
+                    ui.run_modal_open = true;
+                    ui.run_input_focused = true;
+                }
+            }
+            PaletteCommand::RestartExplorer => {
+                if let Some(ui) = &mut self.ui {
+                    ui.restart_explorer_modal_open = true;
                 }
             }
             PaletteCommand::FuzzyJump(q) => {
@@ -4116,9 +4127,36 @@ impl WindowHandler for VeltApp {
             }
             UiAction::OpenRunModal => {
                 if let Some(ui) = &mut self.ui {
+                    ui.col_menu_open = false;
                     ui.run_modal_open = true;
                     ui.run_input_focused = true;
                 }
+            }
+            UiAction::RequestRestartExplorer => {
+                if let Some(ui) = &mut self.ui {
+                    ui.col_menu_open = false;
+                    ui.restart_explorer_modal_open = true;
+                }
+            }
+            UiAction::CancelRestartExplorer => {
+                if let Some(ui) = &mut self.ui {
+                    ui.restart_explorer_modal_open = false;
+                }
+            }
+            UiAction::ConfirmRestartExplorer => {
+                if let Some(ui) = &mut self.ui {
+                    ui.restart_explorer_modal_open = false;
+                }
+                let pids = self
+                    .state
+                    .latest
+                    .as_ref()
+                    .map(|s| explorer_pids(&s.processes))
+                    .unwrap_or_default();
+                self.run_task(move || match restart_explorer(&pids) {
+                    Ok(()) => "已重启资源管理器".to_owned(),
+                    Err(e) => format!("重启资源管理器失败: {e}"),
+                });
             }
             UiAction::CloseRunModal => {
                 if let Some(ui) = &mut self.ui {
@@ -4410,6 +4448,35 @@ impl WindowHandler for VeltApp {
         if ctrl && vk == 0x08 {
             if self.pop_word_focused_text() {
                 self.sync_caret_timer(hwnd, true);
+                invalidate(hwnd);
+            }
+            return;
+        }
+
+        let restart_modal_open = self
+            .ui
+            .as_ref()
+            .is_some_and(|u| u.restart_explorer_modal_open);
+        if restart_modal_open {
+            if vk == 0x1B {
+                if let Some(ui) = &mut self.ui {
+                    ui.restart_explorer_modal_open = false;
+                }
+                invalidate(hwnd);
+            } else if vk == 0x0D {
+                if let Some(ui) = &mut self.ui {
+                    ui.restart_explorer_modal_open = false;
+                }
+                let pids = self
+                    .state
+                    .latest
+                    .as_ref()
+                    .map(|s| explorer_pids(&s.processes))
+                    .unwrap_or_default();
+                self.run_task(move || match restart_explorer(&pids) {
+                    Ok(()) => "已重启资源管理器".to_owned(),
+                    Err(e) => format!("重启资源管理器失败: {e}"),
+                });
                 invalidate(hwnd);
             }
             return;
