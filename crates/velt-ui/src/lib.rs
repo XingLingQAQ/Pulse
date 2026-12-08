@@ -276,8 +276,10 @@ pub enum UiAction {
     SetProcessPriorityPid(u32, PriorityClass),
     SetProcessIoPriorityPid(u32, IoPriority),
     SetProcessMemoryPriorityPid(u32, u32),
+    SetProcessAffinityPresetPid(u32, AffinityPreset),
     OpenProcessLocationPid(u32),
     CopyProcessPathPid(u32),
+    CopyProcessCommandLinePid(u32),
     CopyProcessSha256Pid(u32),
     LookupProcessFileHashPid(u32),
     CopyProcessPid(u32),
@@ -288,6 +290,7 @@ pub enum UiAction {
     WriteMinidumpPid(u32),
     AttachDebuggerPid(u32),
     AnalyzeWaitChainPid(u32),
+    AddProcessRulePid(u32),
     CloseWaitChainModal,
     ToggleStartup(Arc<str>),
     OpenStartupLocation(Arc<str>),
@@ -382,6 +385,7 @@ pub enum UiAction {
     JumpPerfMetric(PerfMetric),
     ClearSearch,
     CloseContextMenu,
+    OpenContextSubmenu(usize),
     OpenPalette,
     ClosePalette,
     ClearPaletteInput,
@@ -442,6 +446,7 @@ pub(crate) enum ContextTarget {
         has_exe: bool,
         has_window: bool,
         is_watched: bool,
+        is_explorer: bool,
     },
     Service {
         name: Arc<str>,
@@ -469,7 +474,62 @@ pub(crate) struct ContextMenuItem {
     enabled: bool,
     danger: bool,
     separator_before: bool,
+    is_header: bool,
     action: UiAction,
+    submenu: Vec<ContextMenuItem>,
+}
+
+impl ContextMenuItem {
+    pub(crate) fn action(
+        label: &'static str,
+        hint: &'static str,
+        enabled: bool,
+        danger: bool,
+        separator_before: bool,
+        action: UiAction,
+    ) -> Self {
+        Self {
+            label,
+            hint,
+            enabled,
+            danger,
+            separator_before,
+            is_header: false,
+            action,
+            submenu: Vec::new(),
+        }
+    }
+
+    pub(crate) fn submenu(
+        label: &'static str,
+        enabled: bool,
+        separator_before: bool,
+        submenu: Vec<ContextMenuItem>,
+    ) -> Self {
+        Self {
+            label,
+            hint: "",
+            enabled,
+            danger: false,
+            separator_before,
+            is_header: false,
+            action: UiAction::None,
+            submenu,
+        }
+    }
+
+    pub(crate) fn header(label: &'static str, separator_before: bool) -> Self {
+        Self {
+            label,
+            hint: "",
+            enabled: false,
+            danger: false,
+            separator_before,
+            is_header: true,
+            action: UiAction::None,
+            submenu: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -490,6 +550,111 @@ pub(crate) struct ContextMenuState {
     title: String,
     anchor: Option<ContextAnchor>,
     items: Vec<ContextMenuItem>,
+    active_submenu: Option<usize>,
+    submenu_rect: Option<Rect>,
+}
+
+impl ContextMenuState {
+    pub(crate) fn item_height(item: &ContextMenuItem) -> f32 {
+        if item.is_header {
+            MENU_SUBHEADER_H
+        } else {
+            MENU_ITEM_H
+        }
+    }
+
+    pub(crate) fn compute_items_height(items: &[ContextMenuItem]) -> f32 {
+        items
+            .iter()
+            .map(|item| {
+                let sep = if item.separator_before {
+                    MENU_SEP_H
+                } else {
+                    0.0
+                };
+                sep + Self::item_height(item)
+            })
+            .sum()
+    }
+
+    pub(crate) fn compute_main_rect(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+        alpha: f32,
+    ) -> (Rect, f32, f32) {
+        let has_title = !self.title.is_empty();
+        let header_h = if has_title { 28.0 } else { 0.0 };
+        let full_h = MENU_PAD * 2.0 + header_h + Self::compute_items_height(&self.items);
+        let max_h = (viewport_h - MENU_MARGIN * 2.0).max(120.0);
+        let menu_h = full_h.min(max_h);
+        let max_x = (viewport_w - MENU_W - MENU_MARGIN).max(MENU_MARGIN);
+        let mx = if self.x + MENU_W + MENU_MARGIN > viewport_w {
+            (self.x - MENU_W).max(MENU_MARGIN)
+        } else {
+            self.x.max(MENU_MARGIN)
+        }
+        .min(max_x)
+        .round();
+        let max_y = (viewport_h - menu_h - MENU_MARGIN).max(MENU_MARGIN);
+        let base_y = if self.y + menu_h + MENU_MARGIN > viewport_h {
+            (self.y - menu_h).max(MENU_MARGIN)
+        } else {
+            self.y.max(MENU_MARGIN)
+        }
+        .min(max_y);
+        let my = (base_y + (1.0 - alpha) * 4.0).round();
+        let items_top_y = if has_title { my + 32.0 } else { my + MENU_PAD };
+        (Rect::new(mx, my, MENU_W, menu_h), items_top_y, full_h)
+    }
+
+    pub(crate) fn compute_submenu_rect(
+        main_r: Rect,
+        parent_r: Rect,
+        sub_items: &[ContextMenuItem],
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> (Rect, f32) {
+        let full_h = MENU_PAD * 2.0 + Self::compute_items_height(sub_items);
+        let max_h = (viewport_h - MENU_MARGIN * 2.0).max(120.0);
+        let sub_h = full_h.min(max_h);
+        let right_x = main_r.x + main_r.w + SUBMENU_GAP;
+        let max_x = (viewport_w - SUBMENU_W - MENU_MARGIN).max(MENU_MARGIN);
+        let sub_x = if right_x + SUBMENU_W + MENU_MARGIN <= viewport_w {
+            right_x
+        } else {
+            (main_r.x - SUBMENU_W - SUBMENU_GAP).max(MENU_MARGIN)
+        }
+        .min(max_x)
+        .round();
+        let max_y = (viewport_h - sub_h - MENU_MARGIN).max(MENU_MARGIN);
+        let sub_y = (parent_r.y - MENU_PAD).min(max_y).max(MENU_MARGIN).round();
+        (Rect::new(sub_x, sub_y, SUBMENU_W, sub_h), full_h)
+    }
+
+    pub(crate) fn parent_item_rect(
+        &self,
+        idx: usize,
+        viewport_w: f32,
+        viewport_h: f32,
+        scroll: f32,
+        alpha: f32,
+    ) -> Option<Rect> {
+        let (main_r, mut iy, _) = self.compute_main_rect(viewport_w, viewport_h, alpha);
+        iy -= scroll;
+        for (i, item) in self.items.iter().enumerate() {
+            if item.separator_before {
+                iy += MENU_SEP_H;
+            }
+            let ih = Self::item_height(item);
+            let ir = Rect::new(main_r.x + 5.0, iy, MENU_W - 10.0, ih);
+            if i == idx {
+                return Some(ir);
+            }
+            iy += ih;
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -842,8 +1007,14 @@ pub(crate) enum ResizeDrag {
         start_w: f32,
     },
 }
-pub(crate) const MENU_W: f32 = 214.0;
+pub(crate) const MENU_W: f32 = 216.0;
+pub(crate) const SUBMENU_W: f32 = 224.0;
 pub(crate) const MENU_ITEM_H: f32 = 30.0;
+pub(crate) const MENU_SUBHEADER_H: f32 = 22.0;
+const MENU_SEP_H: f32 = 7.0;
+const MENU_PAD: f32 = 6.0;
+const MENU_MARGIN: f32 = 8.0;
+const SUBMENU_GAP: f32 = 4.0;
 
 impl VeltUi {
     pub fn new(dpi: u32) -> windows_core::Result<Self> {
@@ -1539,7 +1710,45 @@ impl VeltUi {
     pub fn close_context_menu(&mut self) {
         self.context_menu.open = false;
         self.context_menu.anchor = None;
+        self.context_menu.active_submenu = None;
+        self.context_menu.submenu_rect = None;
         self.context_menu_scroll = 0.0;
+    }
+
+    pub fn open_context_submenu(&mut self, idx: usize) -> bool {
+        if !self.context_menu.open {
+            return false;
+        }
+        let valid = self
+            .context_menu
+            .items
+            .get(idx)
+            .is_some_and(|item| item.enabled && !item.submenu.is_empty());
+        if !valid {
+            return false;
+        }
+        self.context_menu.active_submenu = Some(idx);
+        let alpha = self.menu_progress.clamp(0.0, 1.0);
+        let (main_r, _, _) = self
+            .context_menu
+            .compute_main_rect(self.width, self.height, alpha);
+        if let Some(parent_r) = self.context_menu.parent_item_rect(
+            idx,
+            self.width,
+            self.height,
+            self.context_menu_scroll,
+            alpha,
+        ) {
+            let (sub_r, _) = ContextMenuState::compute_submenu_rect(
+                main_r,
+                parent_r,
+                &self.context_menu.items[idx].submenu,
+                self.width,
+                self.height,
+            );
+            self.context_menu.submenu_rect = Some(sub_r);
+        }
+        true
     }
 
     pub fn context_process_pid(&self) -> Option<u32> {
@@ -2245,6 +2454,46 @@ impl VeltUi {
         if self.drag_scrollbar(y) {
             return true;
         }
+        let mut submenu_changed = false;
+        if self.context_menu.open {
+            let in_sub = self
+                .context_menu
+                .submenu_rect
+                .is_some_and(|sr| sr.contains(x, y));
+            if !in_sub {
+                let alpha = self.menu_progress.clamp(0.0, 1.0);
+                let (main_r, mut iy, _) =
+                    self.context_menu
+                        .compute_main_rect(self.width, self.height, alpha);
+                if main_r.contains(x, y) && y >= iy {
+                    iy -= self.context_menu_scroll;
+                    let mut next_sub = self.context_menu.active_submenu;
+                    for (idx, item) in self.context_menu.items.iter().enumerate() {
+                        if item.separator_before {
+                            iy += MENU_SEP_H;
+                        }
+                        let ih = ContextMenuState::item_height(item);
+                        let ir = Rect::new(main_r.x + 5.0, iy, MENU_W - 10.0, ih);
+                        if ir.contains(x, y) {
+                            next_sub = if item.enabled && !item.submenu.is_empty() {
+                                Some(idx)
+                            } else {
+                                None
+                            };
+                            break;
+                        }
+                        iy += ih;
+                    }
+                    if next_sub != self.context_menu.active_submenu {
+                        self.context_menu.active_submenu = next_sub;
+                        if next_sub.is_none() {
+                            self.context_menu.submenu_rect = None;
+                        }
+                        submenu_changed = true;
+                    }
+                }
+            }
+        }
         let action = self.hit_test(x, y);
         let row_idx = if self.any_overlay_open() {
             None
@@ -2268,7 +2517,8 @@ impl VeltUi {
         } else {
             None
         };
-        let changed = action != self.last_hover_action
+        let changed = submenu_changed
+            || action != self.last_hover_action
             || row_idx != self.last_hover_row
             || history_idx != self.history_hover_idx
             || self.list_scroll.thumb.contains(x, y)
@@ -2314,21 +2564,14 @@ impl VeltUi {
     pub fn scroll_at(&mut self, x: f32, y: f32, wheel_steps: f32, total_rows: usize) -> bool {
         if self.context_menu.open {
             let max_h = (self.height - 16.0).max(120.0);
-            let sep_count = self
-                .context_menu
-                .items
-                .iter()
-                .filter(|i| i.separator_before)
-                .count();
             let header_h = if !self.context_menu.title.is_empty() {
                 28.0
             } else {
                 0.0
             };
-            let full_h = 12.0
+            let full_h = MENU_PAD * 2.0
                 + header_h
-                + self.context_menu.items.len() as f32 * MENU_ITEM_H
-                + sep_count as f32 * 7.0;
+                + ContextMenuState::compute_items_height(&self.context_menu.items);
             if full_h > max_h {
                 let prev = self.context_menu_scroll;
                 self.context_menu_scroll =
@@ -2973,22 +3216,15 @@ impl VeltUi {
 
         let items = match target {
             ContextTarget::ProcessHeader => vec![
-                ContextMenuItem {
-                    label: "选择列…",
-                    hint: "",
-                    enabled: true,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::OpenColPicker,
-                },
-                ContextMenuItem {
-                    label: "恢复默认列",
-                    hint: "",
-                    enabled: true,
-                    danger: false,
-                    separator_before: true,
-                    action: UiAction::ResetProcCols,
-                },
+                ContextMenuItem::action("选择列…", "", true, false, false, UiAction::OpenColPicker),
+                ContextMenuItem::action(
+                    "恢复默认列",
+                    "",
+                    true,
+                    false,
+                    true,
+                    UiAction::ResetProcCols,
+                ),
             ],
             ContextTarget::Process {
                 pid,
@@ -2998,313 +3234,400 @@ impl VeltUi {
                 has_exe,
                 has_window,
                 is_watched,
+                is_explorer,
             } => {
-                let mut list = Vec::new();
+                let mut list = vec![
+                    ContextMenuItem::action(
+                        "结束任务",
+                        "Del",
+                        pid > 4,
+                        true,
+                        false,
+                        UiAction::EndProcessPid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "结束进程树",
+                        "",
+                        pid > 4,
+                        true,
+                        false,
+                        UiAction::KillProcessTreePid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        if is_suspended {
+                            "恢复进程"
+                        } else {
+                            "暂停进程"
+                        },
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::ToggleSuspendPid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "查看详情",
+                        "双击",
+                        true,
+                        false,
+                        false,
+                        UiAction::OpenProInspectorPid(pid),
+                    ),
+                ];
                 if has_children {
-                    list.push(ContextMenuItem {
-                        label: if is_expanded {
+                    list.push(ContextMenuItem::action(
+                        if is_expanded {
                             "折叠子进程"
                         } else {
                             "展开子进程"
                         },
-                        hint: "Enter",
-                        enabled: true,
-                        danger: false,
-                        separator_before: false,
-                        action: UiAction::ToggleExpandPid(pid),
-                    });
+                        "Enter",
+                        true,
+                        false,
+                        false,
+                        UiAction::ToggleExpandPid(pid),
+                    ));
                 }
-                list.push(ContextMenuItem {
-                    label: "查看专业详情",
-                    hint: "双击",
-                    enabled: true,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::OpenProInspectorPid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: if is_watched {
-                        "停止观察"
-                    } else {
-                        "观察进程"
-                    },
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::ToggleWatchProcessPid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: if is_suspended {
-                        "恢复进程"
-                    } else {
-                        "挂起进程"
-                    },
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: true,
-                    action: UiAction::ToggleSuspendPid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: "设为高优先级",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::SetProcessPriorityPid(pid, PriorityClass::High),
-                });
-                list.push(ContextMenuItem {
-                    label: "设为正常优先级",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::SetProcessPriorityPid(pid, PriorityClass::Normal),
-                });
-                list.push(ContextMenuItem {
-                    label: "设为低优先级",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::SetProcessPriorityPid(pid, PriorityClass::Idle),
-                });
-                list.push(ContextMenuItem {
-                    label: "I/O 优先级: 极低",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: true,
-                    action: UiAction::SetProcessIoPriorityPid(pid, IoPriority::VeryLow),
-                });
-                list.push(ContextMenuItem {
-                    label: "I/O 优先级: 低",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::SetProcessIoPriorityPid(pid, IoPriority::Low),
-                });
-                list.push(ContextMenuItem {
-                    label: "I/O 优先级: 正常",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::SetProcessIoPriorityPid(pid, IoPriority::Normal),
-                });
-                list.push(ContextMenuItem {
-                    label: "I/O 优先级: 高",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::SetProcessIoPriorityPid(pid, IoPriority::High),
-                });
-                list.push(ContextMenuItem {
-                    label: "内存优先级: 1 (极低)",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: true,
-                    action: UiAction::SetProcessMemoryPriorityPid(pid, 1),
-                });
-                list.push(ContextMenuItem {
-                    label: "内存优先级: 5 (正常)",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::SetProcessMemoryPriorityPid(pid, 5),
-                });
-                list.push(ContextMenuItem {
-                    label: "效率模式 (EcoQoS)",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::SetEfficiencyModePid(pid, true),
-                });
-                list.push(ContextMenuItem {
-                    label: "内存瘦身 (清理工作集)",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::EmptyWorkingSetPid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: "创建转储 (.dmp)",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::WriteMinidumpPid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: "附加调试器",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::AttachDebuggerPid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: "分析等待链",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::AnalyzeWaitChainPid(pid),
-                });
+                let perf_submenu = vec![
+                    ContextMenuItem::action(
+                        "效率模式 (EcoQoS)",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetEfficiencyModePid(pid, true),
+                    ),
+                    ContextMenuItem::header("CPU 优先级", true),
+                    ContextMenuItem::action(
+                        "高",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetProcessPriorityPid(pid, PriorityClass::High),
+                    ),
+                    ContextMenuItem::action(
+                        "正常",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetProcessPriorityPid(pid, PriorityClass::Normal),
+                    ),
+                    ContextMenuItem::action(
+                        "低",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetProcessPriorityPid(pid, PriorityClass::Idle),
+                    ),
+                    ContextMenuItem::header("I/O 优先级", true),
+                    ContextMenuItem::action(
+                        "极低",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetProcessIoPriorityPid(pid, IoPriority::VeryLow),
+                    ),
+                    ContextMenuItem::action(
+                        "低",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetProcessIoPriorityPid(pid, IoPriority::Low),
+                    ),
+                    ContextMenuItem::action(
+                        "正常",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetProcessIoPriorityPid(pid, IoPriority::Normal),
+                    ),
+                    ContextMenuItem::action(
+                        "高",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetProcessIoPriorityPid(pid, IoPriority::High),
+                    ),
+                    ContextMenuItem::header("内存优先级", true),
+                    ContextMenuItem::action(
+                        "1 (极低)",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetProcessMemoryPriorityPid(pid, 1),
+                    ),
+                    ContextMenuItem::action(
+                        "5 (正常)",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetProcessMemoryPriorityPid(pid, 5),
+                    ),
+                    ContextMenuItem::header("CPU 亲和性", true),
+                    ContextMenuItem::action(
+                        "全部核心",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetProcessAffinityPresetPid(pid, AffinityPreset::All),
+                    ),
+                    ContextMenuItem::action(
+                        "前 4 核 (P 核)",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetProcessAffinityPresetPid(pid, AffinityPreset::PCores),
+                    ),
+                    ContextMenuItem::action(
+                        "后 4 核 (E 核)",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::SetProcessAffinityPresetPid(pid, AffinityPreset::ECores),
+                    ),
+                    ContextMenuItem::action(
+                        "修剪工作集内存",
+                        "",
+                        pid > 4,
+                        false,
+                        true,
+                        UiAction::EmptyWorkingSetPid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "添加自动规则",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::AddProcessRulePid(pid),
+                    ),
+                ];
+                list.push(ContextMenuItem::submenu(
+                    "性能与调度",
+                    pid > 4,
+                    true,
+                    perf_submenu,
+                ));
+
+                let diag_submenu = vec![
+                    ContextMenuItem::action(
+                        if is_watched {
+                            "停止观察"
+                        } else {
+                            "观察进程"
+                        },
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::ToggleWatchProcessPid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "分析等待链",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::AnalyzeWaitChainPid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "创建内存转储文件",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::WriteMinidumpPid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "附加调试器",
+                        "",
+                        pid > 4,
+                        false,
+                        false,
+                        UiAction::AttachDebuggerPid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "复制 SHA-256",
+                        "",
+                        has_exe,
+                        false,
+                        true,
+                        UiAction::CopyProcessSha256Pid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "查询文件哈希",
+                        "",
+                        has_exe,
+                        false,
+                        false,
+                        UiAction::LookupProcessFileHashPid(pid),
+                    ),
+                ];
+                list.push(ContextMenuItem::submenu(
+                    "诊断与调试",
+                    true,
+                    false,
+                    diag_submenu,
+                ));
+
+                let copy_submenu = vec![
+                    ContextMenuItem::action(
+                        "复制名称",
+                        "Ctrl+C",
+                        true,
+                        false,
+                        false,
+                        UiAction::CopyProcessNamePid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "复制完整行详情",
+                        "Ctrl+Shift+C",
+                        true,
+                        false,
+                        false,
+                        UiAction::CopyProcessRowPid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "复制命令行",
+                        "",
+                        true,
+                        false,
+                        false,
+                        UiAction::CopyProcessCommandLinePid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "复制文件路径",
+                        "",
+                        has_exe,
+                        false,
+                        false,
+                        UiAction::CopyProcessPathPid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "复制 PID",
+                        "",
+                        true,
+                        false,
+                        false,
+                        UiAction::CopyProcessPid(pid),
+                    ),
+                ];
+                list.push(ContextMenuItem::submenu("复制", true, false, copy_submenu));
+
                 if has_window && pid > 4 {
                     let is_topmost = velt_core::is_window_topmost(pid);
-                    list.push(ContextMenuItem {
-                        label: if is_topmost {
-                            "取消置顶窗口"
-                        } else {
-                            "置顶窗口"
-                        },
-                        hint: "",
-                        enabled: true,
-                        danger: false,
-                        separator_before: true,
-                        action: UiAction::ToggleWindowTopmostPid(pid),
-                    });
-                    list.push(ContextMenuItem {
-                        label: "拉回屏幕居中",
-                        hint: "",
-                        enabled: true,
-                        danger: false,
-                        separator_before: false,
-                        action: UiAction::CenterWindowPid(pid),
-                    });
+                    let window_submenu = vec![
+                        ContextMenuItem::action(
+                            if is_topmost {
+                                "取消置顶窗口"
+                            } else {
+                                "置顶窗口"
+                            },
+                            "",
+                            true,
+                            false,
+                            false,
+                            UiAction::ToggleWindowTopmostPid(pid),
+                        ),
+                        ContextMenuItem::action(
+                            "拉回屏幕居中",
+                            "",
+                            true,
+                            false,
+                            false,
+                            UiAction::CenterWindowPid(pid),
+                        ),
+                    ];
+                    list.push(ContextMenuItem::submenu(
+                        "窗口控制",
+                        true,
+                        false,
+                        window_submenu,
+                    ));
                 }
-                list.push(ContextMenuItem {
-                    label: "打开文件所在位置",
-                    hint: "",
-                    enabled: has_exe,
-                    danger: false,
-                    separator_before: true,
-                    action: UiAction::OpenProcessLocationPid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: "复制路径",
-                    hint: "",
-                    enabled: has_exe,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::CopyProcessPathPid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: "复制 SHA-256",
-                    hint: "",
-                    enabled: has_exe,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::CopyProcessSha256Pid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: "查询文件哈希",
-                    hint: "",
-                    enabled: has_exe,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::LookupProcessFileHashPid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: "复制名称",
-                    hint: "Ctrl+C",
-                    enabled: true,
-                    danger: false,
-                    separator_before: true,
-                    action: UiAction::CopyProcessNamePid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: "复制整行详情",
-                    hint: "Ctrl+Shift+C",
-                    enabled: true,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::CopyProcessRowPid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: "复制 PID",
-                    hint: "",
-                    enabled: true,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::CopyProcessPid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: "结束任务",
-                    hint: "Del",
-                    enabled: pid > 4,
-                    danger: true,
-                    separator_before: true,
-                    action: UiAction::EndProcessPid(pid),
-                });
-                list.push(ContextMenuItem {
-                    label: "结束进程树",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: true,
-                    separator_before: false,
-                    action: UiAction::KillProcessTreePid(pid),
-                });
+
+                list.push(ContextMenuItem::action(
+                    "打开文件所在位置",
+                    "",
+                    has_exe,
+                    false,
+                    true,
+                    UiAction::OpenProcessLocationPid(pid),
+                ));
+                if is_explorer {
+                    list.push(ContextMenuItem::action(
+                        "重启资源管理器",
+                        "",
+                        true,
+                        false,
+                        false,
+                        UiAction::RequestRestartExplorer,
+                    ));
+                }
                 list
             }
             ContextTarget::Service { name, running } => {
                 vec![
-                    ContextMenuItem {
-                        label: "启动服务",
-                        hint: "",
-                        enabled: !running,
-                        danger: false,
-                        separator_before: false,
-                        action: UiAction::ToggleService(Arc::clone(&name)),
-                    },
-                    ContextMenuItem {
-                        label: "停止服务",
-                        hint: "",
-                        enabled: running,
-                        danger: true,
-                        separator_before: false,
-                        action: UiAction::ToggleService(Arc::clone(&name)),
-                    },
-                    ContextMenuItem {
-                        label: "重启服务",
-                        hint: "",
-                        enabled: true,
-                        danger: false,
-                        separator_before: false,
-                        action: UiAction::RestartService(Arc::clone(&name)),
-                    },
-                    ContextMenuItem {
-                        label: "复制名称",
-                        hint: "",
-                        enabled: true,
-                        danger: false,
-                        separator_before: true,
-                        action: UiAction::CopyServiceName(Arc::clone(&name)),
-                    },
-                    ContextMenuItem {
-                        label: "复制整行详情",
-                        hint: "",
-                        enabled: true,
-                        danger: false,
-                        separator_before: false,
-                        action: UiAction::CopyServiceRow(Arc::clone(&name)),
-                    },
-                    ContextMenuItem {
-                        label: "删除服务",
-                        hint: "",
-                        enabled: true,
-                        danger: true,
-                        separator_before: true,
-                        action: UiAction::RequestDeleteService(name),
-                    },
+                    ContextMenuItem::action(
+                        "启动服务",
+                        "",
+                        !running,
+                        false,
+                        false,
+                        UiAction::ToggleService(Arc::clone(&name)),
+                    ),
+                    ContextMenuItem::action(
+                        "停止服务",
+                        "",
+                        running,
+                        true,
+                        false,
+                        UiAction::ToggleService(Arc::clone(&name)),
+                    ),
+                    ContextMenuItem::action(
+                        "重启服务",
+                        "",
+                        true,
+                        false,
+                        false,
+                        UiAction::RestartService(Arc::clone(&name)),
+                    ),
+                    ContextMenuItem::action(
+                        "复制名称",
+                        "",
+                        true,
+                        false,
+                        true,
+                        UiAction::CopyServiceName(Arc::clone(&name)),
+                    ),
+                    ContextMenuItem::action(
+                        "复制整行详情",
+                        "",
+                        true,
+                        false,
+                        false,
+                        UiAction::CopyServiceRow(Arc::clone(&name)),
+                    ),
+                    ContextMenuItem::action(
+                        "删除服务",
+                        "",
+                        true,
+                        true,
+                        true,
+                        UiAction::RequestDeleteService(name),
+                    ),
                 ]
             }
             ContextTarget::Startup {
@@ -3314,152 +3637,152 @@ impl VeltUi {
                 can_delete,
             } => {
                 let mut items = vec![
-                    ContextMenuItem {
-                        label: if enabled {
+                    ContextMenuItem::action(
+                        if enabled {
                             "禁用启动项"
                         } else {
                             "启用启动项"
                         },
-                        hint: "",
-                        enabled: true,
-                        danger: false,
-                        separator_before: false,
-                        action: UiAction::ToggleStartup(Arc::clone(&id)),
-                    },
-                    ContextMenuItem {
-                        label: "打开文件所在位置",
-                        hint: "",
-                        enabled: has_cmd,
-                        danger: false,
-                        separator_before: true,
-                        action: UiAction::OpenStartupLocation(Arc::clone(&id)),
-                    },
-                    ContextMenuItem {
-                        label: "复制名称",
-                        hint: "",
-                        enabled: true,
-                        danger: false,
-                        separator_before: true,
-                        action: UiAction::CopyStartupName(Arc::clone(&id)),
-                    },
-                    ContextMenuItem {
-                        label: "复制整行详情",
-                        hint: "",
-                        enabled: true,
-                        danger: false,
-                        separator_before: false,
-                        action: UiAction::CopyStartupRow(Arc::clone(&id)),
-                    },
-                    ContextMenuItem {
-                        label: "复制命令",
-                        hint: "",
-                        enabled: has_cmd,
-                        danger: false,
-                        separator_before: false,
-                        action: UiAction::CopyStartupCommand(Arc::clone(&id)),
-                    },
+                        "",
+                        true,
+                        false,
+                        false,
+                        UiAction::ToggleStartup(Arc::clone(&id)),
+                    ),
+                    ContextMenuItem::action(
+                        "打开文件所在位置",
+                        "",
+                        has_cmd,
+                        false,
+                        true,
+                        UiAction::OpenStartupLocation(Arc::clone(&id)),
+                    ),
+                    ContextMenuItem::action(
+                        "复制名称",
+                        "",
+                        true,
+                        false,
+                        true,
+                        UiAction::CopyStartupName(Arc::clone(&id)),
+                    ),
+                    ContextMenuItem::action(
+                        "复制整行详情",
+                        "",
+                        true,
+                        false,
+                        false,
+                        UiAction::CopyStartupRow(Arc::clone(&id)),
+                    ),
+                    ContextMenuItem::action(
+                        "复制命令",
+                        "",
+                        has_cmd,
+                        false,
+                        false,
+                        UiAction::CopyStartupCommand(Arc::clone(&id)),
+                    ),
                 ];
                 if can_delete {
-                    items.push(ContextMenuItem {
-                        label: "删除启动项",
-                        hint: "",
-                        enabled: true,
-                        danger: true,
-                        separator_before: true,
-                        action: UiAction::RequestDeleteStartup(id),
-                    });
+                    items.push(ContextMenuItem::action(
+                        "删除启动项",
+                        "",
+                        true,
+                        true,
+                        true,
+                        UiAction::RequestDeleteStartup(id),
+                    ));
                 } else {
-                    items.push(ContextMenuItem {
-                        label: "删除启动项",
-                        hint: "仅支持禁用",
-                        enabled: false,
-                        danger: false,
-                        separator_before: true,
-                        action: UiAction::None,
-                    });
+                    items.push(ContextMenuItem::action(
+                        "删除启动项",
+                        "仅支持禁用",
+                        false,
+                        false,
+                        true,
+                        UiAction::None,
+                    ));
                 }
                 items
             }
             ContextTarget::UserSession { session_id } => vec![
-                ContextMenuItem {
-                    label: "断开会话",
-                    hint: "",
-                    enabled: true,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::DisconnectSession(session_id),
-                },
-                ContextMenuItem {
-                    label: "注销会话",
-                    hint: "",
-                    enabled: true,
-                    danger: true,
-                    separator_before: false,
-                    action: UiAction::LogoffSession(session_id),
-                },
+                ContextMenuItem::action(
+                    "断开会话",
+                    "",
+                    true,
+                    false,
+                    false,
+                    UiAction::DisconnectSession(session_id),
+                ),
+                ContextMenuItem::action(
+                    "注销会话",
+                    "",
+                    true,
+                    true,
+                    false,
+                    UiAction::LogoffSession(session_id),
+                ),
             ],
             ContextTarget::HunterPort { key, is_tcp } => {
                 let pid = key.pid;
                 let mut items = vec![
-                    ContextMenuItem {
-                        label: "查看专业详情",
-                        hint: "双击",
-                        enabled: pid > 0,
-                        danger: false,
-                        separator_before: false,
-                        action: UiAction::OpenProInspectorPid(pid),
-                    },
-                    ContextMenuItem {
-                        label: "定位到对应进程",
-                        hint: "",
-                        enabled: pid > 0,
-                        danger: false,
-                        separator_before: false,
-                        action: UiAction::LocatePortPid(pid),
-                    },
-                    ContextMenuItem {
-                        label: "复制名称",
-                        hint: "",
-                        enabled: true,
-                        danger: false,
-                        separator_before: true,
-                        action: UiAction::CopyHunterPortName(key.clone()),
-                    },
-                    ContextMenuItem {
-                        label: "复制整行详情",
-                        hint: "",
-                        enabled: true,
-                        danger: false,
-                        separator_before: false,
-                        action: UiAction::CopyHunterPortRow(key.clone()),
-                    },
-                    ContextMenuItem {
-                        label: "复制本地地址",
-                        hint: "",
-                        enabled: true,
-                        danger: false,
-                        separator_before: false,
-                        action: UiAction::CopyHunterPortAddress(key.clone()),
-                    },
+                    ContextMenuItem::action(
+                        "查看专业详情",
+                        "双击",
+                        pid > 0,
+                        false,
+                        false,
+                        UiAction::OpenProInspectorPid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "定位到对应进程",
+                        "",
+                        pid > 0,
+                        false,
+                        false,
+                        UiAction::LocatePortPid(pid),
+                    ),
+                    ContextMenuItem::action(
+                        "复制名称",
+                        "",
+                        true,
+                        false,
+                        true,
+                        UiAction::CopyHunterPortName(key.clone()),
+                    ),
+                    ContextMenuItem::action(
+                        "复制整行详情",
+                        "",
+                        true,
+                        false,
+                        false,
+                        UiAction::CopyHunterPortRow(key.clone()),
+                    ),
+                    ContextMenuItem::action(
+                        "复制本地地址",
+                        "",
+                        true,
+                        false,
+                        false,
+                        UiAction::CopyHunterPortAddress(key.clone()),
+                    ),
                 ];
                 if is_tcp {
-                    items.push(ContextMenuItem {
-                        label: "断开此 TCP 连接",
-                        hint: "",
-                        enabled: pid > 0,
-                        danger: true,
-                        separator_before: true,
-                        action: UiAction::DisconnectHunterTcp(key),
-                    });
+                    items.push(ContextMenuItem::action(
+                        "断开此 TCP 连接",
+                        "",
+                        pid > 0,
+                        true,
+                        true,
+                        UiAction::DisconnectHunterTcp(key),
+                    ));
                 }
-                items.push(ContextMenuItem {
-                    label: "释放端口 (结束进程)",
-                    hint: "",
-                    enabled: pid > 4,
-                    danger: true,
-                    separator_before: !is_tcp,
-                    action: UiAction::KillPortPid(pid),
-                });
+                items.push(ContextMenuItem::action(
+                    "释放端口 (结束进程)",
+                    "",
+                    pid > 4,
+                    true,
+                    !is_tcp,
+                    UiAction::KillPortPid(pid),
+                ));
                 items
             }
         };
@@ -3471,7 +3794,10 @@ impl VeltUi {
             title,
             anchor: Some(anchor),
             items,
+            active_submenu: None,
+            submenu_rect: None,
         };
+        self.context_menu_scroll = 0.0;
         self.menu_progress = 0.05;
         true
     }
@@ -5286,34 +5612,18 @@ impl VeltUi {
     fn draw_context_menu(&mut self) {
         let t = self.theme;
         let alpha = self.menu_progress.clamp(0.0, 1.0);
-        let sep_count = self
-            .context_menu
-            .items
-            .iter()
-            .filter(|i| i.separator_before)
-            .count();
         let has_title = !self.context_menu.title.is_empty();
-        let header_h = if has_title { 28.0 } else { 0.0 };
-        let full_h = 12.0
-            + header_h
-            + self.context_menu.items.len() as f32 * MENU_ITEM_H
-            + sep_count as f32 * 7.0;
-        let max_h = (self.height - 16.0).max(120.0);
-        let menu_h = full_h.min(max_h);
+        let (menu_r, mut iy, full_h) =
+            self.context_menu
+                .compute_main_rect(self.width, self.height, alpha);
+        let max_h = (self.height - MENU_MARGIN * 2.0).max(120.0);
         if full_h <= max_h {
             self.context_menu_scroll = 0.0;
         } else {
             self.context_menu_scroll = self.context_menu_scroll.clamp(0.0, full_h - max_h);
         }
-        let mx = self
-            .context_menu
-            .x
-            .min(self.width - MENU_W - 8.0)
-            .max(8.0)
-            .round();
-        let my = (self.context_menu.y.min(self.height - menu_h - 8.0).max(8.0)
-            + (1.0 - alpha) * 4.0)
-            .round();
+        let mx = menu_r.x;
+        let my = menu_r.y;
 
         // Catch clicks outside menu to close it cleanly.
         self.hit_regions.push(HitRegion {
@@ -5321,7 +5631,6 @@ impl VeltUi {
             action: UiAction::CloseContextMenu,
         });
 
-        let menu_r = Rect::new(mx, my, MENU_W, menu_h);
         self.painter.draw_shadow_rounded_rect(menu_r, 9.0, alpha);
         self.painter
             .fill_rounded_rect(menu_r, 9.0, fade_color(t.surface, alpha));
@@ -5332,7 +5641,6 @@ impl VeltUi {
             action: UiAction::None,
         });
 
-        let mut iy = my + 6.0;
         if has_title {
             self.painter.draw_text(
                 &self.context_menu.title,
@@ -5350,13 +5658,18 @@ impl VeltUi {
                 1.0,
                 fade_color(t.border, alpha),
             );
-            iy = my + 32.0;
         }
-        let items_clip = Rect::new(mx, iy, MENU_W, (menu_r.y + menu_r.h - 6.0 - iy).max(1.0));
+        let items_clip = Rect::new(
+            mx,
+            iy,
+            MENU_W,
+            (menu_r.y + menu_r.h - MENU_PAD - iy).max(1.0),
+        );
         let hit_start = self.hit_regions.len();
         let _clip = self.painter.push_clip(items_clip);
         iy -= self.context_menu_scroll;
-        for item in &self.context_menu.items {
+        let mut active_parent_rect = None;
+        for (idx, item) in self.context_menu.items.iter().enumerate() {
             if item.separator_before {
                 let sy = (iy + 3.0).round() + 0.5;
                 self.painter.draw_line(
@@ -5367,9 +5680,15 @@ impl VeltUi {
                     1.0,
                     fade_color(t.border, alpha),
                 );
-                iy += 7.0;
+                iy += MENU_SEP_H;
             }
-            let ir = Rect::new(mx + 5.0, iy, MENU_W - 10.0, MENU_ITEM_H);
+            let ih = ContextMenuState::item_height(item);
+            let ir = Rect::new(mx + 5.0, iy, MENU_W - 10.0, ih);
+            let is_submenu_parent = !item.submenu.is_empty();
+            let is_submenu_open = self.context_menu.active_submenu == Some(idx);
+            if is_submenu_open {
+                active_parent_rect = Some(ir);
+            }
             let hovered = item.enabled
                 && items_clip.contains(self.hover_pos.0, self.hover_pos.1)
                 && ir.contains(self.hover_pos.0, self.hover_pos.1);
@@ -5386,7 +5705,7 @@ impl VeltUi {
                     fade_color(t.selected, alpha)
                 };
                 self.painter.fill_rounded_rect(ir, 6.0, bg);
-            } else if hovered {
+            } else if hovered || is_submenu_open {
                 let bg = if item.danger {
                     D2D1_COLOR_F {
                         r: 0.86,
@@ -5413,27 +5732,167 @@ impl VeltUi {
                 TextAlign::Left,
                 fade_color(fg, alpha),
             );
-            if !item.hint.is_empty() {
-                self.painter.draw_text(
-                    item.hint,
-                    Rect::new(ir.x + ir.w - 46.0, ir.y, 36.0, ir.h),
-                    FontStyle::SmallMono,
-                    TextAlign::Right,
-                    fade_color(t.text_3, alpha),
+            if is_submenu_parent {
+                let chevron_color = if item.enabled { t.text_2 } else { t.text_3 };
+                self.painter.draw_chevron(
+                    Rect::new(ir.x + ir.w - 20.0, ir.y, 14.0, ir.h),
+                    false,
+                    fade_color(chevron_color, alpha),
                 );
+                if item.enabled {
+                    self.hit_regions.push(HitRegion {
+                        rect: ir,
+                        action: UiAction::OpenContextSubmenu(idx),
+                    });
+                }
+            } else {
+                if !item.hint.is_empty() {
+                    self.painter.draw_text(
+                        item.hint,
+                        Rect::new(ir.x + ir.w - 46.0, ir.y, 36.0, ir.h),
+                        FontStyle::SmallMono,
+                        TextAlign::Right,
+                        fade_color(t.text_3, alpha),
+                    );
+                }
+                if item.enabled && !item.is_header {
+                    self.hit_regions.push(HitRegion {
+                        rect: ir,
+                        action: item.action.clone(),
+                    });
+                }
             }
-            if item.enabled {
-                self.hit_regions.push(HitRegion {
-                    rect: ir,
-                    action: item.action.clone(),
-                });
-            }
-            iy += MENU_ITEM_H;
+            iy += ih;
         }
         drop(_clip);
         let dbl_len = self.dbl_regions.len();
         let rc_len = self.rclick_regions.len();
         self.clip_regions_since(hit_start, dbl_len, rc_len, items_clip);
+
+        // Render active cascading submenu if open.
+        if let Some(sub_idx) = self.context_menu.active_submenu
+            && let Some(parent_r) = active_parent_rect
+            && let Some(parent_item) = self.context_menu.items.get(sub_idx)
+            && !parent_item.submenu.is_empty()
+        {
+            let (sub_r, _) = ContextMenuState::compute_submenu_rect(
+                menu_r,
+                parent_r,
+                &parent_item.submenu,
+                self.width,
+                self.height,
+            );
+            self.context_menu.submenu_rect = Some(sub_r);
+            self.painter.draw_shadow_rounded_rect(sub_r, 9.0, alpha);
+            self.painter
+                .fill_rounded_rect(sub_r, 9.0, fade_color(t.surface, alpha));
+            self.painter
+                .stroke_rounded_rect(sub_r, 9.0, 1.0, fade_color(t.border_strong, alpha));
+            self.hit_regions.push(HitRegion {
+                rect: sub_r,
+                action: UiAction::None,
+            });
+            let sub_clip = Rect::new(
+                sub_r.x,
+                sub_r.y + MENU_PAD,
+                sub_r.w,
+                (sub_r.h - MENU_PAD * 2.0).max(1.0),
+            );
+            let sub_hit_start = self.hit_regions.len();
+            let _sub_clip_guard = self.painter.push_clip(sub_clip);
+            let mut sy = sub_r.y + MENU_PAD;
+            for sub_item in &parent_item.submenu {
+                if sub_item.separator_before {
+                    let sep_y = (sy + 3.0).round() + 0.5;
+                    self.painter.draw_line(
+                        sub_r.x + 8.0,
+                        sep_y,
+                        sub_r.x + sub_r.w - 8.0,
+                        sep_y,
+                        1.0,
+                        fade_color(t.border, alpha),
+                    );
+                    sy += MENU_SEP_H;
+                }
+                let sh = ContextMenuState::item_height(sub_item);
+                let sr = Rect::new(sub_r.x + 5.0, sy, sub_r.w - 10.0, sh);
+                if sub_item.is_header {
+                    self.painter.draw_text(
+                        sub_item.label,
+                        Rect::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h),
+                        FontStyle::SmallMono,
+                        TextAlign::Left,
+                        fade_color(t.text_3, alpha),
+                    );
+                } else {
+                    let hovered = sub_item.enabled
+                        && sub_clip.contains(self.hover_pos.0, self.hover_pos.1)
+                        && sr.contains(self.hover_pos.0, self.hover_pos.1);
+                    let pressed = hovered && self.mouse_down;
+                    if pressed {
+                        let bg = if sub_item.danger {
+                            D2D1_COLOR_F {
+                                r: 0.86,
+                                g: 0.15,
+                                b: 0.15,
+                                a: 0.22 * alpha,
+                            }
+                        } else {
+                            fade_color(t.selected, alpha)
+                        };
+                        self.painter.fill_rounded_rect(sr, 6.0, bg);
+                    } else if hovered {
+                        let bg = if sub_item.danger {
+                            D2D1_COLOR_F {
+                                r: 0.86,
+                                g: 0.15,
+                                b: 0.15,
+                                a: 0.12 * alpha,
+                            }
+                        } else {
+                            fade_color(t.hover, alpha)
+                        };
+                        self.painter.fill_rounded_rect(sr, 6.0, bg);
+                    }
+                    let fg = if !sub_item.enabled {
+                        t.text_3
+                    } else if sub_item.danger {
+                        t.danger
+                    } else {
+                        t.text_1
+                    };
+                    self.painter.draw_text(
+                        sub_item.label,
+                        Rect::new(sr.x + 10.0, sr.y, sr.w - 48.0, sr.h),
+                        FontStyle::Small,
+                        TextAlign::Left,
+                        fade_color(fg, alpha),
+                    );
+                    if !sub_item.hint.is_empty() {
+                        self.painter.draw_text(
+                            sub_item.hint,
+                            Rect::new(sr.x + sr.w - 46.0, sr.y, 36.0, sr.h),
+                            FontStyle::SmallMono,
+                            TextAlign::Right,
+                            fade_color(t.text_3, alpha),
+                        );
+                    }
+                    if sub_item.enabled {
+                        self.hit_regions.push(HitRegion {
+                            rect: sr,
+                            action: sub_item.action.clone(),
+                        });
+                    }
+                }
+                sy += sh;
+            }
+            drop(_sub_clip_guard);
+            let dbl_len = self.dbl_regions.len();
+            let rc_len = self.rclick_regions.len();
+            self.clip_regions_since(sub_hit_start, dbl_len, rc_len, sub_clip);
+        } else {
+            self.context_menu.submenu_rect = None;
+        }
     }
 
     pub(crate) fn draw_pill_switch(&mut self, sw_r: Rect, on: bool, action: UiAction) {
@@ -6328,6 +6787,7 @@ mod tests {
                     has_exe: true,
                     has_window: false,
                     is_watched: false,
+                    is_explorer: false,
                 },
             });
             assert!(ui.open_context_menu_at(10.0, 10.0));
@@ -8462,5 +8922,212 @@ mod tests {
             DestroyWindow(hwnd)?;
         }
         result
+    }
+
+    #[test]
+    fn process_context_menu_is_compact_and_preserves_explorer_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut ui = VeltUi::new(96)?;
+        ui.resize(1200, 760, 96);
+
+        let push_proc_region = |ui: &mut VeltUi, pid: u32, title: &str, is_explorer: bool| {
+            ui.rclick_regions.clear();
+            ui.context_titles.clear();
+            ui.context_titles.push_str(title);
+            ui.rclick_regions.push(RClickRegion {
+                rect: Rect::new(20.0, 100.0, 400.0, 32.0),
+                title: 0..ui.context_titles.len(),
+                target: ContextTarget::Process {
+                    pid,
+                    has_children: false,
+                    is_expanded: false,
+                    is_suspended: false,
+                    has_exe: true,
+                    has_window: false,
+                    is_watched: false,
+                    is_explorer,
+                },
+            });
+        };
+
+        push_proc_region(&mut ui, 4321, "chrome.exe · PID 4321", false);
+        assert!(ui.open_context_menu_at(120.0, 116.0));
+        assert!(ui.context_menu.items.len() <= 10);
+        let (_, _, full_h) = ui.context_menu.compute_main_rect(1200.0, 760.0, 1.0);
+        assert!(full_h < 340.0, "compact menu height was {full_h}");
+        assert!(
+            !ui.context_menu
+                .items
+                .iter()
+                .any(|item| item.action == UiAction::RequestRestartExplorer)
+        );
+
+        push_proc_region(&mut ui, 5555, "explorer.exe · PID 5555", true);
+        assert!(ui.open_context_menu_at(120.0, 116.0));
+        assert!(
+            ui.context_menu
+                .items
+                .iter()
+                .any(|item| item.action == UiAction::RequestRestartExplorer)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn process_context_menu_cascading_submenus_hover_and_hit_test()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        // SAFETY: STATIC is built in; this test owns the hidden render window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Velt submenu hit test"),
+                WS_POPUP,
+                0,
+                0,
+                1200,
+                760,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result: Result<(), Box<dyn std::error::Error>> = (|| {
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize(1200, 760, 96);
+            let state = AppState::new();
+            ui.paint(hwnd, &state);
+
+            ui.rclick_regions.clear();
+            ui.context_titles.clear();
+            ui.context_titles.push_str("app.exe · PID 7777");
+            ui.rclick_regions.push(RClickRegion {
+                rect: Rect::new(40.0, 120.0, 400.0, 32.0),
+                title: 0..ui.context_titles.len(),
+                target: ContextTarget::Process {
+                    pid: 7777,
+                    has_children: false,
+                    is_expanded: false,
+                    is_suspended: false,
+                    has_exe: true,
+                    has_window: false,
+                    is_watched: false,
+                    is_explorer: false,
+                },
+            });
+
+            assert!(ui.open_context_menu_at(220.0, 136.0));
+            ui.menu_progress = 1.0;
+
+            for (label, expected_action) in [
+                (
+                    "性能与调度",
+                    UiAction::SetProcessPriorityPid(7777, PriorityClass::High),
+                ),
+                ("诊断与调试", UiAction::WriteMinidumpPid(7777)),
+                ("复制", UiAction::CopyProcessCommandLinePid(7777)),
+            ] {
+                let parent_idx = ui
+                    .context_menu
+                    .items
+                    .iter()
+                    .position(|item| item.label == label)
+                    .unwrap_or_else(|| panic!("missing submenu parent {label}"));
+                let parent_r = ui
+                    .context_menu
+                    .parent_item_rect(parent_idx, ui.width, ui.height, 0.0, 1.0)
+                    .expect("parent rect");
+
+                assert!(ui.update_hover(parent_r.x + 20.0, parent_r.y + parent_r.h * 0.5));
+                assert_eq!(ui.context_menu.active_submenu, Some(parent_idx));
+
+                ui.paint(hwnd, &state);
+                assert!(ui.context_menu.submenu_rect.is_some());
+
+                let sub_hit = ui
+                    .hit_regions
+                    .iter()
+                    .rfind(|hit| hit.action == expected_action)
+                    .map(|hit| hit.rect)
+                    .unwrap_or_else(|| {
+                        panic!("missing submenu hit region for {expected_action:?}")
+                    });
+                assert_eq!(
+                    ui.hit_test(sub_hit.x + sub_hit.w * 0.5, sub_hit.y + sub_hit.h * 0.5),
+                    expected_action
+                );
+            }
+
+            // Hovering a non-parent item collapses the active submenu.
+            let first_r = ui
+                .context_menu
+                .parent_item_rect(0, ui.width, ui.height, 0.0, 1.0)
+                .expect("first item rect");
+            assert!(ui.update_hover(first_r.x + 20.0, first_r.y + first_r.h * 0.5));
+            assert_eq!(ui.context_menu.active_submenu, None);
+
+            ui.close_context_menu();
+            assert!(!ui.is_context_menu_open());
+            Ok(())
+        })();
+        // SAFETY: all paint calls finished and this test owns hwnd.
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        result
+    }
+
+    #[test]
+    fn context_menu_and_submenu_flip_inside_viewport_at_bottom_right()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut ui = VeltUi::new(96)?;
+        ui.resize(1000, 680, 96);
+        ui.rclick_regions.clear();
+        ui.context_titles.clear();
+        ui.context_titles.push_str("edge.exe · PID 8888");
+        ui.rclick_regions.push(RClickRegion {
+            rect: Rect::new(800.0, 620.0, 180.0, 40.0),
+            title: 0..ui.context_titles.len(),
+            target: ContextTarget::Process {
+                pid: 8888,
+                has_children: false,
+                is_expanded: false,
+                is_suspended: false,
+                has_exe: true,
+                has_window: false,
+                is_watched: false,
+                is_explorer: false,
+            },
+        });
+
+        assert!(ui.open_context_menu_at(960.0, 650.0));
+        ui.menu_progress = 1.0;
+
+        let (main_r, _, _) = ui.context_menu.compute_main_rect(ui.width, ui.height, 1.0);
+        assert!(main_r.x >= MENU_MARGIN);
+        assert!(main_r.y >= MENU_MARGIN);
+        assert!(main_r.x + main_r.w <= ui.width - MENU_MARGIN + 0.5);
+        assert!(main_r.y + main_r.h <= ui.height - MENU_MARGIN + 0.5);
+
+        let perf_idx = ui
+            .context_menu
+            .items
+            .iter()
+            .position(|item| item.label == "性能与调度")
+            .expect("missing 性能与调度");
+        assert!(ui.open_context_submenu(perf_idx));
+        let sub_r = ui.context_menu.submenu_rect.expect("submenu rect");
+        assert!(
+            sub_r.x + sub_r.w <= main_r.x,
+            "submenu should flip to left of main menu at right edge: sub_r={sub_r:?}, main_r={main_r:?}"
+        );
+        assert!(sub_r.x >= MENU_MARGIN);
+        assert!(sub_r.y >= MENU_MARGIN);
+        assert!(sub_r.x + sub_r.w <= ui.width - MENU_MARGIN + 0.5);
+        assert!(sub_r.y + sub_r.h <= ui.height - MENU_MARGIN + 0.5);
+        Ok(())
     }
 }

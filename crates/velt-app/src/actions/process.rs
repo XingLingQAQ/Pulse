@@ -468,6 +468,93 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.show_toast(msg);
             }
         }
+        UiAction::CopyProcessCommandLinePid(pid) => {
+            let mut text = app
+                .state
+                .latest
+                .as_ref()
+                .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                .map(|p| {
+                    if !p.command_line.is_empty() {
+                        p.command_line.to_string()
+                    } else {
+                        p.exe_path.to_string()
+                    }
+                })
+                .unwrap_or_default();
+            if text.is_empty()
+                && let Ok(detail) = inspect_process(pid)
+            {
+                text = if !detail.command_line.is_empty() {
+                    detail.command_line
+                } else {
+                    detail.exe_path
+                };
+            }
+            let msg = if !text.is_empty() && copy_to_clipboard(hwnd, &text) {
+                "已复制命令行"
+            } else {
+                "无可用命令行可复制"
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast(msg);
+            }
+        }
+        UiAction::SetProcessAffinityPresetPid(pid, preset) => {
+            let cached_mask = app
+                .ui
+                .as_ref()
+                .and_then(|u| u.selected_detail.as_ref())
+                .filter(|d| d.pid == pid)
+                .map(|d| d.system_affinity_mask)
+                .unwrap_or(0);
+            app.run_task(move || {
+                let sys_mask = if cached_mask != 0 {
+                    cached_mask
+                } else {
+                    inspect_process(pid)
+                        .map(|d| d.system_affinity_mask)
+                        .unwrap_or(0)
+                };
+                if sys_mask == 0 {
+                    return format!("无法获取 PID {pid} 亲和性掩码");
+                }
+                let target_mask = match preset {
+                    AffinityPreset::All => sys_mask,
+                    AffinityPreset::PCores => sys_mask & 0x0F,
+                    AffinityPreset::ECores => sys_mask & !0x0F,
+                };
+                let target_mask = if target_mask == 0 {
+                    sys_mask
+                } else {
+                    target_mask
+                };
+                match set_process_affinity(pid, target_mask) {
+                    Ok(()) => format!("已应用 PID {pid} 亲和性预设"),
+                    Err(e) => format!("绑核失败: {e}"),
+                }
+            });
+        }
+        UiAction::AddProcessRulePid(pid) => {
+            let proc_name = app
+                .state
+                .latest
+                .as_ref()
+                .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            app.select_tab(velt_ui::ActiveTab::Settings);
+            if let Some(ui) = &mut app.ui {
+                ui.set_settings_category(5);
+                if !proc_name.is_empty() {
+                    ui.rule_input = proc_name.clone();
+                    ui.set_focused_input(velt_ui::FocusedInput::RuleInput);
+                    ui.show_toast(format!("已为 {proc_name} 预填自动规则，可选择动作后添加"));
+                } else {
+                    ui.show_toast("请填写进程名并添加自动规则");
+                }
+            }
+        }
         UiAction::ToggleWindowTopmostPid(pid) => {
             app.run_task(move || match toggle_window_topmost(pid) {
                 Ok(true) => "已置顶进程窗口".to_owned(),

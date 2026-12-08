@@ -1585,6 +1585,7 @@ impl VeltUi {
                     has_exe: !row.exe_path.is_empty(),
                     has_window: !row.window_title.is_empty(),
                     is_watched: state.is_process_watched(&row.exe_path, &row.name),
+                    is_explorer: row.name.eq_ignore_ascii_case("explorer.exe"),
                 },
             });
         }

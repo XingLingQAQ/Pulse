@@ -2311,6 +2311,14 @@ impl WindowHandler for VeltApp {
             return;
         }
 
+        if let UiAction::OpenContextSubmenu(idx) = action {
+            if let Some(ui) = &mut self.ui {
+                ui.open_context_submenu(idx);
+            }
+            invalidate(hwnd);
+            return;
+        }
+
         if let Some(ui) = &mut self.ui
             && ui.col_menu_open
             && !matches!(

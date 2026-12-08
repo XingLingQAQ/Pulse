@@ -23,7 +23,10 @@ pub(crate) enum DispatchFlow {
 pub(crate) fn dispatch(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> DispatchFlow {
     if matches!(
         action,
-        UiAction::None | UiAction::CloseContextMenu | UiAction::StartWindowSpy
+        UiAction::None
+            | UiAction::CloseContextMenu
+            | UiAction::OpenContextSubmenu(_)
+            | UiAction::StartWindowSpy
     ) {
         return DispatchFlow::Continue;
     }

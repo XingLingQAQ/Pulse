@@ -758,6 +758,7 @@ impl VeltUi {
                                 })
                                 .is_some_and(|p| !p.window_title.is_empty()),
                             is_watched: state.is_process_watched(&row.exe_path, &row.process_name),
+                            is_explorer: row.process_name.eq_ignore_ascii_case("explorer.exe"),
                         },
                     });
                 }
