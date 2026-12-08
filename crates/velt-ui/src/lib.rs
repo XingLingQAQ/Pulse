@@ -4377,12 +4377,10 @@ impl VeltUi {
                 if hovered {
                     self.painter.fill_rounded_rect(rr, 8.0, t.hover);
                 }
-                self.painter.draw_text(
-                    if header.collapsed { "▸" } else { "▾" },
-                    Rect::new(rr.x + 10.0, rr.y, 16.0, rr.h),
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    t.text_3,
+                self.painter.draw_chevron(
+                    Rect::new(rr.x + 10.0, rr.y, 18.0, rr.h),
+                    !header.collapsed,
+                    if hovered { t.text_1 } else { t.text_2 },
                 );
                 let label = format_text(
                     &mut self.fmt_buf,
@@ -4459,14 +4457,18 @@ impl VeltUi {
             let cell_x = rr.x + 10.0 + indent;
 
             if item.has_children {
-                let chev_r = Rect::new(cell_x, rr.y + 10.0, 16.0, 16.0);
+                let chev_r = Rect::new(cell_x, rr.y + (rr.h - 18.0) * 0.5, 18.0, 18.0);
                 let chev_hit = Rect::new(cell_x - 4.0, rr.y + 2.0, 24.0, (rr.h - 4.0).max(18.0));
-                self.painter.draw_text(
-                    if item.is_expanded { "▾" } else { "▸" },
+                let chev_hovered = !self.any_overlay_open()
+                    && !self.col_menu_open
+                    && chev_hit.contains(self.hover_pos.0, self.hover_pos.1);
+                if chev_hovered {
+                    self.painter.fill_rounded_rect(chev_r, 5.0, t.hover);
+                }
+                self.painter.draw_chevron(
                     chev_r,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    t.text_3,
+                    item.is_expanded,
+                    if chev_hovered { t.text_1 } else { t.text_2 },
                 );
                 self.hit_regions.push(HitRegion {
                     rect: chev_hit,

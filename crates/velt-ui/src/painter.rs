@@ -826,6 +826,45 @@ impl Painter {
         }
     }
 
+    pub fn draw_chevron(&self, rect: Rect, expanded: bool, color: D2D1_COLOR_F) {
+        if let Some((target, brush)) = self.set_color(color) {
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let cx = (rect.x + rect.w * 0.5).round();
+            let cy = (rect.y + rect.h * 0.5).round();
+            let stroke_style = self.round_style.as_ref();
+            let (p0, p1, p2) = if expanded {
+                (
+                    Vector2 {
+                        X: cx - 4.2,
+                        Y: cy - 2.0,
+                    },
+                    Vector2 { X: cx, Y: cy + 2.4 },
+                    Vector2 {
+                        X: cx + 4.2,
+                        Y: cy - 2.0,
+                    },
+                )
+            } else {
+                (
+                    Vector2 {
+                        X: cx - 2.0,
+                        Y: cy - 4.2,
+                    },
+                    Vector2 { X: cx + 2.4, Y: cy },
+                    Vector2 {
+                        X: cx - 2.0,
+                        Y: cy + 4.2,
+                    },
+                )
+            };
+            // SAFETY: target, brush, and optional round_style are live resources from the same factory/target.
+            unsafe {
+                target.DrawLine(p0, p1, brush, 1.75, stroke_style);
+                target.DrawLine(p1, p2, brush, 1.75, stroke_style);
+            }
+        }
+    }
+
     pub fn draw_sparkline(
         &self,
         rect: Rect,
