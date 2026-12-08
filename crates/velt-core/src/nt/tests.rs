@@ -289,3 +289,31 @@ fn strip_win32_device_prefix_normalizes_paths() {
         r"C:\Windows\System32\ntdll.dll"
     );
 }
+
+#[test]
+fn file_probe_budget_counts_timeouts_and_enforces_hard_caps() {
+    let mut budget = FileProbeBudget::default();
+    assert!(budget.can_probe(Duration::from_millis(0)));
+
+    budget.record(&FileProbeResult::NotDisk);
+    assert_eq!(budget.probes, 0);
+    assert_eq!(budget.timeouts, 0);
+
+    budget.record(&FileProbeResult::TimedOut);
+    assert_eq!(budget.probes, 1);
+    assert_eq!(budget.timeouts, 1);
+    assert!(budget.can_probe(Duration::from_millis(35)));
+
+    budget.record(&FileProbeResult::TimedOut);
+    assert_eq!(budget.probes, 2);
+    assert_eq!(budget.timeouts, 2);
+    assert!(!budget.can_probe(Duration::from_millis(70)));
+
+    let mut count_budget = FileProbeBudget::default();
+    for _ in 0..MAX_FILE_PROBES {
+        assert!(count_budget.can_probe(Duration::from_millis(10)));
+        count_budget.record(&FileProbeResult::Failed);
+    }
+    assert!(!count_budget.can_probe(Duration::from_millis(10)));
+    assert!(!FileProbeBudget::default().can_probe(MAX_FILE_PROBE_BUDGET));
+}

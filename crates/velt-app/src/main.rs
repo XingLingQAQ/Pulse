@@ -722,7 +722,6 @@ struct DetailData {
     detail: Option<velt_core::ProcessDetail>,
     env: Option<velt_core::ProcessEnvInfo>,
     threads: Vec<velt_core::ThreadInfo>,
-    handles: Vec<velt_core::ProcessHandleItem>,
     modules: Vec<velt_core::ModuleInfo>,
 }
 
@@ -748,6 +747,15 @@ enum UpdateWorkerMsg {
 type TabWorker = QueryWorker<(ActiveTab, u64), (u64, Result<TabData, CoreError>)>;
 type TrustWorker =
     QueryWorker<(u32, i64, u64, String, String), (u32, i64, u64, Option<TrustReport>)>;
+type HandlesWorker = QueryWorker<
+    (u32, i64, u64),
+    (
+        u32,
+        i64,
+        u64,
+        Result<Vec<velt_core::ProcessHandleItem>, CoreError>,
+    ),
+>;
 type LockerWorker =
     QueryWorker<(Vec<String>, Option<Arc<velt_core::SystemSnapshot>>, u64), PendingHunterLockers>;
 type IconReadyQueue = Arc<Mutex<Vec<(String, Option<IconPixels>)>>>;
@@ -757,6 +765,7 @@ struct VeltApp {
     shared: SharedSnapshot,
     tab_worker: Option<TabWorker>,
     detail_worker: Option<QueryWorker<(u32, i64, DrawerTab, u64), DetailData>>,
+    handles_worker: Option<HandlesWorker>,
     trust_worker: Option<TrustWorker>,
     copy_path_worker: Option<QueryWorker<u32, String>>,
     detail_request: Option<(u32, i64, DrawerTab, u64)>,
@@ -823,7 +832,6 @@ impl VeltApp {
                     detail,
                     env: None,
                     threads: Vec::new(),
-                    handles: Vec::new(),
                     modules: Vec::new(),
                 };
                 if !exited {
@@ -842,24 +850,22 @@ impl VeltApp {
                                 Err(CoreError::NotFound) => exited = true,
                                 Err(_) => {}
                             }
-                            if !exited {
-                                match list_listening_ports(&[]).and_then(|ports| {
-                                    inspect_process_handles_for_instance(
-                                        pid,
-                                        expected_create_time,
-                                        &ports,
-                                    )
-                                }) {
-                                    Ok(handles) => result.handles = handles,
-                                    Err(CoreError::NotFound) => exited = true,
-                                    Err(_) => {}
-                                }
-                            }
                         }
                     }
                     result.exited = exited;
                 }
                 result
+            },
+            move || post_snapshot_ready(raw_hwnd),
+        )
+        .ok();
+        self.handles_worker = QueryWorker::start(
+            |(pid, create_time, page)| {
+                let expected_create_time = (create_time > 0).then_some(create_time);
+                let res = list_listening_ports(&[]).and_then(|ports| {
+                    inspect_process_handles_for_instance(pid, expected_create_time, &ports)
+                });
+                (pid, create_time, page, res)
             },
             move || post_snapshot_ready(raw_hwnd),
         )
@@ -1073,6 +1079,7 @@ impl VeltApp {
             shared: SharedSnapshot::new(),
             tab_worker: None,
             detail_worker: None,
+            handles_worker: None,
             trust_worker: None,
             copy_path_worker: None,
             detail_request: None,
@@ -1418,6 +1425,9 @@ impl VeltApp {
                 if let Some(worker) = &self.detail_worker {
                     worker.cancel();
                 }
+                if let Some(worker) = &self.handles_worker {
+                    worker.cancel();
+                }
                 if let Some(worker) = &self.trust_worker {
                     worker.cancel();
                 }
@@ -1500,6 +1510,11 @@ impl VeltApp {
         }
         if let Some(worker) = &self.detail_worker {
             worker.request(key);
+        }
+        if self.state.drawer_tab == DrawerTab::ThreadsHandles
+            && let Some(worker) = &self.handles_worker
+        {
+            worker.request((pid, create_time, ui.page_generation));
         }
     }
 
@@ -5147,9 +5162,40 @@ impl WindowHandler for VeltApp {
                     ui.selected_detail = result.detail;
                     ui.selected_env = result.env;
                     ui.selected_threads = result.threads;
-                    ui.selected_handles = result.handles;
                     ui.selected_modules = result.modules;
                 }
+            }
+        }
+        if let Some((pid, created, page, handles_res)) =
+            self.handles_worker.as_ref().and_then(QueryWorker::take)
+            && self
+                .detail_request
+                .is_some_and(|key| (key.0, key.1, key.3) == (pid, created, page))
+            && self.state.selected_pid == Some(pid)
+            && self.state.mode == ViewMode::Pro
+            && let Some(ui) = &mut self.ui
+            && ui.active_tab == ActiveTab::Processes
+            && ui.page_generation == page
+            && self.state.drawer_tab == DrawerTab::ThreadsHandles
+        {
+            dirty = true;
+            match handles_res {
+                Ok(handles) => {
+                    ui.selected_handles = handles;
+                }
+                Err(CoreError::NotFound) => {
+                    self.detail_request = None;
+                    self.detail_in_flight = false;
+                    ui.detail_loading = false;
+                    ui.selected_detail = None;
+                    ui.selected_env = None;
+                    ui.selected_threads.clear();
+                    ui.selected_handles.clear();
+                    ui.selected_modules.clear();
+                    ui.selected_trust = None;
+                    ui.show_toast("目标进程已退出，无法读取详情");
+                }
+                Err(_) => {}
             }
         }
         if let Some((page, result)) = self.tab_worker.as_ref().and_then(QueryWorker::take)
@@ -5903,7 +5949,6 @@ mod tests {
                     detail: Some(detail.clone()),
                     env: None,
                     threads: Vec::new(),
-                    handles: Vec::new(),
                     modules: Vec::new(),
                 }
             },

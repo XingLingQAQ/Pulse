@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_DATA, ERROR_NOT_ENOUGH_MEMORY, HANDLE,
@@ -523,7 +523,8 @@ pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandle
             None
         };
         let mut items = Vec::new();
-        let mut file_probes = 0usize;
+        let mut probe_budget = FileProbeBudget::default();
+        let probe_start = Instant::now();
         for chunk in entries_bytes
             .chunks_exact(size_of::<SystemHandleTableEntryInfoEx>())
             .take(hdr.number_of_handles)
@@ -541,16 +542,18 @@ pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandle
                     "0x{:X} · Type #{} (0x{:06X})",
                     entry.handle_value, entry.object_type_index, entry.granted_access
                 );
-                if file_probes < 48
+                if probe_budget.can_probe(probe_start.elapsed())
                     && let Some(proc_guard) = &source_proc
-                    && let Some(path) = resolve_disk_file_handle_path(
+                {
+                    let res = resolve_disk_file_handle_path(
                         HANDLE(proc_guard.as_raw_handle()),
                         entry.handle_value,
-                    )
-                {
-                    file_probes += 1;
-                    kind = "File".to_owned();
-                    target = path;
+                    );
+                    probe_budget.record(&res);
+                    if let FileProbeResult::Resolved(path) = res {
+                        kind = "File".to_owned();
+                        target = path;
+                    }
                 }
                 items.push(ProcessHandleItem {
                     kind,
@@ -573,15 +576,53 @@ pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandle
     }
 }
 
-fn resolve_disk_file_handle_path(source_proc: HANDLE, remote_handle: usize) -> Option<String> {
+const MAX_FILE_PROBES: usize = 32;
+const MAX_FILE_PROBE_TIMEOUTS: usize = 2;
+const MAX_FILE_PROBE_BUDGET: Duration = Duration::from_millis(120);
+
+pub(crate) enum FileProbeResult {
+    Resolved(String),
+    NotDisk,
+    Failed,
+    TimedOut,
+}
+
+#[derive(Default)]
+pub(crate) struct FileProbeBudget {
+    pub(crate) probes: usize,
+    pub(crate) timeouts: usize,
+}
+
+impl FileProbeBudget {
+    pub(crate) fn can_probe(&self, elapsed: Duration) -> bool {
+        self.probes < MAX_FILE_PROBES
+            && self.timeouts < MAX_FILE_PROBE_TIMEOUTS
+            && elapsed < MAX_FILE_PROBE_BUDGET
+    }
+
+    pub(crate) fn record(&mut self, result: &FileProbeResult) {
+        match result {
+            FileProbeResult::Resolved(_) | FileProbeResult::Failed => {
+                self.probes += 1;
+            }
+            FileProbeResult::TimedOut => {
+                self.probes += 1;
+                self.timeouts += 1;
+            }
+            FileProbeResult::NotDisk => {}
+        }
+    }
+}
+
+fn resolve_disk_file_handle_path(source_proc: HANDLE, remote_handle: usize) -> FileProbeResult {
     if remote_handle == 0 {
-        return None;
+        return FileProbeResult::NotDisk;
     }
     let mut dup = HANDLE::default();
     // SAFETY: GetCurrentProcess returns a pseudo-handle; dup receives a newly duplicated handle.
     let current_proc = unsafe { GetCurrentProcess() };
     // SAFETY: source_proc has PROCESS_DUP_HANDLE; dup is writable and wrapped in OwnedHandle below.
-    unsafe {
+    if unsafe {
         DuplicateHandle(
             source_proc,
             HANDLE(remote_handle as *mut c_void),
@@ -592,15 +633,16 @@ fn resolve_disk_file_handle_path(source_proc: HANDLE, remote_handle: usize) -> O
             DUPLICATE_SAME_ACCESS,
         )
     }
-    .ok()?;
-    if dup.is_invalid() {
-        return None;
+    .is_err()
+        || dup.is_invalid()
+    {
+        return FileProbeResult::NotDisk;
     }
     // SAFETY: dup is a newly duplicated handle owned by this function.
     let owned_dup = unsafe { OwnedHandle::from_raw_handle(dup.0) };
     // SAFETY: GetFileType inspects the duplicated handle; non-disk types (including FILE_TYPE_PIPE) are skipped to avoid blocking.
     if unsafe { GetFileType(HANDLE(owned_dup.as_raw_handle())) } != FILE_TYPE_DISK {
-        return None;
+        return FileProbeResult::NotDisk;
     }
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -621,7 +663,11 @@ fn resolve_disk_file_handle_path(source_proc: HANDLE, remote_handle: usize) -> O
         };
         let _ = tx.send(path);
     });
-    rx.recv_timeout(Duration::from_millis(35)).ok().flatten()
+    match rx.recv_timeout(Duration::from_millis(35)) {
+        Ok(Some(path)) => FileProbeResult::Resolved(path),
+        Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => FileProbeResult::Failed,
+        Err(mpsc::RecvTimeoutError::Timeout) => FileProbeResult::TimedOut,
+    }
 }
 
 pub(crate) fn strip_win32_device_prefix(path: &str) -> &str {
