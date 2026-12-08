@@ -154,7 +154,33 @@ pub enum UpdateStatus {
     Error(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortKey {
+    pub protocol: PortProtocol,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub pid: u32,
+}
+
+impl PortKey {
+    pub fn from_port(port: &ListeningPort) -> Self {
+        Self {
+            protocol: port.protocol,
+            local_addr: port.local_addr.clone(),
+            local_port: port.local_port,
+            pid: port.pid,
+        }
+    }
+
+    pub fn matches(&self, port: &ListeningPort) -> bool {
+        self.protocol == port.protocol
+            && self.local_addr == port.local_addr
+            && self.local_port == port.local_port
+            && self.pid == port.pid
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
     None,
     SelectTab(ActiveTab),
@@ -175,11 +201,11 @@ pub enum UiAction {
     PickHunterFiles,
     PickHunterFolder,
     AddStartupItem,
-    DeleteStartupItem(usize),
+    DeleteStartupItem(String),
     RunHunterPortQuery,
     SelectQuickPort(u16),
     ClearHunterPort,
-    CopyHunterPortAddress(usize),
+    CopyHunterPortAddress(PortKey),
     CycleSort,
     SortBy(SortColumn),
     TogglePause,
@@ -215,14 +241,14 @@ pub enum UiAction {
     WriteMinidumpPid(u32),
     AnalyzeWaitChainPid(u32),
     CloseWaitChainModal,
-    ToggleStartup(usize),
-    OpenStartupLocation(usize),
-    CopyStartupCommand(usize),
+    ToggleStartup(String),
+    OpenStartupLocation(String),
+    CopyStartupCommand(String),
     DisconnectSession(u32),
     LogoffSession(u32),
-    ToggleService(usize),
-    RestartService(usize),
-    CopyServiceName(usize),
+    ToggleService(String),
+    RestartService(String),
+    CopyServiceName(String),
     LocatePortPid(u32),
     KillPortPid(u32),
     SetThemeDark(bool),
@@ -253,7 +279,7 @@ pub enum UiAction {
     StartWindowSpy,
     ToggleWindowTopmostPid(u32),
     CenterWindowPid(u32),
-    DisconnectHunterTcp(usize),
+    DisconnectHunterTcp(PortKey),
     FlushDnsCache,
     SetHistoryWindow7d(bool),
     TogglePinHistoryPoint,
@@ -320,11 +346,11 @@ enum ContextTarget {
         has_window: bool,
     },
     Service {
-        index: usize,
+        name: String,
         running: bool,
     },
     Startup {
-        index: usize,
+        id: String,
         enabled: bool,
         has_cmd: bool,
         can_delete: bool,
@@ -333,8 +359,7 @@ enum ContextTarget {
         session_id: u32,
     },
     HunterPort {
-        index: usize,
-        pid: u32,
+        key: PortKey,
         is_tcp: bool,
     },
 }
@@ -352,10 +377,10 @@ struct ContextMenuItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ContextAnchor {
     ProcessPid(u32),
-    ServiceIdx(usize),
-    StartupIdx(usize),
+    ServiceName(String),
+    StartupId(String),
     UserSession(u32),
-    HunterPortIdx(usize),
+    HunterPort(PortKey),
 }
 
 #[derive(Debug, Default)]
@@ -368,7 +393,7 @@ struct ContextMenuState {
     items: Vec<ContextMenuItem>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct HitRegion {
     rect: Rect,
     action: UiAction,
@@ -1049,6 +1074,13 @@ impl VeltUi {
     }
 
     pub fn set_startups(&mut self, items: Vec<StartupItem>) {
+        if self.context_menu.open
+            && let Some(ContextAnchor::StartupId(id)) = &self.context_menu.anchor
+            && !items.iter().any(|item| &item.id == id)
+        {
+            self.close_context_menu();
+            self.show_toast("目标启动项已不存在，已取消菜单");
+        }
         self.startup_exes = items
             .iter()
             .map(|item| extract_exe_from_cmd(&item.command))
@@ -1115,6 +1147,13 @@ impl VeltUi {
     }
 
     pub fn set_services(&mut self, services: Vec<ServiceInfo>) {
+        if self.context_menu.open
+            && let Some(ContextAnchor::ServiceName(name)) = &self.context_menu.anchor
+            && !services.iter().any(|svc| &svc.name == name)
+        {
+            self.close_context_menu();
+            self.show_toast("目标服务已不存在，已取消菜单");
+        }
         self.services = services;
         self.svc_cache_key = None;
     }
@@ -1262,21 +1301,23 @@ impl VeltUi {
         self.context_menu.open && self.context_menu.anchor == Some(ContextAnchor::ProcessPid(pid))
     }
 
-    fn is_context_service(&self, idx: usize) -> bool {
-        self.context_menu.open && self.context_menu.anchor == Some(ContextAnchor::ServiceIdx(idx))
+    fn is_context_service(&self, name: &str) -> bool {
+        self.context_menu.open
+            && matches!(&self.context_menu.anchor, Some(ContextAnchor::ServiceName(n)) if n == name)
     }
 
-    fn is_context_startup(&self, idx: usize) -> bool {
-        self.context_menu.open && self.context_menu.anchor == Some(ContextAnchor::StartupIdx(idx))
+    fn is_context_startup(&self, id: &str) -> bool {
+        self.context_menu.open
+            && matches!(&self.context_menu.anchor, Some(ContextAnchor::StartupId(s)) if s == id)
     }
 
     fn is_context_session(&self, sid: u32) -> bool {
         self.context_menu.open && self.context_menu.anchor == Some(ContextAnchor::UserSession(sid))
     }
 
-    fn is_context_hunter_port(&self, idx: usize) -> bool {
+    fn is_context_hunter_port(&self, port: &ListeningPort) -> bool {
         self.context_menu.open
-            && self.context_menu.anchor == Some(ContextAnchor::HunterPortIdx(idx))
+            && matches!(&self.context_menu.anchor, Some(ContextAnchor::HunterPort(key)) if key.matches(port))
     }
 
     fn draw_row_accent(&self, rr: Rect) {
@@ -2316,7 +2357,7 @@ impl VeltUi {
     pub fn hit_test(&self, x: f32, y: f32) -> UiAction {
         for region in self.hit_regions.iter().rev() {
             if region.rect.contains(x, y) {
-                return region.action;
+                return region.action.clone();
             }
         }
         UiAction::None
@@ -2362,10 +2403,10 @@ impl VeltUi {
 
         let anchor = match &target {
             ContextTarget::Process { pid, .. } => ContextAnchor::ProcessPid(*pid),
-            ContextTarget::Service { index, .. } => ContextAnchor::ServiceIdx(*index),
-            ContextTarget::Startup { index, .. } => ContextAnchor::StartupIdx(*index),
+            ContextTarget::Service { name, .. } => ContextAnchor::ServiceName(name.clone()),
+            ContextTarget::Startup { id, .. } => ContextAnchor::StartupId(id.clone()),
             ContextTarget::UserSession { session_id } => ContextAnchor::UserSession(*session_id),
-            ContextTarget::HunterPort { index, .. } => ContextAnchor::HunterPortIdx(*index),
+            ContextTarget::HunterPort { key, .. } => ContextAnchor::HunterPort(key.clone()),
         };
 
         let items = match target {
@@ -2533,14 +2574,14 @@ impl VeltUi {
                 });
                 list
             }
-            ContextTarget::Service { index, running } => vec![
+            ContextTarget::Service { name, running } => vec![
                 ContextMenuItem {
                     label: "启动服务",
                     hint: "",
                     enabled: !running,
                     danger: false,
                     separator_before: false,
-                    action: UiAction::ToggleService(index),
+                    action: UiAction::ToggleService(name.clone()),
                 },
                 ContextMenuItem {
                     label: "停止服务",
@@ -2548,7 +2589,7 @@ impl VeltUi {
                     enabled: running,
                     danger: true,
                     separator_before: false,
-                    action: UiAction::ToggleService(index),
+                    action: UiAction::ToggleService(name.clone()),
                 },
                 ContextMenuItem {
                     label: "重启服务",
@@ -2556,7 +2597,7 @@ impl VeltUi {
                     enabled: true,
                     danger: false,
                     separator_before: false,
-                    action: UiAction::RestartService(index),
+                    action: UiAction::RestartService(name.clone()),
                 },
                 ContextMenuItem {
                     label: "复制服务名",
@@ -2564,11 +2605,11 @@ impl VeltUi {
                     enabled: true,
                     danger: false,
                     separator_before: true,
-                    action: UiAction::CopyServiceName(index),
+                    action: UiAction::CopyServiceName(name),
                 },
             ],
             ContextTarget::Startup {
-                index,
+                id,
                 enabled,
                 has_cmd,
                 can_delete,
@@ -2584,7 +2625,7 @@ impl VeltUi {
                         enabled: true,
                         danger: false,
                         separator_before: false,
-                        action: UiAction::ToggleStartup(index),
+                        action: UiAction::ToggleStartup(id.clone()),
                     },
                     ContextMenuItem {
                         label: "打开文件所在位置",
@@ -2592,7 +2633,7 @@ impl VeltUi {
                         enabled: has_cmd,
                         danger: false,
                         separator_before: true,
-                        action: UiAction::OpenStartupLocation(index),
+                        action: UiAction::OpenStartupLocation(id.clone()),
                     },
                     ContextMenuItem {
                         label: "复制命令",
@@ -2600,7 +2641,7 @@ impl VeltUi {
                         enabled: has_cmd,
                         danger: false,
                         separator_before: false,
-                        action: UiAction::CopyStartupCommand(index),
+                        action: UiAction::CopyStartupCommand(id.clone()),
                     },
                 ];
                 if can_delete {
@@ -2610,7 +2651,7 @@ impl VeltUi {
                         enabled: true,
                         danger: true,
                         separator_before: true,
-                        action: UiAction::DeleteStartupItem(index),
+                        action: UiAction::DeleteStartupItem(id),
                     });
                 }
                 items
@@ -2633,7 +2674,8 @@ impl VeltUi {
                     action: UiAction::LogoffSession(session_id),
                 },
             ],
-            ContextTarget::HunterPort { index, pid, is_tcp } => {
+            ContextTarget::HunterPort { key, is_tcp } => {
+                let pid = key.pid;
                 let mut items = vec![
                     ContextMenuItem {
                         label: "查看专业详情",
@@ -2657,7 +2699,7 @@ impl VeltUi {
                         enabled: true,
                         danger: false,
                         separator_before: false,
-                        action: UiAction::CopyHunterPortAddress(index),
+                        action: UiAction::CopyHunterPortAddress(key.clone()),
                     },
                 ];
                 if is_tcp {
@@ -2667,7 +2709,7 @@ impl VeltUi {
                         enabled: pid > 0,
                         danger: true,
                         separator_before: true,
-                        action: UiAction::DisconnectHunterTcp(index),
+                        action: UiAction::DisconnectHunterTcp(key),
                     });
                 }
                 items.push(ContextMenuItem {
@@ -7492,7 +7534,7 @@ impl VeltUi {
                 continue;
             }
             let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
-            let ctx_selected = self.is_context_startup(idx);
+            let ctx_selected = self.is_context_startup(&item.id);
             if ctx_selected {
                 self.painter.fill_rounded_rect(rr, 8.0, t.selected);
                 self.draw_row_accent(rr);
@@ -7542,14 +7584,14 @@ impl VeltUi {
                 32.0,
                 18.0,
             );
-            self.draw_pill_switch(sw_r, item.enabled, UiAction::ToggleStartup(idx));
+            self.draw_pill_switch(sw_r, item.enabled, UiAction::ToggleStartup(item.id.clone()));
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{}", item.name);
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
                 title: title_start..self.context_titles.len(),
                 target: ContextTarget::Startup {
-                    index: idx,
+                    id: item.id.clone(),
                     enabled: item.enabled,
                     has_cmd: !item.command.is_empty(),
                     can_delete: item.source == StartupSource::RegistryCurrentUser,
@@ -7917,7 +7959,7 @@ impl VeltUi {
                 continue;
             }
             let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
-            let ctx_selected = self.is_context_service(svc_idx);
+            let ctx_selected = self.is_context_service(&s.name);
             if ctx_selected {
                 self.painter.fill_rounded_rect(rr, 8.0, t.selected);
                 self.draw_row_accent(rr);
@@ -8015,11 +8057,11 @@ impl VeltUi {
             );
             self.hit_regions.push(HitRegion {
                 rect: toggle_r,
-                action: UiAction::ToggleService(svc_idx),
+                action: UiAction::ToggleService(s.name.clone()),
             });
             self.hit_regions.push(HitRegion {
                 rect: restart_r,
-                action: UiAction::RestartService(svc_idx),
+                action: UiAction::RestartService(s.name.clone()),
             });
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{}", s.name);
@@ -8027,7 +8069,7 @@ impl VeltUi {
                 rect: rr,
                 title: title_start..self.context_titles.len(),
                 target: ContextTarget::Service {
-                    index: svc_idx,
+                    name: s.name.clone(),
                     running: is_running,
                 },
             });
@@ -8751,7 +8793,7 @@ impl VeltUi {
                         continue;
                     }
                     let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
-                    let ctx_selected = self.is_context_hunter_port(idx);
+                    let ctx_selected = self.is_context_hunter_port(p);
                     if ctx_selected {
                         self.painter.fill_rounded_rect(rr, 8.0, t.selected);
                         self.draw_row_accent(rr);
@@ -8875,11 +8917,21 @@ impl VeltUi {
                         rect: rr,
                         title: title_start..self.context_titles.len(),
                         target: ContextTarget::HunterPort {
-                            index: idx,
-                            pid: p.pid,
+                            key: PortKey::from_port(p),
                             is_tcp: p.protocol == PortProtocol::Tcp,
                         },
                     });
+                }
+                if self.context_menu.open
+                    && let Some(ContextAnchor::HunterPort(key)) = &self.context_menu.anchor
+                    && state.latest.as_ref().is_none_or(|snap| {
+                        !filtered_ports
+                            .iter()
+                            .any(|&i| snap.ports.get(i).is_some_and(|p| key.matches(p)))
+                    })
+                {
+                    self.close_context_menu();
+                    self.show_toast("目标端口已不存在，已取消菜单");
                 }
                 self.painter.pop_clip();
                 self.clip_regions_since(hit_start, dbl_start, rclick_start, self.list_viewport);
@@ -11559,7 +11611,7 @@ impl VeltUi {
             if item.enabled {
                 self.hit_regions.push(HitRegion {
                     rect: ir,
-                    action: item.action,
+                    action: item.action.clone(),
                 });
             }
             iy += MENU_ITEM_H;
@@ -11834,7 +11886,7 @@ impl VeltUi {
             );
             self.hit_regions.push(HitRegion {
                 rect: br,
-                action: *action,
+                action: action.clone(),
             });
         }
     }
@@ -13305,12 +13357,18 @@ mod tests {
             assert_eq!(ui.rclick_regions.len(), 2);
             let r0 = ui.rclick_regions[0].rect;
             assert!(ui.open_context_menu_at(r0.x + 12.0, r0.y + 12.0));
-            assert!(
-                ui.context_menu
-                    .items
-                    .iter()
-                    .any(|item| item.action == UiAction::DeleteStartupItem(0))
-            );
+            assert!(ui.context_menu.items.iter().any(
+                |item| matches!(&item.action, UiAction::DeleteStartupItem(id) if id == "hkcu")
+            ));
+            // Refreshing startups without the anchored id safely cancels the open context menu.
+            ui.set_startups(vec![StartupItem {
+                id: "hklm".to_owned(),
+                name: "SystemApp".to_owned(),
+                command: r"C:\Tools\sys.exe".to_owned(),
+                source: StartupSource::RegistryLocalMachine,
+                enabled: true,
+            }]);
+            assert!(!ui.is_context_menu_open());
             ui.close_context_menu();
 
             let r1 = ui.rclick_regions[1].rect;

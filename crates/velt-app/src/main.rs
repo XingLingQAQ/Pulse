@@ -2497,23 +2497,29 @@ impl WindowHandler for VeltApp {
                     ui.reset_scroll();
                 }
             }
-            UiAction::CopyHunterPortAddress(idx) => {
-                let addr = self
-                    .ui
+            UiAction::CopyHunterPortAddress(ref key) => {
+                let target = self
+                    .state
+                    .latest
                     .as_ref()
-                    .and_then(|u| {
-                        u.hunter_filtered_ports(&self.state)
-                            .get(idx)
-                            .map(|p| format!("{}:{}", p.local_addr, p.local_port))
-                    })
-                    .unwrap_or_default();
-                let ok = !addr.is_empty() && copy_to_clipboard(hwnd, &addr);
-                if let Some(ui) = &mut self.ui {
-                    ui.show_toast(if ok {
-                        "已复制本地地址"
-                    } else {
-                        "复制失败"
-                    });
+                    .and_then(|s| s.ports.iter().find(|p| key.matches(p)))
+                    .map(|p| format!("{}:{}", p.local_addr, p.local_port));
+                match target {
+                    Some(addr) => {
+                        let ok = !addr.is_empty() && copy_to_clipboard(hwnd, &addr);
+                        if let Some(ui) = &mut self.ui {
+                            ui.show_toast(if ok {
+                                "已复制本地地址"
+                            } else {
+                                "复制失败"
+                            });
+                        }
+                    }
+                    None => {
+                        if let Some(ui) = &mut self.ui {
+                            ui.show_toast("未找到目标端口条目（列表已更新）");
+                        }
+                    }
                 }
             }
             UiAction::CycleSort => {
@@ -2944,8 +2950,12 @@ impl WindowHandler for VeltApp {
                     ui.show_toast(msg);
                 }
             }
-            UiAction::ToggleStartup(idx) => {
-                let item = self.ui.as_ref().and_then(|u| u.startups.get(idx)).cloned();
+            UiAction::ToggleStartup(ref id) => {
+                let item = self
+                    .ui
+                    .as_ref()
+                    .and_then(|u| u.startups.iter().find(|s| &s.id == id))
+                    .cloned();
                 if let Some(item) = item {
                     let target = !item.enabled;
                     let takeover_args = format_takeover_args(
@@ -2973,6 +2983,8 @@ impl WindowHandler for VeltApp {
                         }
                         Err(e) => format!("修改启动项失败: {e}"),
                     });
+                } else if let Some(ui) = &mut self.ui {
+                    ui.show_toast("未找到目标启动项（列表已更新）");
                 }
             }
             UiAction::AddStartupItem => {
@@ -2989,8 +3001,12 @@ impl WindowHandler for VeltApp {
                     });
                 }
             }
-            UiAction::DeleteStartupItem(idx) => {
-                let item = self.ui.as_ref().and_then(|u| u.startups.get(idx)).cloned();
+            UiAction::DeleteStartupItem(ref id) => {
+                let item = self
+                    .ui
+                    .as_ref()
+                    .and_then(|u| u.startups.iter().find(|s| &s.id == id))
+                    .cloned();
                 if let Some(item) = item {
                     let slot = self.pending_services.clone();
                     self.run_task(move || match remove_startup_item(&item) {
@@ -3002,39 +3018,57 @@ impl WindowHandler for VeltApp {
                         }
                         Err(e) => format!("删除启动项失败: {e}"),
                     });
+                } else if let Some(ui) = &mut self.ui {
+                    ui.show_toast("未找到目标启动项（列表已更新）");
                 }
             }
-            UiAction::OpenStartupLocation(idx) => {
+            UiAction::OpenStartupLocation(ref id) => {
                 let exe = self
                     .ui
                     .as_ref()
-                    .and_then(|u| u.startups.get(idx))
-                    .map(|s| extract_exe_from_cmd(&s.command))
-                    .unwrap_or_default();
-                self.run_task(move || {
-                    let ok = open_file_location(&exe);
-                    (if ok {
-                        "已在资源管理器中定位"
-                    } else {
-                        "无法打开启动项位置"
-                    })
-                    .to_owned()
-                });
+                    .and_then(|u| u.startups.iter().find(|s| &s.id == id))
+                    .map(|s| extract_exe_from_cmd(&s.command));
+                match exe {
+                    Some(exe) => {
+                        self.run_task(move || {
+                            let ok = open_file_location(&exe);
+                            (if ok {
+                                "已在资源管理器中定位"
+                            } else {
+                                "无法打开启动项位置"
+                            })
+                            .to_owned()
+                        });
+                    }
+                    None => {
+                        if let Some(ui) = &mut self.ui {
+                            ui.show_toast("未找到目标启动项（列表已更新）");
+                        }
+                    }
+                }
             }
-            UiAction::CopyStartupCommand(idx) => {
+            UiAction::CopyStartupCommand(ref id) => {
                 let cmd = self
                     .ui
                     .as_ref()
-                    .and_then(|u| u.startups.get(idx))
-                    .map(|s| s.command.clone())
-                    .unwrap_or_default();
-                let ok = !cmd.is_empty() && copy_to_clipboard(hwnd, &cmd);
-                if let Some(ui) = &mut self.ui {
-                    ui.show_toast(if ok {
-                        "已复制启动命令"
-                    } else {
-                        "复制失败"
-                    });
+                    .and_then(|u| u.startups.iter().find(|s| &s.id == id))
+                    .map(|s| s.command.clone());
+                match cmd {
+                    Some(cmd) => {
+                        let ok = !cmd.is_empty() && copy_to_clipboard(hwnd, &cmd);
+                        if let Some(ui) = &mut self.ui {
+                            ui.show_toast(if ok {
+                                "已复制启动命令"
+                            } else {
+                                "复制失败"
+                            });
+                        }
+                    }
+                    None => {
+                        if let Some(ui) = &mut self.ui {
+                            ui.show_toast("未找到目标启动项（列表已更新）");
+                        }
+                    }
                 }
             }
             UiAction::DisconnectSession(sid) => {
@@ -3063,8 +3097,13 @@ impl WindowHandler for VeltApp {
                     }
                 });
             }
-            UiAction::ToggleService(idx) => {
-                if let Some(svc) = self.ui.as_ref().and_then(|u| u.services.get(idx)).cloned() {
+            UiAction::ToggleService(ref name) => {
+                if let Some(svc) = self
+                    .ui
+                    .as_ref()
+                    .and_then(|u| u.services.iter().find(|s| &s.name == name))
+                    .cloned()
+                {
                     let slot = self.pending_services.clone();
                     self.run_task(move || {
                         let result = if svc.status == velt_core::ServiceStatus::Running {
@@ -3088,10 +3127,16 @@ impl WindowHandler for VeltApp {
                             Err(e) => format!("服务操作失败: {e}"),
                         }
                     });
+                } else if let Some(ui) = &mut self.ui {
+                    ui.show_toast("未找到目标服务（列表已更新）");
                 }
             }
-            UiAction::RestartService(idx) => {
-                let svc = self.ui.as_ref().and_then(|u| u.services.get(idx)).cloned();
+            UiAction::RestartService(ref name) => {
+                let svc = self
+                    .ui
+                    .as_ref()
+                    .and_then(|u| u.services.iter().find(|s| &s.name == name))
+                    .cloned();
                 if let Some(svc) = svc {
                     if let Some(ui) = &mut self.ui {
                         ui.show_toast(format!("正在重启服务 {}...", svc.name));
@@ -3115,22 +3160,32 @@ impl WindowHandler for VeltApp {
                         }
                         post_snapshot_ready(raw_hwnd);
                     });
+                } else if let Some(ui) = &mut self.ui {
+                    ui.show_toast("未找到目标服务（列表已更新）");
                 }
             }
-            UiAction::CopyServiceName(idx) => {
-                let name = self
+            UiAction::CopyServiceName(ref name) => {
+                let svc_name = self
                     .ui
                     .as_ref()
-                    .and_then(|u| u.services.get(idx))
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default();
-                let ok = !name.is_empty() && copy_to_clipboard(hwnd, &name);
-                if let Some(ui) = &mut self.ui {
-                    ui.show_toast(if ok {
-                        "已复制服务名"
-                    } else {
-                        "复制失败"
-                    });
+                    .and_then(|u| u.services.iter().find(|s| &s.name == name))
+                    .map(|s| s.name.clone());
+                match svc_name {
+                    Some(svc_name) => {
+                        let ok = !svc_name.is_empty() && copy_to_clipboard(hwnd, &svc_name);
+                        if let Some(ui) = &mut self.ui {
+                            ui.show_toast(if ok {
+                                "已复制服务名"
+                            } else {
+                                "复制失败"
+                            });
+                        }
+                    }
+                    None => {
+                        if let Some(ui) = &mut self.ui {
+                            ui.show_toast("未找到目标服务（列表已更新）");
+                        }
+                    }
                 }
             }
             UiAction::LocatePortPid(pid) => {
@@ -3719,14 +3774,15 @@ impl WindowHandler for VeltApp {
                     Err(e) => format!("居中窗口失败: {e}"),
                 });
             }
-            UiAction::DisconnectHunterTcp(idx) => {
+            UiAction::DisconnectHunterTcp(ref key) => {
                 let target = self
-                    .ui
+                    .state
+                    .latest
                     .as_ref()
-                    .and_then(|ui| ui.hunter_filtered_ports(&self.state).get(idx).copied())
+                    .and_then(|s| s.ports.iter().find(|p| key.matches(p)))
                     .map(|p| (p.local_addr.clone(), p.local_port, p.pid));
-                self.run_task(move || match target {
-                    Some((addr, port, pid)) => {
+                if let Some((addr, port, pid)) = target {
+                    self.run_task(move || {
                         match disconnect_tcp_port_connections(&addr, port, pid) {
                             Ok(0) => "该端口当前无活动 IPv4 TCP 连接可断开".to_owned(),
                             Ok(n) => format!("已断开 {n} 条 TCP 连接（进程保留运行）"),
@@ -3735,9 +3791,10 @@ impl WindowHandler for VeltApp {
                             }
                             Err(e) => format!("断开 TCP 连接失败: {e}"),
                         }
-                    }
-                    None => "未找到目标端口条目".to_owned(),
-                });
+                    });
+                } else if let Some(ui) = &mut self.ui {
+                    ui.show_toast("未找到目标端口条目（列表已更新）");
+                }
             }
             UiAction::FlushDnsCache => {
                 self.run_flush_dns();
