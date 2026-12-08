@@ -1820,16 +1820,44 @@ impl VeltUi {
         changed
     }
 
+    fn apply_scroll_input(
+        offset: &mut f32,
+        target: &mut f32,
+        max_scroll: f32,
+        delta: f32,
+        immediate: bool,
+    ) -> bool {
+        let prev_offset = *offset;
+        let prev_target = *target;
+        let next = (*target + delta).clamp(0.0, max_scroll);
+        *target = if next <= 0.01 { 0.0 } else { next };
+        if immediate {
+            *offset = *target;
+        } else {
+            let diff = *target - *offset;
+            if diff.abs() <= 0.5 {
+                *offset = *target;
+            } else {
+                *offset += diff * 0.35;
+            }
+        }
+        (*offset - prev_offset).abs() > 0.001
+            || (*target - prev_target).abs() > 0.001
+            || (*offset - *target).abs() > 0.01
+    }
+
     pub fn scroll(&mut self, wheel_steps: f32, total_rows: usize) -> bool {
         let content_h = self
             .list_content_h
             .max((total_rows as f32) * (self.row_height() + 1.0));
         let max_scroll = (content_h - self.list_viewport.h).max(0.0);
-        let prev = self.scroll_target;
-        let next = (self.scroll_target - wheel_steps * 84.0).clamp(0.0, max_scroll);
-        self.scroll_target = if next <= 0.01 { 0.0 } else { next };
-        (self.scroll_target - prev).abs() > 0.01
-            || (self.scroll_offset - self.scroll_target).abs() > 0.01
+        Self::apply_scroll_input(
+            &mut self.scroll_offset,
+            &mut self.scroll_target,
+            max_scroll,
+            -wheel_steps * 84.0,
+            false,
+        )
     }
 
     pub fn scroll_at(&mut self, x: f32, y: f32, wheel_steps: f32, total_rows: usize) -> bool {
@@ -1864,11 +1892,13 @@ impl VeltUi {
         if self.drawer_panel_rect.w > 0.0 && self.drawer_panel_rect.contains(x, y) {
             if self.drawer_viewport.w > 0.0 {
                 let max_scroll = (self.drawer_content_h - self.drawer_viewport.h).max(0.0);
-                let prev = self.drawer_scroll_target;
-                let next = (self.drawer_scroll_target - wheel_steps * 72.0).clamp(0.0, max_scroll);
-                self.drawer_scroll_target = if next <= 0.01 { 0.0 } else { next };
-                return (self.drawer_scroll_target - prev).abs() > 0.01
-                    || (self.drawer_scroll_offset - self.drawer_scroll_target).abs() > 0.01;
+                return Self::apply_scroll_input(
+                    &mut self.drawer_scroll_offset,
+                    &mut self.drawer_scroll_target,
+                    max_scroll,
+                    -wheel_steps * 72.0,
+                    false,
+                );
             }
             return false;
         }
@@ -2216,10 +2246,14 @@ impl VeltUi {
         let track_h = (self.list_viewport.h - self.scrollbar_thumb.h).max(1.0);
         let rel = ((y - self.scrollbar_drag_offset) - self.list_viewport.y).clamp(0.0, track_h);
         let ratio = rel / track_h;
-        let changed = self.scroll_offset != ratio * max_scroll;
-        self.scroll_target = ratio * max_scroll;
-        self.scroll_offset = self.scroll_target;
-        changed
+        let delta = ratio * max_scroll - self.scroll_target;
+        Self::apply_scroll_input(
+            &mut self.scroll_offset,
+            &mut self.scroll_target,
+            max_scroll,
+            delta,
+            true,
+        )
     }
 
     pub fn stop_scrollbar_drag(&mut self) {
@@ -12886,7 +12920,10 @@ mod tests {
         ui.list_content_h = 2000.0;
         assert!(ui.scroll_at(300.0, 200.0, -0.25, 0));
         assert!((ui.scroll_target - 21.0).abs() < 0.01);
-        assert_eq!(ui.scroll_offset, 0.0);
+        assert!(
+            ui.scroll_offset > 0.0 && ui.scroll_offset < ui.scroll_target,
+            "mouse wheel must advance scroll_offset on the first frame to avoid a zero-motion paint"
+        );
         for _ in 0..600 {
             if !ui.tick_animations(&state).1 {
                 break;
@@ -12899,7 +12936,10 @@ mod tests {
         ui.drawer_content_h = 1200.0;
         assert!(ui.scroll_at(900.0, 200.0, -0.5, 0));
         assert!((ui.drawer_scroll_target - 36.0).abs() < 0.01);
-        assert_eq!(ui.drawer_scroll_offset, 0.0);
+        assert!(
+            ui.drawer_scroll_offset > 0.0 && ui.drawer_scroll_offset < ui.drawer_scroll_target,
+            "drawer wheel must advance drawer_scroll_offset on the first frame"
+        );
         for _ in 0..600 {
             if !ui.tick_animations(&state).1 {
                 break;
