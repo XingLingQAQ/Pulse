@@ -443,6 +443,7 @@ pub struct VeltUi {
     pub hover_pos: (f32, f32),
     pub mouse_down: bool,
     pub width: f32,
+    pub is_maximized: bool,
     pub height: f32,
     pub status_toast: Option<String>,
     pub selected_detail: Option<ProcessDetail>,
@@ -796,6 +797,7 @@ impl VeltUi {
             hover_pos: (-1.0, -1.0),
             mouse_down: false,
             width: 1240.0,
+            is_maximized: false,
             height: 780.0,
             status_toast: None,
             selected_detail: None,
@@ -3410,9 +3412,10 @@ impl VeltUi {
             .draw_line(sep_x, r.y + 15.0, sep_x, r.y + 29.0, 1.0, t.border_strong);
 
         let cap_x = r.x + r.w - cap_w;
+        let max_glyph = if self.is_maximized { "❐" } else { "☐" };
         let caps = [
             ("─", UiAction::WinMinimize, false),
-            ("☐", UiAction::WinMaximize, false),
+            (max_glyph, UiAction::WinMaximize, false),
             ("✕", UiAction::WinClose, true),
         ];
         for (i, (glyph, action, is_close)) in caps.into_iter().enumerate() {

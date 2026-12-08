@@ -50,13 +50,13 @@ use velt_win32::{
     WindowConfig, WindowHandler, activate_existing_instance, apply_pill_region, begin_window_spy,
     close_and_wait_takeover, close_window, compute_taskbar_dock_plan, copy_to_clipboard,
     create_pill_window, end_window_spy_at_cursor, force_close_window, get_window_bounds,
-    hide_to_tray, invalidate, is_foreground_fullscreen, is_shift_down, launch_native_taskmgr,
-    open_file_location, pick_files_dialog, pick_folder_dialog, pick_startup_file_dialog,
-    post_deferred_init, post_icon_ready, post_snapshot_ready, read_from_clipboard,
-    relaunch_elevated, relaunch_elevated_with_args, release_capture, resize_pill_window,
-    restore_and_focus_window, run_window, set_animation_timer, set_capture, set_caret_timer,
-    set_pill_opacity, set_pill_visible, set_window_topmost, show_message_box, show_popup_menu,
-    sync_pill_dock_position, sync_pill_exact_rect, toggle_main_window_visibility,
+    hide_to_tray, invalidate, is_foreground_fullscreen, is_shift_down, is_window_maximized,
+    launch_native_taskmgr, open_file_location, pick_files_dialog, pick_folder_dialog,
+    pick_startup_file_dialog, post_deferred_init, post_icon_ready, post_snapshot_ready,
+    read_from_clipboard, relaunch_elevated, relaunch_elevated_with_args, release_capture,
+    resize_pill_window, restore_and_focus_window, run_window, set_animation_timer, set_capture,
+    set_caret_timer, set_pill_opacity, set_pill_visible, set_window_topmost, show_message_box,
+    show_popup_menu, sync_pill_dock_position, sync_pill_exact_rect, toggle_main_window_visibility,
     toggle_maximize_window, try_acquire_single_instance, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
@@ -2182,6 +2182,7 @@ impl WindowHandler for VeltApp {
                 ui.auto_update = settings_copy.auto_update;
                 ui.default_tab = settings_copy.default_tab;
                 ui.tray_icon_style = settings_copy.tray_icon_style;
+                ui.is_maximized = is_window_maximized(hwnd);
                 ui.launch_at_startup = startup_on;
                 ui.floating_pill_enabled = settings_copy.floating_pill_enabled;
                 ui.floating_pill_style = settings_copy.floating_pill_style;
@@ -2315,6 +2316,7 @@ impl WindowHandler for VeltApp {
 
     fn on_resize(&mut self, hwnd: HWND, width: u32, height: u32) {
         if let Some(ui) = &mut self.ui {
+            ui.is_maximized = is_window_maximized(hwnd);
             ui.resize(width, height, self.dpi);
         }
         invalidate(hwnd);

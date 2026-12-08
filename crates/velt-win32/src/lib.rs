@@ -26,7 +26,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, DEVMODEW, DeleteObject, ENUM_CURRENT_SETTINGS, EndPaint,
     EnumDisplaySettingsW, GetMonitorInfoW, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    ScreenToClient,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{
@@ -77,8 +78,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON,
     IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_SHARED,
     LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, MSGFLT_ALLOW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SC_MAXIMIZE, SC_RESTORE,
-    SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
+    MessageBoxW, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW, SC_MAXIMIZE,
+    SC_RESTORE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
@@ -544,6 +545,11 @@ pub fn restore_and_focus_window(hwnd: HWND) {
             let _ = FlashWindowEx(&fi);
         }
     }
+}
+
+pub fn is_window_maximized(hwnd: HWND) -> bool {
+    // SAFETY: hwnd is a valid window handle on the UI thread.
+    unsafe { IsZoomed(hwnd).as_bool() }
 }
 
 pub fn toggle_maximize_window(hwnd: HWND) {
@@ -1179,7 +1185,29 @@ pub fn launch_native_taskmgr() -> bool {
 
 /// Computes the centered `(x, y)` origin inside `work` for a window of size `(win_w, win_h)`,
 /// clamping to `work.left`/`work.top` when the window exceeds the work area.
-pub fn center_in_work_area(work: RECT, win_w: i32, win_h: i32) -> (i32, i32) {
+pub(crate) fn compute_maximized_minmax(monitor: RECT, work: RECT) -> (POINT, POINT) {
+    (
+        POINT {
+            x: work.left - monitor.left,
+            y: work.top - monitor.top,
+        },
+        POINT {
+            x: (work.right - work.left).max(1),
+            y: (work.bottom - work.top).max(1),
+        },
+    )
+}
+
+pub(crate) fn clamp_maximized_client_rect(proposed: RECT, work: RECT) -> RECT {
+    RECT {
+        left: proposed.left.max(work.left),
+        top: proposed.top.max(work.top),
+        right: proposed.right.min(work.right),
+        bottom: proposed.bottom.min(work.bottom),
+    }
+}
+
+fn center_in_work_area(work: RECT, win_w: i32, win_h: i32) -> (i32, i32) {
     let work_w = (work.right - work.left).max(0);
     let work_h = (work.bottom - work.top).max(0);
     let x = work.left + ((work_w - win_w) / 2).max(0);
@@ -1408,7 +1436,24 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
     };
 
     match msg {
-        WM_NCCALCSIZE => LRESULT(0),
+        WM_NCCALCSIZE => {
+            // SAFETY: hwnd is valid; when wparam != 0 Win32 passes a valid NCCALCSIZE_PARAMS pointer.
+            if wparam.0 != 0 && unsafe { IsZoomed(hwnd).as_bool() } {
+                let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+                let hmon = unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST) };
+                if !hmon.is_invalid() {
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    // SAFETY: mi.cbSize is initialized above.
+                    if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+                        params.rgrc[0] = clamp_maximized_client_rect(params.rgrc[0], mi.rcWork);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_GETMINMAXINFO => {
             // SAFETY: Win32 passes a valid MINMAXINFO pointer in lparam for WM_GETMINMAXINFO.
@@ -1418,6 +1463,21 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             let scale = state.dpi.get().max(96) as f32 / 96.0;
             mmi.ptMinTrackSize.x = (state.min_width as f32 * scale).round() as i32;
             mmi.ptMinTrackSize.y = (state.min_height as f32 * scale).round() as i32;
+            // SAFETY: hwnd is a valid window handle and mi.cbSize is initialized.
+            unsafe {
+                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if !hmon.is_invalid() {
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                        let (max_pos, max_size) = compute_maximized_minmax(mi.rcMonitor, mi.rcWork);
+                        mmi.ptMaxPosition = max_pos;
+                        mmi.ptMaxSize = max_size;
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_NCHITTEST => {
@@ -2016,5 +2076,61 @@ mod tests {
             bottom: 648,
         };
         assert_eq!(center_in_work_area(small_work, 1240, 780), (100, 48));
+    }
+
+    #[test]
+    fn maximized_minmax_respects_work_area_on_primary_and_secondary_monitors() {
+        let primary_mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let primary_work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let (pos, size) = compute_maximized_minmax(primary_mon, primary_work);
+        assert_eq!((pos.x, pos.y), (0, 0));
+        assert_eq!((size.x, size.y), (1920, 1032));
+
+        let left_top_taskbar_mon = RECT {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1440,
+        };
+        let left_top_taskbar_work = RECT {
+            left: -2560,
+            top: 48,
+            right: -60,
+            bottom: 1440,
+        };
+        let (pos2, size2) = compute_maximized_minmax(left_top_taskbar_mon, left_top_taskbar_work);
+        assert_eq!((pos2.x, pos2.y), (0, 48));
+        assert_eq!((size2.x, size2.y), (2500, 1392));
+    }
+
+    #[test]
+    fn clamp_maximized_client_rect_trims_invisible_resize_frame() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let proposed_with_frame = RECT {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 1040,
+        };
+        let clamped = clamp_maximized_client_rect(proposed_with_frame, work);
+        assert_eq!(clamped.left, 0);
+        assert_eq!(clamped.top, 0);
+        assert_eq!(clamped.right, 1920);
+        assert_eq!(clamped.bottom, 1032);
     }
 }
