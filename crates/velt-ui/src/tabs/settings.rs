@@ -102,6 +102,7 @@ impl VeltUi {
                 let c1_r6_h = Self::setting_seg_row_h(pw, 100.0, 220.0);
                 let c1_r7_h = Self::setting_seg_row_h(pw, 258.0, 340.0);
                 let c1_r8_h = 58.0;
+                let c1_r9_h = 58.0;
                 let c1_r1_custom_h = 54.0;
                 let card1_h = c1_r0_h
                     + c1_r1_h
@@ -112,7 +113,8 @@ impl VeltUi {
                     + c1_r5_h
                     + c1_r6_h
                     + c1_r7_h
-                    + c1_r8_h;
+                    + c1_r8_h
+                    + c1_r9_h;
                 let card1 = Rect::new(px, y, pw, card1_h);
                 self.painter.fill_rounded_rect(card1, 10.0, t.panel);
                 self.painter.stroke_rounded_rect(card1, 10.0, 1.0, t.border);
@@ -409,6 +411,17 @@ impl VeltUi {
                     "保持 Velt 主窗口位于其他普通窗口之上",
                     self.always_on_top,
                     UiAction::ToggleAlwaysOnTop,
+                );
+                cy += c1_r8_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, cy, pw, c1_r9_h),
+                    "悬停暂停排序",
+                    "鼠标悬停在进程列表时保持行序稳定，移出后恢复实时排序",
+                    self.hover_pause_sort,
+                    UiAction::ToggleHoverPauseSort,
                 );
                 y += card1_h;
             }

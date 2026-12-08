@@ -1,6 +1,7 @@
 use velt_core::{
-    CoreError, add_startup_item, disconnect_session, logoff_session, remove_startup_item,
-    restart_service, set_startup_enabled, start_service, stop_service,
+    CoreError, StartupSource, add_startup_item, delete_service, disconnect_session,
+    is_protected_startup_item, logoff_session, remove_startup_item, restart_service,
+    set_startup_enabled, start_service, stop_service,
 };
 use velt_ui::{UiAction, extract_exe_from_cmd};
 use windows::Win32::Foundation::HWND;
@@ -64,25 +65,133 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 });
             }
         }
-        UiAction::DeleteStartupItem(id) => {
+        UiAction::RequestDeleteStartup(id) => {
+            let found = app
+                .ui
+                .as_ref()
+                .and_then(|u| u.startups.iter().find(|s| s.id.as_str() == id.as_ref()))
+                .cloned();
+            if let Some(item) = found {
+                if is_protected_startup_item(&item) {
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast("系统保护或应用包启动项仅支持禁用");
+                    }
+                } else if let Some(ui) = &mut app.ui {
+                    let is_folder = item.source == StartupSource::StartupFolder;
+                    ui.open_delete_startup_confirm(
+                        id.clone(),
+                        std::sync::Arc::from(item.name.as_str()),
+                        is_folder,
+                    );
+                }
+            } else if let Some(ui) = &mut app.ui {
+                ui.show_toast("未找到目标启动项（列表已更新）");
+            }
+        }
+        UiAction::ConfirmDeleteStartup(id) | UiAction::DeleteStartupItem(id) => {
+            if let Some(ui) = &mut app.ui {
+                ui.cancel_delete_confirm();
+            }
             let item = app
                 .ui
                 .as_ref()
                 .and_then(|u| u.startups.iter().find(|s| s.id.as_str() == id.as_ref()))
                 .cloned();
             if let Some(item) = item {
+                if is_protected_startup_item(&item) {
+                    if let Some(ui) = &mut app.ui {
+                        ui.show_toast("系统保护或应用包启动项仅支持禁用");
+                    }
+                } else {
+                    let takeover_args = format_takeover_args(
+                        std::process::id(),
+                        get_window_bounds(hwnd),
+                        app.ui
+                            .as_ref()
+                            .map(|u| u.active_tab.nav_index() as u8)
+                            .unwrap_or(0),
+                    );
+                    let slot = app.pending_services.clone();
+                    app.run_task(move || match remove_startup_item(&item) {
+                        Ok(()) => {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(());
+                            }
+                            if item.source == StartupSource::StartupFolder {
+                                format!("已将启动项「{}」移至回收站", item.name)
+                            } else {
+                                format!("已删除启动项: {}", item.name)
+                            }
+                        }
+                        Err(CoreError::AccessDenied) => {
+                            if relaunch_elevated_with_args(&takeover_args) {
+                                "系统启动项需管理员权限，已请求 UAC".to_string()
+                            } else {
+                                "需要管理员权限才能删除此启动项".to_string()
+                            }
+                        }
+                        Err(e) => format!("删除启动项失败: {e}"),
+                    });
+                }
+            } else if let Some(ui) = &mut app.ui {
+                ui.show_toast("未找到目标启动项（列表已更新）");
+            }
+        }
+        UiAction::RequestDeleteService(name) => {
+            let exists = app
+                .ui
+                .as_ref()
+                .is_some_and(|u| u.services.iter().any(|s| s.name.as_str() == name.as_ref()));
+            if exists {
+                if let Some(ui) = &mut app.ui {
+                    ui.open_delete_service_confirm(name.clone());
+                }
+            } else if let Some(ui) = &mut app.ui {
+                ui.show_toast("未找到目标服务（列表已更新）");
+            }
+        }
+        UiAction::ConfirmDeleteService(name) => {
+            if let Some(ui) = &mut app.ui {
+                ui.cancel_delete_confirm();
+            }
+            let svc = app
+                .ui
+                .as_ref()
+                .and_then(|u| u.services.iter().find(|s| s.name.as_str() == name.as_ref()))
+                .cloned();
+            if let Some(svc) = svc {
+                let takeover_args = format_takeover_args(
+                    std::process::id(),
+                    get_window_bounds(hwnd),
+                    app.ui
+                        .as_ref()
+                        .map(|u| u.active_tab.nav_index() as u8)
+                        .unwrap_or(0),
+                );
                 let slot = app.pending_services.clone();
-                app.run_task(move || match remove_startup_item(&item) {
+                app.run_task(move || match delete_service(&svc.name) {
                     Ok(()) => {
                         if let Ok(mut slot) = slot.lock() {
                             *slot = Some(());
                         }
-                        format!("已删除启动项: {}", item.name)
+                        format!("已删除服务 {}", svc.name)
                     }
-                    Err(e) => format!("删除启动项失败: {e}"),
+                    Err(CoreError::AccessDenied) => {
+                        if relaunch_elevated_with_args(&takeover_args) {
+                            "删除服务需管理员权限，已请求 UAC".to_string()
+                        } else {
+                            "需要管理员权限才能删除服务".to_string()
+                        }
+                    }
+                    Err(e) => format!("删除服务失败: {e}"),
                 });
             } else if let Some(ui) = &mut app.ui {
-                ui.show_toast("未找到目标启动项（列表已更新）");
+                ui.show_toast("未找到目标服务（列表已更新）");
+            }
+        }
+        UiAction::CancelDeleteConfirm => {
+            if let Some(ui) = &mut app.ui {
+                ui.cancel_delete_confirm();
             }
         }
         UiAction::OpenStartupLocation(id) => {

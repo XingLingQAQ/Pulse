@@ -197,3 +197,28 @@ fn collect_registry_items_handles_odd_reg_sz_non_string_types_and_corrupt_approv
         ]
     );
 }
+
+#[test]
+fn protected_startup_entries_are_detected() {
+    let normal = StartupItem {
+        id: "hkcu".to_owned(),
+        name: "MyApp".to_owned(),
+        command: r"C:\Tools\myapp.exe --tray".to_owned(),
+        source: StartupSource::RegistryCurrentUser,
+        enabled: true,
+    };
+    assert!(!is_protected_startup_item(&normal));
+
+    let packaged = StartupItem {
+        id: "pkg".to_owned(),
+        name: "AppPkg".to_owned(),
+        command: r"C:\Program Files\WindowsApps\Vendor.App_1.0\app.exe".to_owned(),
+        source: StartupSource::RegistryCurrentUser,
+        enabled: true,
+    };
+    assert!(is_protected_startup_item(&packaged));
+    assert!(matches!(
+        remove_startup_item(&packaged),
+        Err(CoreError::AccessDenied)
+    ));
+}

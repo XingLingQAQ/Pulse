@@ -40,7 +40,8 @@ use velt_core::{
     ThreadInfo, TrustReport, UserSession, WaitChainReport, WatchdogRule,
 };
 use velt_state::{
-    AppState, DrawerTab, ProcessFilter, ProcessListItem, SortColumn, UserSessionRow, ViewMode,
+    AppState, DrawerTab, PortDisplayItem, PortProtoFilter, PortStateFilter, ProcessFilter,
+    ProcessListItem, SortColumn, UserSessionRow, ViewMode,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -350,6 +351,16 @@ pub enum UiAction {
     AddRule,
     CycleRuleAction,
     FocusRuleInput,
+    ToggleHoverPauseSort,
+    RequestDeleteService(Arc<str>),
+    ConfirmDeleteService(Arc<str>),
+    RequestDeleteStartup(Arc<str>),
+    ConfirmDeleteStartup(Arc<str>),
+    CancelDeleteConfirm,
+    SetPortProtoFilter(PortProtoFilter),
+    SetPortStateFilter(PortStateFilter),
+    TogglePortGroupByApp,
+    TogglePortGroup(Arc<str>),
     ToggleAutoCheckUpdate,
     ToggleAutoUpdate,
     CheckForUpdates,
@@ -365,6 +376,18 @@ pub enum DoubleClickAction {
     ToggleExpandGroup(u32),
     ToggleTreeNode(u32),
     OpenProInspector(u32),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum DeleteConfirmTarget {
+    Service {
+        name: Arc<str>,
+    },
+    Startup {
+        id: Arc<str>,
+        name: Arc<str>,
+        is_folder: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -577,6 +600,9 @@ pub struct VeltUi {
     pub rule_action_idx: usize,
     pub leak_detection_enabled: bool,
     pub leak_ignored_processes: Vec<String>,
+    pub hover_pause_sort: bool,
+    pub(crate) hover_sort_paused: bool,
+    pub(crate) delete_confirm: Option<DeleteConfirmTarget>,
     pub hunter_mode: HunterMode,
     pub hunter_file_input: String,
     pub hunter_queried_path: Option<String>,
@@ -601,6 +627,15 @@ pub struct VeltUi {
     pub(crate) cached_proc_items: Vec<ProcessListItem>,
     pub(crate) port_cache_key: Option<(u64, String)>,
     pub(crate) cached_ports: Vec<usize>,
+    pub(crate) port_proto_filter: PortProtoFilter,
+    pub(crate) port_state_filter: PortStateFilter,
+    pub(crate) port_group_by_app: bool,
+    pub(crate) expanded_port_groups: HashSet<String>,
+    pub(crate) port_display_cache_key:
+        Option<(u64, String, PortProtoFilter, PortStateFilter, bool)>,
+    pub(crate) cached_port_items: Vec<PortDisplayItem>,
+    pub(crate) cached_port_matched_count: usize,
+    pub(crate) port_group_keys: Vec<Arc<str>>,
     pub(crate) subbar_counts_key: Option<u64>,
     pub(crate) cached_subbar_counts: (bool, usize, usize, usize, usize, usize),
     pub(crate) svc_cache_key: Option<(usize, String)>,
@@ -935,6 +970,9 @@ impl VeltUi {
             rule_action_idx: 0,
             leak_detection_enabled: true,
             leak_ignored_processes: Vec::new(),
+            hover_pause_sort: true,
+            hover_sort_paused: false,
+            delete_confirm: None,
             hunter_mode: HunterMode::File,
             hunter_file_input: String::new(),
             hunter_queried_path: None,
@@ -961,6 +999,14 @@ impl VeltUi {
             cached_proc_items: Vec::new(),
             port_cache_key: None,
             cached_ports: Vec::new(),
+            port_proto_filter: PortProtoFilter::All,
+            port_state_filter: PortStateFilter::All,
+            port_group_by_app: false,
+            expanded_port_groups: HashSet::new(),
+            port_display_cache_key: None,
+            cached_port_items: Vec::new(),
+            cached_port_matched_count: 0,
+            port_group_keys: Vec::new(),
             subbar_counts_key: None,
             cached_subbar_counts: (false, 0, 0, 0, 0, 0),
             svc_cache_key: None,
@@ -1252,12 +1298,17 @@ impl VeltUi {
                     state.search_query.as_str(),
                 )
         });
+        let now_hover_paused = self.is_process_hover_sort_paused();
+        if self.hover_sort_paused && !now_hover_paused {
+            self.proc_cache_key = None;
+        }
         if same_view_params
             && self
                 .proc_cache_key
                 .as_ref()
                 .is_some_and(|k| k.0 == state.view_rev)
         {
+            self.hover_sort_paused = now_hover_paused;
             return;
         }
         let stride = self.row_height() + 1.0;
@@ -1288,7 +1339,11 @@ impl VeltUi {
             state.tree_view,
             state.search_query.clone(),
         );
-        let next_items = state.visible_process_items();
+        let mut next_items = state.visible_process_items();
+        if same_view_params && now_hover_paused && !self.cached_proc_items.is_empty() {
+            velt_state::stabilize_process_list_order(&self.cached_proc_items, &mut next_items);
+        }
+        self.hover_sort_paused = now_hover_paused;
         if let Some((cat, pid, create_time, is_child)) = anchor
             && let Some(new_idx) = next_items.iter().position(|item| {
                 if let Some(c) = cat {
@@ -1836,9 +1891,22 @@ impl VeltUi {
         }
     }
 
+    pub(crate) fn is_process_hover_sort_paused(&self) -> bool {
+        self.hover_pause_sort
+            && self.active_tab == ActiveTab::Processes
+            && !self.any_overlay_open()
+            && !self.col_menu_open
+            && self.list_scroll.viewport.h > 1.0
+            && self
+                .list_scroll
+                .viewport
+                .contains(self.hover_pos.0, self.hover_pos.1)
+    }
+
     pub fn any_overlay_open(&self) -> bool {
         self.run_modal_open
             || self.restart_explorer_modal_open
+            || self.delete_confirm.is_some()
             || self.palette_open
             || self.context_menu.open
             || self.wait_chain_modal.is_some()
@@ -1856,6 +1924,53 @@ impl VeltUi {
     pub fn dismiss_close_modal(&mut self) {
         self.close_modal_open = false;
         self.close_modal_remember = false;
+    }
+
+    pub fn open_delete_service_confirm(&mut self, name: Arc<str>) {
+        self.context_menu.open = false;
+        self.col_menu_open = false;
+        self.clear_text_focus();
+        self.delete_confirm = Some(DeleteConfirmTarget::Service { name });
+    }
+
+    pub fn open_delete_startup_confirm(&mut self, id: Arc<str>, name: Arc<str>, is_folder: bool) {
+        self.context_menu.open = false;
+        self.col_menu_open = false;
+        self.clear_text_focus();
+        self.delete_confirm = Some(DeleteConfirmTarget::Startup {
+            id,
+            name,
+            is_folder,
+        });
+    }
+
+    pub fn cancel_delete_confirm(&mut self) {
+        self.delete_confirm = None;
+    }
+
+    pub fn set_port_proto_filter(&mut self, filter: PortProtoFilter) {
+        self.port_proto_filter = filter;
+        self.port_display_cache_key = None;
+        self.reset_scroll();
+    }
+
+    pub fn set_port_state_filter(&mut self, filter: PortStateFilter) {
+        self.port_state_filter = filter;
+        self.port_display_cache_key = None;
+        self.reset_scroll();
+    }
+
+    pub fn toggle_port_group_by_app(&mut self) {
+        self.port_group_by_app = !self.port_group_by_app;
+        self.port_display_cache_key = None;
+        self.reset_scroll();
+    }
+
+    pub fn toggle_port_group(&mut self, key: &str) {
+        if !self.expanded_port_groups.remove(key) {
+            self.expanded_port_groups.insert(key.to_owned());
+        }
+        self.port_display_cache_key = None;
     }
 
     pub fn toggle_close_modal_remember(&mut self) {
@@ -3042,7 +3157,15 @@ impl VeltUi {
                         enabled: true,
                         danger: false,
                         separator_before: false,
-                        action: UiAction::CopyServiceRow(name),
+                        action: UiAction::CopyServiceRow(Arc::clone(&name)),
+                    },
+                    ContextMenuItem {
+                        label: "删除服务",
+                        hint: "",
+                        enabled: true,
+                        danger: true,
+                        separator_before: true,
+                        action: UiAction::RequestDeleteService(name),
                     },
                 ]
             }
@@ -3105,7 +3228,16 @@ impl VeltUi {
                         enabled: true,
                         danger: true,
                         separator_before: true,
-                        action: UiAction::DeleteStartupItem(id),
+                        action: UiAction::RequestDeleteStartup(id),
+                    });
+                } else {
+                    items.push(ContextMenuItem {
+                        label: "删除启动项",
+                        hint: "仅支持禁用",
+                        enabled: false,
+                        danger: false,
+                        separator_before: true,
+                        action: UiAction::None,
                     });
                 }
                 items
@@ -3357,6 +3489,10 @@ impl VeltUi {
 
         if self.restart_explorer_modal_open {
             self.draw_restart_explorer_modal();
+        }
+
+        if self.delete_confirm.is_some() {
+            self.draw_delete_confirm_modal();
         }
 
         if self.wait_chain_modal.is_some() {
@@ -4501,6 +4637,88 @@ impl VeltUi {
             true,
             1.0,
         );
+    }
+
+    fn draw_delete_confirm_modal(&mut self) {
+        let Some(target) = self.delete_confirm.clone() else {
+            return;
+        };
+        let t = self.theme;
+        let overlay = D2D1_COLOR_F {
+            r: 0.06,
+            g: 0.09,
+            b: 0.16,
+            a: 0.28,
+        };
+        self.painter
+            .fill_rect(Rect::new(0.0, 0.0, self.width, self.height), overlay);
+        self.hit_regions.push(HitRegion {
+            rect: Rect::new(0.0, 0.0, self.width, self.height),
+            action: UiAction::CancelDeleteConfirm,
+        });
+
+        let mw = 410.0;
+        let mh = 160.0;
+        let card = Rect::new((self.width - mw) * 0.5, (self.height - mh) * 0.5, mw, mh);
+        self.painter.draw_shadow_rounded_rect(card, 12.0, 1.0);
+        self.painter.fill_rounded_rect(card, 12.0, t.surface);
+        self.painter
+            .stroke_rounded_rect(card, 12.0, 1.0, t.border_strong);
+        self.hit_regions.push(HitRegion {
+            rect: card,
+            action: UiAction::None,
+        });
+
+        let (title, body_txt, confirm_lbl, confirm_action) = match target {
+            DeleteConfirmTarget::Service { name } => (
+                "确认删除服务",
+                format!("将尝试停止并从系统中永久删除服务「{name}」，此操作不可撤销。"),
+                "确认删除",
+                UiAction::ConfirmDeleteService(name),
+            ),
+            DeleteConfirmTarget::Startup {
+                id,
+                name,
+                is_folder,
+            } => (
+                "确认删除启动项",
+                if is_folder {
+                    format!("将把启动目录条目「{name}」移至回收站。")
+                } else {
+                    format!("将从注册表启动项中移除「{name}」的对应键值。")
+                },
+                "确认删除",
+                UiAction::ConfirmDeleteStartup(id),
+            ),
+        };
+
+        let px = card.x + 18.0;
+        let pw = card.w - 36.0;
+        self.painter.draw_text(
+            title,
+            Rect::new(px, card.y + 18.0, pw, 22.0),
+            FontStyle::Brand,
+            TextAlign::Left,
+            t.text_1,
+        );
+        self.painter.draw_text(
+            &body_txt,
+            Rect::new(px, card.y + 44.0, pw, 44.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            t.text_2,
+        );
+
+        let cancel_r = Rect::new(card.x + card.w - 178.0, card.y + card.h - 46.0, 74.0, 30.0);
+        self.draw_outline_btn(
+            cancel_r,
+            "取消",
+            false,
+            false,
+            UiAction::CancelDeleteConfirm,
+        );
+        let ok_r = Rect::new(card.x + card.w - 96.0, card.y + card.h - 46.0, 78.0, 30.0);
+        self.draw_primary_btn_inner(ok_r, confirm_lbl, confirm_action, true, 1.0);
     }
 
     fn draw_wait_chain_modal(&mut self) {
@@ -6339,7 +6557,7 @@ mod tests {
             let r0 = ui.rclick_regions[0].rect;
             assert!(ui.open_context_menu_at(r0.x + 12.0, r0.y + 12.0));
             assert!(ui.context_menu.items.iter().any(
-                |item| matches!(&item.action, UiAction::DeleteStartupItem(id) if id.as_ref() == "hkcu")
+                |item| matches!(&item.action, UiAction::RequestDeleteStartup(id) if id.as_ref() == "hkcu")
             ));
             // Refreshing startups without the anchored id safely cancels the open context menu.
             ui.set_startups(vec![StartupItem {

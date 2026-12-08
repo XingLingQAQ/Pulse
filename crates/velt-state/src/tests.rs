@@ -1685,3 +1685,161 @@ fn csv_escaping_and_export_formatting_follow_rfc4180_with_utf8_bom() {
     assert!(p_csv.starts_with(UTF8_BOM));
     assert!(p_csv.contains("TCP,127.0.0.1,8080"));
 }
+
+#[test]
+fn hover_pause_sort_stabilizes_row_order_while_updating_metrics() {
+    let mut app = AppState::new();
+    app.mode = ViewMode::Pro;
+    app.sort = SortColumn::Cpu;
+    let mut s1 = snapshot(vec![
+        process(10, "alpha.exe", 100, 35.0),
+        process(20, "beta.exe", 200, 10.0),
+    ]);
+    s1.timestamp_ms = 1000;
+    app.apply_snapshot(Arc::new(s1));
+    let prev = app.visible_process_items();
+    let prev_pids: Vec<u32> = prev
+        .iter()
+        .filter(|i| i.category_header.is_none())
+        .map(|i| i.row.pid)
+        .collect();
+    assert_eq!(prev_pids, vec![10, 20]);
+
+    // Next snapshot reverses CPU usage: pid 20 is now higher, plus a new pid 30 arrives.
+    let mut s2 = snapshot(vec![
+        process(10, "alpha.exe", 100, 5.0),
+        process(20, "beta.exe", 200, 80.0),
+        process(30, "gamma.exe", 300, 90.0),
+    ]);
+    s2.timestamp_ms = 2000;
+    app.apply_snapshot(Arc::new(s2));
+    let mut next = app.visible_process_items();
+    let next_first_pid = next
+        .iter()
+        .find(|i| i.category_header.is_none())
+        .map(|i| i.row.pid);
+    assert_eq!(next_first_pid, Some(30));
+
+    stabilize_process_list_order(&prev, &mut next);
+    let rows: Vec<_> = next
+        .iter()
+        .filter(|i| i.category_header.is_none())
+        .collect();
+    let pids: Vec<u32> = rows.iter().map(|i| i.row.pid).collect();
+    assert_eq!(pids, vec![10, 20, 30]);
+    assert!((rows[0].row.cpu_percent - 5.0).abs() < f32::EPSILON);
+    assert!((rows[1].row.cpu_percent - 80.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn port_protocol_state_filters_and_group_by_app_with_search_auto_expand() {
+    let ports = vec![
+        ListeningPort {
+            protocol: PortProtocol::Tcp,
+            local_addr: "127.0.0.1".to_owned(),
+            local_port: 8080,
+            pid: 100,
+            process_name: "node.exe".to_owned(),
+            state: "LISTENING",
+        },
+        ListeningPort {
+            protocol: PortProtocol::Tcp,
+            local_addr: "::1".to_owned(),
+            local_port: 8080,
+            pid: 100,
+            process_name: "node.exe".to_owned(),
+            state: "LISTENING",
+        },
+        ListeningPort {
+            protocol: PortProtocol::Udp,
+            local_addr: "0.0.0.0".to_owned(),
+            local_port: 5353,
+            pid: 200,
+            process_name: "dns.exe".to_owned(),
+            state: "BOUND",
+        },
+        ListeningPort {
+            protocol: PortProtocol::Udp,
+            local_addr: "::".to_owned(),
+            local_port: 5353,
+            pid: 200,
+            process_name: "dns.exe".to_owned(),
+            state: "BOUND",
+        },
+    ];
+
+    let empty_expanded = HashSet::new();
+    let (tcp6_items, tcp6_cnt) = build_port_display_items(
+        &ports,
+        "",
+        PortProtoFilter::TcpV6,
+        PortStateFilter::Listening,
+        false,
+        &empty_expanded,
+    );
+    assert_eq!(tcp6_cnt, 1);
+    assert_eq!(tcp6_items, vec![PortDisplayItem::Port(1)]);
+
+    let (udp6_items, udp6_cnt) = build_port_display_items(
+        &ports,
+        "",
+        PortProtoFilter::UdpV6,
+        PortStateFilter::Bound,
+        false,
+        &empty_expanded,
+    );
+    assert_eq!(udp6_cnt, 1);
+    assert_eq!(udp6_items, vec![PortDisplayItem::Port(3)]);
+
+    // Combo mismatch yields 0
+    let (mismatch_items, mismatch_cnt) = build_port_display_items(
+        &ports,
+        "",
+        PortProtoFilter::Tcp,
+        PortStateFilter::Bound,
+        false,
+        &empty_expanded,
+    );
+    assert_eq!(mismatch_cnt, 0);
+    assert!(mismatch_items.is_empty());
+
+    // Grouped without search: collapsed by default
+    let (grouped_collapsed, total) = build_port_display_items(
+        &ports,
+        "",
+        PortProtoFilter::All,
+        PortStateFilter::All,
+        true,
+        &empty_expanded,
+    );
+    assert_eq!(total, 4);
+    assert_eq!(grouped_collapsed.len(), 2);
+    assert!(matches!(
+        grouped_collapsed[0],
+        PortDisplayItem::GroupHeader {
+            count: 2,
+            expanded: false,
+            ..
+        }
+    ));
+
+    // Grouped with search query: matching group auto-expands
+    let (grouped_search, search_cnt) = build_port_display_items(
+        &ports,
+        ":8080",
+        PortProtoFilter::All,
+        PortStateFilter::All,
+        true,
+        &empty_expanded,
+    );
+    assert_eq!(search_cnt, 2);
+    assert_eq!(grouped_search.len(), 3);
+    assert!(matches!(
+        grouped_search[0],
+        PortDisplayItem::GroupHeader {
+            count: 2,
+            expanded: true,
+            ..
+        }
+    ));
+}

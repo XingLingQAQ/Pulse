@@ -68,8 +68,8 @@ pub use rules::{
 };
 pub use semantic::{MAX_SEMANTIC_TAG_CHARS, SemanticTagCache, extract_semantic_tag};
 pub use service::{
-    ServiceInfo, ServiceStartType, ServiceStatus, list_services, restart_service, start_service,
-    stop_service,
+    ServiceInfo, ServiceStartType, ServiceStatus, delete_service, list_services, restart_service,
+    start_service, stop_service,
 };
 pub use session::{
     SessionState, UserSession, disconnect_session, list_user_sessions, logoff_session,
@@ -79,8 +79,9 @@ pub use settings::{
     set_run_at_startup,
 };
 pub use startup::{
-    StartupItem, StartupSource, add_startup_item, format_startup_command, list_startup_items,
-    remove_startup_item, set_startup_enabled, startup_name_from_path,
+    StartupItem, StartupSource, add_startup_item, format_startup_command,
+    is_protected_startup_item, list_startup_items, remove_startup_item, set_startup_enabled,
+    startup_name_from_path,
 };
 pub use trust::{
     SignatureStatus, TrustReport, compute_file_sha256, verify_process_trust, virustotal_file_url,

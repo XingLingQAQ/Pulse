@@ -17,9 +17,9 @@ pub use csv::{
 pub use leak::{LeakAlert, LeakDetector, LeakKind};
 
 use velt_core::{
-    CoreError, DiskSample, GpuAdapterSample, ListeningPort, NetworkAdapterSample, ProcessCategory,
-    ProcessGroup, ProcessSample, ServiceInfo, SessionState, SystemCollector, SystemSnapshot,
-    SystemSummary, UserSession,
+    CoreError, DiskSample, GpuAdapterSample, ListeningPort, NetworkAdapterSample, PortProtocol,
+    ProcessCategory, ProcessGroup, ProcessSample, ServiceInfo, SessionState, SystemCollector,
+    SystemSnapshot, SystemSummary, UserSession,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1422,6 +1422,224 @@ fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> 
         }
     }
     groups.into_values().map(|(row, _)| row).collect()
+}
+
+/// Preserves the relative order of `prev_items` while refreshing row metrics from `next_items`.
+/// Newly appearing items are appended after the stabilized items.
+pub fn stabilize_process_list_order(
+    prev_items: &[ProcessListItem],
+    next_items: &mut Vec<ProcessListItem>,
+) {
+    if prev_items.is_empty() || next_items.len() <= 1 {
+        return;
+    }
+    let mut pool: Vec<Option<ProcessListItem>> = next_items.drain(..).map(Some).collect();
+    let mut ordered = Vec::with_capacity(pool.len());
+
+    for prev in prev_items {
+        let pos = if let Some(cat) = prev.category_header {
+            pool.iter().position(|cand| {
+                cand.as_ref()
+                    .and_then(|c| c.category_header)
+                    .is_some_and(|h| h.category == cat.category)
+            })
+        } else {
+            pool.iter()
+                .position(|cand| {
+                    cand.as_ref().is_some_and(|c| {
+                        c.category_header.is_none()
+                            && c.is_group_child == prev.is_group_child
+                            && c.row.pid == prev.row.pid
+                            && c.row.create_time == prev.row.create_time
+                    })
+                })
+                .or_else(|| {
+                    if !prev.is_group_child {
+                        pool.iter().position(|cand| {
+                            cand.as_ref().is_some_and(|c| {
+                                c.category_header.is_none()
+                                    && !c.is_group_child
+                                    && c.row.name.eq_ignore_ascii_case(&prev.row.name)
+                            })
+                        })
+                    } else {
+                        None
+                    }
+                })
+        };
+        if let Some(idx) = pos
+            && let Some(item) = pool[idx].take()
+        {
+            ordered.push(item);
+        }
+    }
+
+    for item in pool.into_iter().flatten() {
+        ordered.push(item);
+    }
+    *next_items = ordered;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PortProtoFilter {
+    #[default]
+    All,
+    Tcp,
+    TcpV6,
+    Udp,
+    UdpV6,
+}
+
+impl PortProtoFilter {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部协议",
+            Self::Tcp => "TCP",
+            Self::TcpV6 => "TCPv6",
+            Self::Udp => "UDP",
+            Self::UdpV6 => "UDPv6",
+        }
+    }
+
+    pub fn matches(self, port: &ListeningPort) -> bool {
+        let is_v6 = port.local_addr.contains(':');
+        match self {
+            Self::All => true,
+            Self::Tcp => port.protocol == PortProtocol::Tcp && !is_v6,
+            Self::TcpV6 => port.protocol == PortProtocol::Tcp && is_v6,
+            Self::Udp => port.protocol == PortProtocol::Udp && !is_v6,
+            Self::UdpV6 => port.protocol == PortProtocol::Udp && is_v6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PortStateFilter {
+    #[default]
+    All,
+    Listening,
+    Bound,
+}
+
+impl PortStateFilter {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部状态",
+            Self::Listening => "LISTENING",
+            Self::Bound => "BOUND",
+        }
+    }
+
+    pub fn matches(self, port: &ListeningPort) -> bool {
+        match self {
+            Self::All => true,
+            Self::Listening => port.state.eq_ignore_ascii_case("LISTENING"),
+            Self::Bound => port.state.eq_ignore_ascii_case("BOUND"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortDisplayItem {
+    GroupHeader {
+        process_name: String,
+        pid: u32,
+        count: usize,
+        expanded: bool,
+    },
+    Port(usize),
+}
+
+/// Filters `ports` by query, protocol, and state, optionally grouping by application name.
+/// When `query` is non-empty in grouped mode, matching groups are automatically expanded.
+pub fn build_port_display_items(
+    ports: &[ListeningPort],
+    query: &str,
+    proto_filter: PortProtoFilter,
+    state_filter: PortStateFilter,
+    group_by_app: bool,
+    expanded_groups: &HashSet<String>,
+) -> (Vec<PortDisplayItem>, usize) {
+    let raw = query.trim().to_lowercase();
+    let mut matched_indices = Vec::new();
+    for (idx, p) in ports.iter().enumerate() {
+        if !proto_filter.matches(p) || !state_filter.matches(p) {
+            continue;
+        }
+        let matches_query = if raw.is_empty() {
+            true
+        } else if let Some(rest) = raw.strip_prefix(':') {
+            rest.is_empty()
+                || match rest.parse::<u16>() {
+                    Ok(port) => p.local_port == port,
+                    Err(_) => p.local_port.to_string().starts_with(rest),
+                }
+        } else {
+            let is_v6 = p.local_addr.contains(':');
+            let proto = match (p.protocol, is_v6) {
+                (PortProtocol::Tcp, false) => "tcp",
+                (PortProtocol::Tcp, true) => "tcpv6",
+                (PortProtocol::Udp, false) => "udp",
+                (PortProtocol::Udp, true) => "udpv6",
+            };
+            p.local_port.to_string().contains(&raw)
+                || proto.contains(&raw)
+                || p.process_name.to_lowercase().contains(&raw)
+                || p.local_addr.to_lowercase().contains(&raw)
+                || p.pid.to_string().contains(&raw)
+                || p.state.to_lowercase().contains(&raw)
+        };
+        if matches_query {
+            matched_indices.push(idx);
+        }
+    }
+
+    let matched_count = matched_indices.len();
+    if !group_by_app {
+        let items = matched_indices
+            .into_iter()
+            .map(PortDisplayItem::Port)
+            .collect();
+        return (items, matched_count);
+    }
+
+    let mut groups: Vec<(String, u32, Vec<usize>)> = Vec::new();
+    let mut group_map: HashMap<String, usize> = HashMap::new();
+    for idx in matched_indices {
+        let p = &ports[idx];
+        let key = p.process_name.to_lowercase();
+        if let Some(&gi) = group_map.get(&key) {
+            groups[gi].2.push(idx);
+        } else {
+            let gi = groups.len();
+            group_map.insert(key, gi);
+            groups.push((p.process_name.clone(), p.pid, vec![idx]));
+        }
+    }
+    groups.sort_by(|a, b| {
+        a.0.to_lowercase()
+            .cmp(&b.0.to_lowercase())
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    let force_expand = !raw.is_empty();
+    let mut items = Vec::with_capacity(groups.len() + matched_count);
+    for (process_name, pid, indices) in groups {
+        let key = process_name.to_lowercase();
+        let expanded = force_expand || expanded_groups.contains(&key);
+        items.push(PortDisplayItem::GroupHeader {
+            process_name,
+            pid,
+            count: indices.len(),
+            expanded,
+        });
+        if expanded {
+            for idx in indices {
+                items.push(PortDisplayItem::Port(idx));
+            }
+        }
+    }
+    (items, matched_count)
 }
 
 #[cfg(test)]

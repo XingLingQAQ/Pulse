@@ -635,6 +635,22 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 });
             }
         }
+        UiAction::ToggleHoverPauseSort => {
+            let enabled = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.hover_pause_sort = !st.settings.hover_pause_sort;
+                let _ = save_settings(&st.settings);
+                st.settings.hover_pause_sort
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.hover_pause_sort = enabled;
+                ui.show_toast(if enabled {
+                    "已开启悬停暂停排序"
+                } else {
+                    "已关闭悬停暂停排序"
+                });
+            }
+        }
         UiAction::RestoreLeakIgnored(idx) => {
             let removed = {
                 let mut st = app.pill_shared.borrow_mut();

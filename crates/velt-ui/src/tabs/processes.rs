@@ -595,8 +595,13 @@ impl VeltUi {
 
         let seg_r = Rect::new(cols_r.x - 8.0 - 96.0, ctrl_y, 96.0, 26.0);
         let mut left_cluster_x = seg_r.x;
-        if state.ctrl_frozen && !state.paused {
-            let freeze_w = 122.0;
+        let hover_paused = self.is_process_hover_sort_paused();
+        if (state.ctrl_frozen || hover_paused) && !state.paused {
+            let (freeze_w, freeze_lbl) = if state.ctrl_frozen {
+                (122.0, "已按住 Ctrl 冻结")
+            } else {
+                (96.0, "排序已暂停")
+            };
             let freeze_x = left_cluster_x - 10.0 - freeze_w;
             if freeze_x >= x + 6.0 {
                 left_cluster_x = freeze_x;
@@ -625,7 +630,7 @@ impl VeltUi {
                 self.painter
                     .fill_circle(freeze_r.x + 10.0, freeze_r.y + 12.0, 2.5, t.amber);
                 self.painter.draw_text(
-                    "已按住 Ctrl 冻结",
+                    freeze_lbl,
                     Rect::new(freeze_r.x + 17.0, freeze_r.y, freeze_r.w - 22.0, freeze_r.h),
                     FontStyle::Small,
                     TextAlign::Left,

@@ -97,6 +97,7 @@ pub struct VeltSettings {
     pub cpu_use_utility: bool,
     pub leak_detection_enabled: bool,
     pub leak_ignored_processes: Vec<String>,
+    pub hover_pause_sort: bool,
 }
 
 impl Default for VeltSettings {
@@ -136,6 +137,7 @@ impl Default for VeltSettings {
             cpu_use_utility: false,
             leak_detection_enabled: true,
             leak_ignored_processes: Vec::new(),
+            hover_pause_sort: true,
         }
     }
 }
@@ -236,7 +238,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
     let ignored_json = serialize_string_array(&s.leak_ignored_processes);
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -276,7 +278,8 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         net_luid,
         s.cpu_use_utility,
         s.leak_detection_enabled,
-        ignored_json
+        ignored_json,
+        s.hover_pause_sort
     )
 }
 
@@ -448,6 +451,8 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         .map_or(def.leak_detection_enabled, |v| v == "true");
     let leak_ignored_processes =
         parse_string_array(content, "leak_ignored_processes").unwrap_or(def.leak_ignored_processes);
+    let hover_pause_sort =
+        extract_token(content, "hover_pause_sort").map_or(def.hover_pause_sort, |v| v == "true");
 
     VeltSettings {
         auto_clean_mem_threshold,
@@ -484,6 +489,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         cpu_use_utility,
         leak_detection_enabled,
         leak_ignored_processes,
+        hover_pause_sort,
     }
 }
 
@@ -560,6 +566,7 @@ mod tests {
             cpu_use_utility: true,
             leak_detection_enabled: false,
             leak_ignored_processes: vec!["chrome.exe".to_owned(), "node.exe".to_owned()],
+            hover_pause_sort: false,
         };
         let raw = serialize_settings(&s);
         assert_eq!(parse_settings(&raw), s);
@@ -619,6 +626,7 @@ mod tests {
             cpu_use_utility: true,
             leak_detection_enabled: false,
             leak_ignored_processes: vec!["foo.exe".to_owned()],
+            hover_pause_sort: false,
         };
 
         save_settings_to(&path, &custom).expect("save settings");

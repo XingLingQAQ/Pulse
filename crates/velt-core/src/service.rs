@@ -2,14 +2,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA};
+use windows::Win32::Storage::FileSystem::DELETE;
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ControlService, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW,
-    OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfig2W, QueryServiceConfigW,
-    SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
-    SERVICE_AUTO_START, SERVICE_BOOT_START, SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
-    SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_STOP, SERVICE_DELAYED_AUTO_START_INFO,
-    SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_DISABLED, SERVICE_PAUSED,
-    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    CloseServiceHandle, ControlService, DeleteService, ENUM_SERVICE_STATUS_PROCESSW,
+    EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
+    QueryServiceConfig2W, QueryServiceConfigW, QueryServiceStatus, SC_ENUM_PROCESS_INFO, SC_HANDLE,
+    SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_AUTO_START, SERVICE_BOOT_START,
+    SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_STOP,
+    SERVICE_DELAYED_AUTO_START_INFO, SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_DISABLED,
+    SERVICE_PAUSED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
     SERVICE_START_PENDING, SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
     SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_SYSTEM_START, SERVICE_WIN32,
     StartServiceW,
@@ -388,6 +389,47 @@ pub fn restart_service(name: &str) -> Result<(), CoreError> {
 
     // SAFETY: svc has SERVICE_START.
     unsafe { StartServiceW(svc.0, None) }.map_err(win32_error)
+}
+
+/// Stops the service if active, then marks it for deletion from SCM.
+pub fn delete_service(name: &str) -> Result<(), CoreError> {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: OpenSCManagerW opens local SCM for connecting to services.
+    let scm = ScHandle(
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+            .map_err(win32_error)?,
+    );
+    // SAFETY: wide is NUL-terminated.
+    let svc = ScHandle(
+        unsafe {
+            OpenServiceW(
+                scm.0,
+                PCWSTR(wide.as_ptr()),
+                SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE.0,
+            )
+        }
+        .map_err(win32_error)?,
+    );
+    let mut status = SERVICE_STATUS::default();
+    // SAFETY: svc has SERVICE_QUERY_STATUS; status is writable.
+    if unsafe { QueryServiceStatus(svc.0, &mut status) }.is_ok()
+        && status.dwCurrentState != SERVICE_STOPPED
+    {
+        // SAFETY: svc has SERVICE_STOP; best-effort stop before deletion.
+        let _ = unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            // SAFETY: svc has SERVICE_QUERY_STATUS; status is writable.
+            if unsafe { QueryServiceStatus(svc.0, &mut status) }.is_err()
+                || status.dwCurrentState == SERVICE_STOPPED
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    // SAFETY: svc is open with DELETE access right.
+    unsafe { DeleteService(svc.0) }.map_err(win32_error)
 }
 
 #[cfg(test)]

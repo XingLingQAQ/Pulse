@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::painter::{FontStyle, Rect, TextAlign};
 use crate::*;
 use velt_core::PortProtocol;
-use velt_state::AppState;
+use velt_state::{AppState, PortDisplayItem, PortProtoFilter, PortStateFilter};
 
 impl VeltUi {
     pub fn hunter_filtered_ports<'a>(&self, state: &'a AppState) -> Vec<&'a ListeningPort> {
@@ -52,9 +52,56 @@ impl VeltUi {
             .collect()
     }
 
+    pub(crate) fn ensure_port_display_cache(&mut self, state: &AppState) {
+        if self.port_display_cache_key.as_ref().is_some_and(|k| {
+            (k.0, k.1.as_str(), k.2, k.3, k.4)
+                == (
+                    state.view_rev,
+                    self.hunter_port_input.as_str(),
+                    self.port_proto_filter,
+                    self.port_state_filter,
+                    self.port_group_by_app,
+                )
+        }) {
+            return;
+        }
+        let pkey = (
+            state.view_rev,
+            self.hunter_port_input.clone(),
+            self.port_proto_filter,
+            self.port_state_filter,
+            self.port_group_by_app,
+        );
+        let (items, matched_count) = if let Some(snap) = &state.latest {
+            velt_state::build_port_display_items(
+                &snap.ports,
+                &self.hunter_port_input,
+                self.port_proto_filter,
+                self.port_state_filter,
+                self.port_group_by_app,
+                &self.expanded_port_groups,
+            )
+        } else {
+            (Vec::new(), 0)
+        };
+        self.port_group_keys.clear();
+        for item in &items {
+            if let PortDisplayItem::GroupHeader { process_name, .. } = item {
+                self.port_group_keys
+                    .push(Arc::from(process_name.to_lowercase().as_str()));
+            }
+        }
+        self.cached_port_items = items;
+        self.cached_port_matched_count = matched_count;
+        self.port_display_cache_key = Some(pkey);
+    }
+
     pub(crate) fn draw_hunter_tab(&mut self, r: Rect, state: &AppState) {
         let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
+        if self.hunter_mode == HunterMode::Port {
+            self.ensure_port_display_cache(state);
+        }
         let filtered_ports = if self.hunter_mode == HunterMode::Port {
             if !self.port_cache_key.as_ref().is_some_and(|k| {
                 (k.0, k.1.as_str()) == (state.view_rev, self.hunter_port_input.as_str())
@@ -80,7 +127,7 @@ impl VeltUi {
             }
             HunterMode::Port => format_text(
                 &mut label_buf,
-                format_args!("{} 个监听端点", filtered_ports.len()),
+                format_args!("{} 个监听端点", self.cached_port_matched_count),
             ),
         };
         let body = self.draw_page_header(
@@ -92,7 +139,12 @@ impl VeltUi {
 
         let px = body.x + 20.0;
         let pw = (body.w - 40.0).max(200.0);
-        let card_r = Rect::new(px, body.y + 8.0, pw, 126.0);
+        let card_h = if self.hunter_mode == HunterMode::Port {
+            158.0
+        } else {
+            126.0
+        };
+        let card_r = Rect::new(px, body.y + 8.0, pw, card_h);
         self.painter.fill_rounded_rect(card_r, 10.0, t.panel);
         self.painter
             .stroke_rounded_rect(card_r, 10.0, 1.0, t.border);
@@ -358,6 +410,99 @@ impl VeltUi {
                     qx += 60.0;
                 }
                 self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
+
+                // Filter bar row: protocol pills + state pills + group by app toggle
+                let filter_y = (card_r.y + 122.0).round();
+                let group_btn_w = 96.0;
+                let group_r = Rect::new(
+                    (card_r.x + card_r.w - 14.0 - group_btn_w).round(),
+                    filter_y,
+                    group_btn_w,
+                    24.0,
+                );
+                self.draw_outline_btn(
+                    group_r,
+                    "按应用分组",
+                    self.port_group_by_app,
+                    false,
+                    UiAction::TogglePortGroupByApp,
+                );
+
+                let mut fx = (card_r.x + 14.0).round();
+                for (pf, lbl, pw_pill) in [
+                    (PortProtoFilter::All, "全部协议", 64.0),
+                    (PortProtoFilter::Tcp, "TCP", 44.0),
+                    (PortProtoFilter::TcpV6, "TCPv6", 56.0),
+                    (PortProtoFilter::Udp, "UDP", 44.0),
+                    (PortProtoFilter::UdpV6, "UDPv6", 56.0),
+                ] {
+                    let pr = Rect::new(fx, filter_y, pw_pill, 24.0);
+                    if pr.x + pr.w > group_r.x - 8.0 {
+                        break;
+                    }
+                    let active = self.port_proto_filter == pf;
+                    let hovered =
+                        !self.any_overlay_open() && pr.contains(self.hover_pos.0, self.hover_pos.1);
+                    if active {
+                        self.painter.fill_rounded_rect(pr, 12.0, t.ink);
+                    } else {
+                        self.painter.fill_rounded_rect(
+                            pr,
+                            12.0,
+                            if hovered { t.hover } else { t.subtle },
+                        );
+                        self.painter.stroke_rounded_rect(pr, 12.0, 1.0, t.border);
+                    }
+                    self.painter.draw_text(
+                        lbl,
+                        pr,
+                        FontStyle::Small,
+                        TextAlign::Center,
+                        if active { t.ink_inv } else { t.text_2 },
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: pr,
+                        action: UiAction::SetPortProtoFilter(pf),
+                    });
+                    fx += pw_pill + 6.0;
+                }
+
+                fx += 6.0;
+                for (sf, lbl, sw_pill) in [
+                    (PortStateFilter::All, "全部状态", 64.0),
+                    (PortStateFilter::Listening, "LISTENING", 76.0),
+                    (PortStateFilter::Bound, "BOUND", 58.0),
+                ] {
+                    let sr = Rect::new(fx, filter_y, sw_pill, 24.0);
+                    if sr.x + sr.w > group_r.x - 8.0 {
+                        break;
+                    }
+                    let active = self.port_state_filter == sf;
+                    let hovered =
+                        !self.any_overlay_open() && sr.contains(self.hover_pos.0, self.hover_pos.1);
+                    if active {
+                        self.painter.fill_rounded_rect(sr, 12.0, t.accent);
+                    } else {
+                        self.painter.fill_rounded_rect(
+                            sr,
+                            12.0,
+                            if hovered { t.hover } else { t.subtle },
+                        );
+                        self.painter.stroke_rounded_rect(sr, 12.0, 1.0, t.border);
+                    }
+                    self.painter.draw_text(
+                        lbl,
+                        sr,
+                        FontStyle::Small,
+                        TextAlign::Center,
+                        if active { t.accent_inv } else { t.text_2 },
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: sr,
+                        action: UiAction::SetPortStateFilter(sf),
+                    });
+                    fx += sw_pill + 6.0;
+                }
             }
         }
 
@@ -696,8 +841,13 @@ impl VeltUi {
                     t.text_3,
                 );
 
-                if filtered_ports.is_empty() {
-                    let msg = if self.hunter_port_input.trim().is_empty() {
+                let port_items = std::mem::take(&mut self.cached_port_items);
+                let port_group_keys = std::mem::take(&mut self.port_group_keys);
+                if port_items.is_empty() {
+                    let msg = if self.hunter_port_input.trim().is_empty()
+                        && self.port_proto_filter == PortProtoFilter::All
+                        && self.port_state_filter == PortStateFilter::All
+                    {
                         "当前没有监听中的 TCP/UDP 端口"
                     } else {
                         "未找到匹配的监听端口"
@@ -709,12 +859,15 @@ impl VeltUi {
                         TextAlign::Center,
                         t.text_3,
                     );
+                    self.cached_port_items = port_items;
+                    self.port_group_keys = port_group_keys;
+                    self.cached_ports = filtered_ports;
                     self.label_buf = label_buf;
                     return;
                 }
 
                 let stride = self.row_height() + 1.0;
-                self.list_scroll.content_h = filtered_ports.len() as f32 * stride + 8.0;
+                self.list_scroll.content_h = port_items.len() as f32 * stride + 8.0;
                 self.clamp_list_scroll(self.list_scroll.viewport.h, self.list_scroll.content_h);
                 let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
                 let visible_cnt = ((self.list_scroll.viewport.h / stride).ceil() as usize) + 2;
@@ -723,20 +876,88 @@ impl VeltUi {
                 let rclick_start = self.rclick_regions.len();
                 let _clip = self.painter.push_clip(self.list_scroll.viewport);
 
-                for (idx, &index) in filtered_ports
-                    .iter()
-                    .enumerate()
-                    .skip(first_idx)
-                    .take(visible_cnt)
-                {
-                    let Some(p) = state.latest.as_ref().and_then(|s| s.ports.get(index)) else {
-                        continue;
+                let mut group_key_idx = 0usize;
+                for (idx, item) in port_items.iter().enumerate() {
+                    let is_header = matches!(item, PortDisplayItem::GroupHeader { .. });
+                    let current_group_key = if is_header {
+                        let k = port_group_keys.get(group_key_idx).cloned();
+                        group_key_idx += 1;
+                        k
+                    } else {
+                        None
                     };
+                    if idx < first_idx || idx >= first_idx + visible_cnt {
+                        continue;
+                    }
                     let ry = (list_y + 2.0 + idx as f32 * stride - self.list_scroll.offset).round();
                     if ry + self.row_height() < list_y || ry > body.y + body.h {
                         continue;
                     }
                     let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
+
+                    if let PortDisplayItem::GroupHeader {
+                        process_name,
+                        pid,
+                        count,
+                        expanded,
+                    } = item
+                    {
+                        let hovered = !self.any_overlay_open()
+                            && rr.contains(self.hover_pos.0, self.hover_pos.1);
+                        if hovered {
+                            self.painter.fill_rounded_rect(rr, 8.0, t.hover);
+                        }
+                        widgets::draw_chevron(
+                            &self.painter,
+                            Rect::new(rr.x + 10.0, rr.y, 18.0, rr.h),
+                            *expanded,
+                            if hovered { t.text_1 } else { t.text_2 },
+                        );
+                        let exe_path = state
+                            .latest
+                            .as_ref()
+                            .and_then(|s| {
+                                self.process_indices
+                                    .get(pid)
+                                    .and_then(|&i| s.processes.get(i))
+                            })
+                            .map(|proc| proc.exe_path.as_ref())
+                            .unwrap_or("");
+                        self.draw_process_icon(
+                            exe_path,
+                            Rect::new(
+                                rr.x + 32.0,
+                                rr.y + (self.row_height() - 18.0) * 0.5,
+                                18.0,
+                                18.0,
+                            ),
+                        );
+                        let title = format_text(
+                            &mut label_buf,
+                            format_args!("{process_name} ({count} 个连接)"),
+                        );
+                        self.painter.draw_text(
+                            title,
+                            Rect::new(rr.x + 56.0, rr.y, (rr.w - 72.0).max(40.0), rr.h),
+                            FontStyle::BodyMedium,
+                            TextAlign::Left,
+                            t.text_1,
+                        );
+                        if let Some(key) = current_group_key {
+                            self.hit_regions.push(HitRegion {
+                                rect: rr,
+                                action: UiAction::TogglePortGroup(key),
+                            });
+                        }
+                        continue;
+                    }
+
+                    let PortDisplayItem::Port(index) = *item else {
+                        continue;
+                    };
+                    let Some(p) = state.latest.as_ref().and_then(|s| s.ports.get(index)) else {
+                        continue;
+                    };
                     let ctx_selected = self.is_context_hunter_port(p);
                     if ctx_selected {
                         self.painter.fill_rounded_rect(rr, 8.0, t.selected);
@@ -749,11 +970,14 @@ impl VeltUi {
                     }
 
                     let mut vx = rr.x + 10.0;
-                    let proto_txt = match p.protocol {
-                        PortProtocol::Tcp => "TCP",
-                        PortProtocol::Udp => "UDP",
+                    let is_v6 = p.local_addr.contains(':');
+                    let proto_txt = match (p.protocol, is_v6) {
+                        (PortProtocol::Tcp, false) => "TCP",
+                        (PortProtocol::Tcp, true) => "TCPv6",
+                        (PortProtocol::Udp, false) => "UDP",
+                        (PortProtocol::Udp, true) => "UDPv6",
                     };
-                    let proto_badge_w = 38.0;
+                    let proto_badge_w = if is_v6 { 46.0 } else { 38.0 };
                     let proto_badge_x = (vx + (proto_w - proto_badge_w) * 0.5).round();
                     self.draw_mini_badge(
                         Rect::new(proto_badge_x, rr.y + 8.0, proto_badge_w, 20.0),
@@ -902,6 +1126,8 @@ impl VeltUi {
                     rclick_start,
                     self.list_scroll.viewport,
                 );
+                self.cached_port_items = port_items;
+                self.port_group_keys = port_group_keys;
                 self.cached_ports = filtered_ports;
             }
         }

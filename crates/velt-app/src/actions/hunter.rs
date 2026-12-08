@@ -89,6 +89,26 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.reset_scroll();
             }
         }
+        UiAction::SetPortProtoFilter(filter) => {
+            if let Some(ui) = &mut app.ui {
+                ui.set_port_proto_filter(*filter);
+            }
+        }
+        UiAction::SetPortStateFilter(filter) => {
+            if let Some(ui) = &mut app.ui {
+                ui.set_port_state_filter(*filter);
+            }
+        }
+        UiAction::TogglePortGroupByApp => {
+            if let Some(ui) = &mut app.ui {
+                ui.toggle_port_group_by_app();
+            }
+        }
+        UiAction::TogglePortGroup(key) => {
+            if let Some(ui) = &mut app.ui {
+                ui.toggle_port_group(key);
+            }
+        }
         UiAction::CopyHunterPortAddress(key) => {
             let target = app
                 .state

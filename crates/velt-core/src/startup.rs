@@ -7,6 +7,10 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY,
     REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegDeleteValueW, RegEnumValueW,
 };
+use windows::Win32::UI::Shell::{
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+    SHFileOperationW,
+};
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::CoreError;
@@ -233,27 +237,80 @@ pub fn add_startup_item(path: &str, name: Option<&str>) -> Result<String, CoreEr
     Ok(item_name)
 }
 
-/// Removes a current-user `HKCU\...\Run` startup entry and its approval state.
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Returns `true` when the startup entry belongs to a system-protected component or packaged app
+/// that should only be disabled rather than deleted.
+pub fn is_protected_startup_item(item: &StartupItem) -> bool {
+    contains_ascii_ignore_case(&item.command, "\\windowsapps\\")
+        || contains_ascii_ignore_case(&item.command, "shell:appsfolder")
+        || contains_ascii_ignore_case(&item.command, "ms-resource:")
+        || item.name.eq_ignore_ascii_case("securityhealth")
+        || contains_ascii_ignore_case(&item.command, "securityhealthsystray.exe")
+}
+
+/// Removes a startup entry: deletes the Run registry value (HKCU/HKLM) or moves a Startup
+/// folder file to the Recycle Bin via `SHFileOperationW`.
 pub fn remove_startup_item(item: &StartupItem) -> Result<(), CoreError> {
-    if item.source != StartupSource::RegistryCurrentUser {
-        return Err(CoreError::Win32(ERROR_INVALID_PARAMETER.0));
+    if is_protected_startup_item(item) {
+        return Err(CoreError::AccessDenied);
     }
     let wide = registry::wide_name(&item.name)?;
-    if let Some(key) = RegistryKey::open(HKEY_CURRENT_USER, RUN, KEY_SET_VALUE)? {
-        // SAFETY: key has KEY_SET_VALUE access and wide is NUL-terminated UTF-16.
-        let status = unsafe { RegDeleteValueW(key.0, PCWSTR(wide.as_ptr())) };
-        if !registry::is_missing(status) {
-            status.ok().map_err(|_| registry::error(status))?;
+    match item.source {
+        StartupSource::RegistryCurrentUser | StartupSource::RegistryLocalMachine => {
+            let root = if item.source == StartupSource::RegistryLocalMachine {
+                HKEY_LOCAL_MACHINE
+            } else {
+                HKEY_CURRENT_USER
+            };
+            if let Some(key) = RegistryKey::open(root, RUN, KEY_SET_VALUE)? {
+                // SAFETY: key has KEY_SET_VALUE access and wide is NUL-terminated UTF-16.
+                let status = unsafe { RegDeleteValueW(key.0, PCWSTR(wide.as_ptr())) };
+                if !registry::is_missing(status) {
+                    status.ok().map_err(|_| registry::error(status))?;
+                }
+            }
+            if let Some(approved) = RegistryKey::open(root, APPROVED_RUN, KEY_SET_VALUE)? {
+                // SAFETY: approved has KEY_SET_VALUE access and wide is NUL-terminated UTF-16.
+                let status = unsafe { RegDeleteValueW(approved.0, PCWSTR(wide.as_ptr())) };
+                if !registry::is_missing(status) {
+                    status.ok().map_err(|_| registry::error(status))?;
+                }
+            }
+            Ok(())
+        }
+        StartupSource::StartupFolder => {
+            let from: Vec<u16> = item.id.encode_utf16().chain([0, 0]).collect();
+            let mut op = SHFILEOPSTRUCTW {
+                wFunc: FO_DELETE,
+                pFrom: PCWSTR(from.as_ptr()),
+                fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+                ..Default::default()
+            };
+            // SAFETY: from is double-NUL-terminated UTF-16 and outlives SHFileOperationW.
+            let ret = unsafe { SHFileOperationW(&mut op) };
+            if ret != 0 || op.fAnyOperationsAborted.as_bool() {
+                return Err(CoreError::Win32(ret.unsigned_abs()));
+            }
+            if let Some(approved) =
+                RegistryKey::open(HKEY_CURRENT_USER, APPROVED_FOLDER, KEY_SET_VALUE)?
+            {
+                // SAFETY: approved has KEY_SET_VALUE access and wide is NUL-terminated UTF-16.
+                let status = unsafe { RegDeleteValueW(approved.0, PCWSTR(wide.as_ptr())) };
+                if !registry::is_missing(status) {
+                    status.ok().map_err(|_| registry::error(status))?;
+                }
+            }
+            Ok(())
         }
     }
-    if let Some(approved) = RegistryKey::open(HKEY_CURRENT_USER, APPROVED_RUN, KEY_SET_VALUE)? {
-        // SAFETY: approved has KEY_SET_VALUE access and wide is NUL-terminated UTF-16.
-        let status = unsafe { RegDeleteValueW(approved.0, PCWSTR(wide.as_ptr())) };
-        if !registry::is_missing(status) {
-            status.ok().map_err(|_| registry::error(status))?;
-        }
-    }
-    Ok(())
 }
 
 fn write_approval(root: HKEY, path: PCWSTR, name: &str, enabled: bool) -> Result<(), CoreError> {

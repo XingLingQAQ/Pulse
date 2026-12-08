@@ -1930,6 +1930,7 @@ impl WindowHandler for VeltApp {
                 ui.cpu_use_utility = settings_copy.cpu_use_utility;
                 ui.leak_detection_enabled = settings_copy.leak_detection_enabled;
                 ui.leak_ignored_processes = settings_copy.leak_ignored_processes.clone();
+                ui.hover_pause_sort = settings_copy.hover_pause_sort;
                 self.state
                     .leak_detector
                     .set_enabled(settings_copy.leak_detection_enabled);

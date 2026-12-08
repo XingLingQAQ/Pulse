@@ -199,7 +199,7 @@ impl VeltUi {
                     id: id_key,
                     enabled: item.enabled,
                     has_cmd: !item.command.is_empty(),
-                    can_delete: item.source == StartupSource::RegistryCurrentUser,
+                    can_delete: !velt_core::is_protected_startup_item(item),
                 },
             });
         }
