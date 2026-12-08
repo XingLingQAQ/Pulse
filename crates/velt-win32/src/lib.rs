@@ -1457,7 +1457,9 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         WM_NCCALCSIZE => {
             // SAFETY: hwnd is valid; when wparam != 0 Win32 passes a valid NCCALCSIZE_PARAMS pointer.
             if wparam.0 != 0 && unsafe { IsZoomed(hwnd).as_bool() } {
+                // SAFETY: wparam != 0 guarantees lparam points to a valid NCCALCSIZE_PARAMS struct.
                 let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+                // SAFETY: params.rgrc[0] is a valid RECT initialized by Win32.
                 let hmon = unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST) };
                 if !hmon.is_invalid() {
                     let mut mi = MONITORINFO {
