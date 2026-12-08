@@ -258,14 +258,14 @@ fn hicon_to_pixels(hicon: HICON) -> Option<IconPixels> {
 
 pub(crate) fn convert_bgra_to_rgba(pixels: &mut [u8]) {
     let mut all_alpha_zero = true;
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
         if px[3] != 0 {
             all_alpha_zero = false;
         }
     }
     if all_alpha_zero {
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             if px[0] != 0 || px[1] != 0 || px[2] != 0 {
                 px[3] = 255;
             }

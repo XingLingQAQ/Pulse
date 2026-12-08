@@ -5,6 +5,103 @@ use windows::Win32::NetworkManagement::Ndis::{
 
 use super::*;
 
+#[test]
+fn default_egress_queries_ipv4_first_without_network_traffic() {
+    let mut calls = 0;
+    let index = default_egress_index_with(|destination, index| {
+        calls += 1;
+        // SAFETY: the first query initializes the Ipv4 member of SOCKADDR_INET.
+        let v4 = unsafe { destination.Ipv4 };
+        assert_eq!(v4.sin_family, AF_INET);
+        assert_eq!(v4.sin_port, 0);
+        // SAFETY: all IN_ADDR union representations cover the same initialized four bytes.
+        assert_eq!(unsafe { v4.sin_addr.S_un.S_addr }, 0);
+        *index = 42;
+        0
+    });
+    assert_eq!(index, Some(42));
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn default_egress_uses_ipv6_when_ipv4_has_no_route_or_index() {
+    for status in [0, 1168, 50] {
+        let mut calls = 0;
+        let index = default_egress_index_with(|destination, index| {
+            calls += 1;
+            if calls == 1 {
+                *index = if status == 0 { 0 } else { 123 };
+                return status;
+            }
+            assert_eq!(*index, 0);
+            // SAFETY: the second query initializes the Ipv6 member of SOCKADDR_INET.
+            let v6 = unsafe { destination.Ipv6 };
+            assert_eq!(v6.sin6_family, AF_INET6);
+            assert_eq!(v6.sin6_port, 0);
+            // SAFETY: Byte covers the fully initialized IN6_ADDR union storage.
+            assert_eq!(unsafe { v6.sin6_addr.u.Byte }, [0; 16]);
+            *index = 17;
+            0
+        });
+        assert_eq!(index, Some(17));
+        assert_eq!(calls, 2);
+    }
+}
+
+#[test]
+fn default_egress_failures_do_not_reuse_output_indices() {
+    for status in [0, 1168, 50, 5] {
+        assert_eq!(
+            default_egress_index_with(|_, index| {
+                *index = if status == 0 { 0 } else { 99 };
+                status
+            }),
+            None
+        );
+    }
+}
+
+#[test]
+fn default_egress_maps_interface_index_not_luid_name_or_sort_order() {
+    let mut physical = interface(42, "same", "Ethernet", true, 1, 2);
+    physical.InterfaceIndex = 7;
+    let mut virtual_nic = interface(700, "same", "Virtual NIC", false, 3, 4);
+    virtual_nic.InterfaceIndex = 42;
+    for (index, expected) in [
+        (Some(42), Some(700)),
+        (Some(7), Some(42)),
+        (Some(99), None),
+        (None, None),
+    ] {
+        let adapters = summarize_adapters(&[virtual_nic, physical], index);
+        let marked: Vec<_> = adapters
+            .iter()
+            .filter(|a| a.is_default_egress)
+            .map(|a| a.luid)
+            .collect();
+        assert_eq!(marked, expected.into_iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn default_tunnel_is_visible_but_down_loopback_and_filter_routes_are_not_marked() {
+    let mut tunnel = interface(500, "VPN", "Tunnel", false, 0, 0);
+    tunnel.InterfaceIndex = 15;
+    tunnel.Type = IF_TYPE_TUNNEL;
+    let adapters = summarize_adapters(&[tunnel], Some(15));
+    assert_eq!(adapters.len(), 1);
+    assert!(adapters[0].is_default_egress);
+    assert!(summarize_adapters(&[tunnel], None).is_empty());
+    tunnel.OperStatus = IfOperStatusDown;
+    assert!(summarize_adapters(&[tunnel], Some(15)).is_empty());
+    tunnel.OperStatus = IfOperStatusUp;
+    tunnel.Type = IF_TYPE_SOFTWARE_LOOPBACK;
+    assert!(summarize_adapters(&[tunnel], Some(15)).is_empty());
+    tunnel.Type = 6;
+    tunnel.InterfaceAndOperStatusFlags._bitfield = FILTER_INTERFACE;
+    assert!(summarize_adapters(&[tunnel], Some(15)).is_empty());
+}
+
 fn interface(luid: u64, alias: &str, desc: &str, hardware: bool, rx: u64, tx: u64) -> MIB_IF_ROW2 {
     let mut row = MIB_IF_ROW2 {
         Type: 6,
@@ -43,7 +140,7 @@ fn physical_and_virtual_adapters_sort_hardware_first_and_exclude_filters() {
         interface(20, "WLAN", "Wi-Fi", true, 300, 400),
         interface(15, "", "以太网 🖧\0ignored", true, 100, 200),
     ];
-    let adapters = summarize_adapters(&rows);
+    let adapters = summarize_adapters(&rows, None);
     assert_eq!(adapters.len(), 3);
     assert_eq!(adapters[0].luid, 20);
     assert_eq!(adapters[0].name, "WLAN");
@@ -79,7 +176,7 @@ fn loopback_tunnels_and_non_up_interfaces_are_excluded() {
         row.OperStatus = status;
         rows.push(row);
     }
-    assert!(summarize_adapters(&rows).is_empty());
+    assert!(summarize_adapters(&rows, None).is_empty());
     rows.push(interface(3, "virtual", "Virtual Adapter", false, 10, 20));
     rows.push(interface(
         4,
@@ -89,7 +186,7 @@ fn loopback_tunnels_and_non_up_interfaces_are_excluded() {
         30,
         40,
     ));
-    let adapters = summarize_adapters(&rows);
+    let adapters = summarize_adapters(&rows, None);
     assert_eq!(adapters.len(), 2);
     assert_eq!(adapters[0].name, "virtual");
     assert_eq!(adapters[1].name, "virtual 2");
@@ -97,8 +194,8 @@ fn loopback_tunnels_and_non_up_interfaces_are_excluded() {
 
 #[test]
 fn empty_and_idle_tables_have_zero_counters() {
-    assert!(summarize_adapters(&[]).is_empty());
-    let adapters = summarize_adapters(&[interface(5, "idle", "Idle NIC", true, 0, 0)]);
+    assert!(summarize_adapters(&[], None).is_empty());
+    let adapters = summarize_adapters(&[interface(5, "idle", "Idle NIC", true, 0, 0)], None);
     assert_eq!(adapters.len(), 1);
     assert_eq!(
         (adapters[0].counters.rx_bytes, adapters[0].counters.tx_bytes),
@@ -155,9 +252,12 @@ fn counter_resets_saturate_each_direction_independently() {
 fn adapter_description_replaces_invalid_utf16_and_handles_full_buffers() {
     let mut row = interface(7, "", "", true, 0, 0);
     row.Description[..4].copy_from_slice(&[0xd800, b'A' as u16, 0, b'B' as u16]);
-    assert_eq!(summarize_adapters(&[row])[0].description, "\u{fffd}A");
+    assert_eq!(summarize_adapters(&[row], None)[0].description, "\u{fffd}A");
     row.Description.fill(b'X' as u16);
-    assert_eq!(summarize_adapters(&[row])[0].description, "X".repeat(257));
+    assert_eq!(
+        summarize_adapters(&[row], None)[0].description,
+        "X".repeat(257)
+    );
 }
 
 #[test]
@@ -180,7 +280,7 @@ fn virtual_adapter_keywords_override_hardware_flag() {
         .enumerate()
         .map(|(i, (alias, desc))| interface(100 + i as u64, alias, desc, true, 10, 20))
         .collect();
-    let adapters = summarize_adapters(&rows);
+    let adapters = summarize_adapters(&rows, None);
     assert_eq!(adapters.len(), cases.len());
     assert!(adapters.iter().all(|a| !a.is_hardware));
 }

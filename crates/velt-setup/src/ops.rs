@@ -71,7 +71,9 @@ fn decode_reg_sz(buf: &[u8]) -> Option<String> {
         return None;
     }
     let words: Vec<u16> = buf
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     let end = words.iter().position(|&w| w == 0).unwrap_or(words.len());

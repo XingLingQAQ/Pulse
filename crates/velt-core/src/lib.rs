@@ -267,6 +267,8 @@ pub struct NetworkAdapterSample {
     pub name: String,
     pub description: String,
     pub is_hardware: bool,
+    /// Selected by the current default route, independently of the viewed adapter.
+    pub is_default_egress: bool,
     pub rx_bytes_per_sec: u64,
     pub tx_bytes_per_sec: u64,
     pub link_speed_bps: u64,
@@ -596,6 +598,7 @@ impl SystemCollector {
                 name: adapter.name,
                 description: adapter.description,
                 is_hardware: adapter.is_hardware,
+                is_default_egress: adapter.is_default_egress,
                 rx_bytes_per_sec,
                 tx_bytes_per_sec,
                 link_speed_bps: adapter.link_speed_bps,

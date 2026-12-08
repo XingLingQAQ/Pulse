@@ -2175,7 +2175,8 @@ impl WindowHandler for VeltApp {
                 ui.row_density = settings_copy.row_density;
                 ui.sample_interval_ms = settings_copy.sample_interval_ms;
                 ui.cpu_use_utility = settings_copy.cpu_use_utility;
-                ui.selected_net_adapter = settings_copy.selected_net_adapter_luid;
+                self.state
+                    .select_net_adapter(settings_copy.selected_net_adapter_luid);
                 ui.close_behavior = settings_copy.close_behavior;
                 ui.always_on_top = settings_copy.always_on_top;
                 ui.auto_check_update = settings_copy.auto_check_update;
@@ -3453,12 +3454,11 @@ impl WindowHandler for VeltApp {
                 } else {
                     "全部活动网卡".to_owned()
                 };
-                self.state.clear_net_history();
+                self.state.select_net_adapter(luid);
                 if let Some(collector) = &self.collector {
                     collector.set_net_adapter(luid);
                 }
                 if let Some(ui) = &mut self.ui {
-                    ui.selected_net_adapter = luid;
                     ui.show_toast(format!("网络监控已切换为: {label}"));
                 }
                 self.ensure_animating(hwnd);

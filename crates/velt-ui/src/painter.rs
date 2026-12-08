@@ -834,10 +834,9 @@ impl Painter {
         width: f32,
         color: D2D1_COLOR_F,
     ) {
-        if values.len() < 2 || rect.w <= 2.0 || rect.h <= 2.0 {
+        if values.len() < 2 || max_val <= 0.0 || rect.w <= 2.0 || rect.h <= 2.0 {
             return;
         }
-        let max_v = max_val.max(1.0);
         let step_x = rect.w / (values.len() - 1) as f32;
         if let Some((target, brush)) = self.set_color(color) {
             self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -845,12 +844,12 @@ impl Painter {
             unsafe {
                 let mut prev = Vector2 {
                     X: rect.x,
-                    Y: rect.y + rect.h - (values[0].clamp(0.0, max_v) / max_v) * rect.h,
+                    Y: rect.y + rect.h - (values[0].clamp(0.0, max_val) / max_val) * rect.h,
                 };
                 for (i, &v) in values.iter().enumerate().skip(1) {
                     let cur = Vector2 {
                         X: rect.x + i as f32 * step_x,
-                        Y: rect.y + rect.h - (v.clamp(0.0, max_v) / max_v) * rect.h,
+                        Y: rect.y + rect.h - (v.clamp(0.0, max_val) / max_val) * rect.h,
                     };
                     target.DrawLine(prev, cur, brush, width, None);
                     prev = cur;
@@ -1411,7 +1410,7 @@ impl Painter {
         let mut bgra = self.bgra_buf.borrow_mut();
         bgra.clear();
         bgra.reserve(expected);
-        for chunk in px.rgba[..expected].chunks_exact(4) {
+        for chunk in px.rgba[..expected].as_chunks::<4>().0 {
             let a = chunk[3] as u16;
             let r = ((chunk[0] as u16 * a + 127) / 255) as u8;
             let g = ((chunk[1] as u16 * a + 127) / 255) as u8;
@@ -1890,6 +1889,102 @@ mod tests {
             rt.EndDraw(None, None)?;
             result
         }
+    }
+
+    #[test]
+    fn network_charts_render_below_one_megabyte_per_second() -> windows_core::Result<()> {
+        // SAFETY: STATIC is built in; this test owns the hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("Velt network chart scale test"),
+                WS_POPUP,
+                0,
+                0,
+                640,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> windows_core::Result<()> {
+            let mut painter = Painter::new(96, 100)?;
+            painter.set_render_preference(RenderPreference::Software);
+            let black = D2D1_COLOR_F {
+                a: 1.0,
+                ..Default::default()
+            };
+            let white = D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            };
+            painter.begin(hwnd, black)?;
+            painter.draw_sparkline(
+                Rect::new(20.0, 20.0, 100.0, 100.0),
+                &[0.125; 2],
+                0.5,
+                2.0,
+                white,
+            );
+            painter.draw_area_chart(
+                0,
+                1,
+                Rect::new(160.0, 20.0, 100.0, 100.0),
+                &[0.125; 2],
+                0.5,
+                ChartColors {
+                    stroke: white,
+                    fill: black,
+                    grid: black,
+                },
+            );
+            let target = painter.target.as_ref().unwrap();
+            // SAFETY: the bitmap matches the live target's dimensions and pixel format.
+            let bitmap = unsafe {
+                target.Flush(None, None)?;
+                let bitmap = target.CreateBitmap(
+                    target.GetPixelSize(),
+                    None,
+                    0,
+                    &D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: target.GetPixelFormat(),
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    },
+                )?;
+                bitmap.CopyFromRenderTarget(None, target, None)?;
+                target.EndDraw(None, None)?;
+                bitmap
+            };
+            let pixels = render_pixels(&painter, |target, _| {
+                // SAFETY: bitmap and target share the same Direct2D resource domain.
+                unsafe {
+                    target.DrawBitmap(
+                        &bitmap,
+                        None,
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+            })?;
+            let brightness = |x: usize, y: usize| pixels[(y * 640 + x) * 4];
+            assert!(brightness(70, 94) > 200, "sparkline must use the 0.5 scale");
+            assert!(brightness(70, 107) < 10, "sparkline must not clamp to 1.0");
+            assert!(
+                brightness(210, 89) > 150,
+                "area chart must use the 0.5 scale"
+            );
+            Ok(())
+        })();
+        // SAFETY: rendering has finished and this test owns hwnd.
+        unsafe { DestroyWindow(hwnd)? };
+        result
     }
 
     #[test]

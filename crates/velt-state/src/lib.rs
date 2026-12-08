@@ -8,9 +8,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use velt_core::{
-    CoreError, DiskSample, GpuAdapterSample, ListeningPort, ProcessCategory, ProcessGroup,
-    ProcessSample, ServiceInfo, SessionState, SystemCollector, SystemSnapshot, SystemSummary,
-    UserSession,
+    CoreError, DiskSample, GpuAdapterSample, ListeningPort, NetworkAdapterSample, ProcessCategory,
+    ProcessGroup, ProcessSample, ServiceInfo, SessionState, SystemCollector, SystemSnapshot,
+    SystemSummary, UserSession,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +320,37 @@ impl<const N: usize> RingBuffer<N> {
     }
 }
 
+/// Sixty one-second RX/TX buckets in MB/s. Faster samples update the current bucket;
+/// slower samples fill their elapsed interval with the measured average rate.
+#[derive(Default)]
+pub struct NetworkHistory {
+    pub rx: RingBuffer<60>,
+    pub tx: RingBuffer<60>,
+    last_second: Option<u64>,
+}
+
+impl NetworkHistory {
+    fn push(&mut self, timestamp_ms: u64, rx: u64, tx: u64) {
+        let second = timestamp_ms / 1000;
+        let steps = self
+            .last_second
+            .map_or(1, |last| second.saturating_sub(last).min(60));
+        let rx = rx as f32 / (1024.0 * 1024.0);
+        let tx = tx as f32 / (1024.0 * 1024.0);
+        if steps == 0 {
+            let index = (self.rx.next + 59) % 60;
+            self.rx.values[index] = rx;
+            self.tx.values[index] = tx;
+        } else {
+            for _ in 0..steps {
+                self.rx.push(rx);
+                self.tx.push(tx);
+            }
+        }
+        self.last_second = Some(second);
+    }
+}
+
 #[derive(Clone, Default)]
 /// Latest published [`SystemSnapshot`] shared between the collector thread and UI thread.
 pub struct SharedSnapshot {
@@ -530,6 +561,7 @@ pub struct AppState {
     pub selected_pid: Option<u32>,
     pub drawer_tab: DrawerTab,
     pub selected_gpu_luid: Option<u64>,
+    pub selected_net_adapter: Option<u64>,
     pub selected_disk_instance: Option<String>,
     pub expanded_groups: HashSet<String>,
     pub collapsed_tree_pids: HashSet<u32>,
@@ -537,6 +569,8 @@ pub struct AppState {
     pub mem_history: RingBuffer<60>,
     pub disk_history: RingBuffer<60>,
     pub net_history: RingBuffer<60>,
+    pub net_histories: HashMap<u64, NetworkHistory>,
+    pub net_all_history: NetworkHistory,
     pub gpu_history: RingBuffer<60>,
     pub gpu_histories: HashMap<u64, RingBuffer<60>>,
     pub disk_histories: HashMap<String, RingBuffer<60>>,
@@ -567,6 +601,7 @@ impl AppState {
             selected_pid: None,
             drawer_tab: DrawerTab::Overview,
             selected_gpu_luid: None,
+            selected_net_adapter: None,
             selected_disk_instance: None,
             expanded_groups: HashSet::new(),
             collapsed_tree_pids: HashSet::new(),
@@ -574,6 +609,8 @@ impl AppState {
             mem_history: RingBuffer::new(),
             disk_history: RingBuffer::new(),
             net_history: RingBuffer::new(),
+            net_histories: HashMap::new(),
+            net_all_history: NetworkHistory::default(),
             gpu_history: RingBuffer::new(),
             gpu_histories: HashMap::new(),
             disk_histories: HashMap::new(),
@@ -625,6 +662,32 @@ impl AppState {
     pub fn clear_net_history(&mut self) {
         self.net_history = RingBuffer::new();
         self.view_rev = self.view_rev.wrapping_add(1);
+    }
+
+    /// Changes the viewed adapter without discarding any samples.
+    pub fn select_net_adapter(&mut self, luid: Option<u64>) {
+        if self.selected_net_adapter != luid {
+            self.selected_net_adapter = luid;
+            self.view_rev = self.view_rev.wrapping_add(1);
+        }
+    }
+
+    pub fn active_net_adapter(&self) -> Option<&NetworkAdapterSample> {
+        let luid = self.selected_net_adapter?;
+        self.latest
+            .as_ref()?
+            .summary
+            .net_adapters
+            .iter()
+            .find(|a| a.luid == luid)
+    }
+
+    /// A disconnected selection has no series; it never borrows another adapter's traffic.
+    pub fn active_net_history(&self) -> Option<&NetworkHistory> {
+        match self.selected_net_adapter {
+            Some(luid) => self.net_histories.get(&luid),
+            None => Some(&self.net_all_history),
+        }
     }
 
     pub fn select_gpu(&mut self, luid: Option<u64>) {
@@ -706,6 +769,22 @@ impl AppState {
                     / (1024.0 * 1024.0),
             );
             self.gpu_history.push(summary.gpu_utilization_percent);
+            self.net_histories
+                .retain(|luid, _| summary.net_adapters.iter().any(|a| a.luid == *luid));
+            let has_hardware = summary.net_adapters.iter().any(|a| a.is_hardware);
+            let (mut rx, mut tx) = (0_u64, 0_u64);
+            for adapter in &summary.net_adapters {
+                self.net_histories.entry(adapter.luid).or_default().push(
+                    snapshot.timestamp_ms,
+                    adapter.rx_bytes_per_sec,
+                    adapter.tx_bytes_per_sec,
+                );
+                if adapter.is_hardware || !has_hardware {
+                    rx = rx.saturating_add(adapter.rx_bytes_per_sec);
+                    tx = tx.saturating_add(adapter.tx_bytes_per_sec);
+                }
+            }
+            self.net_all_history.push(snapshot.timestamp_ms, rx, tx);
             for gpu in &summary.gpus {
                 self.gpu_histories
                     .entry(gpu.luid)

@@ -233,7 +233,9 @@ pub(super) fn parse_processes(
             .ok_or_else(invalid_data)?;
         let is_suspended = info.number_of_threads != 0
             && threads
-                .chunks_exact(size_of::<SystemThreadInformation>())
+                .as_chunks::<{ size_of::<SystemThreadInformation>() }>()
+                .0
+                .iter()
                 .all(|bytes| {
                     // SAFETY: each chunk covers the integer-only thread layout.
                     let thread = unsafe {
@@ -334,7 +336,9 @@ fn decode_name(
         .ok_or_else(invalid_data)?;
     let bytes = record.get(start..end).ok_or_else(invalid_data)?;
     let units = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
     Ok(char::decode_utf16(units)
         .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
@@ -425,7 +429,10 @@ pub(super) fn query_process_threads_for_instance(
                 .get(size_of::<SystemProcessInformation>()..threads_end)
                 .ok_or_else(invalid_data)?;
             let mut result = Vec::with_capacity(info.number_of_threads as usize);
-            for bytes in threads.chunks_exact(size_of::<SystemThreadInformation>()) {
+            for bytes in threads
+                .as_chunks::<{ size_of::<SystemThreadInformation>() }>()
+                .0
+            {
                 // SAFETY: each chunk covers SystemThreadInformation.
                 let th = unsafe {
                     bytes
@@ -526,7 +533,9 @@ pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandle
         let mut probe_budget = FileProbeBudget::default();
         let probe_start = Instant::now();
         for chunk in entries_bytes
-            .chunks_exact(size_of::<SystemHandleTableEntryInfoEx>())
+            .as_chunks::<{ size_of::<SystemHandleTableEntryInfoEx>() }>()
+            .0
+            .iter()
             .take(hdr.number_of_handles)
         {
             // SAFETY: chunk covers SystemHandleTableEntryInfoEx.
