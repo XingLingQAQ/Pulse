@@ -169,6 +169,8 @@ pub struct VeltSettings {
     pub proc_col_threads: bool,
     pub proc_extra_cols: u32,
     pub byte_unit: ByteUnit,
+    pub trim_on_tray_hide: bool,
+    pub hardware_acceleration: bool,
 }
 
 impl Default for VeltSettings {
@@ -216,6 +218,8 @@ impl Default for VeltSettings {
             proc_col_threads: false,
             proc_extra_cols: 0,
             byte_unit: ByteUnit::Legacy,
+            trim_on_tray_hide: true,
+            hardware_acceleration: true,
         }
     }
 }
@@ -327,7 +331,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
     let ignored_json = serialize_string_array(&s.leak_ignored_processes);
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {},\n  \"byte_unit\": \"{}\"\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": {},\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {},\n  \"byte_unit\": \"{}\",\n  \"trim_on_tray_hide\": {},\n  \"hardware_acceleration\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -375,7 +379,9 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         s.proc_col_net,
         s.proc_col_threads,
         s.proc_extra_cols & EXTRA_COL_ALL_MASK,
-        s.byte_unit.as_str()
+        s.byte_unit.as_str(),
+        s.trim_on_tray_hide,
+        s.hardware_acceleration
     )
 }
 
@@ -563,6 +569,10 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         .and_then(|v| v.parse::<u32>().ok())
         .map_or(def.proc_extra_cols, |v| v & EXTRA_COL_ALL_MASK);
     let byte_unit = extract_token(content, "byte_unit").map_or(def.byte_unit, ByteUnit::parse);
+    let trim_on_tray_hide =
+        extract_token(content, "trim_on_tray_hide").map_or(def.trim_on_tray_hide, |v| v == "true");
+    let hardware_acceleration = extract_token(content, "hardware_acceleration")
+        .map_or(def.hardware_acceleration, |v| v == "true");
 
     VeltSettings {
         auto_clean_mem_threshold,
@@ -607,6 +617,8 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         proc_col_threads,
         proc_extra_cols,
         byte_unit,
+        trim_on_tray_hide,
+        hardware_acceleration,
     }
 }
 
@@ -691,6 +703,8 @@ mod tests {
             proc_col_threads: true,
             proc_extra_cols: EXTRA_COL_RUNTIME | EXTRA_COL_COMMAND_LINE | EXTRA_COL_POWER_USAGE,
             byte_unit: ByteUnit::BinaryIec,
+            trim_on_tray_hide: false,
+            hardware_acceleration: false,
         };
         let raw = serialize_settings(&s);
         assert_eq!(parse_settings(&raw), s);
@@ -758,6 +772,8 @@ mod tests {
             proc_col_threads: true,
             proc_extra_cols: EXTRA_COL_ALL_MASK,
             byte_unit: ByteUnit::DecimalSi,
+            trim_on_tray_hide: false,
+            hardware_acceleration: false,
         };
 
         save_settings_to(&path, &custom).expect("save settings");

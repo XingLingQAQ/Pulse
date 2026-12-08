@@ -102,6 +102,7 @@ impl VeltUi {
                 let c1_r6_h = Self::setting_seg_row_h(pw, 100.0, 220.0);
                 let c1_r7_h = Self::setting_seg_row_h(pw, 258.0, 340.0);
                 let c1_r8_h = 58.0;
+                let c1_r8b_h = 58.0;
                 let c1_r9_h = 58.0;
                 let c1_r10_h = 58.0;
                 let c1_r11_h = Self::setting_seg_row_h(pw, 294.0, 340.0);
@@ -116,6 +117,7 @@ impl VeltUi {
                     + c1_r6_h
                     + c1_r7_h
                     + c1_r8_h
+                    + c1_r8b_h
                     + c1_r9_h
                     + c1_r10_h
                     + c1_r11_h;
@@ -417,6 +419,17 @@ impl VeltUi {
                     UiAction::ToggleAlwaysOnTop,
                 );
                 cy += c1_r8_h;
+                self.painter
+                    .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, cy, pw, c1_r8b_h),
+                    "隐藏到托盘时释放内存",
+                    "关闭或最小化到系统托盘时释放图形缓存并归还闲置物理内存",
+                    self.trim_on_tray_hide,
+                    UiAction::ToggleTrimOnTrayHide,
+                );
+                cy += c1_r8b_h;
                 self.painter
                     .draw_line(px, cy + 0.5, px + pw, cy + 0.5, 1.0, t.border);
 
@@ -817,16 +830,34 @@ impl VeltUi {
                     t.text_3,
                 );
                 y += 22.0;
+                let c3_r0b_h = 58.0;
                 let c3_r0_h = Self::setting_seg_row_h(pw, 204.0, 260.0);
                 let c3_r1_h = 58.0;
-                let card3_h = c3_r0_h + c3_r1_h;
+                let card3_h = c3_r0b_h + c3_r0_h + c3_r1_h;
                 let card3 = Rect::new(px, y, pw, card3_h);
                 self.painter.fill_rounded_rect(card3, 10.0, t.panel);
                 self.painter.stroke_rounded_rect(card3, 10.0, 1.0, t.border);
 
                 let pref = self.painter.render_preference();
+                let hw_accel = pref != RenderPreference::Software;
+                self.draw_setting_row_switch(
+                    Rect::new(px, y, pw, c3_r0b_h),
+                    "硬件加速",
+                    "使用 Direct2D 硬件加速绘制；关闭后立即回退为纯 CPU 软件渲染",
+                    hw_accel,
+                    UiAction::ToggleHardwareAcceleration,
+                );
+                self.painter.draw_line(
+                    px,
+                    y + c3_r0b_h + 0.5,
+                    px + pw,
+                    y + c3_r0b_h + 0.5,
+                    1.0,
+                    t.border,
+                );
+
                 self.draw_setting_row_seg(
-                    Rect::new(px, y, pw, c3_r0_h),
+                    Rect::new(px, y + c3_r0b_h, pw, c3_r0_h),
                     "图形渲染",
                     format_text(
                         &mut label_buf,
@@ -856,14 +887,14 @@ impl VeltUi {
                 );
                 self.painter.draw_line(
                     px,
-                    y + c3_r0_h + 0.5,
+                    y + c3_r0b_h + c3_r0_h + 0.5,
                     px + pw,
-                    y + c3_r0_h + 0.5,
+                    y + c3_r0b_h + c3_r0_h + 0.5,
                     1.0,
                     t.border,
                 );
 
-                let about_row = Rect::new(px, y + c3_r0_h, pw, c3_r1_h);
+                let about_row = Rect::new(px, y + c3_r0b_h + c3_r0_h, pw, c3_r1_h);
                 let self_mem = state
                     .latest
                     .as_ref()

@@ -1983,6 +1983,10 @@ impl WindowHandler for VeltApp {
                     .select_net_adapter(settings_copy.selected_net_adapter_luid);
                 ui.close_behavior = settings_copy.close_behavior;
                 ui.always_on_top = settings_copy.always_on_top;
+                ui.trim_on_tray_hide = settings_copy.trim_on_tray_hide;
+                if !settings_copy.hardware_acceleration {
+                    ui.set_render_preference(RenderPreference::Software);
+                }
                 ui.auto_check_update = settings_copy.auto_check_update;
                 ui.auto_update = settings_copy.auto_update;
                 ui.default_tab = settings_copy.default_tab;
@@ -3455,12 +3459,14 @@ impl WindowHandler for VeltApp {
             set_animation_timer(hwnd, false);
             set_caret_timer(hwnd, false);
         }
-        if let Some(ui) = &mut self.ui {
-            ui.discard_resources();
+        if self.pill_shared.borrow().settings.trim_on_tray_hide {
+            if let Some(ui) = &mut self.ui {
+                ui.release_gpu_resources();
+            }
+            std::thread::spawn(|| {
+                let _ = trim_current_working_set();
+            });
         }
-        std::thread::spawn(|| {
-            let _ = trim_current_working_set();
-        });
     }
 
     fn on_close_requested(&mut self, hwnd: HWND) -> bool {

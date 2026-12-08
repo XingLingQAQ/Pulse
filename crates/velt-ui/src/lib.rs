@@ -349,6 +349,8 @@ pub enum UiAction {
     SetWatchMetric(WatchMetric),
     ToggleLaunchAtStartup,
     ToggleAlwaysOnTop,
+    ToggleTrimOnTrayHide,
+    ToggleHardwareAcceleration,
     CycleDefaultTab,
     SetTrayIconStyle(u8),
     ToggleMemTarget(usize),
@@ -578,6 +580,7 @@ pub struct VeltUi {
     pub pill_taskbar_side: u8,
     pub launch_at_startup: bool,
     pub always_on_top: bool,
+    pub trim_on_tray_hide: bool,
     pub default_tab: u8,
     pub tray_icon_style: u8,
     pub accent_color: AccentColor,
@@ -968,6 +971,7 @@ impl VeltUi {
             pill_taskbar_side: 0,
             launch_at_startup: false,
             always_on_top: false,
+            trim_on_tray_hide: true,
             default_tab: 0,
             tray_icon_style: 1,
             accent_color: AccentColor::Mono,
@@ -1448,6 +1452,15 @@ impl VeltUi {
         self.width = (phys_w as f32 / scale).max(1.0);
         self.height = (phys_h as f32 / scale).max(1.0);
         self.painter.resize(phys_w, phys_h);
+    }
+
+    pub fn release_gpu_resources(&mut self) {
+        self.painter.release_gpu_resources();
+        self.proc_cache_key = None;
+        self.perf_text_key = None;
+        self.history_cache_key = None;
+        self.history_point_key = None;
+        self.heatmap_cache_key = None;
     }
 
     pub fn discard_resources(&mut self) {
@@ -3929,7 +3942,7 @@ impl VeltUi {
         self.painter
             .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, t.border);
 
-        let cap_w = 44.0 * 3.0;
+        let cap_w = 44.0 * 4.0;
         let run_w = 98.0;
         let ctrl_h = 28.0;
         let ctrl_y = (r.y + (r.h - ctrl_h) * 0.5).round();
@@ -4059,6 +4072,54 @@ impl VeltUi {
             .draw_line(sep_x, r.y + 15.0, sep_x, r.y + 29.0, 1.0, t.border_strong);
 
         let cap_x = r.x + r.w - cap_w;
+        let pin_r = Rect::new(cap_x, r.y, 44.0, r.h - 1.0);
+        let pin_hovered =
+            !self.any_overlay_open() && pin_r.contains(self.hover_pos.0, self.hover_pos.1);
+        if self.always_on_top {
+            let pill_r = Rect::new(pin_r.x + 7.0, pin_r.y + 8.0, 30.0, pin_r.h - 16.0);
+            self.painter.fill_rounded_rect(pill_r, 6.0, t.accent_soft);
+        } else if pin_hovered {
+            self.painter.fill_rect(pin_r, t.hover);
+        }
+        let px = (pin_r.x + pin_r.w * 0.5).round();
+        let py = (pin_r.y + pin_r.h * 0.5).round();
+        let pin_col = if self.always_on_top {
+            t.accent
+        } else if pin_hovered {
+            t.text_1
+        } else {
+            t.text_2
+        };
+        if self.always_on_top {
+            self.painter
+                .draw_line(px - 4.0, py - 5.5, px + 4.0, py - 5.5, 1.4, pin_col);
+            self.painter
+                .draw_line(px - 2.5, py - 5.5, px - 3.0, py - 0.5, 1.3, pin_col);
+            self.painter
+                .draw_line(px + 2.5, py - 5.5, px + 3.0, py - 0.5, 1.3, pin_col);
+            self.painter
+                .draw_line(px - 5.0, py - 0.5, px + 5.0, py - 0.5, 1.4, pin_col);
+            self.painter
+                .draw_line(px, py - 0.5, px, py + 6.5, 1.5, pin_col);
+        } else {
+            self.painter
+                .draw_line(px - 0.5, py - 6.0, px + 5.0, py - 0.5, 1.3, pin_col);
+            self.painter
+                .draw_line(px - 1.5, py - 4.5, px - 4.0, py - 0.5, 1.2, pin_col);
+            self.painter
+                .draw_line(px + 3.5, py + 0.5, px - 0.5, py + 3.0, 1.2, pin_col);
+            self.painter
+                .draw_line(px - 5.5, py - 1.5, px + 0.5, py + 4.5, 1.3, pin_col);
+            self.painter
+                .draw_line(px - 2.5, py + 1.5, px - 6.5, py + 5.5, 1.4, pin_col);
+        }
+        self.hit_regions.push(HitRegion {
+            rect: pin_r,
+            action: UiAction::ToggleAlwaysOnTop,
+        });
+        #[cfg(test)]
+        self.header_control_rects.push(pin_r);
+
         let max_glyph = if self.is_maximized { "❐" } else { "☐" };
         let caps = [
             ("─", UiAction::WinMinimize, false),
@@ -4066,7 +4127,7 @@ impl VeltUi {
             ("✕", UiAction::WinClose, true),
         ];
         for (i, (glyph, action, is_close)) in caps.into_iter().enumerate() {
-            let cr = Rect::new(cap_x + i as f32 * 44.0, r.y, 44.0, r.h - 1.0);
+            let cr = Rect::new(cap_x + (i + 1) as f32 * 44.0, r.y, 44.0, r.h - 1.0);
             let hovered =
                 !self.any_overlay_open() && cr.contains(self.hover_pos.0, self.hover_pos.1);
             if hovered {
@@ -6760,6 +6821,75 @@ mod tests {
         // SAFETY: all rendering has finished; this test owns hwnd.
         unsafe {
             let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn titlebar_pin_tray_trim_and_hardware_accel_toggles_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        // SAFETY: STATIC is built in; the test owns this hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Velt pin and render toggle test"),
+                WS_POPUP,
+                0,
+                0,
+                960,
+                640,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let state = AppState::new();
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.set_active_tab(ActiveTab::Settings);
+            ui.resize(960, 1200, 96);
+            ui.always_on_top = true;
+            ui.paint(hwnd, &state);
+
+            let pin = ui
+                .hit_regions
+                .iter()
+                .find(|h| h.action == UiAction::ToggleAlwaysOnTop)
+                .map(|h| h.rect)
+                .ok_or("missing titlebar pin hit region")?;
+            assert_eq!(
+                ui.hit_test(pin.x + pin.w * 0.5, pin.y + pin.h * 0.5),
+                UiAction::ToggleAlwaysOnTop
+            );
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|h| h.action == UiAction::ToggleTrimOnTrayHide)
+            );
+
+            ui.set_settings_category(3);
+            ui.paint(hwnd, &state);
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|h| h.action == UiAction::ToggleHardwareAcceleration)
+            );
+            assert_eq!(ui.painter.render_preference(), RenderPreference::Software);
+
+            ui.set_render_preference(RenderPreference::Auto);
+            assert_eq!(ui.painter.render_preference(), RenderPreference::Auto);
+
+            ui.release_gpu_resources();
+            assert!(ui.proc_cache_key.is_none());
+            Ok(())
+        })();
+        // SAFETY: all paint calls finished and this test owns hwnd.
+        unsafe {
+            DestroyWindow(hwnd)?;
         }
         result
     }

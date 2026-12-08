@@ -207,6 +207,43 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 });
             }
         }
+        UiAction::ToggleTrimOnTrayHide => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.trim_on_tray_hide = !st.settings.trim_on_tray_hide;
+                let _ = save_settings(&st.settings);
+                st.settings.trim_on_tray_hide
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.trim_on_tray_hide = next;
+                ui.show_toast(if next {
+                    "已开启隐藏到托盘时自动释放内存"
+                } else {
+                    "已关闭隐藏到托盘时自动释放内存"
+                });
+            }
+        }
+        UiAction::ToggleHardwareAcceleration => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.hardware_acceleration = !st.settings.hardware_acceleration;
+                let _ = save_settings(&st.settings);
+                st.settings.hardware_acceleration
+            };
+            let pref = if next {
+                velt_ui::painter::RenderPreference::Auto
+            } else {
+                velt_ui::painter::RenderPreference::Software
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.set_render_preference(pref);
+                ui.show_toast(if next {
+                    "已开启硬件加速（Direct2D）"
+                } else {
+                    "已切换为纯 CPU 软件渲染"
+                });
+            }
+        }
         UiAction::ToggleAutoCheckUpdate => {
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
@@ -559,6 +596,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::SetRenderPref(pref) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.hardware_acceleration =
+                    pref != velt_ui::painter::RenderPreference::Software;
+                let _ = save_settings(&st.settings);
+            }
             if let Some(ui) = &mut app.ui {
                 ui.set_render_preference(pref);
             }

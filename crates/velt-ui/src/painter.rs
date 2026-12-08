@@ -590,6 +590,10 @@ impl Painter {
         self.set_render_preference(next);
     }
 
+    pub fn release_gpu_resources(&mut self) {
+        self.discard_resources();
+    }
+
     pub fn discard_resources(&mut self) {
         self.vector_icons.get_mut().clear();
         self.vector_icon_order.get_mut().clear();
