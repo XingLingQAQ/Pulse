@@ -112,7 +112,9 @@ pub(super) fn wide_name(name: &str) -> Result<Vec<u16>, CoreError> {
 
 pub(super) fn decode_string(data: &[u8]) -> String {
     let units: Vec<_> = data
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect();
     decode_utf16_nul(&units)

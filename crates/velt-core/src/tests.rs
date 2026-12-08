@@ -287,6 +287,7 @@ fn select_network_summary_aggregates_all_or_filters_single_adapter() {
             name: "以太网".to_owned(),
             description: "Realtek PCIe".to_owned(),
             is_hardware: true,
+            is_default_egress: false,
             rx_bytes_per_sec: 1_200,
             tx_bytes_per_sec: 300,
             link_speed_bps: 1_000_000_000,
@@ -296,6 +297,7 @@ fn select_network_summary_aggregates_all_or_filters_single_adapter() {
             name: "WLAN".to_owned(),
             description: "Intel Wi-Fi 6".to_owned(),
             is_hardware: true,
+            is_default_egress: false,
             rx_bytes_per_sec: 800,
             tx_bytes_per_sec: 500,
             link_speed_bps: 2_400_000_000,
@@ -459,6 +461,7 @@ fn select_network_summary_excludes_virtual_adapters_by_default_and_falls_back() 
             name: "WLAN".to_owned(),
             description: "Intel Wi-Fi 6".to_owned(),
             is_hardware: true,
+            is_default_egress: false,
             rx_bytes_per_sec: 1_500,
             tx_bytes_per_sec: 500,
             link_speed_bps: 1_200_000_000,
@@ -468,6 +471,7 @@ fn select_network_summary_excludes_virtual_adapters_by_default_and_falls_back() 
             name: "Mihomo".to_owned(),
             description: "Wintun Userspace Tunnel".to_owned(),
             is_hardware: false,
+            is_default_egress: false,
             rx_bytes_per_sec: 1_450,
             tx_bytes_per_sec: 480,
             link_speed_bps: 10_000_000_000,
@@ -609,4 +613,51 @@ fn fast_initial_snapshot_skips_heavy_telemetry_and_sid_cache_dedups() -> Result<
             .any(|cached| Arc::ptr_eq(cached, &self_proc.user))
     );
     Ok(())
+}
+
+#[test]
+fn explorer_pids_matches_case_insensitively_and_skips_system_pids() {
+    let sample = |pid, name: &str| ProcessSample {
+        pid,
+        ppid: 0,
+        name: name.to_owned(),
+        group: ProcessGroup::System,
+        cpu_percent: 0.0,
+        private_working_set: 0,
+        disk_bytes_per_sec: 0,
+        net_bps: 0,
+        threads: 0,
+        handles: 0,
+        priority_base: 8,
+        is_suspended: false,
+        session_id: 0,
+        commit_bytes: 0,
+        kernel_percent: 0.0,
+        user_percent: 0.0,
+        read_total_bytes: 0,
+        write_total_bytes: 0,
+        create_time: 0,
+        exe_path: Arc::from(""),
+        file_description: Arc::from(""),
+        window_title: String::new(),
+        subprocess_role: String::new(),
+        semantic_tag: String::new(),
+        user: Arc::from(""),
+        arch: String::new(),
+        integrity: String::new(),
+        is_efficiency_mode: false,
+        is_hung: false,
+        has_visible_window: false,
+        category: ProcessCategory::Windows,
+        gpu_percent: 0.0,
+    };
+
+    let list = vec![
+        sample(0, "explorer.exe"),
+        sample(4, "Explorer.EXE"),
+        sample(1024, "explorer.exe"),
+        sample(2048, "Explorer.EXE"),
+        sample(4096, "notepad.exe"),
+    ];
+    assert_eq!(explorer_pids(&list), vec![1024, 2048]);
 }

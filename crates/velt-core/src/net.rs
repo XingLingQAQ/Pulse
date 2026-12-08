@@ -1,7 +1,9 @@
+//! Adapter counters, default egress lookup, and per-process TCP telemetry.
+
 use std::collections::HashMap;
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ENOUGH_MEMORY};
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetExtendedTcpTable, GetIfTable2, GetPerTcp6ConnectionEStats,
+    FreeMibTable, GetBestInterfaceEx, GetExtendedTcpTable, GetIfTable2, GetPerTcp6ConnectionEStats,
     GetPerTcpConnectionEStats, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2,
     MIB_TCP_STATE_LISTEN, MIB_TCP6ROW, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
     MIB_TCPROW_LH, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, SetPerTcp6ConnectionEStats,
@@ -9,7 +11,9 @@ use windows::Win32::NetworkManagement::IpHelper::{
     TCP_TABLE_OWNER_PID_CONNECTIONS, TcpConnectionEstatsData,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows::Win32::Networking::WinSock::{
+    AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET,
+};
 
 use crate::{CoreError, decode_utf16_nul, win32_error};
 
@@ -54,6 +58,7 @@ pub(super) struct CollectedAdapter {
     pub(super) name: String,
     pub(super) description: String,
     pub(super) is_hardware: bool,
+    pub(super) is_default_egress: bool,
     pub(super) counters: NetworkCounters,
     pub(super) link_speed_bps: u64,
 }
@@ -86,19 +91,53 @@ pub(super) fn collect_adapters() -> Result<Vec<CollectedAdapter>, CoreError> {
             (*table).NumEntries as usize,
         )
     };
-    let adapters = summarize_adapters(rows);
+    let adapters = summarize_adapters(rows, default_egress_index());
     // SAFETY: table is owned here, no longer borrowed, and freed exactly once.
     unsafe { FreeMibTable(table.cast()) };
     Ok(adapters)
 }
 
-fn summarize_adapters(rows: &[MIB_IF_ROW2]) -> Vec<CollectedAdapter> {
+fn default_egress_index() -> Option<u32> {
+    default_egress_index_with(|destination, index| {
+        // SAFETY: destination holds a family-tagged socket address; index is writable for this call.
+        unsafe { GetBestInterfaceEx(std::ptr::from_ref(destination).cast(), index) }
+    })
+}
+
+fn default_egress_index_with(
+    mut query: impl FnMut(&SOCKADDR_INET, &mut u32) -> u32,
+) -> Option<u32> {
+    // Unspecified destinations select the default route without sending traffic; prefer IPv4.
+    let destinations = [
+        SOCKADDR_INET {
+            Ipv4: SOCKADDR_IN {
+                sin_family: AF_INET,
+                ..Default::default()
+            },
+        },
+        SOCKADDR_INET {
+            Ipv6: SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                ..Default::default()
+            },
+        },
+    ];
+    for destination in &destinations {
+        let mut index = 0;
+        if query(destination, &mut index) == 0 && index != 0 {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn summarize_adapters(rows: &[MIB_IF_ROW2], default_index: Option<u32>) -> Vec<CollectedAdapter> {
     let mut adapters: Vec<CollectedAdapter> = rows
         .iter()
         .filter(|row| {
             row.OperStatus == IfOperStatusUp
                 && row.Type != IF_TYPE_SOFTWARE_LOOPBACK
-                && row.Type != IF_TYPE_TUNNEL
+                && (row.Type != IF_TYPE_TUNNEL || default_index == Some(row.InterfaceIndex))
                 && (row.InterfaceAndOperStatusFlags._bitfield & FILTER_INTERFACE == 0)
         })
         .map(|row| {
@@ -117,6 +156,7 @@ fn summarize_adapters(rows: &[MIB_IF_ROW2]) -> Vec<CollectedAdapter> {
                 name: name.clone(),
                 description: description.clone(),
                 is_hardware: hw_flag && !is_virtual_adapter_name(&name, &description),
+                is_default_egress: default_index == Some(row.InterfaceIndex),
                 counters: NetworkCounters {
                     rx_bytes: row.InOctets,
                     tx_bytes: row.OutOctets,

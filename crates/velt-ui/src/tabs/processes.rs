@@ -44,6 +44,53 @@ impl ProcessColumnWidths {
     }
 }
 
+const KPI_LABEL_OFFSET_X: f32 = 11.0;
+const KPI_LABEL_W: f32 = 41.0;
+const KPI_SPARK_MIN_GAP: f32 = 8.0;
+const KPI_SPARK_MIN_W: f32 = 20.0;
+const KPI_SPARK_MAX_W: f32 = 240.0;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KpiTopLayout {
+    pub(crate) label_rect: Rect,
+    pub(crate) sparkline_rect: Option<Rect>,
+    pub(crate) sample_count: usize,
+}
+
+/// Computes responsive top-row label and sparkline bounds for a process KPI card.
+pub(crate) fn compute_kpi_top_layout(
+    inner_x: f32,
+    card_y: f32,
+    inner_w: f32,
+    card_h: f32,
+) -> KpiTopLayout {
+    let label_w = KPI_LABEL_W.min((inner_w - KPI_LABEL_OFFSET_X).max(0.0));
+    let label_rect = Rect::new(inner_x + KPI_LABEL_OFFSET_X, card_y + 8.0, label_w, 16.0);
+    let left_reserved = KPI_LABEL_OFFSET_X + label_w + KPI_SPARK_MIN_GAP;
+    let available_w = (inner_w - left_reserved).max(0.0);
+    if available_w < KPI_SPARK_MIN_W {
+        return KpiTopLayout {
+            label_rect,
+            sparkline_rect: None,
+            sample_count: 0,
+        };
+    }
+
+    let target_w = (inner_w * 0.42).clamp(KPI_SPARK_MIN_W, KPI_SPARK_MAX_W);
+    let spark_w = target_w.min(available_w).floor();
+    let max_h = (card_h - 48.0).clamp(12.0, 17.0);
+    let spark_h = (12.0 + (spark_w - KPI_SPARK_MIN_W) * 0.024).clamp(12.0, max_h);
+    let spark_y = (card_y + 16.0 - spark_h * 0.5).round();
+    let spark_x = inner_x + inner_w - spark_w;
+    let sample_count = ((spark_w / 6.0).round() as usize).clamp(12, 32);
+
+    KpiTopLayout {
+        label_rect,
+        sparkline_rect: Some(Rect::new(spark_x, spark_y, spark_w, spark_h)),
+        sample_count,
+    }
+}
+
 impl VeltUi {
     pub(crate) fn draw_processes_tab(
         &mut self,
@@ -90,9 +137,8 @@ impl VeltUi {
         {
             let dock_clip = Rect::new(r.x, list_r.y + list_r.h, list_w, dock_h);
             let dock_r = Rect::new(r.x, list_r.y + list_r.h, list_w, 40.0);
-            self.painter.push_clip(dock_clip);
+            let _clip = self.painter.push_clip(dock_clip);
             self.draw_process_context_dock(dock_r, &items[idx].row, is_pro);
-            self.painter.pop_clip();
         }
 
         if anim_drawer_w >= 8.0 {
@@ -224,30 +270,24 @@ impl VeltUi {
 
             let inner_x = cell_r.x + 12.0;
             let inner_w = (cell_r.w - 24.0).max(24.0);
+            let top_layout = compute_kpi_top_layout(inner_x, cell_r.y, inner_w, card_h);
             self.painter
                 .fill_circle(inner_x + 3.5, cell_r.y + 15.5, 3.0, mcol);
             self.painter.draw_text(
                 lbl,
-                Rect::new(inner_x + 11.0, cell_r.y + 8.0, 48.0, 16.0),
+                top_layout.label_rect,
                 FontStyle::Small,
                 TextAlign::Left,
                 t.text_3,
             );
             let (s_vals, s_max) = kpi_series[i];
-            let spark_w = 50.0;
-            if inner_w > 104.0 {
-                let tail = if s_vals.len() > 16 {
-                    &s_vals[s_vals.len() - 16..]
+            if let Some(spark_r) = top_layout.sparkline_rect {
+                let tail = if s_vals.len() > top_layout.sample_count {
+                    &s_vals[s_vals.len() - top_layout.sample_count..]
                 } else {
                     s_vals
                 };
-                self.painter.draw_sparkline(
-                    Rect::new(inner_x + inner_w - spark_w, cell_r.y + 9.0, spark_w, 14.0),
-                    tail,
-                    s_max,
-                    1.5,
-                    mcol,
-                );
+                self.painter.draw_sparkline(spark_r, tail, s_max, 1.5, mcol);
             }
             let val_w = (inner_w * 0.58).max(56.0);
             self.painter.draw_text(
@@ -554,6 +594,43 @@ impl VeltUi {
         }
 
         let seg_r = Rect::new(cols_r.x - 8.0 - 96.0, ctrl_y, 96.0, 26.0);
+        if state.ctrl_frozen && !state.paused {
+            let freeze_w = 122.0;
+            let freeze_x = seg_r.x - 10.0 - freeze_w;
+            if freeze_x >= x + 6.0 {
+                let freeze_r = Rect::new(freeze_x, ctrl_y + 1.0, freeze_w, 24.0);
+                self.painter.fill_rounded_rect(
+                    freeze_r,
+                    12.0,
+                    D2D1_COLOR_F {
+                        r: t.amber.r,
+                        g: t.amber.g,
+                        b: t.amber.b,
+                        a: 0.10,
+                    },
+                );
+                self.painter.stroke_rounded_rect(
+                    freeze_r,
+                    12.0,
+                    1.0,
+                    D2D1_COLOR_F {
+                        r: t.amber.r,
+                        g: t.amber.g,
+                        b: t.amber.b,
+                        a: 0.35,
+                    },
+                );
+                self.painter
+                    .fill_circle(freeze_r.x + 10.0, freeze_r.y + 12.0, 2.5, t.amber);
+                self.painter.draw_text(
+                    "已按住 Ctrl 冻结",
+                    Rect::new(freeze_r.x + 17.0, freeze_r.y, freeze_r.w - 22.0, freeze_r.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    t.text_2,
+                );
+            }
+        }
         self.painter.fill_rounded_rect(seg_r, 7.0, t.track);
         let n_r = Rect::new(seg_r.x + 2.0, seg_r.y + 2.0, 45.0, 22.0);
         let p_r = Rect::new(seg_r.x + 49.0, seg_r.y + 2.0, 45.0, 22.0);
@@ -878,7 +955,7 @@ impl VeltUi {
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(self.list_scroll.viewport);
+        let _clip = self.painter.push_clip(self.list_scroll.viewport);
 
         for (offset_i, item) in items.iter().enumerate().skip(first_idx).take(visible_cnt) {
             let ry = (list_y + 2.0 + (offset_i as f32) * stride - self.list_scroll.offset).round();
@@ -1321,7 +1398,7 @@ impl VeltUi {
                 },
             });
         }
-        self.painter.pop_clip();
+        drop(_clip);
         self.clip_regions_since(
             hit_start,
             dbl_start,
@@ -1337,8 +1414,8 @@ impl VeltUi {
             rect: Rect::new(0.0, 0.0, self.width, self.height),
             action: UiAction::ToggleColMenu,
         });
-        let pop_w = 164.0;
-        let pop_h = 200.0;
+        let pop_w = 168.0;
+        let pop_h = 268.0;
         let pop_x =
             (cols_r.x + cols_r.w - pop_w).clamp(12.0, (self.width - pop_w - 12.0).max(12.0));
         let pop_r = Rect::new(pop_x, cols_r.y + cols_r.h + 4.0, pop_w, pop_h);
@@ -1420,6 +1497,39 @@ impl VeltUi {
                 rect: ir,
                 action: UiAction::ToggleProcCol(idx),
             });
+        }
+
+        let sep2_y = (pop_r.y + 198.0).round() + 0.5;
+        self.painter.draw_line(
+            pop_r.x + 10.0,
+            sep2_y,
+            pop_r.x + pop_w - 10.0,
+            sep2_y,
+            1.0,
+            t.border,
+        );
+        let ops = [
+            (0usize, "运行新任务...", UiAction::OpenRunModal),
+            (1, "重启资源管理器...", UiAction::RequestRestartExplorer),
+        ];
+        for (idx, lbl, action) in ops {
+            let ir = Rect::new(
+                pop_r.x + 6.0,
+                pop_r.y + 204.0 + idx as f32 * 30.0,
+                pop_w - 12.0,
+                28.0,
+            );
+            if ir.contains(self.hover_pos.0, self.hover_pos.1) {
+                self.painter.fill_rounded_rect(ir, 6.0, t.hover);
+            }
+            self.painter.draw_text(
+                lbl,
+                Rect::new(ir.x + 10.0, ir.y, ir.w - 16.0, ir.h),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.hit_regions.push(HitRegion { rect: ir, action });
         }
     }
 
@@ -1652,7 +1762,7 @@ impl VeltUi {
             .unwrap_or(8);
         let core_rows = cores.div_ceil(4);
         let cw = (r.w - 16.0).max(80.0);
-        let content_h = 434.0 + core_rows as f32 * 30.0 + 16.0;
+        let content_h = 466.0 + core_rows as f32 * 30.0 + 16.0;
         self.drawer_scroll.viewport = r;
         self.drawer_scroll.content_h = content_h;
         self.clamp_drawer_scroll(r.h, content_h);
@@ -1660,7 +1770,7 @@ impl VeltUi {
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(r);
+        let _clip = self.painter.push_clip(r);
 
         let mut y = r.y - self.drawer_scroll.offset;
         let mut buf = std::mem::take(&mut self.fmt_buf);
@@ -1741,38 +1851,49 @@ impl VeltUi {
             true,
         );
         y += 44.0;
-        let trust_str = self
+        let trust_ref = self
             .selected_trust
             .as_ref()
             .filter(|(pid, _)| *pid == row.pid)
-            .map(|(_, tr)| match tr.status {
-                SignatureStatus::Verified => "已签名 (可信)",
-                SignatureStatus::Unsigned => "未签名",
-                SignatureStatus::Invalid(_) => "签名异常",
-                SignatureStatus::Unknown => "未知",
-            })
-            .unwrap_or("检测中...");
+            .map(|(_, tr)| tr);
         self.draw_kv(
             Rect::new(r.x, y, c2_w, 34.0),
             "启动时间 / 已运行",
             &self.process_time_text,
             true,
         );
+        let arch_str = if row.arch.is_empty() {
+            "—"
+        } else {
+            &row.arch
+        };
+        let trust_fmt = match trust_ref {
+            Some(tr) => match (&tr.status, tr.signer.as_deref()) {
+                (SignatureStatus::Verified, Some(signer)) => {
+                    format_text(&mut buf, format_args!("{arch_str} · 已签名 ({signer})"))
+                }
+                (SignatureStatus::Verified, None) => {
+                    format_text(&mut buf, format_args!("{arch_str} · 已签名 (可信)"))
+                }
+                (SignatureStatus::Unsigned, _) => {
+                    format_text(&mut buf, format_args!("{arch_str} · 未签名"))
+                }
+                (SignatureStatus::Invalid(_), Some(signer)) => {
+                    format_text(&mut buf, format_args!("{arch_str} · 签名异常 ({signer})"))
+                }
+                (SignatureStatus::Invalid(_), None) => {
+                    format_text(&mut buf, format_args!("{arch_str} · 签名异常"))
+                }
+                (SignatureStatus::Unknown, _) => {
+                    format_text(&mut buf, format_args!("{arch_str} · 未知"))
+                }
+            },
+            None => format_text(&mut buf, format_args!("{arch_str} · 检测中...")),
+        };
         self.draw_kv(
             Rect::new(r.x + c2_w, y, c2_w, 34.0),
             "架构 / 数字签名",
-            format_text(
-                &mut buf,
-                format_args!(
-                    "{} · {}",
-                    if row.arch.is_empty() {
-                        "—"
-                    } else {
-                        &row.arch
-                    },
-                    trust_str
-                ),
-            ),
+            trust_fmt,
             false,
         );
         self.fmt_buf = buf;
@@ -1842,7 +1963,26 @@ impl VeltUi {
             TextAlign::Left,
             t.text_2,
         );
-        y += 68.0;
+        y += 64.0;
+
+        let hash_btn_w = ((cw - 8.0) * 0.5).max(88.0);
+        let sha_r = Rect::new(r.x, y, hash_btn_w, 24.0);
+        let vt_r = Rect::new(r.x + hash_btn_w + 8.0, y, hash_btn_w, 24.0);
+        self.draw_outline_btn(
+            sha_r,
+            "复制 SHA-256",
+            false,
+            false,
+            UiAction::CopyProcessSha256Pid(row.pid),
+        );
+        self.draw_outline_btn(
+            vt_r,
+            "查询文件哈希",
+            false,
+            false,
+            UiAction::LookupProcessFileHashPid(row.pid),
+        );
+        y += 36.0;
 
         let cur_prio = self
             .selected_detail
@@ -1966,7 +2106,7 @@ impl VeltUi {
                 action: UiAction::ToggleCoreAffinity(c),
             });
         }
-        self.painter.pop_clip();
+        drop(_clip);
         self.clip_regions_since(hit_start, dbl_start, rclick_start, r);
         self.draw_drawer_scrollbar(r, content_h);
         self.label_buf = label_buf;
@@ -2005,7 +2145,7 @@ impl VeltUi {
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(r);
+        let _clip = self.painter.push_clip(r);
 
         let mut y = (r.y - self.drawer_scroll.offset).round();
         if y + 16.0 >= r.y && y <= r.y + r.h {
@@ -2134,7 +2274,7 @@ impl VeltUi {
             }
         }
 
-        self.painter.pop_clip();
+        drop(_clip);
         self.clip_regions_since(hit_start, dbl_start, rclick_start, r);
         self.draw_drawer_scrollbar(r, content_h);
     }
@@ -2182,7 +2322,7 @@ impl VeltUi {
         let first_idx = (self.drawer_scroll.offset / stride).floor().max(0.0) as usize;
         let visible_cnt = ((list_r.h / stride).ceil() as usize) + 2;
 
-        self.painter.push_clip(list_r);
+        let _clip = self.painter.push_clip(list_r);
         for (idx, m) in self
             .selected_modules
             .iter()
@@ -2215,7 +2355,72 @@ impl VeltUi {
                 t.text_3,
             );
         }
-        self.painter.pop_clip();
+        drop(_clip);
         self.draw_drawer_scrollbar(list_r, content_h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kpi_inner_w_for_window(win_w: f32) -> f32 {
+        let content_w = (win_w - SIDEBAR_W).max(200.0);
+        let pad_x = 16.0;
+        let gap = 10.0;
+        let card_w = ((content_w - pad_x * 2.0 - gap * 3.0) / 4.0)
+            .max(60.0)
+            .floor();
+        (card_w - 24.0).max(24.0)
+    }
+
+    #[test]
+    fn kpi_sparkline_scales_monotonically_and_never_overlaps_across_viewports() {
+        let viewports = [720.0_f32, 960.0, 1280.0, 1920.0, 2560.0];
+        let mut prev_w = 0.0_f32;
+        let inner_x = 12.0_f32;
+        let card_y = 6.0_f32;
+        let card_h = (KPI_H - 12.0).max(60.0);
+
+        for win_w in viewports {
+            let inner_w = kpi_inner_w_for_window(win_w);
+            let layout = compute_kpi_top_layout(inner_x, card_y, inner_w, card_h);
+            let spark = layout
+                .sparkline_rect
+                .unwrap_or_else(|| panic!("expected sparkline at window width {win_w}"));
+
+            assert!(
+                spark.w > prev_w,
+                "sparkline width should grow monotonically: {prev_w} -> {} at {win_w}",
+                spark.w
+            );
+            prev_w = spark.w;
+
+            let label_right = layout.label_rect.x + layout.label_rect.w;
+            assert!(
+                spark.x >= label_right + KPI_SPARK_MIN_GAP - 0.01,
+                "sparkline overlaps or crowds label at {win_w}: label_right={label_right}, spark_x={}",
+                spark.x
+            );
+            assert!(
+                (spark.x + spark.w - (inner_x + inner_w)).abs() < 0.01,
+                "sparkline should align to card right padding at {win_w}"
+            );
+            assert!(
+                spark.y >= card_y + 6.0 && spark.y + spark.h <= card_y + 26.0,
+                "sparkline should stay cleanly in top row above value text at {win_w}"
+            );
+            assert!(
+                (12.0..=17.0).contains(&spark.h),
+                "sparkline height out of range at {win_w}: {}",
+                spark.h
+            );
+        }
+
+        let ultra_narrow = compute_kpi_top_layout(inner_x, card_y, 50.0, card_h);
+        assert!(
+            ultra_narrow.sparkline_rect.is_none(),
+            "sparkline must hide gracefully when inner_w is too narrow"
+        );
     }
 }

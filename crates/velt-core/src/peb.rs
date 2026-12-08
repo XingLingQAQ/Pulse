@@ -87,7 +87,9 @@ fn read_remote_unicode_string(handle: HANDLE, addr: usize) -> Result<String, Cor
     let mut bytes = vec![0u8; byte_len];
     read_remote_bytes(handle, us.buffer, &mut bytes)?;
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| u16::from_le_bytes([p[0], p[1]]))
         .collect();
     Ok(decode_utf16_nul(&units))
@@ -222,7 +224,9 @@ pub fn inspect_process_env(pid: u32) -> Result<ProcessEnvInfo, CoreError> {
         let mut bytes = vec![0u8; env_size];
         if read_remote_bytes(handle, env_ptr, &mut bytes).is_ok() {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| u16::from_le_bytes([p[0], p[1]]))
                 .collect();
             parse_env_block(&units)

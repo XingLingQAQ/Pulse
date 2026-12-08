@@ -40,6 +40,95 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[test]
+fn per_nic_updates_and_warmed_network_frames_do_not_allocate()
+-> Result<(), Box<dyn std::error::Error>> {
+    use velt_core::{NetworkAdapterSample, SystemSnapshot, SystemSummary};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    // SAFETY: STATIC is built in; this test owns the hidden window until all paint calls finish.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            windows::core::w!("STATIC"),
+            windows::core::w!("Velt NIC allocation test"),
+            WS_POPUP,
+            0,
+            0,
+            1240,
+            780,
+            None,
+            None,
+            None,
+            None,
+        )?
+    };
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = AppState::new();
+        let sample = Arc::new(SystemSnapshot {
+            timestamp_ms: 1000,
+            summary: SystemSummary {
+                net_adapters: (1..=3)
+                    .map(|luid| NetworkAdapterSample {
+                        luid,
+                        name: format!("网卡 {luid}"),
+                        description: "网络适配器".into(),
+                        is_hardware: luid < 3,
+                        is_default_egress: luid == 3,
+                        rx_bytes_per_sec: luid * 65536,
+                        tx_bytes_per_sec: luid * 32768,
+                        link_speed_bps: 1_000_000_000,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            processes: Vec::new(),
+            ports: Vec::new(),
+        });
+        state.apply_snapshot(sample.clone());
+        let samples: Vec<_> = (2..=126)
+            .map(|second| {
+                let mut next = (*sample).clone();
+                next.timestamp_ms = second * 1000;
+                Arc::new(next)
+            })
+            .collect();
+        COUNT.with(|count| count.set(Some(0)));
+        for next in &samples {
+            state.apply_snapshot(next.clone());
+        }
+        let allocations = COUNT.with(|count| count.replace(None)).unwrap_or(0);
+        assert_eq!(allocations, 0, "steady per-NIC history updates");
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 780, 96);
+        ui.set_active_tab(ActiveTab::Performance);
+        ui.active_metric = PerfMetric::Network;
+        for theme in [Theme::light(), Theme::dark()] {
+            ui.theme = theme;
+            for selected in [None, Some(1), Some(3), Some(2), Some(1), Some(999)] {
+                state.select_net_adapter(selected);
+                ui.paint(hwnd, &state);
+                ui.paint(hwnd, &state);
+                COUNT.with(|count| count.set(Some(0)));
+                for _ in 0..3 {
+                    ui.paint(hwnd, &state);
+                }
+                let allocations = COUNT.with(|count| count.replace(None)).unwrap_or(0);
+                assert_eq!(
+                    allocations, 0,
+                    "network frames after selecting {selected:?}"
+                );
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: rendering has finished and this test owns hwnd.
+    unsafe {
+        DestroyWindow(hwnd)?;
+    }
+    result
+}
+
+#[test]
 fn warmed_frames_do_not_allocate_rust_heap_storage() -> Result<(), Box<dyn std::error::Error>> {
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
     // SAFETY: STATIC is built in; this test owns the hidden render window.

@@ -607,6 +607,27 @@ pub fn run_new_task(command: &str, as_admin: bool) -> Result<(), CoreError> {
     Ok(())
 }
 
+pub fn explorer_pids(processes: &[ProcessSample]) -> Vec<u32> {
+    processes
+        .iter()
+        .filter(|p| p.pid > 4 && p.name.eq_ignore_ascii_case("explorer.exe"))
+        .map(|p| p.pid)
+        .collect()
+}
+
+pub fn restart_explorer(pids: &[u32]) -> Result<(), CoreError> {
+    for &pid in pids {
+        match terminate_process(pid) {
+            Ok(()) | Err(CoreError::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    if !pids.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    run_new_task("explorer.exe", false)
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProcessMeta {
     pub exe_path: Arc<str>,

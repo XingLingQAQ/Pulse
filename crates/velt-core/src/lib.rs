@@ -53,11 +53,11 @@ pub use peb::{ProcessEnvInfo, inspect_process_env};
 pub use ports::{ListeningPort, PortProtocol, disconnect_tcp_port_connections};
 pub use process::{
     ModuleInfo, PriorityClass, ProcessDetail, ProcessHandleItem, ThreadInfo, ThreadState,
-    default_minidump_path, empty_working_set, inspect_process, inspect_process_for_instance,
-    inspect_process_handles, inspect_process_handles_for_instance, inspect_process_modules,
-    inspect_process_modules_for_instance, inspect_process_threads,
-    inspect_process_threads_for_instance, resume_process, resume_thread, run_new_task,
-    set_efficiency_mode, set_process_affinity, set_process_priority, suspend_process,
+    default_minidump_path, empty_working_set, explorer_pids, inspect_process,
+    inspect_process_for_instance, inspect_process_handles, inspect_process_handles_for_instance,
+    inspect_process_modules, inspect_process_modules_for_instance, inspect_process_threads,
+    inspect_process_threads_for_instance, restart_explorer, resume_process, resume_thread,
+    run_new_task, set_efficiency_mode, set_process_affinity, set_process_priority, suspend_process,
     suspend_thread, terminate_process_tree, trim_current_working_set, write_minidump,
 };
 pub use rules::{
@@ -80,7 +80,9 @@ pub use startup::{
     StartupItem, StartupSource, add_startup_item, format_startup_command, list_startup_items,
     remove_startup_item, set_startup_enabled, startup_name_from_path,
 };
-pub use trust::{SignatureStatus, TrustReport, verify_process_trust};
+pub use trust::{
+    SignatureStatus, TrustReport, compute_file_sha256, verify_process_trust, virustotal_file_url,
+};
 pub use updater::{
     ReleaseInfo, SemVer, check_latest_release, download_and_apply_update, is_newer_version,
     parse_semver,
@@ -267,6 +269,8 @@ pub struct NetworkAdapterSample {
     pub name: String,
     pub description: String,
     pub is_hardware: bool,
+    /// Selected by the current default route, independently of the viewed adapter.
+    pub is_default_egress: bool,
     pub rx_bytes_per_sec: u64,
     pub tx_bytes_per_sec: u64,
     pub link_speed_bps: u64,
@@ -596,6 +600,7 @@ impl SystemCollector {
                 name: adapter.name,
                 description: adapter.description,
                 is_hardware: adapter.is_hardware,
+                is_default_egress: adapter.is_default_egress,
                 rx_bytes_per_sec,
                 tx_bytes_per_sec,
                 link_speed_bps: adapter.link_speed_bps,

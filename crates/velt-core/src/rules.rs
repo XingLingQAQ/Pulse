@@ -268,6 +268,8 @@ pub enum PaletteCommand {
     FlushDns,
     SetThemeDark(bool),
     Elevate,
+    RunTask,
+    RestartExplorer,
     FuzzyJump(String),
 }
 
@@ -331,6 +333,9 @@ pub fn parse_palette_command(input: &str) -> PaletteCommand {
             _ => PaletteCommand::FuzzyJump(trimmed.to_owned()),
         },
         "elevate" => PaletteCommand::Elevate,
+        "run" => PaletteCommand::RunTask,
+        "restart" if rest.eq_ignore_ascii_case("explorer") => PaletteCommand::RestartExplorer,
+        "explorer" => PaletteCommand::RestartExplorer,
         _ => PaletteCommand::FuzzyJump(trimmed.to_owned()),
     }
 }
@@ -455,5 +460,14 @@ mod tests {
             PaletteCommand::CleanMemory { deep: true }
         );
         assert_eq!(parse_palette_command("flush dns"), PaletteCommand::FlushDns);
+        assert_eq!(parse_palette_command("run"), PaletteCommand::RunTask);
+        assert_eq!(
+            parse_palette_command("restart explorer"),
+            PaletteCommand::RestartExplorer
+        );
+        assert_eq!(
+            parse_palette_command("explorer"),
+            PaletteCommand::RestartExplorer
+        );
     }
 }

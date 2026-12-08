@@ -66,13 +66,16 @@ impl VeltUi {
                         ),
                         format!(
                             "{:.1} MB/s",
-                            (s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f64
-                                / (1024.0 * 1024.0)
+                            state
+                                .active_net_history()
+                                .map_or(0.0, |h| h.rx.latest() + h.tx.latest())
                         ),
-                        if s.net_adapter_name.is_empty() {
-                            "IP Helper".to_owned()
+                        if let Some(adapter) = state.active_net_adapter() {
+                            adapter.name.clone()
+                        } else if state.selected_net_adapter.is_some() {
+                            "所选网卡已断开".to_owned()
                         } else {
-                            s.net_adapter_name.clone()
+                            "全部活动网卡".to_owned()
                         },
                         gpu_v,
                         gpu_sub,
@@ -220,7 +223,22 @@ impl VeltUi {
                     PerfMetric::Cpu => (state.cpu_history.copy_values(&mut spark_buf), 100.0),
                     PerfMetric::Memory => (state.mem_history.copy_values(&mut spark_buf), 100.0),
                     PerfMetric::Disk => (state.disk_history.copy_values(&mut spark_buf), 50.0),
-                    PerfMetric::Network => (state.net_history.copy_values(&mut spark_buf), 10.0),
+                    PerfMetric::Network => {
+                        let values = if let Some(history) = state.active_net_history() {
+                            let mut tx = [0.0; 60];
+                            let len = history.rx.copy_values(&mut spark_buf).len();
+                            for (rx, tx) in
+                                spark_buf.iter_mut().zip(history.tx.copy_values(&mut tx))
+                            {
+                                *rx += tx;
+                            }
+                            &spark_buf[..len]
+                        } else {
+                            &[][..]
+                        };
+                        let peak = values.iter().copied().fold(0.0_f32, f32::max);
+                        (values, network_chart_max(peak))
+                    }
                     PerfMetric::Gpu => (state.gpu_history.copy_values(&mut spark_buf), 100.0),
                     PerfMetric::History => (&[][..], 100.0),
                 };
@@ -390,40 +408,35 @@ impl VeltUi {
                     (title, big, vals, (peak * 1.2).max(4.0), stats)
                 }
                 PerfMetric::Network => {
-                    let vals = state.net_history.copy_values(&mut series_buf);
-                    let peak = vals.iter().copied().fold(1.0_f32, f32::max);
+                    let history = state.active_net_history();
+                    let vals = history.map_or(&[][..], |h| h.rx.copy_values(&mut series_buf));
+                    let mut tx_buf = [0.0; 60];
+                    let tx = history.map_or(&[][..], |h| h.tx.copy_values(&mut tx_buf));
+                    let peak = vals.iter().chain(tx).copied().fold(0.0_f32, f32::max);
                     let s = state.latest.as_ref().map(|x| &x.summary);
-                    let title = s
-                        .map(|x| {
-                            if x.net_adapter_name.is_empty() {
-                                "网络".to_owned()
-                            } else {
-                                format!("网络 · {}", x.net_adapter_name)
-                            }
-                        })
-                        .unwrap_or_else(|| "网络".to_owned());
-                    let big = format!("{:.1} MB/s", state.net_history.latest());
+                    let adapter = state.active_net_adapter();
+                    let title = if let Some(a) = adapter {
+                        format!("网络 · {}", a.name)
+                    } else if state.selected_net_adapter.is_some() {
+                        "网络 · 所选网卡已断开".to_owned()
+                    } else {
+                        "网络 · 全部网卡".to_owned()
+                    };
+                    let rx_latest = history.map_or(0.0, |h| h.rx.latest());
+                    let tx_latest = history.map_or(0.0, |h| h.tx.latest());
+                    let big = format!("{:.1} MB/s", rx_latest + tx_latest);
                     let stats = if let Some(x) = s {
-                        let fourth = if self.selected_net_adapter.is_some() {
-                            ("链路速率", format_link_speed(x.net_link_speed_bps))
+                        let fourth = if state.selected_net_adapter.is_some() {
+                            (
+                                "链路速率",
+                                format_link_speed(adapter.map_or(0, |a| a.link_speed_bps)),
+                            )
                         } else {
                             ("活动网卡", format!("{} 个", x.net_adapters.len()))
                         };
                         [
-                            (
-                                "接收",
-                                format!(
-                                    "{:.2} MB/s",
-                                    x.net_rx_bytes_per_sec as f64 / (1024.0 * 1024.0)
-                                ),
-                            ),
-                            (
-                                "发送",
-                                format!(
-                                    "{:.2} MB/s",
-                                    x.net_tx_bytes_per_sec as f64 / (1024.0 * 1024.0)
-                                ),
-                            ),
+                            ("接收", format!("{rx_latest:.2} MB/s")),
+                            ("发送", format!("{tx_latest:.2} MB/s")),
                             ("60s 峰值", format!("{peak:.2} MB/s")),
                             fourth,
                         ]
@@ -435,7 +448,7 @@ impl VeltUi {
                             ("活动网卡", "—".into()),
                         ]
                     };
-                    (title, big, vals, (peak * 1.2).max(2.0), stats)
+                    (title, big, vals, network_chart_max(peak), stats)
                 }
                 PerfMetric::Gpu => {
                     let vals = state.active_gpu_history().copy_values(&mut series_buf);
@@ -526,13 +539,14 @@ impl VeltUi {
         };
         let mut series_buf = [0.0; 60];
         let series = match self.active_metric {
-            PerfMetric::Cpu => &state.cpu_history,
-            PerfMetric::Memory => &state.mem_history,
-            PerfMetric::Disk => state.active_disk_history(),
-            PerfMetric::Network => &state.net_history,
-            _ => state.active_gpu_history(),
-        }
-        .copy_values(&mut series_buf);
+            PerfMetric::Cpu => state.cpu_history.copy_values(&mut series_buf),
+            PerfMetric::Memory => state.mem_history.copy_values(&mut series_buf),
+            PerfMetric::Disk => state.active_disk_history().copy_values(&mut series_buf),
+            PerfMetric::Network => state
+                .active_net_history()
+                .map_or(&[][..], |h| h.rx.copy_values(&mut series_buf)),
+            _ => state.active_gpu_history().copy_values(&mut series_buf),
+        };
         if self.active_metric == PerfMetric::Cpu {
             let s = state.latest.as_ref().map(|x| &x.summary);
             let logical_cpus = s
@@ -676,7 +690,7 @@ impl VeltUi {
                 TextAlign::Left,
                 t.text_1,
             );
-            let net_sub = if self.selected_net_adapter.is_some() {
+            let net_sub = if state.selected_net_adapter.is_some() {
                 "最近 60 秒 · 单网卡视图"
             } else {
                 "最近 60 秒 · 全部活动网卡"
@@ -1039,7 +1053,7 @@ impl VeltUi {
                 self.list_scroll.content_h = grid_h;
                 self.clamp_list_scroll(chart_r.h, grid_h);
 
-                self.painter.push_clip(chart_r);
+                let _clip = self.painter.push_clip(chart_r);
                 let first =
                     (self.list_scroll.offset / (cell_h + gap)).floor().max(0.0) as usize * cols;
                 let count = ((chart_r.h / (cell_h + gap)).ceil() as usize + 2) * cols;
@@ -1097,7 +1111,6 @@ impl VeltUi {
                         );
                     }
                 }
-                self.painter.pop_clip();
             }
         } else {
             let mkind = match self.active_metric {
@@ -1115,11 +1128,13 @@ impl VeltUi {
             } else {
                 0.11
             };
+            let is_network = self.active_metric == PerfMetric::Network;
+            let legend_h = if is_network { 20.0 } else { 0.0 };
             let plot_r = Rect::new(
                 chart_r.x + 12.0,
-                chart_r.y + 10.0,
+                chart_r.y + 10.0 + legend_h,
                 chart_r.w - 24.0,
-                chart_r.h - 20.0,
+                chart_r.h - 20.0 - legend_h,
             );
             self.painter.draw_area_chart(
                 0,
@@ -1136,7 +1151,50 @@ impl VeltUi {
                     grid: t.border,
                 },
             );
-            if let Some(&last_v) = series.last() {
+            if is_network {
+                let mut tx_buf = [0.0; 60];
+                let tx = state
+                    .active_net_history()
+                    .map_or(&[][..], |h| h.tx.copy_values(&mut tx_buf));
+                self.painter.draw_area_chart(
+                    1,
+                    state
+                        .view_rev
+                        .wrapping_mul(8)
+                        .wrapping_add(PerfMetric::Network as u64),
+                    plot_r,
+                    tx,
+                    max_val,
+                    ChartColors {
+                        stroke: t.text_2,
+                        fill: fade_color(t.text_2, 0.0),
+                        grid: fade_color(t.border, 0.0),
+                    },
+                );
+                for (index, (label, color)) in [("接收", stroke_col), ("发送", t.text_2)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let x = chart_r.x + 14.0 + index as f32 * 72.0;
+                    let y = chart_r.y + 14.0;
+                    self.painter
+                        .draw_line(x, y + 4.0, x + 16.0, y + 4.0, 1.6, color);
+                    self.painter.draw_text(
+                        label,
+                        Rect::new(x + 22.0, y - 4.0, 40.0, 16.0),
+                        FontStyle::Small,
+                        TextAlign::Left,
+                        t.text_2,
+                    );
+                }
+                self.painter.draw_text(
+                    format_text(&mut self.fmt_buf, format_args!("{max_val:.2} MB/s")),
+                    Rect::new(chart_r.x + chart_r.w - 124.0, chart_r.y + 10.0, 110.0, 16.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Right,
+                    t.text_3,
+                );
+            } else if let Some(&last_v) = series.last() {
                 let mv = max_val.max(1.0);
                 let py = plot_r.y + plot_r.h - (last_v.clamp(0.0, mv) / mv) * plot_r.h;
                 let px_end = plot_r.x + plot_r.w;
@@ -1275,7 +1333,7 @@ impl VeltUi {
             self.draw_outline_btn(
                 all_r,
                 "全部网卡",
-                self.selected_net_adapter.is_none(),
+                state.selected_net_adapter.is_none(),
                 false,
                 UiAction::SelectNetAdapter(None),
             );
@@ -1306,7 +1364,7 @@ impl VeltUi {
                 self.list_scroll.viewport = list_r;
                 self.list_scroll.content_h = content_h;
                 self.clamp_list_scroll(list_r.h, content_h);
-                self.painter.push_clip(list_r);
+                let _clip = self.painter.push_clip(list_r);
                 let overlay_open = self.any_overlay_open();
                 for (idx, adapter) in adapters.iter().enumerate() {
                     let ry =
@@ -1315,7 +1373,7 @@ impl VeltUi {
                     if rr.y + rr.h < list_r.y || rr.y > list_r.y + list_r.h {
                         continue;
                     }
-                    let selected = self.selected_net_adapter == Some(adapter.luid);
+                    let selected = state.selected_net_adapter == Some(adapter.luid);
                     let hovered = !overlay_open && rr.contains(self.hover_pos.0, self.hover_pos.1);
                     if selected {
                         self.painter.fill_rounded_rect(rr, 7.0, t.nav_active);
@@ -1338,7 +1396,9 @@ impl VeltUi {
                     let rates_w = 184.0;
                     let link_w = if rr.w > 520.0 { 72.0 } else { 0.0 };
                     let kind_w = 34.0;
-                    let left_avail = (rr.w - 28.0 - rates_w - link_w - kind_w - 16.0).max(80.0);
+                    let badge_w = if adapter.is_default_egress { 64.0 } else { 0.0 };
+                    let left_avail =
+                        (rr.w - 28.0 - rates_w - link_w - kind_w - badge_w - 16.0).max(40.0);
                     let show_desc = left_avail > 240.0
                         && !adapter.description.is_empty()
                         && adapter.description != adapter.name;
@@ -1371,13 +1431,30 @@ impl VeltUi {
                     );
                     if show_desc {
                         let desc_x = rr.x + 26.0 + name_w + 6.0 + kind_w + 4.0;
-                        let desc_w = (rr.w - rates_w - link_w - (desc_x - rr.x) - 10.0).max(40.0);
+                        let desc_w =
+                            (rr.w - rates_w - link_w - badge_w - (desc_x - rr.x) - 10.0).max(40.0);
                         self.painter.draw_text(
                             &adapter.description,
                             Rect::new(desc_x, rr.y + 7.0, desc_w, 16.0),
                             FontStyle::Small,
                             TextAlign::Left,
                             t.text_3,
+                        );
+                    }
+                    if adapter.is_default_egress {
+                        let badge = Rect::new(
+                            rr.x + rr.w - rates_w - link_w - badge_w - 12.0,
+                            rr.y + 6.0,
+                            58.0,
+                            18.0,
+                        );
+                        self.painter.fill_rounded_rect(badge, 4.0, t.track);
+                        self.painter.draw_text(
+                            "默认出口",
+                            badge,
+                            FontStyle::Small,
+                            TextAlign::Center,
+                            t.text_2,
                         );
                     }
                     if link_w > 0.0 {
@@ -1409,7 +1486,6 @@ impl VeltUi {
                         action: UiAction::SelectNetAdapter(Some(adapter.luid)),
                     });
                 }
-                self.painter.pop_clip();
             }
         }
         self.perf_text = Some((title, big_val, max_val, stats));

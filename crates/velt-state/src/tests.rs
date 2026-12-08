@@ -5,6 +5,190 @@ use velt_core::SystemSummary;
 
 use super::*;
 
+fn nic(luid: u64, rx: u64, tx: u64, hardware: bool) -> NetworkAdapterSample {
+    NetworkAdapterSample {
+        luid,
+        name: format!("网卡 {luid}"),
+        description: String::new(),
+        is_hardware: hardware,
+        is_default_egress: false,
+        rx_bytes_per_sec: rx,
+        tx_bytes_per_sec: tx,
+        link_speed_bps: 1_000_000_000,
+    }
+}
+
+fn network_snapshot(adapters: Vec<NetworkAdapterSample>) -> Arc<SystemSnapshot> {
+    Arc::new(SystemSnapshot {
+        timestamp_ms: 1_000,
+        summary: SystemSummary {
+            net_adapters: adapters,
+            ..Default::default()
+        },
+        processes: Vec::new(),
+        ports: Vec::new(),
+    })
+}
+
+#[test]
+fn nic_histories_wrap_independently_and_switch_without_new_samples() {
+    const MB: u64 = 1024 * 1024;
+    let mut state = AppState::new();
+    assert!(state.net_histories.is_empty());
+    assert!(state.active_net_history().unwrap().rx.is_empty());
+    for i in 0..125 {
+        let mut sample = network_snapshot(vec![
+            nic(11, i * MB, 2 * i * MB, true),
+            nic(22, 3 * i * MB, i * MB, true),
+        ]);
+        let snapshot = Arc::get_mut(&mut sample).unwrap();
+        snapshot.timestamp_ms = (i + 1) * 1000;
+        if i % 2 == 0 {
+            snapshot.summary.net_adapters.reverse();
+        }
+        state.apply_snapshot(sample);
+    }
+    for (luid, rx_factor, tx_factor) in [(11, 1, 2), (22, 3, 1), (11, 1, 2)] {
+        state.select_net_adapter(Some(luid));
+        let history = state.active_net_history().unwrap();
+        assert_eq!(
+            history.rx.to_vec(),
+            (65..125)
+                .map(|i| (i * rx_factor) as f32)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            history.tx.to_vec(),
+            (65..125)
+                .map(|i| (i * tx_factor) as f32)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(state.active_net_adapter().unwrap().luid, luid);
+    }
+    let revision = state.view_rev;
+    state.select_net_adapter(Some(11));
+    assert_eq!(state.view_rev, revision);
+    state.select_net_adapter(None);
+    assert_eq!(state.view_rev, revision + 1);
+    let all = state.active_net_history().unwrap();
+    assert_eq!(all.rx.latest(), 496.0);
+    assert_eq!(all.tx.latest(), 372.0);
+}
+
+#[test]
+fn nic_history_lifecycle_handles_rename_removal_and_reconnection() {
+    let mut state = AppState::new();
+    state.apply_snapshot(network_snapshot(vec![nic(1, 1024, 2048, true)]));
+    let mut renamed = nic(1, 0, 0, true);
+    renamed.name = "新名称".into();
+    let mut next = network_snapshot(vec![renamed, nic(2, 4096, 0, false)]);
+    Arc::get_mut(&mut next).unwrap().timestamp_ms = 2000;
+    state.apply_snapshot(next);
+    assert_eq!(state.net_histories[&1].rx.to_vec(), vec![1.0 / 1024.0, 0.0]);
+    assert_eq!(state.net_histories[&2].rx.len(), 1);
+    state.select_net_adapter(Some(1));
+    state.apply_snapshot(network_snapshot(vec![nic(2, 0, 0, false)]));
+    assert_eq!(state.net_histories.len(), 1);
+    assert!(state.active_net_history().is_none());
+    assert!(state.active_net_adapter().is_none());
+    state.apply_snapshot(network_snapshot(vec![nic(1, 0, 1024, true)]));
+    assert_eq!(state.active_net_history().unwrap().rx.to_vec(), vec![0.0]);
+    assert_eq!(
+        state.active_net_history().unwrap().tx.to_vec(),
+        vec![1.0 / 1024.0]
+    );
+    state.apply_snapshot(network_snapshot(vec![]));
+    assert!(state.net_histories.is_empty());
+}
+
+#[test]
+fn nic_histories_pause_and_skip_pending_telemetry() {
+    let mut state = AppState::new();
+    let sample = network_snapshot(vec![nic(1, 1024, 2048, true)]);
+    let mut pending = (*sample).clone();
+    pending.summary.telemetry_pending = true;
+    state.apply_snapshot(Arc::new(pending.clone()));
+    assert!(state.net_histories.is_empty());
+    state.apply_snapshot(sample.clone());
+    state.paused = true;
+    state.select_net_adapter(Some(1));
+    state.apply_snapshot(network_snapshot(vec![]));
+    assert_eq!(state.active_net_history().unwrap().rx.len(), 1);
+    state.paused = false;
+    pending.summary.net_adapters.clear();
+    state.apply_snapshot(Arc::new(pending));
+    assert_eq!(state.net_histories[&1].rx.len(), 1);
+    let mut resumed = (*sample).clone();
+    resumed.timestamp_ms = 2000;
+    state.apply_snapshot(Arc::new(resumed));
+    assert_eq!(state.net_histories[&1].rx.len(), 2);
+}
+
+#[test]
+fn nic_histories_keep_sixty_seconds_at_half_one_and_two_second_cadences() {
+    for interval in [500, 1000, 2000] {
+        let mut history = NetworkHistory::default();
+        for timestamp in (0..=120_000).step_by(interval) {
+            history.push(timestamp, timestamp * 1024, timestamp * 2048);
+        }
+        let expected: Vec<f32> = (61..=120)
+            .map(|second| {
+                let sample_ms = if interval == 2000 {
+                    (second + 1) / 2 * 2000
+                } else {
+                    second * 1000
+                        + if interval == 500 && second < 120 {
+                            500
+                        } else {
+                            0
+                        }
+                };
+                sample_ms as f32 / 1024.0
+            })
+            .collect();
+        assert_eq!(history.rx.to_vec(), expected);
+        assert_eq!(
+            history.tx.to_vec(),
+            expected.iter().map(|x| x * 2.0).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn nic_history_updates_current_second_and_bounds_long_gaps() {
+    let mut history = NetworkHistory::default();
+    history.push(1000, 0, 0);
+    history.push(1500, 1024, 2048);
+    assert_eq!(history.rx.to_vec(), vec![1.0 / 1024.0]);
+    assert_eq!(history.tx.to_vec(), vec![2.0 / 1024.0]);
+    history.push(3_600_000, 4096, 8192);
+    assert_eq!(history.rx.to_vec(), vec![4.0 / 1024.0; 60]);
+    assert_eq!(history.tx.to_vec(), vec![8.0 / 1024.0; 60]);
+}
+
+#[test]
+fn all_nic_history_avoids_virtual_double_counting_and_saturates_each_direction() {
+    let mut state = AppState::new();
+    state.apply_snapshot(network_snapshot(vec![
+        nic(1, u64::MAX, 2, true),
+        nic(2, 2, u64::MAX, true),
+        nic(3, 1024, 2048, false),
+    ]));
+    let max = u64::MAX as f32 / (1024.0 * 1024.0);
+    assert_eq!(state.net_all_history.rx.latest(), max);
+    assert_eq!(state.net_all_history.tx.latest(), max);
+    assert_eq!(state.net_histories[&3].rx.latest(), 1.0 / 1024.0);
+    state.apply_snapshot(network_snapshot(vec![
+        nic(3, 1024, 2048, false),
+        nic(4, 1024, 0, false),
+    ]));
+    assert_eq!(state.net_all_history.rx.latest(), 2.0 / 1024.0);
+    assert_eq!(state.net_all_history.tx.latest(), 2.0 / 1024.0);
+    state.apply_snapshot(network_snapshot(vec![]));
+    assert_eq!(state.net_all_history.rx.latest(), 0.0);
+    assert_eq!(state.net_all_history.tx.latest(), 0.0);
+}
+
 #[test]
 fn ring_copy_reuses_caller_storage_and_preserves_wrapped_order() {
     let mut ring = RingBuffer::<3>::new();
@@ -682,11 +866,19 @@ fn collector_publishes_before_notification_and_stops_without_waiting_for_interva
         shared,
         60_000,
         Box::new(move || {
-            let _ = sender.send(observer.load().is_some());
+            let _ = sender.send(observer.load().map(|s| s.summary.telemetry_pending));
         }),
     )
     .unwrap();
-    assert!(receiver.recv_timeout(Duration::from_secs(10)).unwrap());
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Some(true)
+    );
+    // Measure wakeup from the sampling wait, after telemetry initialization finishes.
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Some(false)
+    );
     let start = Instant::now();
     collector.stop();
     collector.stop();
@@ -1273,4 +1465,95 @@ fn telemetry_pending_snapshot_does_not_push_fake_history_samples() {
     assert_eq!(app.cpu_history.len(), 1);
     assert_eq!(app.disk_history.len(), 1);
     assert_eq!(app.gpu_history.len(), 1);
+}
+
+#[test]
+fn ctrl_frozen_defers_snapshots_until_unfrozen_without_dropping_latest() {
+    let mut app = AppState::new();
+    app.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 1000,
+        summary: velt_core::SystemSummary::default(),
+        processes: vec![process(10, "first.exe", 1024, 1.0)],
+        ports: Vec::new(),
+    }));
+    let rev_before = app.view_rev;
+
+    assert!(app.set_ctrl_frozen(true));
+    assert!(!app.set_ctrl_frozen(true));
+
+    app.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 2000,
+        summary: velt_core::SystemSummary::default(),
+        processes: vec![process(20, "skipped.exe", 2048, 2.0)],
+        ports: Vec::new(),
+    }));
+    app.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 3000,
+        summary: velt_core::SystemSummary::default(),
+        processes: vec![process(30, "latest.exe", 4096, 3.0)],
+        ports: Vec::new(),
+    }));
+    assert_eq!(app.view_rev, rev_before);
+    assert_eq!(app.latest.as_ref().unwrap().processes[0].pid, 10);
+
+    assert!(app.set_ctrl_frozen(false));
+    assert_eq!(app.view_rev, rev_before + 1);
+    assert_eq!(app.latest.as_ref().unwrap().processes[0].pid, 30);
+
+    app.paused = true;
+    assert!(app.set_ctrl_frozen(true));
+    assert!(app.set_ctrl_frozen(false));
+    assert_eq!(app.view_rev, rev_before + 1);
+}
+
+#[test]
+fn reveal_process_clears_occluding_filters_and_expands_collapsed_groups_and_tree() {
+    let mut app = AppState::new();
+    let mut parent = process(100, "parent.exe", 2048, 1.0);
+    parent.category = ProcessCategory::Background;
+    let mut child_a = process(200, "worker.exe", 4096, 2.0);
+    child_a.ppid = 100;
+    child_a.category = ProcessCategory::Background;
+    let mut child_b = process(201, "worker.exe", 1024, 0.5);
+    child_b.ppid = 100;
+    child_b.category = ProcessCategory::Background;
+
+    app.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 1000,
+        summary: velt_core::SystemSummary::default(),
+        processes: vec![parent, child_a, child_b],
+        ports: Vec::new(),
+    }));
+
+    // Normal mode: collapsed category + collapsed group + occluding search/filter
+    app.mode = ViewMode::Normal;
+    app.collapsed_categories[ProcessCategory::Background.index()] = true;
+    app.filter = ProcessFilter::App;
+    app.search_query = "unrelated".to_owned();
+    assert!(app.reveal_process(201));
+    assert_eq!(app.selected_pid, Some(201));
+    assert_eq!(app.filter, ProcessFilter::All);
+    assert!(app.search_query.is_empty());
+    assert!(!app.collapsed_categories[ProcessCategory::Background.index()]);
+    assert!(
+        app.visible_process_items()
+            .iter()
+            .any(|item| item.row.pid == 201)
+    );
+
+    // Pro tree mode: collapsed parent + occluding filter
+    app.mode = ViewMode::Pro;
+    app.tree_view = true;
+    app.collapsed_tree_pids.insert(100);
+    app.filter = ProcessFilter::HighUsage;
+    assert!(app.reveal_process(200));
+    assert_eq!(app.filter, ProcessFilter::All);
+    assert!(!app.collapsed_tree_pids.contains(&100));
+    assert!(
+        app.visible_process_items()
+            .iter()
+            .any(|item| item.row.pid == 200)
+    );
+
+    assert!(!app.reveal_process(999_999));
 }

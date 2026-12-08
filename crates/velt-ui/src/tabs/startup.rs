@@ -109,7 +109,7 @@ impl VeltUi {
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(self.list_scroll.viewport);
+        let _clip = self.painter.push_clip(self.list_scroll.viewport);
 
         for (idx, item) in startups
             .iter()
@@ -198,7 +198,7 @@ impl VeltUi {
         self.startups = startups;
         self.startup_exes = exes;
         self.label_buf = label_buf;
-        self.painter.pop_clip();
+        drop(_clip);
         self.clip_regions_since(
             hit_start,
             dbl_start,

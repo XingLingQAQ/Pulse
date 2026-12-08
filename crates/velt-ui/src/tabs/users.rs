@@ -101,7 +101,7 @@ impl VeltUi {
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
-        self.painter.push_clip(self.list_scroll.viewport);
+        let _clip = self.painter.push_clip(self.list_scroll.viewport);
 
         for (idx, u) in rows.iter().enumerate().skip(first_idx).take(visible_cnt) {
             let ry = (list_y + 2.0 + idx as f32 * stride - self.list_scroll.offset).round();
@@ -216,7 +216,7 @@ impl VeltUi {
                 },
             });
         }
-        self.painter.pop_clip();
+        drop(_clip);
         self.clip_regions_since(
             hit_start,
             dbl_start,
