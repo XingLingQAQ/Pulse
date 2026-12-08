@@ -7,6 +7,7 @@ mod worker;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use worker::QueryWorker;
 
@@ -104,6 +105,24 @@ fn pill_cfg_from_settings(s: &VeltSettings) -> PillDisplayConfig {
     }
 }
 
+type PendingCleanQueue = Arc<Mutex<Vec<(&'static str, MemoryCleanReport)>>>;
+
+struct CleanInFlightGuard(Arc<AtomicBool>);
+
+impl CleanInFlightGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for CleanInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct PillShared {
     maintenance: Option<mpsc::Sender<Maintenance>>,
     settings: VeltSettings,
@@ -118,7 +137,8 @@ struct PillShared {
     pill_hwnd_secondary: Option<HWND>,
     pill_split_active: bool,
     main_hwnd: Option<HWND>,
-    pending_clean: Arc<Mutex<Option<(&'static str, MemoryCleanReport)>>>,
+    pending_clean: PendingCleanQueue,
+    clean_in_flight: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -409,22 +429,26 @@ impl PillHandler for AppPillHandler {
                 .as_ref()
                 .is_some_and(|v| v.hit_test_clean_btn(lx, ly))
         {
-            let (pending_clean, raw_main) = {
+            let (pending_clean, clean_in_flight, raw_main) = {
                 let st = self.shared.borrow();
                 (
                     st.pending_clean.clone(),
+                    st.clean_in_flight.clone(),
                     st.main_hwnd.map_or(0, |h| h.0 as isize),
                 )
             };
-            std::thread::spawn(move || {
-                let report = clean_system_memory(MemoryCleanMode::Gentle);
-                if let Ok(mut slot) = pending_clean.lock() {
-                    *slot = Some(("浮窗", report));
-                }
-                if raw_main != 0 {
-                    post_snapshot_ready(raw_main);
-                }
-            });
+            if let Some(guard) = CleanInFlightGuard::try_acquire(&clean_in_flight) {
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    let report = clean_system_memory(MemoryCleanMode::Gentle);
+                    if let Ok(mut queue) = pending_clean.lock() {
+                        queue.push(("浮窗", report));
+                    }
+                    if raw_main != 0 {
+                        post_snapshot_ready(raw_main);
+                    }
+                });
+            }
             return true;
         }
         false
@@ -537,22 +561,26 @@ impl PillHandler for AppPillHandler {
         };
         match cmd {
             1 => {
-                let (pending_clean, raw_main) = {
+                let (pending_clean, clean_in_flight, raw_main) = {
                     let st = self.shared.borrow();
                     (
                         st.pending_clean.clone(),
+                        st.clean_in_flight.clone(),
                         st.main_hwnd.map_or(0, |h| h.0 as isize),
                     )
                 };
-                std::thread::spawn(move || {
-                    let report = clean_system_memory(MemoryCleanMode::Gentle);
-                    if let Ok(mut slot) = pending_clean.lock() {
-                        *slot = Some(("浮窗", report));
-                    }
-                    if raw_main != 0 {
-                        post_snapshot_ready(raw_main);
-                    }
-                });
+                if let Some(guard) = CleanInFlightGuard::try_acquire(&clean_in_flight) {
+                    std::thread::spawn(move || {
+                        let _guard = guard;
+                        let report = clean_system_memory(MemoryCleanMode::Gentle);
+                        if let Ok(mut queue) = pending_clean.lock() {
+                            queue.push(("浮窗", report));
+                        }
+                        if raw_main != 0 {
+                            post_snapshot_ready(raw_main);
+                        }
+                    });
+                }
             }
             2..=4 => {
                 let next_style = (cmd - 2) as u8;
@@ -739,7 +767,8 @@ struct VeltApp {
     rules: Arc<[WatchdogRule]>,
     wait_worker: Option<QueryWorker<u32, Result<WaitChainReport, String>>>,
     pending_toast: Arc<Mutex<Option<String>>>,
-    pending_clean: Arc<Mutex<Option<(&'static str, velt_core::MemoryCleanReport)>>>,
+    pending_clean: PendingCleanQueue,
+    clean_in_flight: Arc<AtomicBool>,
     launched_command: Arc<Mutex<Option<String>>>,
     pending_services: Arc<Mutex<Option<()>>>,
     locker_worker: Option<LockerWorker>,
@@ -1037,7 +1066,8 @@ impl VeltApp {
     ) -> Self {
         let (maintenance_output, maintenance_ready) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
-        let pending_clean = Arc::new(Mutex::new(None));
+        let pending_clean = Arc::new(Mutex::new(Vec::new()));
+        let clean_in_flight = Arc::new(AtomicBool::new(false));
         Self {
             state: AppState::new(),
             shared: SharedSnapshot::new(),
@@ -1054,6 +1084,7 @@ impl VeltApp {
             wait_worker: None,
             pending_toast: Arc::new(Mutex::new(None)),
             pending_clean: pending_clean.clone(),
+            clean_in_flight: clean_in_flight.clone(),
             launched_command: Arc::new(Mutex::new(None)),
             pending_services: Arc::new(Mutex::new(None)),
             locker_worker: None,
@@ -1075,6 +1106,7 @@ impl VeltApp {
                 pill_split_active: false,
                 main_hwnd: None,
                 pending_clean,
+                clean_in_flight,
             })),
             last_auto_clean: None,
             last_interval_clean: None,
@@ -1261,12 +1293,21 @@ impl VeltApp {
         targets: MemoryCleanTargets,
         trigger: &'static str,
     ) {
-        let slot = self.pending_clean.clone();
+        let Some(guard) = CleanInFlightGuard::try_acquire(&self.clean_in_flight) else {
+            if trigger == "手动"
+                && let Some(ui) = &mut self.ui
+            {
+                ui.show_toast("内存清理正在进行中，请稍候");
+            }
+            return;
+        };
+        let queue = self.pending_clean.clone();
         self.run_task(move || {
+            let _guard = guard;
             let report = clean_system_memory_with_targets(mode, targets);
             let message = report.message.clone();
-            if let Ok(mut slot) = slot.lock() {
-                *slot = Some((trigger, report));
+            if let Ok(mut queue) = queue.lock() {
+                queue.push((trigger, report));
             }
             message
         });
@@ -4983,12 +5024,12 @@ impl WindowHandler for VeltApp {
         {
             ui.run_input.clear();
         }
-        if let Some((trigger, report)) = self
+        let clean_reports = self
             .pending_clean
             .lock()
-            .ok()
-            .and_then(|mut slot| slot.take())
-        {
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        for (trigger, report) in clean_reports {
             self.record_memory_clean(trigger, &report);
             if trigger == "浮窗"
                 && let Some(ui) = &mut self.ui
@@ -5190,7 +5231,7 @@ impl WindowHandler for VeltApp {
                 self.last_auto_clean = Some(std::time::Instant::now());
                 self.run_memory_clean_targets_with_trigger(
                     MemoryCleanMode::Gentle,
-                    mem_targets,
+                    MemoryCleanTargets::gentle(),
                     "阈值",
                 );
             }
@@ -6183,5 +6224,20 @@ mod tests {
         app.on_key_down(hwnd, 0x2E, false);
         assert_eq!(app.state.selected_pid, None);
         Ok(())
+    }
+
+    #[test]
+    fn memory_clean_in_flight_guard_and_queue_prevent_concurrent_overwrite() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let guard = CleanInFlightGuard::try_acquire(&flag);
+        assert!(guard.is_some());
+        assert!(CleanInFlightGuard::try_acquire(&flag).is_none());
+        drop(guard);
+        assert!(CleanInFlightGuard::try_acquire(&flag).is_some());
+
+        let gentle = MemoryCleanTargets::gentle();
+        assert!(gentle.working_sets);
+        assert!(!gentle.modified_page_list);
+        assert!(!gentle.standby_list);
     }
 }
