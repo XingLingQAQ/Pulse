@@ -1851,3 +1851,48 @@ fn port_protocol_state_filters_and_group_by_app_with_search_auto_expand() {
         }
     ));
 }
+
+#[test]
+fn npu_history_tracks_sixty_seconds_and_switches_adapters() {
+    let mut app = AppState::new();
+    for tick in 1..=65_u64 {
+        let summary = velt_core::SystemSummary {
+            npus: vec![
+                velt_core::NpuAdapterSample {
+                    luid: 0xAA01,
+                    name: "Intel(R) AI Boost".to_owned(),
+                    vendor_id: 0x8086,
+                    utilization_percent: (tick % 100) as f32,
+                },
+                velt_core::NpuAdapterSample {
+                    luid: 0xBB02,
+                    name: "AMD XDNA NPU".to_owned(),
+                    vendor_id: 0x1022,
+                    utilization_percent: ((tick * 2) % 100) as f32,
+                },
+            ],
+            ..Default::default()
+        };
+        app.apply_snapshot(Arc::new(SystemSnapshot {
+            timestamp_ms: tick * 1000,
+            summary,
+            processes: Vec::new(),
+            ports: Vec::new(),
+        }));
+    }
+
+    let mut buf = [0.0f32; 60];
+    let vals_primary = app.active_npu_history().copy_values(&mut buf);
+    assert_eq!(vals_primary.len(), 60);
+    assert_eq!(vals_primary[0], 6.0);
+    assert_eq!(vals_primary[59], 65.0);
+
+    app.select_npu(Some(0xBB02));
+    let active = app
+        .active_npu(&app.latest.as_ref().unwrap().summary)
+        .unwrap();
+    assert_eq!(active.name, "AMD XDNA NPU");
+    let vals_second = app.active_npu_history().copy_values(&mut buf);
+    assert_eq!(vals_second.len(), 60);
+    assert_eq!(vals_second[59], 30.0);
+}

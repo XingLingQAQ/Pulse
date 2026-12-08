@@ -17,9 +17,9 @@ pub use csv::{
 pub use leak::{LeakAlert, LeakDetector, LeakKind};
 
 use velt_core::{
-    CoreError, DiskSample, GpuAdapterSample, ListeningPort, NetworkAdapterSample, PortProtocol,
-    ProcessCategory, ProcessGroup, ProcessSample, ServiceInfo, SessionState, SystemCollector,
-    SystemSnapshot, SystemSummary, UserSession,
+    CoreError, DiskSample, GpuAdapterSample, ListeningPort, NetworkAdapterSample, NpuAdapterSample,
+    PortProtocol, ProcessCategory, ProcessGroup, ProcessSample, ServiceInfo, SessionState,
+    SystemCollector, SystemSnapshot, SystemSummary, UserSession,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,6 +632,7 @@ pub struct AppState {
     pub selected_pid: Option<u32>,
     pub drawer_tab: DrawerTab,
     pub selected_gpu_luid: Option<u64>,
+    pub selected_npu_luid: Option<u64>,
     pub selected_net_adapter: Option<u64>,
     pub selected_disk_instance: Option<String>,
     pub expanded_groups: HashSet<String>,
@@ -644,6 +645,8 @@ pub struct AppState {
     pub net_all_history: NetworkHistory,
     pub gpu_history: RingBuffer<60>,
     pub gpu_histories: HashMap<u64, RingBuffer<60>>,
+    pub npu_history: RingBuffer<60>,
+    pub npu_histories: HashMap<u64, RingBuffer<60>>,
     pub disk_histories: HashMap<String, RingBuffer<60>>,
     pub new_pids: HashMap<u32, u64>,
     pub exited_rows: Vec<(ProcessRow, u64)>,
@@ -676,6 +679,7 @@ impl AppState {
             selected_pid: None,
             drawer_tab: DrawerTab::Overview,
             selected_gpu_luid: None,
+            selected_npu_luid: None,
             selected_net_adapter: None,
             selected_disk_instance: None,
             expanded_groups: HashSet::new(),
@@ -688,6 +692,8 @@ impl AppState {
             net_all_history: NetworkHistory::default(),
             gpu_history: RingBuffer::new(),
             gpu_histories: HashMap::new(),
+            npu_history: RingBuffer::new(),
+            npu_histories: HashMap::new(),
             disk_histories: HashMap::new(),
             new_pids: HashMap::new(),
             exited_rows: Vec::new(),
@@ -852,6 +858,13 @@ impl AppState {
         }
     }
 
+    pub fn select_npu(&mut self, luid: Option<u64>) {
+        if self.selected_npu_luid != luid {
+            self.selected_npu_luid = luid;
+            self.view_rev = self.view_rev.wrapping_add(1);
+        }
+    }
+
     pub fn select_disk(&mut self, instance: Option<String>) {
         if self.selected_disk_instance != instance {
             self.selected_disk_instance = instance;
@@ -866,6 +879,15 @@ impl AppState {
             return Some(found);
         }
         summary.gpus.first()
+    }
+
+    pub fn active_npu<'a>(&self, summary: &'a SystemSummary) -> Option<&'a NpuAdapterSample> {
+        if let Some(luid) = self.selected_npu_luid
+            && let Some(found) = summary.npus.iter().find(|n| n.luid == luid)
+        {
+            return Some(found);
+        }
+        summary.npus.first()
     }
 
     pub fn active_disk<'a>(&self, summary: &'a SystemSummary) -> Option<&'a DiskSample> {
@@ -889,6 +911,24 @@ impl AppState {
             return ring;
         }
         &self.gpu_history
+    }
+
+    pub fn active_npu_history(&self) -> &RingBuffer<60> {
+        if let Some(luid) = self.selected_npu_luid
+            && let Some(ring) = self.npu_histories.get(&luid)
+        {
+            return ring;
+        }
+        if let Some(primary_luid) = self
+            .latest
+            .as_ref()
+            .and_then(|s| s.summary.npus.first())
+            .map(|n| n.luid)
+            && let Some(ring) = self.npu_histories.get(&primary_luid)
+        {
+            return ring;
+        }
+        &self.npu_history
     }
 
     pub fn active_disk_history(&self) -> &RingBuffer<60> {
@@ -949,6 +989,14 @@ impl AppState {
                     .entry(gpu.luid)
                     .or_default()
                     .push(gpu.utilization_percent);
+            }
+            let primary_npu_util = summary.npus.first().map_or(0.0, |n| n.utilization_percent);
+            self.npu_history.push(primary_npu_util);
+            for npu in &summary.npus {
+                self.npu_histories
+                    .entry(npu.luid)
+                    .or_default()
+                    .push(npu.utilization_percent);
             }
             for disk in &summary.disks {
                 let mb_per_sec =

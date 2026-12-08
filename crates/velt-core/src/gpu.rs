@@ -6,9 +6,9 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::core::{PCWSTR, s, w};
+use windows::core::{GUID, HRESULT, PCWSTR, s, w};
 
-use crate::{GpuAdapterSample, decode_utf16_nul};
+use crate::{GpuAdapterSample, NpuAdapterSample, decode_utf16_nul};
 
 const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
@@ -53,9 +53,250 @@ pub(crate) struct GpuSample {
     pub dedicated_vram_used_bytes: u64,
     pub shared_vram_used_bytes: u64,
     pub adapters: Vec<GpuAdapterSample>,
+    pub npus: Vec<NpuAdapterSample>,
     pub per_pid: HashMap<u32, f32>,
     pub per_pid_dedicated: HashMap<u32, u64>,
     pub per_pid_shared: HashMap<u32, u64>,
+}
+
+/// Returns `true` if the adapter description identifies a Neural Processing Unit (NPU).
+pub(crate) fn is_npu_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("npu")
+        || lower.contains("ai boost")
+        || lower.contains("xdna")
+        || lower.contains("hexagon")
+        || lower.contains("ipu")
+        || lower.contains("neural")
+        || lower.contains("movidius")
+}
+
+/// Separates NPU devices out of the DXGI GPU list so NPUs are never duplicated on the GPU page.
+pub(crate) fn split_gpu_and_npu_adapters(
+    dxgi_adapters: Vec<GpuAdapterInfo>,
+    dxcore_npus: Vec<GpuAdapterInfo>,
+) -> (Vec<GpuAdapterInfo>, Vec<GpuAdapterInfo>) {
+    let mut npus: Vec<GpuAdapterInfo> = Vec::new();
+    let mut gpus: Vec<GpuAdapterInfo> = Vec::with_capacity(dxgi_adapters.len());
+
+    for npu in dxcore_npus {
+        if !npus
+            .iter()
+            .any(|existing| existing.luid_u64() == npu.luid_u64())
+        {
+            npus.push(npu);
+        }
+    }
+
+    for adapter in dxgi_adapters {
+        let is_dxcore_npu = npus.iter().any(|n| n.luid_u64() == adapter.luid_u64());
+        if is_dxcore_npu || is_npu_adapter_name(&adapter.name) {
+            if !is_dxcore_npu {
+                npus.push(adapter);
+            }
+        } else {
+            gpus.push(adapter);
+        }
+    }
+
+    (gpus, npus)
+}
+
+#[repr(C)]
+struct ComObject {
+    vtable: *const *const c_void,
+}
+
+unsafe fn com_release(obj: *mut ComObject) {
+    if !obj.is_null() {
+        // SAFETY: obj is a valid COM interface pointer whose vtable slot 2 is IUnknown::Release.
+        unsafe {
+            let vtbl = (*obj).vtable;
+            let release: unsafe extern "system" fn(*mut ComObject) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            let _ = release(obj);
+        }
+    }
+}
+
+/// Queries hardware NPU adapters via `dxcore.dll` (`DXCORE_ADAPTER_ATTRIBUTE_D3D12_GENERIC_ML`).
+pub(crate) fn query_dxcore_npus() -> Vec<GpuAdapterInfo> {
+    const IID_DXCORE_ADAPTER_FACTORY: GUID =
+        GUID::from_u128(0x78ee5945_c36e_4b13_a669_005dd11c0f06);
+    const IID_DXCORE_ADAPTER_LIST: GUID = GUID::from_u128(0x526c7776_40e9_459b_b711_f32ad76dfc28);
+    const IID_DXCORE_ADAPTER: GUID = GUID::from_u128(0xf0db4c7f_fe5a_42a2_bd62_f2a6cf6fc83e);
+    const ATTR_D3D12_GENERIC_ML: GUID = GUID::from_u128(0xb71b0d41_1088_422f_a27c_0250b7d3a988);
+    const ATTR_D3D12_GRAPHICS: GUID = GUID::from_u128(0x0c9ece4d_2f6e_4f01_8c96_e89e331b47b1);
+    const PROP_INSTANCE_LUID: u32 = 0;
+    const PROP_DRIVER_DESC: u32 = 2;
+    const PROP_HARDWARE_ID: u32 = 3;
+    const PROP_IS_HARDWARE: u32 = 7;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct DxCoreHardwareId {
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    type DxCoreCreateAdapterFactoryFn =
+        unsafe extern "system" fn(riid: *const GUID, ppv_factory: *mut *mut c_void) -> HRESULT;
+
+    // SAFETY: LoadLibraryW probes optional dxcore.dll; returns Err on older Windows builds.
+    let Ok(lib) = (unsafe { LoadLibraryW(w!("dxcore.dll")) }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    // SAFETY: resolving DXCoreCreateAdapterFactory and calling documented DXCore COM vtable slots.
+    unsafe {
+        let Some(create_sym) = GetProcAddress(lib, s!("DXCoreCreateAdapterFactory")) else {
+            let _ = FreeLibrary(lib);
+            return out;
+        };
+        let create_fn: DxCoreCreateAdapterFactoryFn = std::mem::transmute(create_sym);
+        let mut factory_raw: *mut c_void = std::ptr::null_mut();
+        if create_fn(&IID_DXCORE_ADAPTER_FACTORY, &mut factory_raw).is_err()
+            || factory_raw.is_null()
+        {
+            let _ = FreeLibrary(lib);
+            return out;
+        }
+        let factory = factory_raw.cast::<ComObject>();
+        let create_list: unsafe extern "system" fn(
+            *mut ComObject,
+            u32,
+            *const GUID,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(*(*factory).vtable.add(3));
+        let mut list_raw: *mut c_void = std::ptr::null_mut();
+        let hr = create_list(
+            factory,
+            1,
+            &ATTR_D3D12_GENERIC_ML,
+            &IID_DXCORE_ADAPTER_LIST,
+            &mut list_raw,
+        );
+        if hr.is_ok() && !list_raw.is_null() {
+            let list = list_raw.cast::<ComObject>();
+            let get_adapter: unsafe extern "system" fn(
+                *mut ComObject,
+                u32,
+                *const GUID,
+                *mut *mut c_void,
+            ) -> HRESULT = std::mem::transmute(*(*list).vtable.add(3));
+            let get_count: unsafe extern "system" fn(*mut ComObject) -> u32 =
+                std::mem::transmute(*(*list).vtable.add(4));
+            let count = get_count(list);
+            for i in 0..count {
+                let mut adapter_raw: *mut c_void = std::ptr::null_mut();
+                if get_adapter(list, i, &IID_DXCORE_ADAPTER, &mut adapter_raw).is_err()
+                    || adapter_raw.is_null()
+                {
+                    continue;
+                }
+                let adapter = adapter_raw.cast::<ComObject>();
+                let is_attr: unsafe extern "system" fn(*mut ComObject, *const GUID) -> bool =
+                    std::mem::transmute(*(*adapter).vtable.add(4));
+                let get_prop: unsafe extern "system" fn(
+                    *mut ComObject,
+                    u32,
+                    usize,
+                    *mut c_void,
+                ) -> HRESULT = std::mem::transmute(*(*adapter).vtable.add(6));
+                let get_prop_size: unsafe extern "system" fn(
+                    *mut ComObject,
+                    u32,
+                    *mut usize,
+                ) -> HRESULT = std::mem::transmute(*(*adapter).vtable.add(7));
+
+                let mut is_hw = 0u8;
+                let hw_ok = get_prop(
+                    adapter,
+                    PROP_IS_HARDWARE,
+                    size_of::<u8>(),
+                    (&raw mut is_hw).cast(),
+                )
+                .is_ok();
+                if hw_ok && is_hw == 0 {
+                    com_release(adapter);
+                    continue;
+                }
+
+                let mut desc_len = 0usize;
+                let name = if get_prop_size(adapter, PROP_DRIVER_DESC, &mut desc_len).is_ok()
+                    && desc_len > 0
+                    && desc_len <= 512
+                {
+                    let mut buf = vec![0u8; desc_len];
+                    if get_prop(adapter, PROP_DRIVER_DESC, desc_len, buf.as_mut_ptr().cast())
+                        .is_ok()
+                    {
+                        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                        String::from_utf8_lossy(&buf[..end]).trim().to_owned()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+
+                // Skip regular D3D12 graphics GPUs unless their driver description explicitly names an NPU.
+                let is_graphics = is_attr(adapter, &ATTR_D3D12_GRAPHICS);
+                if is_graphics && !is_npu_adapter_name(&name) {
+                    com_release(adapter);
+                    continue;
+                }
+
+                let mut luid = Luid::default();
+                if get_prop(
+                    adapter,
+                    PROP_INSTANCE_LUID,
+                    size_of::<Luid>(),
+                    (&raw mut luid).cast(),
+                )
+                .is_err()
+                {
+                    com_release(adapter);
+                    continue;
+                }
+
+                let mut hw_id = DxCoreHardwareId::default();
+                let _ = get_prop(
+                    adapter,
+                    PROP_HARDWARE_ID,
+                    size_of::<DxCoreHardwareId>(),
+                    (&raw mut hw_id).cast(),
+                );
+
+                out.push(GpuAdapterInfo {
+                    name: if name.is_empty() {
+                        "NPU".to_owned()
+                    } else {
+                        name
+                    },
+                    vendor_id: hw_id.vendor_id,
+                    dedicated_vram_bytes: 0,
+                    luid_high: luid.high_part as u32,
+                    luid_low: luid.low_part,
+                });
+                com_release(adapter);
+            }
+            com_release(list);
+        }
+        com_release(factory);
+        let _ = FreeLibrary(lib);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -342,10 +583,12 @@ pub(crate) struct GpuCollector {
     pub name: String,
     pub dedicated_vram_bytes: u64,
     adapters: Vec<GpuAdapterInfo>,
+    npu_adapters: Vec<GpuAdapterInfo>,
     nvml: Option<NvmlReader>,
     pdh_lib: HMODULE,
     query: *mut c_void,
     engine_counter: *mut c_void,
+    npu_engine_counter: *mut c_void,
     dedicated_mem_counter: *mut c_void,
     shared_mem_counter: *mut c_void,
     proc_dedicated_mem_counter: *mut c_void,
@@ -384,7 +627,9 @@ impl Drop for GpuCollector {
 
 impl GpuCollector {
     pub fn new() -> Self {
-        let adapters = query_all_hardware_gpus();
+        let dxgi = query_all_hardware_gpus();
+        let dxcore_npus = query_dxcore_npus();
+        let (adapters, npu_adapters) = split_gpu_and_npu_adapters(dxgi, dxcore_npus);
         let (name, dedicated_vram_bytes) = match adapters.first() {
             Some(info) => (info.name.clone(), info.dedicated_vram_bytes),
             None => (String::new(), 0),
@@ -398,10 +643,12 @@ impl GpuCollector {
             name,
             dedicated_vram_bytes,
             adapters,
+            npu_adapters,
             nvml,
             pdh_lib: HMODULE::default(),
             query: std::ptr::null_mut(),
             engine_counter: std::ptr::null_mut(),
+            npu_engine_counter: std::ptr::null_mut(),
             dedicated_mem_counter: std::ptr::null_mut(),
             shared_mem_counter: std::ptr::null_mut(),
             proc_dedicated_mem_counter: std::ptr::null_mut(),
@@ -420,7 +667,7 @@ impl GpuCollector {
     }
 
     fn init_pdh(&mut self) {
-        if self.adapters.is_empty() {
+        if self.adapters.is_empty() && self.npu_adapters.is_empty() {
             return;
         }
         // SAFETY: dynamically loading pdh.dll for optional GPU utilization and VRAM telemetry.
@@ -461,6 +708,17 @@ impl GpuCollector {
                 let _ = close_fn(query);
                 return;
             }
+            let mut npu_engine_counter: *mut c_void = std::ptr::null_mut();
+            if !self.npu_adapters.is_empty()
+                && add_fn(
+                    query,
+                    w!("\\NPU Engine(*)\\Utilization Percentage"),
+                    0,
+                    &mut npu_engine_counter,
+                ) != 0
+            {
+                npu_engine_counter = std::ptr::null_mut();
+            }
             let mut dedicated_mem_counter: *mut c_void = std::ptr::null_mut();
             if add_fn(
                 query,
@@ -483,6 +741,7 @@ impl GpuCollector {
             }
             self.query = query;
             self.engine_counter = engine_counter;
+            self.npu_engine_counter = npu_engine_counter;
             self.dedicated_mem_counter = dedicated_mem_counter;
             self.shared_mem_counter = shared_mem_counter;
             self.add_counter_fn = Some(add_fn);
@@ -545,7 +804,7 @@ impl GpuCollector {
     }
 
     pub fn sample_with_pid_vram(&mut self, need_per_pid_vram: bool) -> GpuSample {
-        if self.adapters.is_empty() {
+        if self.adapters.is_empty() && self.npu_adapters.is_empty() {
             return GpuSample::default();
         }
         let Some(collect) = self.collect_fn else {
@@ -632,6 +891,34 @@ impl GpuCollector {
             }
         }
 
+        let mut npu_engine_totals: HashMap<((u32, u32), u32, u32), f64> = HashMap::new();
+        let npu_len = self.read_counter_array(self.npu_engine_counter);
+        if npu_len > 0 {
+            // SAFETY: read_counter_array verified npu_len * size_of::<PdhFmtCounterValueItemW>() <= array_buf.len().
+            let items = unsafe {
+                std::slice::from_raw_parts(
+                    self.array_buf.as_ptr().cast::<PdhFmtCounterValueItemW>(),
+                    npu_len,
+                )
+            };
+            for item in items {
+                if !is_valid_pdh_status(item.fmt_value.status) {
+                    continue;
+                }
+                let val = item.fmt_value.double_value;
+                if !val.is_finite() || val <= 0.0 {
+                    continue;
+                }
+                if !decode_utf16_ptr_into(item.name, &mut self.name_buf) {
+                    continue;
+                }
+                if let Some(inst) = parse_gpu_engine_instance(&self.name_buf) {
+                    let key = ((inst.luid_high, inst.luid_low), inst.phys, inst.eng);
+                    *npu_engine_totals.entry(key).or_insert(0.0) += val;
+                }
+            }
+        }
+
         let dedicated_by_luid = self.sample_memory_counter_map(self.dedicated_mem_counter);
         let shared_by_luid = self.sample_memory_counter_map(self.shared_mem_counter);
         let per_pid_dedicated = if need_per_pid_vram && !self.proc_dedicated_mem_counter.is_null() {
@@ -698,6 +985,28 @@ impl GpuCollector {
             });
         }
 
+        let mut npus = Vec::with_capacity(self.npu_adapters.len());
+        for info in &self.npu_adapters {
+            let luid_pair = (info.luid_high, info.luid_low);
+            let mut util = 0.0_f64;
+            for (&(luid, _phys, _eng, _bucket), &sum) in &engine_totals {
+                if luid == luid_pair {
+                    util = util.max(sum);
+                }
+            }
+            for (&(luid, _phys, _eng), &sum) in &npu_engine_totals {
+                if luid == luid_pair {
+                    util = util.max(sum);
+                }
+            }
+            npus.push(NpuAdapterSample {
+                luid: info.luid_u64(),
+                name: info.name.clone(),
+                vendor_id: info.vendor_id,
+                utilization_percent: util.clamp(0.0, 100.0) as f32,
+            });
+        }
+
         let (utilization_percent, dedicated_vram_used_bytes, shared_vram_used_bytes) =
             adapters.first().map_or((0.0, 0, 0), |primary| {
                 (
@@ -712,6 +1021,7 @@ impl GpuCollector {
             dedicated_vram_used_bytes,
             shared_vram_used_bytes,
             adapters,
+            npus,
             per_pid,
             per_pid_dedicated,
             per_pid_shared,
@@ -1101,5 +1411,44 @@ mod tests {
         }];
         assert!(match_nvml_device(&devices, "NVIDIA GeForce RTX 4090", 1).is_some());
         assert!(match_nvml_device(&devices, "RTX 4090", 1).is_some());
+    }
+
+    #[test]
+    fn identifies_and_separates_npu_from_gpu_list() {
+        assert!(is_npu_adapter_name("Intel(R) AI Boost"));
+        assert!(is_npu_adapter_name("AMD XDNA NPU"));
+        assert!(is_npu_adapter_name("Qualcomm(R) Hexagon(TM) NPU"));
+        assert!(!is_npu_adapter_name("NVIDIA GeForce RTX 4090"));
+        assert!(!is_npu_adapter_name("AMD Radeon(TM) Graphics"));
+
+        let dxgi = vec![
+            GpuAdapterInfo {
+                name: "NVIDIA GeForce RTX 4090".to_owned(),
+                vendor_id: 0x10DE,
+                dedicated_vram_bytes: 24 * 1024 * 1024 * 1024,
+                luid_high: 0,
+                luid_low: 0x1001,
+            },
+            GpuAdapterInfo {
+                name: "Intel(R) AI Boost".to_owned(),
+                vendor_id: 0x8086,
+                dedicated_vram_bytes: 0,
+                luid_high: 0,
+                luid_low: 0x2002,
+            },
+        ];
+        let dxcore_npus = vec![GpuAdapterInfo {
+            name: "Intel(R) AI Boost".to_owned(),
+            vendor_id: 0x8086,
+            dedicated_vram_bytes: 0,
+            luid_high: 0,
+            luid_low: 0x2002,
+        }];
+        let (gpus, npus) = split_gpu_and_npu_adapters(dxgi, dxcore_npus);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(npus.len(), 1);
+        assert_eq!(npus[0].name, "Intel(R) AI Boost");
+        assert_eq!(npus[0].luid_u64(), 0x2002);
     }
 }

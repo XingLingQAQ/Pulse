@@ -276,6 +276,14 @@ pub struct GpuAdapterSample {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+pub struct NpuAdapterSample {
+    pub luid: u64,
+    pub name: String,
+    pub vendor_id: u32,
+    pub utilization_percent: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DiskSample {
     pub instance: String,
     pub active_percent: f32,
@@ -326,6 +334,7 @@ pub struct SystemSummary {
     pub gpu_shared_vram_used_bytes: u64,
     pub gpu_utilization_percent: f32,
     pub gpus: Vec<GpuAdapterSample>,
+    pub npus: Vec<NpuAdapterSample>,
     pub self_private_bytes: u64,
     pub uptime_secs: u64,
     pub telemetry_pending: bool,
@@ -714,6 +723,7 @@ impl SystemCollector {
             gpu_shared_vram_used_bytes: gpu_sample.shared_vram_used_bytes,
             gpu_utilization_percent: gpu_sample.utilization_percent,
             gpus: gpu_sample.adapters,
+            npus: gpu_sample.npus,
             uptime_secs: timestamp_ms / 1000,
             ..Default::default()
         };

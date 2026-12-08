@@ -192,6 +192,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             app.state.select_gpu(*luid);
             app.ensure_animating(hwnd);
         }
+        UiAction::SelectNpu(luid) => {
+            app.state.select_npu(*luid);
+            app.ensure_animating(hwnd);
+        }
         UiAction::SelectDisk(disk_idx) => {
             let instance = disk_idx.and_then(|idx| {
                 app.state

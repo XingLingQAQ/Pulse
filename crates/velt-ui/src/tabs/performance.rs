@@ -65,6 +65,14 @@ impl VeltUi {
         self.painter
             .draw_line(div_x, left_r.y, div_x, left_r.y + left_r.h, 1.0, t.border);
 
+        let has_npu = state
+            .latest
+            .as_ref()
+            .is_some_and(|s| !s.summary.npus.is_empty());
+        if !has_npu && self.active_metric == PerfMetric::Npu {
+            self.active_metric = PerfMetric::Cpu;
+        }
+
         let text_key = (
             state.view_rev,
             self.active_metric,
@@ -151,25 +159,54 @@ impl VeltUi {
             } else {
                 format!("{} 条记录", self.history_points.len())
             };
-            self.perf_cards = Some([
-                (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
-                (PerfMetric::Memory, "内存", mem_v, mem_sub),
-                (PerfMetric::Disk, "磁盘", dsk_v, "进程总 I/O".to_owned()),
-                (PerfMetric::Network, "网络", net_v, net_sub),
-                (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
-                (
-                    PerfMetric::History,
-                    "历史记录",
-                    if self.history_window_7d {
-                        "7 天".to_owned()
-                    } else {
-                        "24 小时".to_owned()
-                    },
-                    hist_sub,
-                ),
-            ]);
+            let hist_card = (
+                PerfMetric::History,
+                "历史记录",
+                if self.history_window_7d {
+                    "7 天".to_owned()
+                } else {
+                    "24 小时".to_owned()
+                },
+                hist_sub,
+            );
+            if has_npu {
+                let npu = state
+                    .latest
+                    .as_ref()
+                    .and_then(|s| state.active_npu(&s.summary));
+                let npu_v = npu.map_or_else(
+                    || "0%".to_owned(),
+                    |n| format!("{:.0}%", n.utilization_percent),
+                );
+                let npu_sub = npu.map_or_else(String::new, |n| n.name.clone());
+                self.perf_cards = Some((
+                    [
+                        (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
+                        (PerfMetric::Memory, "内存", mem_v, mem_sub),
+                        (PerfMetric::Disk, "磁盘", dsk_v, "进程总 I/O".to_owned()),
+                        (PerfMetric::Network, "网络", net_v, net_sub),
+                        (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
+                        (PerfMetric::Npu, "NPU", npu_v, npu_sub),
+                        hist_card,
+                    ],
+                    7,
+                ));
+            } else {
+                self.perf_cards = Some((
+                    [
+                        (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
+                        (PerfMetric::Memory, "内存", mem_v, mem_sub),
+                        (PerfMetric::Disk, "磁盘", dsk_v, "进程总 I/O".to_owned()),
+                        (PerfMetric::Network, "网络", net_v, net_sub),
+                        (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
+                        hist_card.clone(),
+                        hist_card,
+                    ],
+                    6,
+                ));
+            }
         }
-        let Some(cards) = self.perf_cards.take() else {
+        let Some((cards, card_count)) = self.perf_cards.take() else {
             return;
         };
         let mut spark_buf = [0.0f32; 60];
@@ -181,7 +218,7 @@ impl VeltUi {
             t.text_3,
         );
         let mut cy = left_r.y + 28.0;
-        for (metric, title, val, sub) in &cards {
+        for (metric, title, val, sub) in &cards[..card_count] {
             if *metric == PerfMetric::History {
                 let sep_y = (cy + 2.0).round() + 0.5;
                 self.painter.draw_line(
@@ -217,6 +254,7 @@ impl VeltUi {
                 PerfMetric::Disk => MetricKind::Disk,
                 PerfMetric::Network => MetricKind::Network,
                 PerfMetric::Gpu => MetricKind::Gpu,
+                PerfMetric::Npu => MetricKind::Npu,
                 PerfMetric::History => MetricKind::History,
             };
             let metric_col = t.metric_color(mkind);
@@ -292,6 +330,10 @@ impl VeltUi {
                         (values, network_chart_max(peak))
                     }
                     PerfMetric::Gpu => (state.gpu_history.copy_values(&mut spark_buf), 100.0),
+                    PerfMetric::Npu => (
+                        state.active_npu_history().copy_values(&mut spark_buf),
+                        100.0,
+                    ),
                     PerfMetric::History => (&[][..], 100.0),
                 };
                 let tail = if vals.len() > 20 {
@@ -314,7 +356,7 @@ impl VeltUi {
             cy += card_h + 6.0;
         }
 
-        self.perf_cards = Some(cards);
+        self.perf_cards = Some((cards, card_count));
         let px = right_r.x + 26.0;
         let pw = (right_r.w - 52.0).max(120.0);
         if self.active_metric == PerfMetric::History {
@@ -604,6 +646,32 @@ impl VeltUi {
                     };
                     (title, big, vals, 100.0, stats)
                 }
+                PerfMetric::Npu => {
+                    let vals = state.active_npu_history().copy_values(&mut series_buf);
+                    let s = state.latest.as_ref().map(|x| &x.summary);
+                    let active_npu = s.and_then(|x| state.active_npu(x));
+                    let npu_count = s.map_or(0, |x| x.npus.len());
+                    let title = if let Some(n) = active_npu {
+                        format!("NPU · {}", n.name)
+                    } else {
+                        "NPU".to_owned()
+                    };
+                    let util = active_npu.map_or(0.0, |n| n.utilization_percent);
+                    let big = format!("{util:.0}%");
+                    let peak = vals.iter().copied().fold(0.0_f32, f32::max);
+                    let avg = if vals.is_empty() {
+                        0.0
+                    } else {
+                        vals.iter().sum::<f32>() / vals.len() as f32
+                    };
+                    let stats = [
+                        ("当前利用率", format!("{util:.1}%")),
+                        ("60s 峰值", format!("{peak:.1}%")),
+                        ("60s 均值", format!("{avg:.1}%")),
+                        ("设备数量", format!("{npu_count} 个")),
+                    ];
+                    (title, big, vals, 100.0, stats)
+                }
                 PerfMetric::History => unreachable!(),
             };
 
@@ -621,6 +689,7 @@ impl VeltUi {
             PerfMetric::Network => state
                 .active_net_history()
                 .map_or(&[][..], |h| h.rx.copy_values(&mut series_buf)),
+            PerfMetric::Npu => state.active_npu_history().copy_values(&mut series_buf),
             _ => state.active_gpu_history().copy_values(&mut series_buf),
         };
         if self.active_metric == PerfMetric::Cpu {
@@ -1361,6 +1430,7 @@ impl VeltUi {
                 PerfMetric::Disk => MetricKind::Disk,
                 PerfMetric::Network => MetricKind::Network,
                 PerfMetric::Gpu => MetricKind::Gpu,
+                PerfMetric::Npu => MetricKind::Npu,
                 PerfMetric::History => MetricKind::History,
             };
             let stroke_col = t.metric_color(mkind);

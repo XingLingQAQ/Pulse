@@ -26,6 +26,7 @@ pub enum MetricKind {
     Disk,
     Network,
     Gpu,
+    Npu,
     History,
 }
 
@@ -255,6 +256,8 @@ impl Theme {
             (ThemeMode::Dark, MetricKind::Network) => rgb(0xd4905d),
             (ThemeMode::Light, MetricKind::Gpu) => rgb(0x9e4c5d),
             (ThemeMode::Dark, MetricKind::Gpu) => rgb(0xc97686),
+            (ThemeMode::Light, MetricKind::Npu) => rgb(0x4b6a88),
+            (ThemeMode::Dark, MetricKind::Npu) => rgb(0x7ca2c8),
             (ThemeMode::Light, MetricKind::History) => rgb(0x4a748a),
             (ThemeMode::Dark, MetricKind::History) => rgb(0x7aa2b8),
         }

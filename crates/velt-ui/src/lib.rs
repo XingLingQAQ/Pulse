@@ -124,6 +124,7 @@ pub enum PerfMetric {
     Disk,
     Network,
     Gpu,
+    Npu,
     History,
 }
 
@@ -198,6 +199,7 @@ pub enum UiAction {
     SelectMetric(PerfMetric),
     SelectNetAdapter(Option<u64>),
     SelectGpu(Option<u64>),
+    SelectNpu(Option<u64>),
     SelectDisk(Option<usize>),
     SetDiskViewSmart(bool),
     RefreshDiskSmart,
@@ -477,7 +479,7 @@ pub(crate) struct RClickRegion {
     target: ContextTarget,
 }
 
-pub(crate) type MetricCards = [(PerfMetric, &'static str, String, String); 6];
+pub(crate) type MetricCards = ([(PerfMetric, &'static str, String, String); 7], usize);
 pub(crate) type MetricText = (String, String, f32, [(&'static str, String); 4]);
 pub(crate) type PaletteCache = RefCell<(u64, String, Arc<[(String, String, String)]>)>;
 
