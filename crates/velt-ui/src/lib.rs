@@ -543,6 +543,8 @@ pub struct VeltUi {
     cached_proc_items: Vec<ProcessListItem>,
     port_cache_key: Option<(u64, String)>,
     cached_ports: Vec<usize>,
+    subbar_counts_key: Option<u64>,
+    cached_subbar_counts: (bool, usize, usize, usize, usize, usize),
     svc_cache_key: Option<(usize, String)>,
     cached_svc_indices: Vec<usize>,
     cached_svc_running: usize,
@@ -884,6 +886,8 @@ impl VeltUi {
             cached_proc_items: Vec::new(),
             port_cache_key: None,
             cached_ports: Vec::new(),
+            subbar_counts_key: None,
+            cached_subbar_counts: (false, 0, 0, 0, 0, 0),
             svc_cache_key: None,
             cached_svc_indices: Vec::new(),
             cached_svc_running: 0,
@@ -3464,11 +3468,16 @@ impl VeltUi {
 
         let anim_drawer_w = (self.drawer_width * self.drawer_progress).round();
         let list_w = (r.w - anim_drawer_w).max(200.0);
-        let selected_idx = state.selected_pid.and_then(|pid| {
-            items
-                .iter()
-                .position(|i| i.category_header.is_none() && i.row.pid == pid)
-        });
+        let key = (state.view_rev, state.selected_pid);
+        if self.selected_row_key != Some(key) {
+            self.selected_row_index = state.selected_pid.and_then(|pid| {
+                items
+                    .iter()
+                    .position(|i| i.category_header.is_none() && i.row.pid == pid)
+            });
+            self.selected_row_key = Some(key);
+        }
+        let selected_idx = self.selected_row_index;
         let dock_target = if selected_idx.is_some() && work_h > 140.0 {
             40.0
         } else {
@@ -3753,9 +3762,9 @@ impl VeltUi {
         self.painter
             .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, t.border);
 
-        // Left: borderless underline filter tabs with zero-alloc live counts
-        let (has_snap, all_cnt, app_cnt, bg_cnt, sys_cnt, high_cnt) =
-            if let Some(snap) = state.latest.as_ref() {
+        // Left: borderless underline filter tabs with cached live counts
+        if self.subbar_counts_key != Some(state.view_rev) {
+            self.cached_subbar_counts = if let Some(snap) = state.latest.as_ref() {
                 let mut app = 0usize;
                 let mut bg = 0usize;
                 let mut sys = 0usize;
@@ -3779,6 +3788,9 @@ impl VeltUi {
             } else {
                 (false, 0, 0, 0, 0, 0)
             };
+            self.subbar_counts_key = Some(state.view_rev);
+        }
+        let (has_snap, all_cnt, app_cnt, bg_cnt, sys_cnt, high_cnt) = self.cached_subbar_counts;
         let show_counts = has_snap && r.w >= 680.0;
         let filters = [
             (
@@ -4386,18 +4398,27 @@ impl VeltUi {
             } else {
                 t.text_1
             };
-            let primary_measured = self.painter.measure_text_width(primary, primary_style);
-            let tag_measured = (!row.semantic_tag.is_empty()).then(|| {
-                self.painter
-                    .measure_text_width(&row.semantic_tag, FontStyle::Small)
-            });
-            let cell_layout = layout_name_cell_segments(
-                label_x,
-                label_w,
-                primary_measured,
-                tag_measured,
-                secondary_exe.is_some(),
-            );
+            let cell_layout = if row.semantic_tag.is_empty() && secondary_exe.is_none() {
+                NameCellLayout {
+                    primary_rect_w: label_w,
+                    tag_rect: None,
+                    tag_text_rect: None,
+                    secondary_rect: None,
+                }
+            } else {
+                let primary_measured = self.painter.measure_text_width(primary, primary_style);
+                let tag_measured = (!row.semantic_tag.is_empty()).then(|| {
+                    self.painter
+                        .measure_text_width(&row.semantic_tag, FontStyle::Small)
+                });
+                layout_name_cell_segments(
+                    label_x,
+                    label_w,
+                    primary_measured,
+                    tag_measured,
+                    secondary_exe.is_some(),
+                )
+            };
             self.painter.draw_text(
                 primary,
                 Rect::new(label_x, rr.y, cell_layout.primary_rect_w, rr.h),
@@ -14237,6 +14258,132 @@ mod tests {
             ui.paint(hwnd, &state);
             assert_eq!(ui.cached_proc_items.len(), 2);
             assert_eq!(ui.cached_proc_items[1].row.pid, 1003);
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
+    }
+
+    #[test]
+    fn grouped_process_list_scroll_bounds_culling_and_height_consistency()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+        // SAFETY: STATIC is built in; this test owns this hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("VeltUiGroupedScrollTest"),
+                WS_POPUP,
+                0,
+                0,
+                1200,
+                760,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut state = AppState::new();
+            let mut processes = Vec::new();
+            for i in 0..80u32 {
+                let category = match i % 3 {
+                    0 => velt_core::ProcessCategory::App,
+                    1 => velt_core::ProcessCategory::Background,
+                    _ => velt_core::ProcessCategory::Windows,
+                };
+                let group = match category {
+                    velt_core::ProcessCategory::App => velt_core::ProcessGroup::App,
+                    velt_core::ProcessCategory::Background => velt_core::ProcessGroup::Background,
+                    velt_core::ProcessCategory::Windows => velt_core::ProcessGroup::System,
+                };
+                processes.push(velt_core::ProcessSample {
+                    pid: 1000 + i,
+                    ppid: 4,
+                    name: format!("proc_{i:02}.exe"),
+                    group,
+                    cpu_percent: 1.0,
+                    private_working_set: (100 - i) as u64 * 1024 * 1024,
+                    disk_bytes_per_sec: 0,
+                    net_bps: 0,
+                    threads: 2,
+                    handles: 10,
+                    priority_base: 8,
+                    is_suspended: false,
+                    session_id: 1,
+                    commit_bytes: (100 - i) as u64 * 1024 * 1024,
+                    kernel_percent: 0.2,
+                    user_percent: 0.8,
+                    read_total_bytes: 0,
+                    write_total_bytes: 0,
+                    create_time: 100,
+                    exe_path: Arc::from(""),
+                    file_description: Arc::from(""),
+                    window_title: String::new(),
+                    subprocess_role: String::new(),
+                    semantic_tag: String::new(),
+                    user: Arc::from("User"),
+                    arch: "x64".to_owned(),
+                    integrity: "中".to_owned(),
+                    is_efficiency_mode: false,
+                    is_hung: false,
+                    has_visible_window: category == velt_core::ProcessCategory::App,
+                    category,
+                    gpu_percent: 0.0,
+                });
+            }
+            state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+                timestamp_ms: 1_000,
+                summary: velt_core::SystemSummary::default(),
+                processes,
+                ports: Vec::new(),
+            }));
+
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize(1200, 760, 96);
+            ui.set_active_tab(ActiveTab::Processes);
+            ui.paint(hwnd, &state);
+
+            let total_items = ui.cached_proc_items.len();
+            assert_eq!(total_items, 83);
+            let stride = ui.row_height() + 1.0;
+            assert!((ui.list_content_h - (total_items as f32 * stride + 8.0)).abs() < 0.01);
+
+            // Culling: only visible rows in the viewport emit rclick_regions, not all 80 processes.
+            let visible_max = ((ui.list_viewport.h / stride).ceil() as usize) + 2;
+            assert!(ui.rclick_regions.len() <= visible_max);
+            assert!(ui.rclick_regions.len() < 30);
+
+            // Scroll to the bottom and verify clamping and last row visibility.
+            let max_scroll = (ui.list_content_h - ui.list_viewport.h).max(0.0);
+            assert!(max_scroll > 0.0);
+            assert!(ui.scroll_to_edge(true, 0));
+            assert!((ui.scroll_offset - max_scroll).abs() < 0.01);
+            assert_eq!(ui.scroll_offset, ui.scroll_target);
+            ui.paint(hwnd, &state);
+            assert!(ui.rclick_regions.len() <= visible_max);
+            assert!(
+                ui.rclick_regions
+                    .iter()
+                    .all(|reg| reg.rect.y + reg.rect.h >= ui.list_viewport.y
+                        && reg.rect.y <= ui.list_viewport.y + ui.list_viewport.h)
+            );
+
+            // Collapsing a category shrinks list_content_h and clamps scroll_offset cleanly.
+            state.toggle_category_collapsed(velt_core::ProcessCategory::Background);
+            ui.paint(hwnd, &state);
+            let collapsed_items = ui.cached_proc_items.len();
+            assert!(collapsed_items < total_items);
+            assert!((ui.list_content_h - (collapsed_items as f32 * stride + 8.0)).abs() < 0.01);
+            let new_max = (ui.list_content_h - ui.list_viewport.h).max(0.0);
+            assert!(ui.scroll_offset <= new_max + 0.01);
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.

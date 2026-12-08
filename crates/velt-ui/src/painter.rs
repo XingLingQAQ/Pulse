@@ -154,6 +154,7 @@ pub struct Painter {
     bitmap_order: VecDeque<String>,
     text_width_cache: RefCell<[HashMap<String, f32>; 8]>,
     utf16_buf: RefCell<Vec<u16>>,
+    bgra_buf: RefCell<Vec<u8>>,
     backend: RenderBackend,
     render_pref: RenderPreference,
     dpi: u32,
@@ -312,6 +313,7 @@ impl Painter {
                 bitmap_order: VecDeque::new(),
                 text_width_cache: RefCell::new(std::array::from_fn(|_| HashMap::new())),
                 utf16_buf: RefCell::new(Vec::with_capacity(512)),
+                bgra_buf: RefCell::new(Vec::with_capacity(4096)),
                 backend: RenderBackend::Hardware,
                 render_pref: RenderPreference::Auto,
                 dpi: dpi.max(96),
@@ -395,6 +397,9 @@ impl Painter {
         let wide = self.utf16_buf.get_mut();
         wide.clear();
         wide.shrink_to(512);
+        let bgra = self.bgra_buf.get_mut();
+        bgra.clear();
+        bgra.shrink_to(4096);
         *self.charts.get_mut() = std::array::from_fn(|_| None);
         self.pixel_size = (0, 0);
         self.brush = None;
@@ -1142,10 +1147,8 @@ impl Painter {
             }
         };
         let mut cache = self.text_width_cache.borrow_mut();
-        if cache.iter().map(HashMap::len).sum::<usize>() >= 2048 {
-            for widths in cache.iter_mut() {
-                widths.clear();
-            }
+        if cache[style_id].len() >= 1024 || cache.iter().map(HashMap::len).sum::<usize>() >= 4096 {
+            cache[style_id].clear();
         }
         cache[style_id].insert(text.to_owned(), width);
         width
@@ -1206,7 +1209,7 @@ impl Painter {
     ) {
         if !cache_key.is_empty() && !self.bitmap_cache.contains_key(cache_key) {
             let bmp = pixels.and_then(|px| self.upload_rgba_bitmap(px));
-            if self.bitmap_cache.len() == 128
+            if self.bitmap_cache.len() == 512
                 && let Some(oldest) = self.bitmap_order.pop_front()
             {
                 self.bitmap_cache.remove(&oldest);
@@ -1248,7 +1251,9 @@ impl Painter {
         if px.width == 0 || px.height == 0 || px.rgba.len() < expected {
             return None;
         }
-        let mut bgra = Vec::with_capacity(expected);
+        let mut bgra = self.bgra_buf.borrow_mut();
+        bgra.clear();
+        bgra.reserve(expected);
         for chunk in px.rgba[..expected].chunks_exact(4) {
             let a = chunk[3] as u16;
             let r = ((chunk[0] as u16 * a + 127) / 255) as u8;
@@ -1377,19 +1382,19 @@ mod tests {
                     .iter()
                     .map(HashMap::len)
                     .sum::<usize>()
-                    <= 2048
+                    <= 4096
             );
             let pixels = IconPixels {
                 width: 1,
                 height: 1,
                 rgba: vec![255; 4],
             };
-            for idx in 0..129 {
+            for idx in 0..513 {
                 painter.draw_icon(&idx.to_string(), Some(&pixels), rect, color, color, color);
             }
-            assert_eq!(painter.bitmap_cache.len(), 128);
+            assert_eq!(painter.bitmap_cache.len(), 512);
             assert!(!painter.bitmap_cache.contains_key("0"));
-            assert!(painter.bitmap_cache.get("128").is_some_and(Option::is_some));
+            assert!(painter.bitmap_cache.get("512").is_some_and(Option::is_some));
             painter.end();
             painter.discard_resources();
             assert!(painter.target.is_none());
