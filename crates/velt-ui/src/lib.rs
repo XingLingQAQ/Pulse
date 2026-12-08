@@ -157,7 +157,7 @@ pub enum UpdateStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortKey {
     pub protocol: PortProtocol,
-    pub local_addr: String,
+    pub local_addr: Arc<str>,
     pub local_port: u16,
     pub pid: u32,
 }
@@ -166,7 +166,7 @@ impl PortKey {
     pub fn from_port(port: &ListeningPort) -> Self {
         Self {
             protocol: port.protocol,
-            local_addr: port.local_addr.clone(),
+            local_addr: Arc::<str>::from(port.local_addr.as_str()),
             local_port: port.local_port,
             pid: port.pid,
         }
@@ -174,7 +174,7 @@ impl PortKey {
 
     pub fn matches(&self, port: &ListeningPort) -> bool {
         self.protocol == port.protocol
-            && self.local_addr == port.local_addr
+            && self.local_addr.as_ref() == port.local_addr.as_str()
             && self.local_port == port.local_port
             && self.pid == port.pid
     }
@@ -201,7 +201,7 @@ pub enum UiAction {
     PickHunterFiles,
     PickHunterFolder,
     AddStartupItem,
-    DeleteStartupItem(String),
+    DeleteStartupItem(Arc<str>),
     RunHunterPortQuery,
     SelectQuickPort(u16),
     ClearHunterPort,
@@ -241,14 +241,14 @@ pub enum UiAction {
     WriteMinidumpPid(u32),
     AnalyzeWaitChainPid(u32),
     CloseWaitChainModal,
-    ToggleStartup(String),
-    OpenStartupLocation(String),
-    CopyStartupCommand(String),
+    ToggleStartup(Arc<str>),
+    OpenStartupLocation(Arc<str>),
+    CopyStartupCommand(Arc<str>),
     DisconnectSession(u32),
     LogoffSession(u32),
-    ToggleService(String),
-    RestartService(String),
-    CopyServiceName(String),
+    ToggleService(Arc<str>),
+    RestartService(Arc<str>),
+    CopyServiceName(Arc<str>),
     LocatePortPid(u32),
     KillPortPid(u32),
     SetThemeDark(bool),
@@ -346,11 +346,11 @@ enum ContextTarget {
         has_window: bool,
     },
     Service {
-        name: String,
+        name: Arc<str>,
         running: bool,
     },
     Startup {
-        id: String,
+        id: Arc<str>,
         enabled: bool,
         has_cmd: bool,
         can_delete: bool,
@@ -456,7 +456,10 @@ pub struct VeltUi {
     pub selected_handles: Vec<ProcessHandleItem>,
     pub selected_modules: Vec<ModuleInfo>,
     pub startups: Vec<StartupItem>,
+    startup_id_keys: Vec<Arc<str>>,
     pub services: Vec<ServiceInfo>,
+    service_name_keys: Vec<Arc<str>>,
+    port_addr_cache: Vec<Arc<str>>,
     pub sessions: Vec<UserSession>,
     pub ifeo_enabled: bool,
     pub is_elevated: bool,
@@ -798,7 +801,10 @@ impl VeltUi {
             selected_handles: Vec::new(),
             selected_modules: Vec::new(),
             startups: Vec::new(),
+            startup_id_keys: Vec::new(),
             services: Vec::new(),
+            service_name_keys: Vec::new(),
+            port_addr_cache: Vec::new(),
             sessions: Vec::new(),
             ifeo_enabled: false,
             is_elevated: false,
@@ -1035,6 +1041,7 @@ impl VeltUi {
         }
         if self.active_tab != ActiveTab::Services {
             self.services = Vec::new();
+            self.service_name_keys = Vec::new();
             self.cached_svc_indices = Vec::new();
             self.svc_cache_key = None;
         }
@@ -1045,6 +1052,7 @@ impl VeltUi {
         }
         if self.active_tab != ActiveTab::Startup {
             self.startups = Vec::new();
+            self.startup_id_keys = Vec::new();
             self.startup_exes = Vec::new();
         }
         if self.active_tab != ActiveTab::Hunter {
@@ -1086,6 +1094,10 @@ impl VeltUi {
             .map(|item| extract_exe_from_cmd(&item.command))
             .collect();
         self.startup_enabled = items.iter().filter(|item| item.enabled).count();
+        self.startup_id_keys = items
+            .iter()
+            .map(|item| Arc::from(item.id.as_str()))
+            .collect();
         self.startups = items;
     }
 
@@ -1154,6 +1166,10 @@ impl VeltUi {
             self.close_context_menu();
             self.show_toast("目标服务已不存在，已取消菜单");
         }
+        self.service_name_keys = services
+            .iter()
+            .map(|svc| Arc::from(svc.name.as_str()))
+            .collect();
         self.services = services;
         self.svc_cache_key = None;
     }
@@ -2403,8 +2419,8 @@ impl VeltUi {
 
         let anchor = match &target {
             ContextTarget::Process { pid, .. } => ContextAnchor::ProcessPid(*pid),
-            ContextTarget::Service { name, .. } => ContextAnchor::ServiceName(name.clone()),
-            ContextTarget::Startup { id, .. } => ContextAnchor::StartupId(id.clone()),
+            ContextTarget::Service { name, .. } => ContextAnchor::ServiceName(name.to_string()),
+            ContextTarget::Startup { id, .. } => ContextAnchor::StartupId(id.to_string()),
             ContextTarget::UserSession { session_id } => ContextAnchor::UserSession(*session_id),
             ContextTarget::HunterPort { key, .. } => ContextAnchor::HunterPort(key.clone()),
         };
@@ -2574,40 +2590,42 @@ impl VeltUi {
                 });
                 list
             }
-            ContextTarget::Service { name, running } => vec![
-                ContextMenuItem {
-                    label: "启动服务",
-                    hint: "",
-                    enabled: !running,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::ToggleService(name.clone()),
-                },
-                ContextMenuItem {
-                    label: "停止服务",
-                    hint: "",
-                    enabled: running,
-                    danger: true,
-                    separator_before: false,
-                    action: UiAction::ToggleService(name.clone()),
-                },
-                ContextMenuItem {
-                    label: "重启服务",
-                    hint: "",
-                    enabled: true,
-                    danger: false,
-                    separator_before: false,
-                    action: UiAction::RestartService(name.clone()),
-                },
-                ContextMenuItem {
-                    label: "复制服务名",
-                    hint: "",
-                    enabled: true,
-                    danger: false,
-                    separator_before: true,
-                    action: UiAction::CopyServiceName(name),
-                },
-            ],
+            ContextTarget::Service { name, running } => {
+                vec![
+                    ContextMenuItem {
+                        label: "启动服务",
+                        hint: "",
+                        enabled: !running,
+                        danger: false,
+                        separator_before: false,
+                        action: UiAction::ToggleService(Arc::clone(&name)),
+                    },
+                    ContextMenuItem {
+                        label: "停止服务",
+                        hint: "",
+                        enabled: running,
+                        danger: true,
+                        separator_before: false,
+                        action: UiAction::ToggleService(Arc::clone(&name)),
+                    },
+                    ContextMenuItem {
+                        label: "重启服务",
+                        hint: "",
+                        enabled: true,
+                        danger: false,
+                        separator_before: false,
+                        action: UiAction::RestartService(Arc::clone(&name)),
+                    },
+                    ContextMenuItem {
+                        label: "复制服务名",
+                        hint: "",
+                        enabled: true,
+                        danger: false,
+                        separator_before: true,
+                        action: UiAction::CopyServiceName(name),
+                    },
+                ]
+            }
             ContextTarget::Startup {
                 id,
                 enabled,
@@ -2625,7 +2643,7 @@ impl VeltUi {
                         enabled: true,
                         danger: false,
                         separator_before: false,
-                        action: UiAction::ToggleStartup(id.clone()),
+                        action: UiAction::ToggleStartup(Arc::clone(&id)),
                     },
                     ContextMenuItem {
                         label: "打开文件所在位置",
@@ -2633,7 +2651,7 @@ impl VeltUi {
                         enabled: has_cmd,
                         danger: false,
                         separator_before: true,
-                        action: UiAction::OpenStartupLocation(id.clone()),
+                        action: UiAction::OpenStartupLocation(Arc::clone(&id)),
                     },
                     ContextMenuItem {
                         label: "复制命令",
@@ -2641,7 +2659,7 @@ impl VeltUi {
                         enabled: has_cmd,
                         danger: false,
                         separator_before: false,
-                        action: UiAction::CopyStartupCommand(id.clone()),
+                        action: UiAction::CopyStartupCommand(Arc::clone(&id)),
                     },
                 ];
                 if can_delete {
@@ -7584,14 +7602,23 @@ impl VeltUi {
                 32.0,
                 18.0,
             );
-            self.draw_pill_switch(sw_r, item.enabled, UiAction::ToggleStartup(item.id.clone()));
+            let id_key = self
+                .startup_id_keys
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(item.id.as_str()));
+            self.draw_pill_switch(
+                sw_r,
+                item.enabled,
+                UiAction::ToggleStartup(Arc::clone(&id_key)),
+            );
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{}", item.name);
             self.rclick_regions.push(RClickRegion {
                 rect: rr,
                 title: title_start..self.context_titles.len(),
                 target: ContextTarget::Startup {
-                    id: item.id.clone(),
+                    id: id_key,
                     enabled: item.enabled,
                     has_cmd: !item.command.is_empty(),
                     can_delete: item.source == StartupSource::RegistryCurrentUser,
@@ -8055,13 +8082,18 @@ impl VeltUi {
                 TextAlign::Center,
                 t.text_2,
             );
+            let name_key = self
+                .service_name_keys
+                .get(svc_idx)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(s.name.as_str()));
             self.hit_regions.push(HitRegion {
                 rect: toggle_r,
-                action: UiAction::ToggleService(s.name.clone()),
+                action: UiAction::ToggleService(Arc::clone(&name_key)),
             });
             self.hit_regions.push(HitRegion {
                 rect: restart_r,
-                action: UiAction::RestartService(s.name.clone()),
+                action: UiAction::RestartService(Arc::clone(&name_key)),
             });
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{}", s.name);
@@ -8069,7 +8101,7 @@ impl VeltUi {
                 rect: rr,
                 title: title_start..self.context_titles.len(),
                 target: ContextTarget::Service {
-                    name: s.name.clone(),
+                    name: name_key,
                     running: is_running,
                 },
             });
@@ -8913,11 +8945,29 @@ impl VeltUi {
                         ":{} · {}",
                         p.local_port, p.process_name
                     );
+                    let local_addr = if let Some(cached) = self
+                        .port_addr_cache
+                        .iter()
+                        .find(|addr| addr.as_ref() == p.local_addr.as_str())
+                    {
+                        Arc::clone(cached)
+                    } else {
+                        let addr: Arc<str> = Arc::from(p.local_addr.as_str());
+                        if self.port_addr_cache.len() < 64 {
+                            self.port_addr_cache.push(Arc::clone(&addr));
+                        }
+                        addr
+                    };
                     self.rclick_regions.push(RClickRegion {
                         rect: rr,
                         title: title_start..self.context_titles.len(),
                         target: ContextTarget::HunterPort {
-                            key: PortKey::from_port(p),
+                            key: PortKey {
+                                protocol: p.protocol,
+                                local_addr,
+                                local_port: p.local_port,
+                                pid: p.pid,
+                            },
                             is_tcp: p.protocol == PortProtocol::Tcp,
                         },
                     });
@@ -13358,7 +13408,7 @@ mod tests {
             let r0 = ui.rclick_regions[0].rect;
             assert!(ui.open_context_menu_at(r0.x + 12.0, r0.y + 12.0));
             assert!(ui.context_menu.items.iter().any(
-                |item| matches!(&item.action, UiAction::DeleteStartupItem(id) if id == "hkcu")
+                |item| matches!(&item.action, UiAction::DeleteStartupItem(id) if id.as_ref() == "hkcu")
             ));
             // Refreshing startups without the anchored id safely cancels the open context menu.
             ui.set_startups(vec![StartupItem {

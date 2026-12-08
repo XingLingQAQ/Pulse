@@ -3092,7 +3092,7 @@ impl WindowHandler for VeltApp {
                 let item = self
                     .ui
                     .as_ref()
-                    .and_then(|u| u.startups.iter().find(|s| &s.id == id))
+                    .and_then(|u| u.startups.iter().find(|s| s.id.as_str() == id.as_ref()))
                     .cloned();
                 if let Some(item) = item {
                     let target = !item.enabled;
@@ -3143,7 +3143,7 @@ impl WindowHandler for VeltApp {
                 let item = self
                     .ui
                     .as_ref()
-                    .and_then(|u| u.startups.iter().find(|s| &s.id == id))
+                    .and_then(|u| u.startups.iter().find(|s| s.id.as_str() == id.as_ref()))
                     .cloned();
                 if let Some(item) = item {
                     let slot = self.pending_services.clone();
@@ -3164,7 +3164,7 @@ impl WindowHandler for VeltApp {
                 let exe = self
                     .ui
                     .as_ref()
-                    .and_then(|u| u.startups.iter().find(|s| &s.id == id))
+                    .and_then(|u| u.startups.iter().find(|s| s.id.as_str() == id.as_ref()))
                     .map(|s| extract_exe_from_cmd(&s.command));
                 match exe {
                     Some(exe) => {
@@ -3189,7 +3189,7 @@ impl WindowHandler for VeltApp {
                 let cmd = self
                     .ui
                     .as_ref()
-                    .and_then(|u| u.startups.iter().find(|s| &s.id == id))
+                    .and_then(|u| u.startups.iter().find(|s| s.id.as_str() == id.as_ref()))
                     .map(|s| s.command.clone());
                 match cmd {
                     Some(cmd) => {
@@ -3239,7 +3239,7 @@ impl WindowHandler for VeltApp {
                 if let Some(svc) = self
                     .ui
                     .as_ref()
-                    .and_then(|u| u.services.iter().find(|s| &s.name == name))
+                    .and_then(|u| u.services.iter().find(|s| s.name.as_str() == name.as_ref()))
                     .cloned()
                 {
                     let slot = self.pending_services.clone();
@@ -3273,7 +3273,7 @@ impl WindowHandler for VeltApp {
                 let svc = self
                     .ui
                     .as_ref()
-                    .and_then(|u| u.services.iter().find(|s| &s.name == name))
+                    .and_then(|u| u.services.iter().find(|s| s.name.as_str() == name.as_ref()))
                     .cloned();
                 if let Some(svc) = svc {
                     if let Some(ui) = &mut self.ui {
@@ -3306,7 +3306,7 @@ impl WindowHandler for VeltApp {
                 let svc_name = self
                     .ui
                     .as_ref()
-                    .and_then(|u| u.services.iter().find(|s| &s.name == name))
+                    .and_then(|u| u.services.iter().find(|s| s.name.as_str() == name.as_ref()))
                     .map(|s| s.name.clone());
                 match svc_name {
                     Some(svc_name) => {
