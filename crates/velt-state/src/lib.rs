@@ -9,12 +9,20 @@ use std::time::Duration;
 
 pub mod csv;
 pub mod leak;
+pub mod watch;
 pub use csv::{
     ProcessCsvColumns, UTF8_BOM, export_ports_csv, export_processes_csv, export_services_csv,
     export_startup_csv, format_port_row_detail, format_process_row_detail,
     format_service_row_detail, format_startup_row_detail, write_csv_field,
 };
 pub use leak::{LeakAlert, LeakDetector, LeakKind};
+pub use watch::{
+    ANOMALY_CPU_THRESHOLD, ANOMALY_MEM_THRESHOLD, ANOMALY_MIN_SAMPLES, AnomalyEvent, AnomalyKind,
+    DAY_SECS, HEATMAP_DAYS, HOURS_PER_DAY, HeatmapCell, HourlyHeatmap30d, MAX_RUNS_PER_PROGRAM,
+    MAX_SAMPLES_PER_RUN, MAX_WATCHED_PROGRAMS, ProcessWatchRun, ProcessWatchSample,
+    ProcessWatchStore, RunStats, WATCH_RETENTION_SECS, WatchedProgram, build_30d_heatmap,
+    detect_anomalies,
+};
 
 use velt_core::{
     CoreError, DiskSample, GpuAdapterSample, ListeningPort, NetworkAdapterSample, NpuAdapterSample,
@@ -656,6 +664,7 @@ pub struct AppState {
     deferred_snapshot: Option<Arc<SystemSnapshot>>,
     pub leak_detector: LeakDetector,
     pub leak_filter_only: bool,
+    pub process_watch: ProcessWatchStore,
 }
 
 impl Default for AppState {
@@ -703,6 +712,7 @@ impl AppState {
             deferred_snapshot: None,
             leak_detector: LeakDetector::new(),
             leak_filter_only: false,
+            process_watch: ProcessWatchStore::new(),
         }
     }
 
@@ -712,6 +722,18 @@ impl AppState {
 
     pub fn leak_alert_for(&self, pid: u32) -> Option<&LeakAlert> {
         self.leak_detector.alert_for(pid)
+    }
+
+    pub fn is_process_watched(&self, exe_path: &str, name: &str) -> bool {
+        self.process_watch.is_watching(exe_path, name)
+    }
+
+    pub fn record_process_watch(&mut self, now_secs: u64) -> bool {
+        let Some(snap) = &self.latest else {
+            return false;
+        };
+        self.process_watch
+            .record_snapshot(&snap.processes, now_secs)
     }
 
     pub fn toggle_leak_filter(&mut self) -> bool {

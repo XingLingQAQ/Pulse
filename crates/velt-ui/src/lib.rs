@@ -136,6 +136,25 @@ pub enum HistoryMetric {
     Network,
 }
 
+pub(crate) type HistoryCacheKey = (usize, u64, bool, HistoryMetric, Option<(u64, u64)>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryViewMode {
+    System,
+    Heatmap30d,
+    ProcessWatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchMetric {
+    Cpu,
+    Memory,
+    Gpu,
+    Disk,
+    Threads,
+    Handles,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AffinityPreset {
     All,
@@ -319,6 +338,15 @@ pub enum UiAction {
     SetHistoryWindow7d(bool),
     TogglePinHistoryPoint,
     SetHistoryMetric(HistoryMetric),
+    SetHistoryViewMode(HistoryViewMode),
+    ResetHistoryZoom,
+    JumpToHistoryRange(u64, u64),
+    ToggleWatchProcessPid(u32),
+    StopWatchProgram(Arc<str>),
+    SelectWatchProgram(usize),
+    SelectWatchRun(usize),
+    SelectWatchCompareRun(Option<usize>),
+    SetWatchMetric(WatchMetric),
     ToggleLaunchAtStartup,
     ToggleAlwaysOnTop,
     CycleDefaultTab,
@@ -410,6 +438,7 @@ pub(crate) enum ContextTarget {
         is_suspended: bool,
         has_exe: bool,
         has_window: bool,
+        is_watched: bool,
     },
     Service {
         name: Arc<str>,
@@ -569,9 +598,10 @@ pub struct VeltUi {
     pub auto_clean_mem_threshold: Option<u8>,
     pub auto_clean_interval_mins: Option<u16>,
     pub history_points: Arc<[HistoryPoint]>,
-    pub(crate) history_cache_key: Option<(usize, u64, bool, HistoryMetric)>,
+    pub(crate) history_cache_key: Option<HistoryCacheKey>,
     pub(crate) history_revision: u64,
     pub(crate) history_start: usize,
+    pub(crate) history_end: usize,
     pub(crate) history_summary: velt_core::HistorySummary,
     pub(crate) history_cpu: Vec<f32>,
     pub(crate) history_mem: Vec<f32>,
@@ -591,7 +621,17 @@ pub struct VeltUi {
     pub(crate) history_plot: Rect,
     pub history_window_7d: bool,
     pub history_metric: HistoryMetric,
+    pub history_view_mode: HistoryViewMode,
+    pub history_zoom_range: Option<(u64, u64)>,
     pub history_pinned_idx: Option<usize>,
+    pub(crate) heatmap_cache_key: Option<(usize, u64)>,
+    pub(crate) heatmap_data: velt_state::HourlyHeatmap30d,
+    pub(crate) heatmap_anomalies: Vec<velt_state::AnomalyEvent>,
+    pub watch_selected_prog: usize,
+    pub watch_selected_run: usize,
+    pub watch_compare_run: Option<usize>,
+    pub watch_metric: WatchMetric,
+    pub(crate) watch_series: Vec<f32>,
     pub auto_check_update: bool,
     pub auto_update: bool,
     pub update_status: UpdateStatus,
@@ -951,6 +991,7 @@ impl VeltUi {
             history_cache_key: None,
             history_revision: 0,
             history_start: 0,
+            history_end: 0,
             history_summary: Default::default(),
             history_cpu: Vec::new(),
             history_mem: Vec::new(),
@@ -970,7 +1011,17 @@ impl VeltUi {
             history_plot: Rect::default(),
             history_window_7d: false,
             history_metric: HistoryMetric::Cpu,
+            history_view_mode: HistoryViewMode::System,
+            history_zoom_range: None,
             history_pinned_idx: None,
+            heatmap_cache_key: None,
+            heatmap_data: velt_state::HourlyHeatmap30d::default(),
+            heatmap_anomalies: Vec::new(),
+            watch_selected_prog: 0,
+            watch_selected_run: 0,
+            watch_compare_run: None,
+            watch_metric: WatchMetric::Cpu,
+            watch_series: Vec::new(),
             col_menu_open: false,
             col_menu_anchor: Rect::default(),
             show_col_status: true,
@@ -2223,6 +2274,12 @@ impl VeltUi {
         ScrollState::apply_scroll_input(offset, target, max_scroll, delta, immediate)
     }
 
+    pub fn set_history_zoom(&mut self, range: Option<(u64, u64)>) {
+        self.history_zoom_range = range;
+        self.history_pinned_idx = None;
+        self.history_cache_key = None;
+    }
+
     pub fn scroll(&mut self, wheel_steps: f32, total_rows: usize) -> bool {
         let content_h = self
             .list_scroll
@@ -2280,6 +2337,14 @@ impl VeltUi {
                 );
             }
             return false;
+        }
+        if self.active_tab == ActiveTab::Performance
+            && self.active_metric == PerfMetric::History
+            && self.history_view_mode == HistoryViewMode::System
+            && self.history_plot.w > 0.0
+            && self.history_plot.contains(x, y)
+        {
+            return self.zoom_history_at(x, wheel_steps);
         }
         if self.list_scroll.viewport.w > 0.0 && self.list_scroll.viewport.contains(x, y) {
             return self.scroll(wheel_steps, total_rows);
@@ -2916,6 +2981,7 @@ impl VeltUi {
                 is_suspended,
                 has_exe,
                 has_window,
+                is_watched,
             } => {
                 let mut list = Vec::new();
                 if has_children {
@@ -2939,6 +3005,18 @@ impl VeltUi {
                     danger: false,
                     separator_before: false,
                     action: UiAction::OpenProInspectorPid(pid),
+                });
+                list.push(ContextMenuItem {
+                    label: if is_watched {
+                        "停止观察"
+                    } else {
+                        "观察进程"
+                    },
+                    hint: "",
+                    enabled: pid > 4,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::ToggleWatchProcessPid(pid),
                 });
                 list.push(ContextMenuItem {
                     label: if is_suspended {
@@ -5792,21 +5870,22 @@ mod tests {
         };
         ui.set_history(vec![point(10.0), point(20.0)].into());
         let rect = Rect::new(400.0, 44.0, 800.0, 700.0);
-        ui.draw_history_panel(rect, 426.0, 748.0);
+        let state = AppState::new();
+        ui.draw_history_panel(rect, 426.0, 748.0, &state);
         let revision = ui.history_revision;
         let storage = ui.history_cpu.as_ptr();
-        ui.draw_history_panel(rect, 426.0, 748.0);
+        ui.draw_history_panel(rect, 426.0, 748.0, &state);
         assert_eq!(ui.history_revision, revision);
         assert_eq!(ui.history_cpu.as_ptr(), storage);
         ui.set_history(vec![point(30.0), point(40.0)].into());
-        ui.draw_history_panel(rect, 426.0, 748.0);
+        ui.draw_history_panel(rect, 426.0, 748.0, &state);
         assert_ne!(ui.history_revision, revision);
         assert_eq!(ui.history_cpu, [30.0, 40.0]);
         ui.history_metric = HistoryMetric::Disk;
-        ui.draw_history_panel(rect, 426.0, 748.0);
+        ui.draw_history_panel(rect, 426.0, 748.0, &state);
         assert_eq!(ui.history_cpu, [2.0, 2.0]);
         ui.history_metric = HistoryMetric::Network;
-        ui.draw_history_panel(rect, 426.0, 748.0);
+        ui.draw_history_panel(rect, 426.0, 748.0, &state);
         assert_eq!(ui.history_cpu, [1.0, 1.0]);
 
         for metric in [
@@ -5837,6 +5916,71 @@ mod tests {
             "history top processes row ({}) must be >= 12px below stats bottom ({})",
             ui.history_top_row_y,
             ui.history_stats_bottom_y
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_zoom_heatmap_and_process_watch_modes_render_cleanly() -> windows_core::Result<()> {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_active_tab(ActiveTab::Performance);
+        ui.active_metric = PerfMetric::History;
+        let now = now_unix_secs();
+        let pt = |dt: u64, cpu: f32, mem: f32| HistoryPoint {
+            timestamp_secs: now.saturating_sub(dt),
+            cpu_percent: cpu,
+            memory_percent: mem,
+            disk_kbps: 1024,
+            net_kbps: 512,
+            top_processes: Default::default(),
+        };
+        ui.set_history(
+            vec![
+                pt(300, 90.0, 50.0),
+                pt(240, 92.0, 52.0),
+                pt(180, 20.0, 90.0),
+                pt(120, 25.0, 91.0),
+            ]
+            .into(),
+        );
+        let rect = Rect::new(400.0, 44.0, 800.0, 700.0);
+        let mut state = AppState::new();
+        ui.draw_history_panel(rect, 426.0, 748.0, &state);
+        assert!(ui.history_plot.w > 0.0);
+        assert!(ui.scroll_at(
+            ui.history_plot.x + ui.history_plot.w * 0.5,
+            ui.history_plot.y + ui.history_plot.h * 0.5,
+            1.0,
+            0,
+        ));
+        assert!(ui.history_zoom_range.is_some());
+        ui.draw_history_panel(rect, 426.0, 748.0, &state);
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|h| h.action == UiAction::ResetHistoryZoom)
+        );
+
+        ui.history_view_mode = HistoryViewMode::Heatmap30d;
+        ui.hit_regions.clear();
+        ui.draw_history_panel(rect, 426.0, 748.0, &state);
+        assert_eq!(ui.heatmap_anomalies.len(), 2);
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|h| matches!(h.action, UiAction::JumpToHistoryRange(_, _)))
+        );
+
+        state
+            .process_watch
+            .toggle_watch(r"C:\Apps\demo.exe", "demo.exe", None, now);
+        ui.history_view_mode = HistoryViewMode::ProcessWatch;
+        ui.hit_regions.clear();
+        ui.draw_history_panel(rect, 426.0, 748.0, &state);
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|h| matches!(h.action, UiAction::SelectWatchProgram(0)))
         );
         Ok(())
     }
@@ -6119,6 +6263,7 @@ mod tests {
                     is_suspended: false,
                     has_exe: true,
                     has_window: false,
+                    is_watched: false,
                 },
             });
             assert!(ui.open_context_menu_at(10.0, 10.0));

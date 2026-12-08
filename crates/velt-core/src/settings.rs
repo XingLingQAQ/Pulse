@@ -252,7 +252,7 @@ pub(crate) fn migrate_legacy_data_dir(velt_dir: &std::path::Path, legacy_dir: &s
     }
 }
 
-pub(crate) fn app_data_dir() -> Option<PathBuf> {
+pub fn app_data_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("APPDATA")?;
     let velt_dir = PathBuf::from(&dir).join("Velt");
     let legacy_dir = PathBuf::from(&dir).join("Pulse");

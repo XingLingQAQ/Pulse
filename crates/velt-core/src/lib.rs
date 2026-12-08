@@ -80,8 +80,8 @@ pub use settings::{
     EXTRA_COL_CONTEXT_SWITCHES, EXTRA_COL_ELEVATED, EXTRA_COL_FILE_VERSION,
     EXTRA_COL_GPU_DEDICATED, EXTRA_COL_GPU_SHARED, EXTRA_COL_HARD_FAULTS,
     EXTRA_COL_KERNEL_USER_CPU, EXTRA_COL_NON_PAGED_POOL, EXTRA_COL_PAGED_POOL,
-    EXTRA_COL_POWER_USAGE, EXTRA_COL_RUNTIME, TaskbarDockSide, VeltSettings, is_run_at_startup,
-    load_settings, save_settings, set_run_at_startup,
+    EXTRA_COL_POWER_USAGE, EXTRA_COL_RUNTIME, TaskbarDockSide, VeltSettings, app_data_dir,
+    is_run_at_startup, load_settings, save_settings, set_run_at_startup,
 };
 pub use smart::{
     DiskBusProtocol, DiskSmartHealth, SmartHealthStatus, parse_physical_drive_index,

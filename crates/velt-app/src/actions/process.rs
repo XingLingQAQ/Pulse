@@ -1,9 +1,9 @@
 use velt_core::{
     attach_debugger, center_process_window, compute_file_sha256, default_minidump_path,
-    empty_working_set, inspect_process, resume_thread, run_new_task, set_efficiency_mode,
-    set_process_affinity, set_process_io_priority, set_process_memory_priority,
-    set_process_priority, suspend_thread, terminate_process_tree, toggle_window_topmost,
-    virustotal_file_url, write_minidump,
+    empty_working_set, inspect_process, now_unix_secs, resume_thread, run_new_task,
+    set_efficiency_mode, set_process_affinity, set_process_io_priority,
+    set_process_memory_priority, set_process_priority, suspend_thread, terminate_process_tree,
+    toggle_window_topmost, virustotal_file_url, write_minidump,
 };
 use velt_ui::{AffinityPreset, UiAction};
 use windows::Win32::Foundation::HWND;
@@ -21,6 +21,30 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.reset_drawer_scroll();
             }
             app.refresh_selected_detail();
+        }
+        UiAction::ToggleWatchProcessPid(pid) => {
+            let target = app
+                .state
+                .latest
+                .as_ref()
+                .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                .cloned();
+            if let Some(proc_item) = target {
+                let watching = app.state.process_watch.toggle_watch(
+                    &proc_item.exe_path,
+                    &proc_item.name,
+                    Some(&proc_item),
+                    now_unix_secs(),
+                );
+                app.state.process_watch.save_async();
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast(if watching {
+                        format!("已开启进程观察: {}", proc_item.name)
+                    } else {
+                        format!("已停止进程观察: {}", proc_item.name)
+                    });
+                }
+            }
         }
         UiAction::ToggleExpandPid(pid) => {
             if app.state.tree_view {

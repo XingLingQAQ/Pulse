@@ -1584,6 +1584,7 @@ impl VeltUi {
                     is_suspended: row.is_suspended,
                     has_exe: !row.exe_path.is_empty(),
                     has_window: !row.window_title.is_empty(),
+                    is_watched: state.is_process_watched(&row.exe_path, &row.name),
                 },
             });
         }
@@ -2110,7 +2111,7 @@ impl VeltUi {
         let leak_alert = state.leak_alert_for(row.pid);
         let leak_card_h = if leak_alert.is_some() { 94.0 } else { 0.0 };
         let cw = (r.w - 16.0).max(80.0);
-        let content_h = 466.0 + 172.0 + leak_card_h + core_rows as f32 * 30.0 + 16.0;
+        let content_h = 466.0 + 204.0 + leak_card_h + core_rows as f32 * 30.0 + 16.0;
         self.drawer_scroll.viewport = r;
         self.drawer_scroll.content_h = content_h;
         self.clamp_drawer_scroll(r.h, content_h);
@@ -2420,6 +2421,20 @@ impl VeltUi {
             false,
             false,
             UiAction::LookupProcessFileHashPid(row.pid),
+        );
+        y += 30.0;
+        let is_watched = state.is_process_watched(&row.exe_path, &row.name);
+        let watch_r = Rect::new(r.x, y, cw, 24.0);
+        self.draw_outline_btn(
+            watch_r,
+            if is_watched {
+                "停止观察进程"
+            } else {
+                "观察进程（跨次运行记录）"
+            },
+            is_watched,
+            false,
+            UiAction::ToggleWatchProcessPid(row.pid),
         );
         y += 36.0;
 

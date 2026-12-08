@@ -787,6 +787,7 @@ struct VeltApp {
     icon_queued: HashSet<String>,
     pill_shared: Rc<RefCell<PillShared>>,
     last_auto_clean: Option<std::time::Instant>,
+    last_watch_save: Option<std::time::Instant>,
     last_interval_clean: Option<std::time::Instant>,
     collector: Option<CollectorLoop>,
     ui: Option<VeltUi>,
@@ -1080,8 +1081,10 @@ impl VeltApp {
         let (update_tx, update_rx) = mpsc::channel();
         let pending_clean = Arc::new(Mutex::new(Vec::new()));
         let clean_in_flight = Arc::new(AtomicBool::new(false));
+        let mut state = AppState::new();
+        state.process_watch = velt_state::ProcessWatchStore::load();
         Self {
-            state: AppState::new(),
+            state,
             shared: SharedSnapshot::new(),
             tab_worker: None,
             detail_worker: None,
@@ -1124,6 +1127,7 @@ impl VeltApp {
                 clean_in_flight,
             })),
             last_auto_clean: None,
+            last_watch_save: None,
             last_interval_clean: None,
             collector: None,
             ui: None,
@@ -3339,6 +3343,14 @@ impl WindowHandler for VeltApp {
             };
             dirty |= !self.state.paused && !self.state.ctrl_frozen;
             self.state.apply_snapshot(snap.clone());
+            if self.state.record_process_watch(now_unix_secs())
+                && self
+                    .last_watch_save
+                    .is_none_or(|t| t.elapsed().as_secs() >= 30)
+            {
+                self.last_watch_save = Some(std::time::Instant::now());
+                self.state.process_watch.save_async();
+            }
             let tray_style = self.pill_shared.borrow().settings.tray_icon_style;
             update_tray_icon_metrics(hwnd, cpu, mem_pct, TrayIconStyle::from_u8(tray_style));
             if let Some(tx) = &self.maintenance {

@@ -757,6 +757,7 @@ impl VeltUi {
                                         .and_then(|&i| s.processes.get(i))
                                 })
                                 .is_some_and(|p| !p.window_title.is_empty()),
+                            is_watched: state.is_process_watched(&row.exe_path, &row.process_name),
                         },
                     });
                 }

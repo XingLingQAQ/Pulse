@@ -2,13 +2,22 @@ use velt_core::{
     MemoryCleanMode, MemoryCleanTargets, ONE_DAY_SECS, SEVEN_DAYS_SECS, now_unix_secs,
     save_settings,
 };
-use velt_ui::{ActiveTab, UiAction};
+use velt_ui::{ActiveTab, HistoryViewMode, UiAction};
 use windows::Win32::Foundation::HWND;
 
 use super::DispatchFlow;
 use crate::VeltApp;
 
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
+    if let UiAction::StopWatchProgram(key) = action {
+        if app.state.process_watch.stop_watch_by_key(key) {
+            app.state.process_watch.save_async();
+            if let Some(ui) = &mut app.ui {
+                ui.show_toast("已停止观察该进程");
+            }
+        }
+        return Some(DispatchFlow::Continue);
+    }
     match *action {
         UiAction::ToggleMemTarget(idx) => {
             if let Some(ui) = &mut app.ui {
@@ -112,7 +121,61 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::SetHistoryWindow7d(is_7d) => {
             if let Some(ui) = &mut app.ui {
                 ui.history_window_7d = is_7d;
-                ui.history_pinned_idx = None;
+                ui.set_history_zoom(None);
+            }
+            app.ensure_animating(hwnd);
+        }
+        UiAction::SetHistoryViewMode(mode) => {
+            if let Some(ui) = &mut app.ui {
+                ui.history_view_mode = mode;
+                ui.reset_scroll();
+            }
+            app.ensure_animating(hwnd);
+        }
+        UiAction::ResetHistoryZoom => {
+            if let Some(ui) = &mut app.ui {
+                ui.set_history_zoom(None);
+            }
+            app.ensure_animating(hwnd);
+        }
+        UiAction::JumpToHistoryRange(start, end) => {
+            if let Some(ui) = &mut app.ui {
+                let now = now_unix_secs();
+                if start < now.saturating_sub(ONE_DAY_SECS) {
+                    ui.history_window_7d = true;
+                }
+                ui.history_view_mode = HistoryViewMode::System;
+                ui.set_history_zoom(Some((start, end)));
+            }
+            app.ensure_animating(hwnd);
+        }
+        UiAction::SelectWatchProgram(idx) => {
+            if let Some(ui) = &mut app.ui {
+                ui.watch_selected_prog = idx;
+                ui.watch_selected_run = 0;
+                ui.watch_compare_run = None;
+                ui.reset_scroll();
+            }
+            app.ensure_animating(hwnd);
+        }
+        UiAction::SelectWatchRun(idx) => {
+            if let Some(ui) = &mut app.ui {
+                ui.watch_selected_run = idx;
+                if ui.watch_compare_run == Some(idx) {
+                    ui.watch_compare_run = None;
+                }
+            }
+            app.ensure_animating(hwnd);
+        }
+        UiAction::SelectWatchCompareRun(opt) => {
+            if let Some(ui) = &mut app.ui {
+                ui.watch_compare_run = opt;
+            }
+            app.ensure_animating(hwnd);
+        }
+        UiAction::SetWatchMetric(m) => {
+            if let Some(ui) = &mut app.ui {
+                ui.watch_metric = m;
             }
             app.ensure_animating(hwnd);
         }

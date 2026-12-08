@@ -361,7 +361,7 @@ impl VeltUi {
         let pw = (right_r.w - 52.0).max(120.0);
         if self.active_metric == PerfMetric::History {
             self.perf_text_key = Some(text_key);
-            self.draw_history_panel(right_r, px, pw);
+            self.draw_history_panel(right_r, px, pw, state);
             return;
         }
         if text_changed {
