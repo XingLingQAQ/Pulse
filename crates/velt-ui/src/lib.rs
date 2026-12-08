@@ -1653,6 +1653,10 @@ impl VeltUi {
         std::mem::take(&mut self.pending_icons)
     }
 
+    pub fn has_deferred_work(&self) -> bool {
+        self.painter.has_deferred_work()
+    }
+
     pub fn accept_icon(&mut self, path: &str, pixels: Option<velt_core::IconPixels>) {
         self.icon_key.clear();
         self.icon_key
@@ -4373,7 +4377,8 @@ impl VeltUi {
             self.draw_process_icon(&row.exe_path, icon_r);
 
             let (primary_raw, secondary_exe) = row.display_name();
-            let primary = if !is_pro && !item.is_group_child && row.child_count > 1 {
+            let has_group_count = !is_pro && !item.is_group_child && row.child_count > 1;
+            let primary = if has_group_count {
                 format_text(
                     &mut self.fmt_buf,
                     format_args!("{primary_raw}  ({})", row.child_count),
@@ -4406,10 +4411,19 @@ impl VeltUi {
                     secondary_rect: None,
                 }
             } else {
-                let primary_measured = self.painter.measure_text_width(primary, primary_style);
+                let mut primary_measured = self
+                    .painter
+                    .measure_text_width_budgeted(primary_raw, primary_style);
+                if has_group_count {
+                    self.label_buf.clear();
+                    let _ = write!(self.label_buf, "  ({})", row.child_count);
+                    primary_measured += self
+                        .painter
+                        .measure_text_width_budgeted(&self.label_buf, primary_style);
+                }
                 let tag_measured = (!row.semantic_tag.is_empty()).then(|| {
                     self.painter
-                        .measure_text_width(&row.semantic_tag, FontStyle::Small)
+                        .measure_text_width_budgeted(&row.semantic_tag, FontStyle::Small)
                 });
                 layout_name_cell_segments(
                     label_x,

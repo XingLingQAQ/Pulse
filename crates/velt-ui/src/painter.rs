@@ -141,6 +141,9 @@ struct ChartGeometry {
     line: ID2D1PathGeometry,
 }
 
+const MAX_BITMAP_UPLOADS_PER_FRAME: u8 = 4;
+const MAX_COLD_TEXT_MEASURES_PER_FRAME: u8 = 16;
+
 pub struct Painter {
     charts: RefCell<[Option<ChartGeometry>; 3]>,
     pixel_size: (u32, u32),
@@ -152,7 +155,12 @@ pub struct Painter {
     round_style: Option<ID2D1StrokeStyle>,
     bitmap_cache: HashMap<String, Option<ID2D1Bitmap>>,
     bitmap_order: VecDeque<String>,
+    bitmap_uploads_this_frame: Cell<u8>,
+    deferred_bitmap_uploads: Cell<bool>,
     text_width_cache: RefCell<[HashMap<String, f32>; 8]>,
+    text_width_order: RefCell<[VecDeque<String>; 8]>,
+    cold_text_measures_this_frame: Cell<u8>,
+    deferred_text_measures: Cell<bool>,
     utf16_buf: RefCell<Vec<u16>>,
     bgra_buf: RefCell<Vec<u8>>,
     aa_mode: Cell<Option<D2D1_ANTIALIAS_MODE>>,
@@ -313,7 +321,12 @@ impl Painter {
                 round_style,
                 bitmap_cache: HashMap::new(),
                 bitmap_order: VecDeque::new(),
+                bitmap_uploads_this_frame: Cell::new(0),
+                deferred_bitmap_uploads: Cell::new(false),
                 text_width_cache: RefCell::new(std::array::from_fn(|_| HashMap::new())),
+                text_width_order: RefCell::new(std::array::from_fn(|_| VecDeque::new())),
+                cold_text_measures_this_frame: Cell::new(0),
+                deferred_text_measures: Cell::new(false),
                 utf16_buf: RefCell::new(Vec::with_capacity(512)),
                 bgra_buf: RefCell::new(Vec::with_capacity(4096)),
                 aa_mode: Cell::new(None),
@@ -364,6 +377,9 @@ impl Painter {
             for map in self.text_width_cache.borrow_mut().iter_mut() {
                 map.clear();
             }
+            for order in self.text_width_order.borrow_mut().iter_mut() {
+                order.clear();
+            }
         }
     }
 
@@ -398,6 +414,10 @@ impl Painter {
         for cache in self.text_width_cache.get_mut() {
             cache.clear();
             cache.shrink_to_fit();
+        }
+        for order in self.text_width_order.get_mut() {
+            order.clear();
+            order.shrink_to_fit();
         }
         let wide = self.utf16_buf.get_mut();
         wide.clear();
@@ -531,6 +551,10 @@ impl Painter {
     pub fn begin(&mut self, hwnd: HWND, clear_color: D2D1_COLOR_F) -> windows_core::Result<()> {
         self.ensure_target(hwnd)?;
         self.aa_mode.set(None);
+        self.bitmap_uploads_this_frame.set(0);
+        self.deferred_bitmap_uploads.set(false);
+        self.cold_text_measures_this_frame.set(0);
+        self.deferred_text_measures.set(false);
         if let Some(target) = &self.target {
             // SAFETY: target is a live ID2D1HwndRenderTarget; BeginDraw/Clear are paired with end().
             unsafe {
@@ -1143,13 +1167,55 @@ impl Painter {
         &self.dwrite
     }
 
+    pub fn has_deferred_work(&self) -> bool {
+        self.deferred_bitmap_uploads.get() || self.deferred_text_measures.get()
+    }
+
+    fn estimate_text_width(&self, text: &str, style: FontStyle) -> f32 {
+        let base_size = match style {
+            FontStyle::Body | FontStyle::BodyMedium => 13.0,
+            FontStyle::Small | FontStyle::SmallMono | FontStyle::SmallMonoWrap => 11.0,
+            FontStyle::KpiValue => 19.0,
+            FontStyle::Brand => 14.0,
+            FontStyle::Mono => 12.0,
+        };
+        let scale = (self.font_scale_pct as f32) / 100.0;
+        let em = base_size * scale;
+        let is_mono = matches!(
+            style,
+            FontStyle::Mono | FontStyle::SmallMono | FontStyle::SmallMonoWrap
+        );
+        let mut w = 0.0f32;
+        for ch in text.chars() {
+            w += if ch.is_ascii() {
+                if is_mono { em * 0.60 } else { em * 0.54 }
+            } else {
+                em * 0.96
+            };
+        }
+        w
+    }
+
     pub fn measure_text_width(&self, text: &str, style: FontStyle) -> f32 {
+        self.measure_text_width_inner(text, style, false)
+    }
+
+    pub fn measure_text_width_budgeted(&self, text: &str, style: FontStyle) -> f32 {
+        self.measure_text_width_inner(text, style, true)
+    }
+
+    fn measure_text_width_inner(&self, text: &str, style: FontStyle, budgeted: bool) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
         let style_id = style as usize;
         if let Some(&w) = self.text_width_cache.borrow()[style_id].get(text) {
             return w;
+        }
+        if budgeted && self.cold_text_measures_this_frame.get() >= MAX_COLD_TEXT_MEASURES_PER_FRAME
+        {
+            self.deferred_text_measures.set(true);
+            return self.estimate_text_width(text, style);
         }
         let fmt = match style {
             FontStyle::Body => &self.fmt_body,
@@ -1176,11 +1242,23 @@ impl Painter {
                 0.0
             }
         };
-        let mut cache = self.text_width_cache.borrow_mut();
-        if cache[style_id].len() >= 1024 || cache.iter().map(HashMap::len).sum::<usize>() >= 4096 {
-            cache[style_id].clear();
+        if budgeted {
+            self.cold_text_measures_this_frame
+                .set(self.cold_text_measures_this_frame.get().saturating_add(1));
         }
-        cache[style_id].insert(text.to_owned(), width);
+        let mut cache = self.text_width_cache.borrow_mut();
+        let mut order = self.text_width_order.borrow_mut();
+        let total_len: usize = cache.iter().map(HashMap::len).sum();
+        if (cache[style_id].len() >= 1024 || total_len >= 4096)
+            && let Some(oldest) = order[style_id].pop_front()
+        {
+            cache[style_id].remove(&oldest);
+        }
+        let key = text.to_owned();
+        if !cache[style_id].contains_key(&key) {
+            order[style_id].push_back(key.clone());
+        }
+        cache[style_id].insert(key, width);
         width
     }
 
@@ -1238,14 +1316,30 @@ impl Painter {
         fallback_fg: D2D1_COLOR_F,
     ) {
         if !cache_key.is_empty() && !self.bitmap_cache.contains_key(cache_key) {
-            let bmp = pixels.and_then(|px| self.upload_rgba_bitmap(px));
-            if self.bitmap_cache.len() == 512
-                && let Some(oldest) = self.bitmap_order.pop_front()
-            {
-                self.bitmap_cache.remove(&oldest);
+            if let Some(px) = pixels {
+                if self.bitmap_uploads_this_frame.get() >= MAX_BITMAP_UPLOADS_PER_FRAME {
+                    self.deferred_bitmap_uploads.set(true);
+                } else {
+                    self.bitmap_uploads_this_frame
+                        .set(self.bitmap_uploads_this_frame.get().saturating_add(1));
+                    let bmp = self.upload_rgba_bitmap(px);
+                    if self.bitmap_cache.len() == 512
+                        && let Some(oldest) = self.bitmap_order.pop_front()
+                    {
+                        self.bitmap_cache.remove(&oldest);
+                    }
+                    self.bitmap_order.push_back(cache_key.to_owned());
+                    self.bitmap_cache.insert(cache_key.to_owned(), bmp);
+                }
+            } else {
+                if self.bitmap_cache.len() == 512
+                    && let Some(oldest) = self.bitmap_order.pop_front()
+                {
+                    self.bitmap_cache.remove(&oldest);
+                }
+                self.bitmap_order.push_back(cache_key.to_owned());
+                self.bitmap_cache.insert(cache_key.to_owned(), None);
             }
-            self.bitmap_order.push_back(cache_key.to_owned());
-            self.bitmap_cache.insert(cache_key.to_owned(), bmp);
         }
 
         if let (Some(target), Some(Some(bmp))) = (&self.target, self.bitmap_cache.get(cache_key)) {
@@ -1402,17 +1496,18 @@ mod tests {
                 painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, color);
                 assert_eq!(painter.utf16_buf.borrow().as_ptr(), buffer_ptr);
             }
-            for idx in 0..2050 {
+            for idx in 0..1026 {
                 painter.measure_text_width(&idx.to_string(), FontStyle::Small);
             }
+            assert_eq!(
+                painter.text_width_cache.borrow()[FontStyle::Small as usize].len(),
+                1024
+            );
             assert!(
-                painter
-                    .text_width_cache
-                    .borrow()
-                    .iter()
-                    .map(HashMap::len)
-                    .sum::<usize>()
-                    <= 4096
+                !painter.text_width_cache.borrow()[FontStyle::Small as usize].contains_key("0")
+            );
+            assert!(
+                painter.text_width_cache.borrow()[FontStyle::Small as usize].contains_key("1025")
             );
             let pixels = IconPixels {
                 width: 1,
@@ -1420,6 +1515,7 @@ mod tests {
                 rgba: vec![255; 4],
             };
             for idx in 0..513 {
+                painter.bitmap_uploads_this_frame.set(0);
                 painter.draw_icon(&idx.to_string(), Some(&pixels), rect, color, color, color);
             }
             assert_eq!(painter.bitmap_cache.len(), 512);
@@ -1445,6 +1541,61 @@ mod tests {
             painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, color);
             assert!(painter.bitmap_cache.get("0").is_some_and(Option::is_some));
             painter.end();
+
+            // Verify per-frame bitmap upload budget and cold text-measure budget amortize bursts.
+            painter.discard_resources();
+            painter.begin(hwnd, color)?;
+            for idx in 0..10 {
+                painter.draw_icon(
+                    &format!("burst_{idx}"),
+                    Some(&pixels),
+                    rect,
+                    color,
+                    color,
+                    color,
+                );
+            }
+            assert_eq!(
+                painter.bitmap_cache.len(),
+                MAX_BITMAP_UPLOADS_PER_FRAME as usize
+            );
+            assert!(painter.has_deferred_work());
+            for idx in 0..20 {
+                let w = painter
+                    .measure_text_width_budgeted(&format!("服务宿主_{idx}"), FontStyle::Small);
+                assert!(w > 0.0);
+            }
+            assert_eq!(
+                painter.text_width_cache.borrow()[FontStyle::Small as usize].len(),
+                MAX_COLD_TEXT_MEASURES_PER_FRAME as usize
+            );
+            assert!(painter.has_deferred_work());
+            painter.end();
+
+            for _ in 0..3 {
+                painter.begin(hwnd, color)?;
+                for idx in 0..10 {
+                    painter.draw_icon(
+                        &format!("burst_{idx}"),
+                        Some(&pixels),
+                        rect,
+                        color,
+                        color,
+                        color,
+                    );
+                }
+                for idx in 0..20 {
+                    let _ = painter
+                        .measure_text_width_budgeted(&format!("服务宿主_{idx}"), FontStyle::Small);
+                }
+                painter.end();
+            }
+            assert!(!painter.has_deferred_work());
+            assert_eq!(painter.bitmap_cache.len(), 10);
+            assert_eq!(
+                painter.text_width_cache.borrow()[FontStyle::Small as usize].len(),
+                20
+            );
             Ok(())
         })();
         // SAFETY: hwnd was created above and is no longer used by the painter.
