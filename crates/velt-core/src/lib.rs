@@ -80,7 +80,9 @@ pub use startup::{
     StartupItem, StartupSource, add_startup_item, format_startup_command, list_startup_items,
     remove_startup_item, set_startup_enabled, startup_name_from_path,
 };
-pub use trust::{SignatureStatus, TrustReport, verify_process_trust};
+pub use trust::{
+    SignatureStatus, TrustReport, compute_file_sha256, verify_process_trust, virustotal_file_url,
+};
 pub use updater::{
     ReleaseInfo, SemVer, check_latest_release, download_and_apply_update, is_newer_version,
     parse_semver,

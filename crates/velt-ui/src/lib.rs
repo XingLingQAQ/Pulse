@@ -239,6 +239,8 @@ pub enum UiAction {
     SetProcessPriorityPid(u32, PriorityClass),
     OpenProcessLocationPid(u32),
     CopyProcessPathPid(u32),
+    CopyProcessSha256Pid(u32),
+    LookupProcessFileHashPid(u32),
     CopyProcessPid(u32),
     SetEfficiencyModePid(u32, bool),
     EmptyWorkingSetPid(u32),
@@ -2513,6 +2515,22 @@ impl VeltUi {
                     danger: false,
                     separator_before: false,
                     action: UiAction::CopyProcessPathPid(pid),
+                });
+                list.push(ContextMenuItem {
+                    label: "复制 SHA-256",
+                    hint: "",
+                    enabled: has_exe,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::CopyProcessSha256Pid(pid),
+                });
+                list.push(ContextMenuItem {
+                    label: "查询文件哈希",
+                    hint: "",
+                    enabled: has_exe,
+                    danger: false,
+                    separator_before: false,
+                    action: UiAction::LookupProcessFileHashPid(pid),
                 });
                 list.push(ContextMenuItem {
                     label: "复制 PID",

@@ -1698,7 +1698,7 @@ impl VeltUi {
             .unwrap_or(8);
         let core_rows = cores.div_ceil(4);
         let cw = (r.w - 16.0).max(80.0);
-        let content_h = 434.0 + core_rows as f32 * 30.0 + 16.0;
+        let content_h = 466.0 + core_rows as f32 * 30.0 + 16.0;
         self.drawer_scroll.viewport = r;
         self.drawer_scroll.content_h = content_h;
         self.clamp_drawer_scroll(r.h, content_h);
@@ -1787,38 +1787,49 @@ impl VeltUi {
             true,
         );
         y += 44.0;
-        let trust_str = self
+        let trust_ref = self
             .selected_trust
             .as_ref()
             .filter(|(pid, _)| *pid == row.pid)
-            .map(|(_, tr)| match tr.status {
-                SignatureStatus::Verified => "已签名 (可信)",
-                SignatureStatus::Unsigned => "未签名",
-                SignatureStatus::Invalid(_) => "签名异常",
-                SignatureStatus::Unknown => "未知",
-            })
-            .unwrap_or("检测中...");
+            .map(|(_, tr)| tr);
         self.draw_kv(
             Rect::new(r.x, y, c2_w, 34.0),
             "启动时间 / 已运行",
             &self.process_time_text,
             true,
         );
+        let arch_str = if row.arch.is_empty() {
+            "—"
+        } else {
+            &row.arch
+        };
+        let trust_fmt = match trust_ref {
+            Some(tr) => match (&tr.status, tr.signer.as_deref()) {
+                (SignatureStatus::Verified, Some(signer)) => {
+                    format_text(&mut buf, format_args!("{arch_str} · 已签名 ({signer})"))
+                }
+                (SignatureStatus::Verified, None) => {
+                    format_text(&mut buf, format_args!("{arch_str} · 已签名 (可信)"))
+                }
+                (SignatureStatus::Unsigned, _) => {
+                    format_text(&mut buf, format_args!("{arch_str} · 未签名"))
+                }
+                (SignatureStatus::Invalid(_), Some(signer)) => {
+                    format_text(&mut buf, format_args!("{arch_str} · 签名异常 ({signer})"))
+                }
+                (SignatureStatus::Invalid(_), None) => {
+                    format_text(&mut buf, format_args!("{arch_str} · 签名异常"))
+                }
+                (SignatureStatus::Unknown, _) => {
+                    format_text(&mut buf, format_args!("{arch_str} · 未知"))
+                }
+            },
+            None => format_text(&mut buf, format_args!("{arch_str} · 检测中...")),
+        };
         self.draw_kv(
             Rect::new(r.x + c2_w, y, c2_w, 34.0),
             "架构 / 数字签名",
-            format_text(
-                &mut buf,
-                format_args!(
-                    "{} · {}",
-                    if row.arch.is_empty() {
-                        "—"
-                    } else {
-                        &row.arch
-                    },
-                    trust_str
-                ),
-            ),
+            trust_fmt,
             false,
         );
         self.fmt_buf = buf;
@@ -1888,7 +1899,26 @@ impl VeltUi {
             TextAlign::Left,
             t.text_2,
         );
-        y += 68.0;
+        y += 64.0;
+
+        let hash_btn_w = ((cw - 8.0) * 0.5).max(88.0);
+        let sha_r = Rect::new(r.x, y, hash_btn_w, 24.0);
+        let vt_r = Rect::new(r.x + hash_btn_w + 8.0, y, hash_btn_w, 24.0);
+        self.draw_outline_btn(
+            sha_r,
+            "复制 SHA-256",
+            false,
+            false,
+            UiAction::CopyProcessSha256Pid(row.pid),
+        );
+        self.draw_outline_btn(
+            vt_r,
+            "查询文件哈希",
+            false,
+            false,
+            UiAction::LookupProcessFileHashPid(row.pid),
+        );
+        y += 36.0;
 
         let cur_prio = self
             .selected_detail

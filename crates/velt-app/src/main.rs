@@ -17,10 +17,10 @@ use velt_core::{
     PaletteCommand, ReleaseInfo, RuleEvaluator, SEVEN_DAYS_SECS, ServiceInfo, ServiceOp,
     TaskbarDockSide, TrustReport, VeltSettings, WaitChainReport, WatchdogRule, add_startup_item,
     analyze_process_wait_chain, center_process_window, check_latest_release, clean_system_memory,
-    clean_system_memory_with_targets, default_minidump_path, disconnect_session,
-    disconnect_tcp_port_connections, download_and_apply_update, empty_working_set, explorer_pids,
-    extract_exe_icon, find_lockers_for_paths, flush_dns_cache, inspect_process,
-    inspect_process_for_instance, inspect_process_handles_for_instance,
+    clean_system_memory_with_targets, compute_file_sha256, default_minidump_path,
+    disconnect_session, disconnect_tcp_port_connections, download_and_apply_update,
+    empty_working_set, explorer_pids, extract_exe_icon, find_lockers_for_paths, flush_dns_cache,
+    inspect_process, inspect_process_for_instance, inspect_process_handles_for_instance,
     inspect_process_modules_for_instance, inspect_process_threads_for_instance, is_elevated,
     is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
     list_startup_items, list_user_sessions, load_clean_history, load_rules, load_settings,
@@ -31,7 +31,7 @@ use velt_core::{
     set_startup_enabled, set_taskmgr_replacement, start_service, stop_service, suspend_process,
     suspend_thread, sync_taskmgr_replacement_if_needed, terminate_process, terminate_process_tree,
     toggle_window_topmost, top5_from_processes, trim_current_working_set, verify_process_trust,
-    write_minidump,
+    virustotal_file_url, write_minidump,
 };
 use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, SortColumn, ViewMode};
 use velt_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
@@ -777,6 +777,7 @@ struct VeltApp {
     rules: Arc<[WatchdogRule]>,
     wait_worker: Option<QueryWorker<u32, Result<WaitChainReport, String>>>,
     pending_toast: Arc<Mutex<Option<String>>>,
+    pending_clipboard: Arc<Mutex<Option<String>>>,
     pending_clean: PendingCleanQueue,
     clean_in_flight: Arc<AtomicBool>,
     launched_command: Arc<Mutex<Option<String>>>,
@@ -1092,6 +1093,7 @@ impl VeltApp {
             rules: Arc::from([]),
             wait_worker: None,
             pending_toast: Arc::new(Mutex::new(None)),
+            pending_clipboard: Arc::new(Mutex::new(None)),
             pending_clean: pending_clean.clone(),
             clean_in_flight: clean_in_flight.clone(),
             launched_command: Arc::new(Mutex::new(None)),
@@ -2904,6 +2906,52 @@ impl WindowHandler for VeltApp {
                     }
                 }
             }
+            UiAction::CopyProcessSha256Pid(pid) => {
+                let path = self.process_exe_path(pid);
+                let clip_slot = self.pending_clipboard.clone();
+                self.run_task(move || {
+                    let resolved = if !path.is_empty() {
+                        path
+                    } else {
+                        inspect_process(pid).map(|d| d.exe_path).unwrap_or_default()
+                    };
+                    if resolved.is_empty() {
+                        return "无法获取进程可执行文件路径".to_owned();
+                    }
+                    match compute_file_sha256(&resolved) {
+                        Ok(sha256) => {
+                            if let Ok(mut slot) = clip_slot.lock() {
+                                *slot = Some(sha256);
+                            }
+                            "已复制文件 SHA-256".to_owned()
+                        }
+                        Err(e) => format!("计算 SHA-256 失败: {e}"),
+                    }
+                });
+            }
+            UiAction::LookupProcessFileHashPid(pid) => {
+                let path = self.process_exe_path(pid);
+                self.run_task(move || {
+                    let resolved = if !path.is_empty() {
+                        path
+                    } else {
+                        inspect_process(pid).map(|d| d.exe_path).unwrap_or_default()
+                    };
+                    if resolved.is_empty() {
+                        return "无法获取进程可执行文件路径".to_owned();
+                    }
+                    match compute_file_sha256(&resolved) {
+                        Ok(sha256) => {
+                            let url = virustotal_file_url(&sha256);
+                            match run_new_task(&url, false) {
+                                Ok(()) => "已在浏览器中打开文件哈希查询".to_owned(),
+                                Err(e) => format!("打开浏览器失败: {e}"),
+                            }
+                        }
+                        Err(e) => format!("计算 SHA-256 失败: {e}"),
+                    }
+                });
+            }
             UiAction::CopyProcessPid(pid) => {
                 let ok = copy_to_clipboard(hwnd, &pid.to_string());
                 if let Some(ui) = &mut self.ui {
@@ -3018,13 +3066,10 @@ impl WindowHandler for VeltApp {
                 }
             }
             UiAction::JumpToPpid(ppid) => {
-                let exists = self
-                    .state
-                    .latest
-                    .as_ref()
-                    .is_some_and(|s| s.processes.iter().any(|p| p.pid == ppid));
-                if exists {
-                    self.state.selected_pid = Some(ppid);
+                if self.state.reveal_process(ppid) {
+                    if let Some(ui) = &mut self.ui {
+                        ui.scroll_to_pid(&self.state, ppid);
+                    }
                     self.refresh_selected_detail();
                 } else if let Some(ui) = &mut self.ui {
                     ui.show_toast(format!("父进程 PID {ppid} 已退出"));
@@ -5210,6 +5255,14 @@ impl WindowHandler for VeltApp {
                 }
             }
             self.ensure_animating(hwnd);
+        }
+        if let Some(text) = self
+            .pending_clipboard
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            let _ = copy_to_clipboard(hwnd, &text);
         }
         if let Some(msg) = self.pending_toast.lock().ok().and_then(|mut g| g.take()) {
             if let Some(ui) = &mut self.ui {
