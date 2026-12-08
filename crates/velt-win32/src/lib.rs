@@ -547,6 +547,23 @@ pub fn restore_and_focus_window(hwnd: HWND) {
     }
 }
 
+pub fn init_dpi_awareness() {
+    // SAFETY: Setting Per-Monitor V2 DPI awareness before any window/DPI query is safe and idempotent.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub(crate) fn physical_to_dip(coord: i16, dpi: u32) -> f32 {
+    let scale = dpi.max(96) as f32 / 96.0;
+    coord as f32 / scale
+}
+
+pub(crate) fn dip_to_physical(dip: f32, dpi: u32) -> i32 {
+    let scale = dpi.max(96) as f32 / 96.0;
+    (dip * scale).round() as i32
+}
+
 pub fn is_window_maximized(hwnd: HWND) -> bool {
     // SAFETY: hwnd is a valid window handle on the UI thread.
     unsafe { IsZoomed(hwnd).as_bool() }
@@ -1217,10 +1234,9 @@ fn center_in_work_area(work: RECT, win_w: i32, win_h: i32) -> (i32, i32) {
 
 /// Creates the borderless main window, initializes DWM/tray/IME, and runs the Win32 message loop.
 pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows_core::Result<()> {
-    // SAFETY: Standard Win32 process DPI awareness and window class registration.
+    init_dpi_awareness();
+    // SAFETY: Standard Win32 window class registration and message loop.
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
         let hinstance = GetModuleHandleW(None)?;
         let class_name = to_wide("VeltMainWindowClass");
         let title_wide = to_wide(&config.title);
@@ -1542,9 +1558,19 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             if wparam.0 != SIZE_MINIMIZED as usize {
                 let width = (lparam.0 & 0xFFFF) as u32;
                 let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                let dpi = state.dpi.get();
-                if width > 0 && height > 0 && state.size.get() != (width, height, dpi) {
-                    state.size.set((width, height, dpi));
+                // SAFETY: hwnd is a valid window handle on the UI thread.
+                let live_dpi = unsafe { GetDpiForWindow(hwnd) };
+                let resolved_dpi = if live_dpi >= 96 {
+                    live_dpi
+                } else {
+                    state.dpi.get().max(96)
+                };
+                if resolved_dpi != state.dpi.get() {
+                    state.dpi.set(resolved_dpi);
+                    state.with_handler(hwnd, |handler| handler.on_dpi_changed(hwnd, resolved_dpi));
+                }
+                if width > 0 && height > 0 && state.size.get() != (width, height, resolved_dpi) {
+                    state.size.set((width, height, resolved_dpi));
                     state.with_handler(hwnd, |handler| handler.on_resize(hwnd, width, height));
                 }
             }
@@ -1611,8 +1637,8 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             if let Ok(handler) = state.handler.try_borrow()
                 && let Some((lx, ly)) = handler.ime_position()
             {
-                let scale = state.dpi.get() as f32 / 96.0;
-                update_ime_candidate_pos(hwnd, (lx * scale) as i32, (ly * scale) as i32);
+                let dpi = state.dpi.get();
+                update_ime_candidate_pos(hwnd, dip_to_physical(lx, dpi), dip_to_physical(ly, dpi));
             }
             // SAFETY: Standard Win32 IME default processing after positioning the candidate window.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1639,37 +1665,37 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let scale = state.dpi.get() as f32 / 96.0;
-            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
-            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            let dpi = state.dpi.get();
+            let x = physical_to_dip((lparam.0 & 0xFFFF) as i16, dpi);
+            let y = physical_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16, dpi);
             state.with_handler(hwnd, |handler| handler.on_mouse_move(hwnd, x, y));
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let scale = state.dpi.get() as f32 / 96.0;
-            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
-            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            let dpi = state.dpi.get();
+            let x = physical_to_dip((lparam.0 & 0xFFFF) as i16, dpi);
+            let y = physical_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16, dpi);
             state.with_handler(hwnd, |handler| handler.on_mouse_down(hwnd, x, y));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let scale = state.dpi.get() as f32 / 96.0;
-            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
-            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            let dpi = state.dpi.get();
+            let x = physical_to_dip((lparam.0 & 0xFFFF) as i16, dpi);
+            let y = physical_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16, dpi);
             state.with_handler(hwnd, |handler| handler.on_mouse_up(hwnd, x, y));
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let scale = state.dpi.get() as f32 / 96.0;
-            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
-            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            let dpi = state.dpi.get();
+            let x = physical_to_dip((lparam.0 & 0xFFFF) as i16, dpi);
+            let y = physical_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16, dpi);
             state.with_handler(hwnd, |handler| handler.on_mouse_right_up(hwnd, x, y));
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            let scale = state.dpi.get() as f32 / 96.0;
-            let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
-            let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            let dpi = state.dpi.get();
+            let x = physical_to_dip((lparam.0 & 0xFFFF) as i16, dpi);
+            let y = physical_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16, dpi);
             state.with_handler(hwnd, |handler| handler.on_mouse_double_click(hwnd, x, y));
             LRESULT(0)
         }
@@ -2132,5 +2158,17 @@ mod tests {
         assert_eq!(clamped.top, 0);
         assert_eq!(clamped.right, 1920);
         assert_eq!(clamped.bottom, 1032);
+    }
+
+    #[test]
+    fn dpi_coordinate_conversions_round_trip_across_scales() {
+        for dpi in [96u32, 120, 144, 192] {
+            let dip = physical_to_dip(1500, dpi);
+            let phys = dip_to_physical(dip, dpi);
+            assert_eq!(phys, 1500);
+        }
+        assert!((physical_to_dip(144, 144) - 96.0).abs() < 0.01);
+        assert!((physical_to_dip(192, 192) - 96.0).abs() < 0.01);
+        assert!((physical_to_dip(120, 120) - 96.0).abs() < 0.01);
     }
 }

@@ -716,10 +716,26 @@ impl Painter {
 
     pub fn begin(&mut self, hwnd: HWND, clear_color: D2D1_COLOR_F) -> windows_core::Result<()> {
         self.ensure_target(hwnd)?;
+        let mut rc = RECT::default();
+        // SAFETY: hwnd is a valid window handle and rc is stack-allocated.
+        if unsafe { GetClientRect(hwnd, &mut rc).is_ok() } {
+            let cw = (rc.right - rc.left).max(0) as u32;
+            let ch = (rc.bottom - rc.top).max(0) as u32;
+            if cw > 0 && ch > 0 && self.pixel_size != (cw, ch) {
+                self.resize(cw, ch);
+                self.ensure_target(hwnd)?;
+            }
+        }
         self.aa_mode.set(None);
         if let Some(target) = &self.target {
+            let (mut dx, mut dy) = (0.0f32, 0.0f32);
             // SAFETY: target is a live ID2D1HwndRenderTarget; BeginDraw/Clear are paired with end().
             unsafe {
+                target.GetDpi(&mut dx, &mut dy);
+                let target_dpi = self.dpi.max(96) as f32;
+                if (dx - target_dpi).abs() > 0.01 || (dy - target_dpi).abs() > 0.01 {
+                    target.SetDpi(target_dpi, target_dpi);
+                }
                 target.BeginDraw();
                 target.Clear(Some(&clear_color));
             }
