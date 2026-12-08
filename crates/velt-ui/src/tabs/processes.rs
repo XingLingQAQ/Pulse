@@ -565,46 +565,9 @@ impl VeltUi {
         }
 
         let seg_r = Rect::new(cols_r.x - 8.0 - 96.0, ctrl_y, 96.0, 26.0);
-        let spy_r = Rect::new(seg_r.x - 8.0 - 26.0, ctrl_y, 26.0, 26.0);
-        if spy_r.x >= x + 6.0 {
-            self.draw_outline_btn_inner(
-                spy_r,
-                "",
-                self.window_spy_active,
-                false,
-                UiAction::StartWindowSpy,
-                !self.any_overlay_open() && !self.col_menu_open,
-                1.0,
-                FontStyle::Small,
-            );
-            let cx = (spy_r.x + spy_r.w * 0.5).round();
-            let cy = (spy_r.y + spy_r.h * 0.5).round();
-            let icon_col = if self.window_spy_active {
-                t.accent
-            } else {
-                t.text_2
-            };
-            self.painter.stroke_rounded_rect(
-                Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0),
-                5.0,
-                1.1,
-                icon_col,
-            );
-            self.painter
-                .draw_line(cx - 7.5, cy, cx - 3.0, cy, 1.1, icon_col);
-            self.painter
-                .draw_line(cx + 3.0, cy, cx + 7.5, cy, 1.1, icon_col);
-            self.painter
-                .draw_line(cx, cy - 7.5, cx, cy - 3.0, 1.1, icon_col);
-            self.painter
-                .draw_line(cx, cy + 3.0, cx, cy + 7.5, 1.1, icon_col);
-            if self.window_spy_active {
-                self.painter.fill_circle(cx, cy, 1.8, t.accent);
-            }
-        }
         if state.ctrl_frozen && !state.paused {
             let freeze_w = 122.0;
-            let freeze_x = spy_r.x - 10.0 - freeze_w;
+            let freeze_x = seg_r.x - 10.0 - freeze_w;
             if freeze_x >= x + 6.0 {
                 let freeze_r = Rect::new(freeze_x, ctrl_y + 1.0, freeze_w, 24.0);
                 self.painter.fill_rounded_rect(

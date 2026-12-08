@@ -3615,7 +3615,7 @@ impl VeltUi {
             self.draw_outline_btn_inner(
                 spy_r,
                 "",
-                false,
+                self.window_spy_active,
                 false,
                 UiAction::StartWindowSpy,
                 !self.any_overlay_open(),
@@ -3626,20 +3626,28 @@ impl VeltUi {
             self.header_control_rects.push(spy_r);
             let cx = (spy_r.x + spy_r.w * 0.5).round();
             let cy = (spy_r.y + spy_r.h * 0.5).round();
+            let icon_col = if self.window_spy_active {
+                t.accent
+            } else {
+                t.text_2
+            };
             self.painter.stroke_rounded_rect(
                 Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0),
                 5.0,
                 1.1,
-                t.text_2,
+                icon_col,
             );
             self.painter
-                .draw_line(cx - 7.5, cy, cx - 3.0, cy, 1.1, t.text_2);
+                .draw_line(cx - 7.5, cy, cx - 3.0, cy, 1.1, icon_col);
             self.painter
-                .draw_line(cx + 3.0, cy, cx + 7.5, cy, 1.1, t.text_2);
+                .draw_line(cx + 3.0, cy, cx + 7.5, cy, 1.1, icon_col);
             self.painter
-                .draw_line(cx, cy - 7.5, cx, cy - 3.0, 1.1, t.text_2);
+                .draw_line(cx, cy - 7.5, cx, cy - 3.0, 1.1, icon_col);
             self.painter
-                .draw_line(cx, cy + 3.0, cx, cy + 7.5, 1.1, t.text_2);
+                .draw_line(cx, cy + 3.0, cx, cy + 7.5, 1.1, icon_col);
+            if self.window_spy_active {
+                self.painter.fill_circle(cx, cy, 1.8, t.accent);
+            }
         }
 
         if show_run {
@@ -5622,6 +5630,15 @@ mod tests {
                 ui.hit_regions
                     .iter()
                     .any(|r| r.action == UiAction::OpenPalette)
+            );
+            let spy_count = ui
+                .hit_regions
+                .iter()
+                .filter(|r| r.action == UiAction::StartWindowSpy)
+                .count();
+            assert_eq!(
+                spy_count, 1,
+                "Processes frame must render exactly one window spy button"
             );
             let spy_btn = ui
                 .hit_regions
