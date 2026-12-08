@@ -172,10 +172,11 @@ impl VeltUi {
                 let preview_cy = cust_r.y + 27.0;
                 self.painter
                     .fill_circle(preview_cx, preview_cy, 7.0, t.accent);
+                let custom_accent_focused = self.is_input_focused(FocusedInput::CustomAccent);
                 self.painter.fill_rounded_rect(
                     hex_inp_r,
                     7.0,
-                    if self.custom_accent_focused {
+                    if custom_accent_focused {
                         t.surface
                     } else {
                         t.subtle
@@ -185,7 +186,7 @@ impl VeltUi {
                     hex_inp_r,
                     7.0,
                     1.0,
-                    if self.custom_accent_focused {
+                    if custom_accent_focused {
                         t.accent
                     } else {
                         t.border
@@ -201,7 +202,7 @@ impl VeltUi {
                         hex_inp_r.h,
                     ),
                     FontStyle::SmallMono,
-                    self.custom_accent_focused,
+                    custom_accent_focused,
                     1.0,
                 );
                 self.hit_regions.push(HitRegion {
@@ -1148,23 +1149,20 @@ impl VeltUi {
                 } else {
                     Rect::new(add_bar.x + 14.0, add_bar.y + 13.0, pw - 270.0, 30.0)
                 };
+                let rule_focused = self.is_input_focused(FocusedInput::RuleInput);
                 self.painter.fill_rounded_rect(inp_r, 7.0, t.subtle);
                 self.painter.stroke_rounded_rect(
                     inp_r,
                     7.0,
                     1.0,
-                    if self.rule_input_focused {
-                        t.ink
-                    } else {
-                        t.border
-                    },
+                    if rule_focused { t.ink } else { t.border },
                 );
                 self.draw_text_with_caret(
                     &self.rule_input,
                     "进程名 (如 chrome.exe)",
                     Rect::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 20.0, inp_r.h),
                     FontStyle::SmallMono,
-                    self.rule_input_focused,
+                    rule_focused,
                     1.0,
                 );
                 self.hit_regions.push(HitRegion {

@@ -41,8 +41,8 @@ use velt_ui::pill::{
 };
 use velt_ui::theme::{AccentColor, Theme, ThemeMode};
 use velt_ui::{
-    ActiveTab, AffinityPreset, DoubleClickAction, HunterLockRow, HunterMode, UiAction,
-    UpdateStatus, VeltUi, extract_exe_from_cmd,
+    ActiveTab, AffinityPreset, DoubleClickAction, FocusedInput, HunterLockRow, HunterMode,
+    UiAction, UpdateStatus, VeltUi, extract_exe_from_cmd,
 };
 use velt_win32::{
     CursorKind, PillHandler, PopupMenuHandler, SingleInstanceGuard, TaskbarDockLayout,
@@ -1687,8 +1687,7 @@ impl VeltApp {
                     ui.set_active_tab(ActiveTab::Hunter);
                     ui.hunter_mode = HunterMode::Port;
                     ui.hunter_port_input = format!(":{port}");
-                    ui.hunter_file_focused = false;
-                    ui.hunter_port_focused = false;
+                    ui.clear_text_focus();
                     ui.reset_scroll();
                 }
                 let snapshot = self.state.latest.clone();
@@ -1813,7 +1812,7 @@ impl VeltApp {
             PaletteCommand::RunTask => {
                 if let Some(ui) = &mut self.ui {
                     ui.run_modal_open = true;
-                    ui.run_input_focused = true;
+                    ui.set_focused_input(FocusedInput::RunInput);
                 }
             }
             PaletteCommand::RestartExplorer => {
@@ -1863,309 +1862,39 @@ impl VeltApp {
     }
 
     fn focused_text_is_empty(&self) -> bool {
-        let Some(ui) = &self.ui else {
-            return true;
-        };
-        if ui.palette_open {
-            ui.palette_input.is_empty()
-        } else if ui.run_modal_open && ui.run_input_focused {
-            ui.run_input.is_empty()
-        } else if ui.rule_input_focused {
-            ui.rule_input.is_empty()
-        } else if ui.custom_accent_focused {
-            ui.custom_accent_input.is_empty()
-        } else if ui.hunter_file_focused {
-            ui.hunter_file_input.is_empty()
-        } else if ui.hunter_port_focused {
-            ui.hunter_port_input.is_empty()
-        } else if ui.search_focused {
-            self.state.search_query.is_empty()
-        } else {
-            true
-        }
+        self.ui
+            .as_ref()
+            .is_none_or(|ui| ui.focused_text_is_empty(&self.state.search_query))
     }
 
     fn clear_focused_text(&mut self) -> bool {
-        let Some(ui) = &mut self.ui else {
-            return false;
-        };
-        ui.text_selected_all = false;
-        if ui.palette_open {
-            ui.palette_input.clear();
-            ui.palette_selected = 0;
-            true
-        } else if ui.run_modal_open && ui.run_input_focused {
-            ui.run_input.clear();
-            true
-        } else if ui.rule_input_focused {
-            ui.rule_input.clear();
-            true
-        } else if ui.custom_accent_focused {
-            ui.custom_accent_input.clear();
-            true
-        } else if ui.hunter_file_focused {
-            ui.hunter_file_input.clear();
-            true
-        } else if ui.hunter_port_focused {
-            ui.hunter_port_input.clear();
-            ui.reset_scroll();
-            true
-        } else if ui.search_focused {
-            self.state.search_query.clear();
-            ui.search_caret = 0;
-            ui.search_sel_anchor = None;
-            ui.reset_scroll();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn delete_search_selection(&mut self) -> bool {
-        let Some(ui) = &mut self.ui else {
-            return false;
-        };
-        if !ui.search_focused {
-            return false;
-        }
-        ui.sync_search_caret_bounds(&self.state.search_query);
-        let Some((s0, s1)) = ui.search_selection_range(self.state.search_query.len()) else {
-            return false;
-        };
-        self.state.search_query.replace_range(s0..s1, "");
-        ui.search_caret = s0;
-        ui.search_sel_anchor = None;
-        ui.text_selected_all = false;
-        ui.reset_scroll();
-        true
+        self.ui
+            .as_mut()
+            .is_some_and(|ui| ui.clear_focused_text(&mut self.state.search_query))
     }
 
     fn pop_char_focused_text(&mut self) -> bool {
-        if self.delete_search_selection() {
-            return true;
-        }
-        let Some(ui) = &mut self.ui else {
-            return false;
-        };
-        if ui.text_selected_all {
-            return self.clear_focused_text();
-        }
-        if ui.palette_open {
-            ui.palette_input.pop();
-            ui.palette_selected = 0;
-            true
-        } else if ui.run_modal_open && ui.run_input_focused {
-            ui.run_input.pop();
-            true
-        } else if ui.rule_input_focused {
-            ui.rule_input.pop();
-            true
-        } else if ui.custom_accent_focused {
-            ui.custom_accent_input.pop();
-            true
-        } else if ui.hunter_file_focused {
-            ui.hunter_file_input.pop();
-            true
-        } else if ui.hunter_port_focused {
-            ui.hunter_port_input.pop();
-            ui.reset_scroll();
-            true
-        } else if ui.search_focused {
-            ui.sync_search_caret_bounds(&self.state.search_query);
-            if ui.search_caret > 0 {
-                let prev = prev_char_boundary(&self.state.search_query, ui.search_caret);
-                self.state
-                    .search_query
-                    .replace_range(prev..ui.search_caret, "");
-                ui.search_caret = prev;
-                ui.search_sel_anchor = None;
-                ui.reset_scroll();
-            }
-            true
-        } else {
-            false
-        }
+        self.ui
+            .as_mut()
+            .is_some_and(|ui| ui.pop_char_focused_text(&mut self.state.search_query))
     }
 
     fn pop_word_focused_text(&mut self) -> bool {
-        if self.delete_search_selection() {
-            return true;
-        }
-        let Some(ui) = &mut self.ui else {
-            return false;
-        };
-        if ui.text_selected_all {
-            return self.clear_focused_text();
-        }
-        if ui.palette_open {
-            pop_word_segment(&mut ui.palette_input);
-            ui.palette_selected = 0;
-            true
-        } else if ui.run_modal_open && ui.run_input_focused {
-            pop_word_segment(&mut ui.run_input);
-            true
-        } else if ui.rule_input_focused {
-            pop_word_segment(&mut ui.rule_input);
-            true
-        } else if ui.custom_accent_focused {
-            ui.custom_accent_input.clear();
-            true
-        } else if ui.hunter_file_focused {
-            pop_word_segment(&mut ui.hunter_file_input);
-            true
-        } else if ui.hunter_port_focused {
-            pop_word_segment(&mut ui.hunter_port_input);
-            ui.reset_scroll();
-            true
-        } else if ui.search_focused {
-            ui.sync_search_caret_bounds(&self.state.search_query);
-            let prev = prev_word_boundary(&self.state.search_query, ui.search_caret);
-            if prev < ui.search_caret {
-                self.state
-                    .search_query
-                    .replace_range(prev..ui.search_caret, "");
-                ui.search_caret = prev;
-                ui.search_sel_anchor = None;
-                ui.reset_scroll();
-            }
-            true
-        } else {
-            false
-        }
+        self.ui
+            .as_mut()
+            .is_some_and(|ui| ui.pop_word_focused_text(&mut self.state.search_query))
     }
 
     fn insert_str_focused_text(&mut self, text: &str) -> bool {
-        let Some(ui) = &mut self.ui else {
-            return false;
-        };
-        let replace = ui.text_selected_all;
-        ui.text_selected_all = false;
-        if ui.palette_open {
-            if replace {
-                ui.palette_input.clear();
-            }
-            ui.palette_input.push_str(text);
-            ui.palette_selected = 0;
-            true
-        } else if ui.run_modal_open && ui.run_input_focused {
-            if replace {
-                ui.run_input.clear();
-            }
-            ui.run_input.push_str(text);
-            true
-        } else if ui.rule_input_focused {
-            if replace {
-                ui.rule_input.clear();
-            }
-            ui.rule_input.push_str(text);
-            true
-        } else if ui.custom_accent_focused {
-            if replace {
-                ui.custom_accent_input.clear();
-            }
-            for c in text.chars() {
-                if ui.custom_accent_input.len() < 7 && (c == '#' || c.is_ascii_hexdigit()) {
-                    ui.custom_accent_input.push(c.to_ascii_uppercase());
-                }
-            }
-            true
-        } else if ui.hunter_file_focused {
-            if replace {
-                ui.hunter_file_input.clear();
-            }
-            ui.hunter_file_input.push_str(text);
-            true
-        } else if ui.hunter_port_focused {
-            if replace {
-                ui.hunter_port_input.clear();
-            }
-            ui.hunter_port_input.push_str(text);
-            ui.reset_scroll();
-            true
-        } else if ui.search_focused {
-            ui.sync_search_caret_bounds(&self.state.search_query);
-            let (s0, s1) = if replace {
-                (0, self.state.search_query.len())
-            } else {
-                ui.search_selection_range(self.state.search_query.len())
-                    .unwrap_or((ui.search_caret, ui.search_caret))
-            };
-            self.state.search_query.replace_range(s0..s1, text);
-            ui.search_caret = s0 + text.len();
-            ui.search_sel_anchor = None;
-            ui.reset_scroll();
-            true
-        } else {
-            false
-        }
+        self.ui
+            .as_mut()
+            .is_some_and(|ui| ui.insert_str_focused_text(&mut self.state.search_query, text))
     }
 
     fn insert_char_focused_text(&mut self, ch: char) -> bool {
-        let Some(ui) = &mut self.ui else {
-            return false;
-        };
-        let replace = ui.text_selected_all;
-        ui.text_selected_all = false;
-        if ui.palette_open {
-            if replace {
-                ui.palette_input.clear();
-            }
-            ui.palette_input.push(ch);
-            ui.palette_selected = 0;
-            true
-        } else if ui.run_modal_open && ui.run_input_focused {
-            if replace {
-                ui.run_input.clear();
-            }
-            ui.run_input.push(ch);
-            true
-        } else if ui.rule_input_focused {
-            if replace {
-                ui.rule_input.clear();
-            }
-            ui.rule_input.push(ch);
-            true
-        } else if ui.custom_accent_focused {
-            if replace {
-                ui.custom_accent_input.clear();
-            }
-            if ui.custom_accent_input.len() < 7 && (ch == '#' || ch.is_ascii_hexdigit()) {
-                ui.custom_accent_input.push(ch.to_ascii_uppercase());
-                true
-            } else {
-                false
-            }
-        } else if ui.hunter_file_focused {
-            if replace {
-                ui.hunter_file_input.clear();
-            }
-            ui.hunter_file_input.push(ch);
-            true
-        } else if ui.hunter_port_focused {
-            if replace {
-                ui.hunter_port_input.clear();
-            }
-            ui.hunter_port_input.push(ch);
-            ui.reset_scroll();
-            true
-        } else if ui.search_focused {
-            ui.sync_search_caret_bounds(&self.state.search_query);
-            let (s0, s1) = if replace {
-                (0, self.state.search_query.len())
-            } else {
-                ui.search_selection_range(self.state.search_query.len())
-                    .unwrap_or((ui.search_caret, ui.search_caret))
-            };
-            let mut enc = [0u8; 4];
-            let s = ch.encode_utf8(&mut enc);
-            self.state.search_query.replace_range(s0..s1, s);
-            ui.search_caret = s0 + s.len();
-            ui.search_sel_anchor = None;
-            ui.reset_scroll();
-            true
-        } else {
-            false
-        }
+        self.ui
+            .as_mut()
+            .is_some_and(|ui| ui.insert_char_focused_text(&mut self.state.search_query, ch))
     }
 }
 
@@ -2517,17 +2246,15 @@ impl WindowHandler for VeltApp {
             if action != UiAction::None {
                 ui.close_context_menu();
             }
-            ui.search_focused = matches!(action, UiAction::FocusSearch | UiAction::ClearSearch);
-            ui.rule_input_focused = action == UiAction::FocusRuleInput;
-            ui.custom_accent_focused = action == UiAction::FocusCustomAccentInput;
-            if action != UiAction::FocusHunterInput {
-                ui.hunter_file_focused = false;
-                ui.hunter_port_focused = false;
-            }
-            if ui.run_modal_open {
-                ui.run_input_focused = action == UiAction::FocusRunInput;
-            }
-            ui.text_selected_all = false;
+            let next_focus = match action {
+                UiAction::FocusSearch | UiAction::ClearSearch => FocusedInput::Search,
+                UiAction::FocusRuleInput => FocusedInput::RuleInput,
+                UiAction::FocusCustomAccentInput => FocusedInput::CustomAccent,
+                UiAction::FocusHunterInput => ui.focused_input,
+                UiAction::FocusRunInput if ui.run_modal_open => FocusedInput::RunInput,
+                _ => FocusedInput::None,
+            };
+            ui.set_focused_input(next_focus);
         }
 
         if matches!(
@@ -2603,23 +2330,17 @@ impl WindowHandler for VeltApp {
                         ui.trigger_tab_fade();
                     }
                     ui.hunter_mode = mode;
-                    ui.hunter_file_focused = false;
-                    ui.hunter_port_focused = false;
+                    ui.clear_text_focus();
                     ui.reset_scroll();
                 }
             }
             UiAction::FocusHunterInput => {
                 if let Some(ui) = &mut self.ui {
-                    match ui.hunter_mode {
-                        HunterMode::File => {
-                            ui.hunter_file_focused = true;
-                            ui.hunter_port_focused = false;
-                        }
-                        HunterMode::Port => {
-                            ui.hunter_port_focused = true;
-                            ui.hunter_file_focused = false;
-                        }
-                    }
+                    let target = match ui.hunter_mode {
+                        HunterMode::File => FocusedInput::HunterFile,
+                        HunterMode::Port => FocusedInput::HunterPort,
+                    };
+                    ui.set_focused_input(target);
                 }
             }
             UiAction::RunHunterFileCheck => {
@@ -2663,7 +2384,7 @@ impl WindowHandler for VeltApp {
             }
             UiAction::RunHunterPortQuery => {
                 if let Some(ui) = &mut self.ui {
-                    ui.hunter_port_focused = false;
+                    ui.clear_text_focus();
                     ui.reset_scroll();
                     let cnt = ui.hunter_filtered_ports(&self.state).len();
                     ui.show_toast(format!("匹配到 {cnt} 个端口"));
@@ -2673,7 +2394,7 @@ impl WindowHandler for VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.hunter_mode = HunterMode::Port;
                     ui.hunter_port_input = format!(":{port}");
-                    ui.hunter_port_focused = false;
+                    ui.clear_text_focus();
                     ui.reset_scroll();
                 }
             }
@@ -2833,7 +2554,7 @@ impl WindowHandler for VeltApp {
                     }
                     if let Some(ui) = &mut self.ui {
                         ui.set_custom_accent(AccentColor::Custom, Some(hex));
-                        ui.custom_accent_focused = false;
+                        ui.clear_text_focus();
                         ui.show_toast(format!("已应用自定义主题色 #{hex:06X}"));
                     }
                 } else if let Some(ui) = &mut self.ui {
@@ -4174,7 +3895,7 @@ impl WindowHandler for VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.col_menu_open = false;
                     ui.run_modal_open = true;
-                    ui.run_input_focused = true;
+                    ui.set_focused_input(FocusedInput::RunInput);
                 }
             }
             UiAction::RequestRestartExplorer => {
@@ -4206,7 +3927,7 @@ impl WindowHandler for VeltApp {
             UiAction::CloseRunModal => {
                 if let Some(ui) = &mut self.ui {
                     ui.run_modal_open = false;
-                    ui.run_input_focused = false;
+                    ui.clear_text_focus();
                 }
             }
             UiAction::ToggleRunAsAdmin => {
@@ -4222,7 +3943,7 @@ impl WindowHandler for VeltApp {
                     .unwrap_or_default();
                 if let Some(ui) = &mut self.ui {
                     ui.run_modal_open = false;
-                    ui.run_input_focused = false;
+                    ui.clear_text_focus();
                 }
                 if !cmd.trim().is_empty() {
                     let launched = self.launched_command.clone();
@@ -4242,8 +3963,7 @@ impl WindowHandler for VeltApp {
                 self.state.search_query.clear();
                 self.clear_selection_if_hidden();
                 if let Some(ui) = &mut self.ui {
-                    ui.search_focused = true;
-                    ui.text_selected_all = false;
+                    ui.set_focused_input(FocusedInput::Search);
                     ui.reset_scroll();
                 }
             }
@@ -4444,7 +4164,7 @@ impl WindowHandler for VeltApp {
                 if !self.focused_text_is_empty()
                     && let Some(ui) = &mut self.ui
                 {
-                    if ui.search_focused {
+                    if ui.is_input_focused(FocusedInput::Search) {
                         ui.select_all_search(&self.state.search_query);
                     } else {
                         ui.text_selected_all = true;
@@ -4459,7 +4179,7 @@ impl WindowHandler for VeltApp {
         if ctrl && (vk == b'C' as u16 || vk == b'X' as u16) {
             let cut = vk == b'X' as u16;
             if let Some(ui) = &mut self.ui
-                && ui.search_focused
+                && ui.is_input_focused(FocusedInput::Search)
             {
                 ui.sync_search_caret_bounds(&self.state.search_query);
                 if let Some((s0, s1)) = ui.search_selection_range(self.state.search_query.len()) {
@@ -4532,8 +4252,7 @@ impl WindowHandler for VeltApp {
             if vk == 0x1B {
                 if let Some(ui) = &mut self.ui {
                     ui.run_modal_open = false;
-                    ui.run_input_focused = false;
-                    ui.text_selected_all = false;
+                    ui.clear_text_focus();
                 }
                 self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
@@ -4546,8 +4265,7 @@ impl WindowHandler for VeltApp {
                     .unwrap_or_default();
                 if let Some(ui) = &mut self.ui {
                     ui.run_modal_open = false;
-                    ui.run_input_focused = false;
-                    ui.text_selected_all = false;
+                    ui.clear_text_focus();
                 }
                 if !cmd.trim().is_empty() {
                     let launched = self.launched_command.clone();
@@ -4730,37 +4448,37 @@ impl WindowHandler for VeltApp {
                 } else if ui.is_context_menu_open() {
                     ui.close_context_menu();
                     handled = true;
-                } else if ui.rule_input_focused {
+                } else if ui.is_input_focused(FocusedInput::RuleInput) {
                     if !ui.rule_input.is_empty() {
                         ui.rule_input.clear();
                     } else {
-                        ui.rule_input_focused = false;
+                        ui.clear_text_focus();
                     }
                     ui.text_selected_all = false;
                     handled = true;
-                } else if ui.hunter_file_focused {
+                } else if ui.is_input_focused(FocusedInput::HunterFile) {
                     if !ui.hunter_file_input.is_empty() {
                         ui.hunter_file_input.clear();
                     } else {
-                        ui.hunter_file_focused = false;
+                        ui.clear_text_focus();
                     }
                     ui.text_selected_all = false;
                     handled = true;
-                } else if ui.hunter_port_focused {
+                } else if ui.is_input_focused(FocusedInput::HunterPort) {
                     if !ui.hunter_port_input.is_empty() {
                         ui.hunter_port_input.clear();
                         ui.reset_scroll();
                     } else {
-                        ui.hunter_port_focused = false;
+                        ui.clear_text_focus();
                     }
                     ui.text_selected_all = false;
                     handled = true;
-                } else if ui.search_focused {
+                } else if ui.is_input_focused(FocusedInput::Search) {
                     if !self.state.search_query.is_empty() {
                         self.state.search_query.clear();
                         ui.reset_scroll();
                     } else {
-                        ui.search_focused = false;
+                        ui.clear_text_focus();
                     }
                     ui.text_selected_all = false;
                     handled = true;
@@ -4803,7 +4521,10 @@ impl WindowHandler for VeltApp {
             return;
         }
 
-        let hunter_file_focused = self.ui.as_ref().is_some_and(|u| u.hunter_file_focused);
+        let hunter_file_focused = self
+            .ui
+            .as_ref()
+            .is_some_and(|u| u.is_input_focused(FocusedInput::HunterFile));
         if hunter_file_focused {
             if vk == 0x0D {
                 let path = self
@@ -4831,12 +4552,14 @@ impl WindowHandler for VeltApp {
             return;
         }
 
-        let hunter_port_focused = self.ui.as_ref().is_some_and(|u| u.hunter_port_focused);
+        let hunter_port_focused = self
+            .ui
+            .as_ref()
+            .is_some_and(|u| u.is_input_focused(FocusedInput::HunterPort));
         if hunter_port_focused {
             if vk == 0x0D {
                 if let Some(ui) = &mut self.ui {
-                    ui.hunter_port_focused = false;
-                    ui.text_selected_all = false;
+                    ui.clear_text_focus();
                 }
                 self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
@@ -4856,7 +4579,11 @@ impl WindowHandler for VeltApp {
             return;
         }
 
-        if self.ui.as_ref().is_some_and(|u| u.rule_input_focused) {
+        if self
+            .ui
+            .as_ref()
+            .is_some_and(|u| u.is_input_focused(FocusedInput::RuleInput))
+        {
             if vk == 0x2E && self.ui.as_ref().is_some_and(|u| u.text_selected_all) {
                 self.clear_focused_text();
                 self.sync_caret_timer(hwnd, true);
@@ -4872,7 +4599,10 @@ impl WindowHandler for VeltApp {
             return;
         }
 
-        let search_focused = self.ui.as_ref().is_some_and(|u| u.search_focused);
+        let search_focused = self
+            .ui
+            .as_ref()
+            .is_some_and(|u| u.is_input_focused(FocusedInput::Search));
         if search_focused {
             if vk == 0x0D {
                 let query = self.state.search_query.trim().to_owned();
@@ -4883,8 +4613,7 @@ impl WindowHandler for VeltApp {
                         if let Some(ui) = &mut self.ui {
                             ui.drawer_open = true;
                             ui.set_active_tab(ActiveTab::Processes);
-                            ui.search_focused = false;
-                            ui.text_selected_all = false;
+                            ui.clear_text_focus();
                         }
                         self.refresh_selected_detail();
                     }
@@ -4896,25 +4625,14 @@ impl WindowHandler for VeltApp {
                     if !matches!(ui.active_tab, ActiveTab::Processes | ActiveTab::Services) {
                         ui.set_active_tab(ActiveTab::Processes);
                     }
-                    ui.search_focused = false;
-                    ui.text_selected_all = false;
+                    ui.clear_text_focus();
                 }
                 self.sync_caret_timer(hwnd, false);
                 self.ensure_animating(hwnd);
                 invalidate(hwnd);
             } else if vk == 0x2E {
-                if !self.delete_search_selection()
-                    && let Some(ui) = &mut self.ui
-                {
-                    ui.sync_search_caret_bounds(&self.state.search_query);
-                    if ui.search_caret < self.state.search_query.len() {
-                        let next = next_char_boundary(&self.state.search_query, ui.search_caret);
-                        self.state
-                            .search_query
-                            .replace_range(ui.search_caret..next, "");
-                        ui.search_sel_anchor = None;
-                        ui.reset_scroll();
-                    }
+                if let Some(ui) = &mut self.ui {
+                    ui.delete_forward_search(&mut self.state.search_query);
                 }
                 self.clear_selection_if_hidden();
                 self.sync_caret_timer(hwnd, true);
@@ -4923,48 +4641,7 @@ impl WindowHandler for VeltApp {
                 && let Some(ui) = &mut self.ui
             {
                 let shift = is_shift_down();
-                ui.sync_search_caret_bounds(&self.state.search_query);
-                let len = self.state.search_query.len();
-                let had_sel = ui.search_selection_range(len);
-                if shift && ui.search_sel_anchor.is_none() {
-                    ui.search_sel_anchor = Some(if ui.text_selected_all {
-                        0
-                    } else {
-                        ui.search_caret
-                    });
-                }
-                ui.text_selected_all = false;
-                let next_pos = match vk {
-                    // Home
-                    0x24 => 0,
-                    // End
-                    0x23 => len,
-                    // Left
-                    0x25 => {
-                        if !shift && let Some((s0, _)) = had_sel {
-                            s0
-                        } else if ctrl {
-                            prev_word_boundary(&self.state.search_query, ui.search_caret)
-                        } else {
-                            prev_char_boundary(&self.state.search_query, ui.search_caret)
-                        }
-                    }
-                    // Right
-                    0x27 => {
-                        if !shift && let Some((_, s1)) = had_sel {
-                            s1
-                        } else if ctrl {
-                            next_word_boundary(&self.state.search_query, ui.search_caret)
-                        } else {
-                            next_char_boundary(&self.state.search_query, ui.search_caret)
-                        }
-                    }
-                    _ => ui.search_caret,
-                };
-                ui.search_caret = next_pos;
-                if !shift || ui.search_sel_anchor == Some(ui.search_caret) {
-                    ui.search_sel_anchor = None;
-                }
+                ui.move_search_caret(&self.state.search_query, vk, ctrl, shift);
                 self.sync_caret_timer(hwnd, true);
                 invalidate(hwnd);
             }
@@ -5069,7 +4746,11 @@ impl WindowHandler for VeltApp {
             false
         };
         if changed {
-            if self.ui.as_ref().is_some_and(|u| u.search_focused) {
+            if self
+                .ui
+                .as_ref()
+                .is_some_and(|u| u.is_input_focused(FocusedInput::Search))
+            {
                 self.clear_selection_if_hidden();
             }
             self.sync_caret_timer(hwnd, true);
@@ -5774,116 +5455,6 @@ fn resolve_process_path(pid: u32, cached_path: String) -> String {
     }
 }
 
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    if i == 0 {
-        return 0;
-    }
-    i -= 1;
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn next_char_boundary(s: &str, idx: usize) -> usize {
-    let i = idx.min(s.len());
-    if i >= s.len() {
-        return s.len();
-    }
-    let mut j = i + 1;
-    while j < s.len() && !s.is_char_boundary(j) {
-        j += 1;
-    }
-    j
-}
-
-fn prev_word_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 {
-        let p = prev_char_boundary(s, i);
-        if s[p..i].chars().next().is_some_and(char::is_whitespace) {
-            i = p;
-        } else {
-            break;
-        }
-    }
-    if i == 0 {
-        return 0;
-    }
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let p0 = prev_char_boundary(s, i);
-    let last_word = s[p0..i].chars().next().is_some_and(is_word);
-    while i > 0 {
-        let p = prev_char_boundary(s, i);
-        let ch = s[p..i].chars().next();
-        let match_cls = ch.is_some_and(|c| !c.is_whitespace() && is_word(c) == last_word);
-        if match_cls {
-            i = p;
-        } else {
-            break;
-        }
-    }
-    i
-}
-
-fn next_word_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    if i < s.len() {
-        let n0 = next_char_boundary(s, i);
-        if let Some(first) = s[i..n0].chars().next()
-            && !first.is_whitespace()
-        {
-            let first_word = is_word(first);
-            while i < s.len() {
-                let n = next_char_boundary(s, i);
-                let match_cls = s[i..n]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| !c.is_whitespace() && is_word(c) == first_word);
-                if match_cls {
-                    i = n;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-    while i < s.len() {
-        let n = next_char_boundary(s, i);
-        if s[i..n].chars().next().is_some_and(char::is_whitespace) {
-            i = n;
-        } else {
-            break;
-        }
-    }
-    i
-}
-
-fn pop_word_segment(s: &mut String) {
-    while s.chars().next_back().is_some_and(char::is_whitespace) {
-        s.pop();
-    }
-    let Some(last) = s.chars().next_back() else {
-        return;
-    };
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    if is_word(last) {
-        while s.chars().next_back().is_some_and(is_word) {
-            s.pop();
-        }
-    } else {
-        while s
-            .chars()
-            .next_back()
-            .is_some_and(|c| !c.is_whitespace() && !is_word(c))
-        {
-            s.pop();
-        }
-    }
-}
-
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LaunchArgs {
     recover_taskmgr: bool,
@@ -6211,7 +5782,11 @@ mod tests {
 
         // Ctrl+F focuses search box
         app.on_key_down(hwnd, b'F' as u16, true);
-        assert!(app.ui.as_ref().is_some_and(|u| u.search_focused));
+        assert!(
+            app.ui
+                .as_ref()
+                .is_some_and(|u| u.is_input_focused(FocusedInput::Search))
+        );
 
         for ch in "chrome".chars() {
             app.on_char(hwnd, ch);
@@ -6321,13 +5896,21 @@ mod tests {
         }
         app.on_key_down(hwnd, 0x1B, false);
         assert_eq!(app.state.search_query, "");
-        assert!(app.ui.as_ref().is_some_and(|u| u.search_focused));
+        assert!(
+            app.ui
+                .as_ref()
+                .is_some_and(|u| u.is_input_focused(FocusedInput::Search))
+        );
         app.on_key_down(hwnd, 0x1B, false);
-        assert!(app.ui.as_ref().is_some_and(|u| !u.search_focused));
+        assert!(
+            app.ui
+                .as_ref()
+                .is_some_and(|u| !u.is_input_focused(FocusedInput::Search))
+        );
 
         // Hunter file input: Ctrl+Backspace on path + Ctrl+A + Delete
         if let Some(ui) = &mut app.ui {
-            ui.hunter_file_focused = true;
+            ui.set_focused_input(FocusedInput::HunterFile);
             ui.hunter_file_input = r"D:\logs\app.log".to_owned();
         }
         app.on_key_down(hwnd, 0x08, true);
@@ -6429,7 +6012,7 @@ mod tests {
 
         // Even if selected_pid were manually set to a hidden PID, pressing Del clears it safely.
         if let Some(ui) = &mut app.ui {
-            ui.search_focused = false;
+            ui.clear_text_focus();
             ui.set_active_tab(ActiveTab::Processes);
         }
         app.state.selected_pid = Some(1001);

@@ -171,15 +171,12 @@ impl VeltUi {
             HunterMode::File => {
                 let has_inp = !self.hunter_file_input.is_empty();
                 self.painter.fill_rounded_rect(inp_r, 7.0, t.subtle);
+                let focused = self.is_input_focused(FocusedInput::HunterFile);
                 self.painter.stroke_rounded_rect(
                     inp_r,
                     7.0,
                     1.0,
-                    if self.hunter_file_focused {
-                        t.accent
-                    } else {
-                        t.border
-                    },
+                    if focused { t.accent } else { t.border },
                 );
                 let text_pad = if has_inp { 32.0 } else { 10.0 };
                 self.draw_text_with_caret(
@@ -192,7 +189,7 @@ impl VeltUi {
                         inp_r.h,
                     ),
                     FontStyle::SmallMono,
-                    self.hunter_file_focused,
+                    focused,
                     1.0,
                 );
                 let focus_w = if has_inp {
@@ -250,15 +247,12 @@ impl VeltUi {
             HunterMode::Port => {
                 let has_inp = !self.hunter_port_input.is_empty();
                 self.painter.fill_rounded_rect(inp_r, 7.0, t.subtle);
+                let focused = self.is_input_focused(FocusedInput::HunterPort);
                 self.painter.stroke_rounded_rect(
                     inp_r,
                     7.0,
                     1.0,
-                    if self.hunter_port_focused {
-                        t.accent
-                    } else {
-                        t.border
-                    },
+                    if focused { t.accent } else { t.border },
                 );
                 let text_pad = if has_inp { 32.0 } else { 10.0 };
                 self.draw_text_with_caret(
@@ -271,7 +265,7 @@ impl VeltUi {
                         inp_r.h,
                     ),
                     FontStyle::SmallMono,
-                    self.hunter_port_focused,
+                    focused,
                     1.0,
                 );
                 let focus_w = if has_inp {

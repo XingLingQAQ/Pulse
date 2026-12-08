@@ -24,6 +24,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use components::scroll::ScrollState;
+use components::text_input;
+pub use components::text_input::{
+    FocusedInput, TextInputState, next_char_boundary, next_word_boundary, pop_word_segment,
+    prev_char_boundary, prev_word_boundary,
+};
 use components::widgets;
 use painter::{FontStyle, Painter, Rect, RenderPreference, SidebarIcon, TextAlign};
 use taffy::prelude::*;
@@ -441,7 +446,7 @@ pub struct VeltUi {
     pub page_generation: u64,
     pub active_metric: PerfMetric,
     pub cpu_grid_mode: bool,
-    pub search_focused: bool,
+    pub focused_input: FocusedInput,
     pub search_caret: usize,
     pub search_sel_anchor: Option<usize>,
     pub search_dragging: bool,
@@ -493,7 +498,6 @@ pub struct VeltUi {
     pub accent_color: AccentColor,
     pub custom_accent_hex: Option<u32>,
     pub custom_accent_input: String,
-    pub custom_accent_focused: bool,
     pub settings_category: usize,
     pub row_density: u8,
     pub font_scale_pct: u8,
@@ -547,23 +551,19 @@ pub struct VeltUi {
     pub restart_explorer_modal_open: bool,
     pub run_input: String,
     pub run_as_admin: bool,
-    pub run_input_focused: bool,
     pub palette_open: bool,
     pub palette_input: String,
     pub palette_selected: usize,
     pub rules: Vec<WatchdogRule>,
     pub rule_input: String,
-    pub rule_input_focused: bool,
     pub rule_action_idx: usize,
     pub hunter_mode: HunterMode,
     pub hunter_file_input: String,
-    pub hunter_file_focused: bool,
     pub hunter_queried_path: Option<String>,
     pub hunter_selected_summary: Option<String>,
     pub hunter_lockers: Vec<HunterLockRow>,
     pub hunter_error: Option<String>,
     pub hunter_port_input: String,
-    pub hunter_port_focused: bool,
     pub icon_cache: IconCache,
     pub(crate) painter: Painter,
     pub(crate) fmt_buf: String,
@@ -647,12 +647,29 @@ pub struct VeltUi {
     pub(crate) kpi_pct_targets: [f32; 4],
     pub(crate) anim_mem_comp: [f32; 2],
     pub(crate) mem_comp_targets: [f32; 2],
-    pub(crate) switch_anim: [f32; 24],
-    pub(crate) switch_targets: [f32; 24],
-    pub(crate) switch_init: [bool; 24],
-    pub(crate) switch_counter: usize,
+    pub(crate) switch_anims: HashMap<u64, SwitchAnimState>,
+    pub(crate) switch_anim_gen: u64,
     pub(crate) tab_fade: f32,
     pub(crate) last_tick: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SwitchAnimState {
+    pub pos: f32,
+    pub target: f32,
+    pub last_gen: u64,
+}
+
+fn switch_anim_key(action: &UiAction) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(action).hash(&mut hasher);
+    match action {
+        UiAction::ToggleStartup(id) => id.hash(&mut hasher),
+        UiAction::ToggleRule(idx) => idx.hash(&mut hasher),
+        _ => {}
+    }
+    hasher.finish()
 }
 
 pub(crate) const SIDEBAR_W: f32 = 194.0;
@@ -789,7 +806,7 @@ impl VeltUi {
             page_generation: 0,
             active_metric: PerfMetric::Cpu,
             cpu_grid_mode: false,
-            search_focused: false,
+            focused_input: FocusedInput::None,
             search_caret: 0,
             search_sel_anchor: None,
             search_dragging: false,
@@ -840,7 +857,6 @@ impl VeltUi {
             accent_color: AccentColor::Mono,
             custom_accent_hex: None,
             custom_accent_input: "#2563EB".to_owned(),
-            custom_accent_focused: false,
             settings_category: 0,
             row_density: 1,
             font_scale_pct: clamped_scale,
@@ -891,23 +907,19 @@ impl VeltUi {
             restart_explorer_modal_open: false,
             run_input: String::new(),
             run_as_admin: false,
-            run_input_focused: false,
             palette_open: false,
             palette_input: String::new(),
             palette_selected: 0,
             rules: Vec::new(),
             rule_input: String::new(),
-            rule_input_focused: false,
             rule_action_idx: 0,
             hunter_mode: HunterMode::File,
             hunter_file_input: String::new(),
-            hunter_file_focused: false,
             hunter_queried_path: None,
             hunter_selected_summary: None,
             hunter_lockers: Vec::new(),
             hunter_error: None,
             hunter_port_input: String::new(),
-            hunter_port_focused: false,
             icon_cache: IconCache::new(),
             painter: Painter::new(dpi, clamped_scale)?,
             fmt_buf: String::with_capacity(256),
@@ -991,10 +1003,8 @@ impl VeltUi {
             kpi_pct_targets: [0.0; 4],
             anim_mem_comp: [0.0; 2],
             mem_comp_targets: [0.0; 2],
-            switch_anim: [0.0; 24],
-            switch_targets: [0.0; 24],
-            switch_init: [false; 24],
-            switch_counter: 0,
+            switch_anims: HashMap::with_capacity(64),
+            switch_anim_gen: 0,
             tab_fade: 1.0,
             last_tick: None,
             caret_visible: true,
@@ -1021,14 +1031,22 @@ impl VeltUi {
     }
 
     pub fn clear_text_focus(&mut self) {
-        self.search_focused = false;
+        self.focused_input = FocusedInput::None;
         self.search_dragging = false;
         self.search_sel_anchor = None;
-        self.run_input_focused = false;
-        self.rule_input_focused = false;
-        self.hunter_file_focused = false;
-        self.hunter_port_focused = false;
-        self.custom_accent_focused = false;
+        self.text_selected_all = false;
+    }
+
+    pub fn is_input_focused(&self, input: FocusedInput) -> bool {
+        self.focused_input == input
+    }
+
+    pub fn set_focused_input(&mut self, input: FocusedInput) {
+        self.focused_input = input;
+        if input != FocusedInput::Search {
+            self.search_dragging = false;
+            self.search_sel_anchor = None;
+        }
         self.text_selected_all = false;
     }
 
@@ -1426,12 +1444,352 @@ impl VeltUi {
 
     pub fn has_focused_text_input(&self) -> bool {
         self.palette_open
-            || (self.run_modal_open && self.run_input_focused)
-            || self.search_focused
-            || self.rule_input_focused
-            || self.hunter_file_focused
-            || self.hunter_port_focused
-            || self.custom_accent_focused
+            || match self.focused_input {
+                FocusedInput::None => false,
+                FocusedInput::RunInput => self.run_modal_open,
+                _ => true,
+            }
+    }
+
+    pub fn focused_text_is_empty(&self, search_query: &str) -> bool {
+        if self.palette_open {
+            self.palette_input.is_empty()
+        } else {
+            match self.focused_input {
+                FocusedInput::RunInput if self.run_modal_open => self.run_input.is_empty(),
+                FocusedInput::RuleInput => self.rule_input.is_empty(),
+                FocusedInput::CustomAccent => self.custom_accent_input.is_empty(),
+                FocusedInput::HunterFile => self.hunter_file_input.is_empty(),
+                FocusedInput::HunterPort => self.hunter_port_input.is_empty(),
+                FocusedInput::Search => search_query.is_empty(),
+                _ => true,
+            }
+        }
+    }
+
+    pub fn clear_focused_text(&mut self, search_query: &mut String) -> bool {
+        self.text_selected_all = false;
+        if self.palette_open {
+            self.palette_input.clear();
+            self.palette_selected = 0;
+            true
+        } else {
+            match self.focused_input {
+                FocusedInput::RunInput if self.run_modal_open => {
+                    self.run_input.clear();
+                    true
+                }
+                FocusedInput::RuleInput => {
+                    self.rule_input.clear();
+                    true
+                }
+                FocusedInput::CustomAccent => {
+                    self.custom_accent_input.clear();
+                    true
+                }
+                FocusedInput::HunterFile => {
+                    self.hunter_file_input.clear();
+                    true
+                }
+                FocusedInput::HunterPort => {
+                    self.hunter_port_input.clear();
+                    self.reset_scroll();
+                    true
+                }
+                FocusedInput::Search => {
+                    search_query.clear();
+                    self.search_caret = 0;
+                    self.search_sel_anchor = None;
+                    self.reset_scroll();
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    pub fn delete_search_selection(&mut self, search_query: &mut String) -> bool {
+        if self.focused_input != FocusedInput::Search {
+            return false;
+        }
+        if text_input::delete_selection(
+            search_query,
+            &mut self.search_caret,
+            &mut self.search_sel_anchor,
+            &mut self.text_selected_all,
+        ) {
+            self.reset_scroll();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn pop_char_focused_text(&mut self, search_query: &mut String) -> bool {
+        if self.delete_search_selection(search_query) {
+            return true;
+        }
+        if self.text_selected_all {
+            return self.clear_focused_text(search_query);
+        }
+        if self.palette_open {
+            self.palette_input.pop();
+            self.palette_selected = 0;
+            true
+        } else {
+            match self.focused_input {
+                FocusedInput::RunInput if self.run_modal_open => {
+                    self.run_input.pop();
+                    true
+                }
+                FocusedInput::RuleInput => {
+                    self.rule_input.pop();
+                    true
+                }
+                FocusedInput::CustomAccent => {
+                    self.custom_accent_input.pop();
+                    true
+                }
+                FocusedInput::HunterFile => {
+                    self.hunter_file_input.pop();
+                    true
+                }
+                FocusedInput::HunterPort => {
+                    self.hunter_port_input.pop();
+                    self.reset_scroll();
+                    true
+                }
+                FocusedInput::Search => {
+                    text_input::pop_char_with_caret(
+                        search_query,
+                        &mut self.search_caret,
+                        &mut self.search_sel_anchor,
+                        &mut self.text_selected_all,
+                    );
+                    self.reset_scroll();
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    pub fn pop_word_focused_text(&mut self, search_query: &mut String) -> bool {
+        if self.delete_search_selection(search_query) {
+            return true;
+        }
+        if self.text_selected_all {
+            return self.clear_focused_text(search_query);
+        }
+        if self.palette_open {
+            pop_word_segment(&mut self.palette_input);
+            self.palette_selected = 0;
+            true
+        } else {
+            match self.focused_input {
+                FocusedInput::RunInput if self.run_modal_open => {
+                    pop_word_segment(&mut self.run_input);
+                    true
+                }
+                FocusedInput::RuleInput => {
+                    pop_word_segment(&mut self.rule_input);
+                    true
+                }
+                FocusedInput::CustomAccent => {
+                    self.custom_accent_input.clear();
+                    true
+                }
+                FocusedInput::HunterFile => {
+                    pop_word_segment(&mut self.hunter_file_input);
+                    true
+                }
+                FocusedInput::HunterPort => {
+                    pop_word_segment(&mut self.hunter_port_input);
+                    self.reset_scroll();
+                    true
+                }
+                FocusedInput::Search => {
+                    if text_input::pop_word_with_caret(
+                        search_query,
+                        &mut self.search_caret,
+                        &mut self.search_sel_anchor,
+                        &mut self.text_selected_all,
+                    ) {
+                        self.reset_scroll();
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    pub fn insert_str_focused_text(&mut self, search_query: &mut String, text: &str) -> bool {
+        if self.palette_open {
+            if self.text_selected_all {
+                self.palette_input.clear();
+                self.text_selected_all = false;
+            }
+            self.palette_input.push_str(text);
+            self.palette_selected = 0;
+            true
+        } else {
+            match self.focused_input {
+                FocusedInput::RunInput if self.run_modal_open => {
+                    if self.text_selected_all {
+                        self.run_input.clear();
+                        self.text_selected_all = false;
+                    }
+                    self.run_input.push_str(text);
+                    true
+                }
+                FocusedInput::RuleInput => {
+                    if self.text_selected_all {
+                        self.rule_input.clear();
+                        self.text_selected_all = false;
+                    }
+                    self.rule_input.push_str(text);
+                    true
+                }
+                FocusedInput::CustomAccent => {
+                    text_input::insert_hex_str(
+                        &mut self.custom_accent_input,
+                        &mut self.text_selected_all,
+                        text,
+                    );
+                    true
+                }
+                FocusedInput::HunterFile => {
+                    if self.text_selected_all {
+                        self.hunter_file_input.clear();
+                        self.text_selected_all = false;
+                    }
+                    self.hunter_file_input.push_str(text);
+                    true
+                }
+                FocusedInput::HunterPort => {
+                    if self.text_selected_all {
+                        self.hunter_port_input.clear();
+                        self.text_selected_all = false;
+                    }
+                    self.hunter_port_input.push_str(text);
+                    self.reset_scroll();
+                    true
+                }
+                FocusedInput::Search => {
+                    text_input::insert_str_with_caret(
+                        search_query,
+                        &mut self.search_caret,
+                        &mut self.search_sel_anchor,
+                        &mut self.text_selected_all,
+                        text,
+                    );
+                    self.reset_scroll();
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    pub fn insert_char_focused_text(&mut self, search_query: &mut String, ch: char) -> bool {
+        if self.palette_open {
+            if self.text_selected_all {
+                self.palette_input.clear();
+                self.text_selected_all = false;
+            }
+            self.palette_input.push(ch);
+            self.palette_selected = 0;
+            true
+        } else {
+            match self.focused_input {
+                FocusedInput::RunInput if self.run_modal_open => {
+                    if self.text_selected_all {
+                        self.run_input.clear();
+                        self.text_selected_all = false;
+                    }
+                    self.run_input.push(ch);
+                    true
+                }
+                FocusedInput::RuleInput => {
+                    if self.text_selected_all {
+                        self.rule_input.clear();
+                        self.text_selected_all = false;
+                    }
+                    self.rule_input.push(ch);
+                    true
+                }
+                FocusedInput::CustomAccent => text_input::insert_hex_char(
+                    &mut self.custom_accent_input,
+                    &mut self.text_selected_all,
+                    ch,
+                ),
+                FocusedInput::HunterFile => {
+                    if self.text_selected_all {
+                        self.hunter_file_input.clear();
+                        self.text_selected_all = false;
+                    }
+                    self.hunter_file_input.push(ch);
+                    true
+                }
+                FocusedInput::HunterPort => {
+                    if self.text_selected_all {
+                        self.hunter_port_input.clear();
+                        self.text_selected_all = false;
+                    }
+                    self.hunter_port_input.push(ch);
+                    self.reset_scroll();
+                    true
+                }
+                FocusedInput::Search => {
+                    text_input::insert_char_with_caret(
+                        search_query,
+                        &mut self.search_caret,
+                        &mut self.search_sel_anchor,
+                        &mut self.text_selected_all,
+                        ch,
+                    );
+                    self.reset_scroll();
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    pub fn delete_forward_search(&mut self, search_query: &mut String) -> bool {
+        if self.focused_input != FocusedInput::Search {
+            return false;
+        }
+        if text_input::delete_forward_with_caret(
+            search_query,
+            &mut self.search_caret,
+            &mut self.search_sel_anchor,
+            &mut self.text_selected_all,
+        ) {
+            self.reset_scroll();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_search_caret(
+        &mut self,
+        search_query: &str,
+        vk: u16,
+        ctrl: bool,
+        shift: bool,
+    ) -> bool {
+        text_input::move_caret_in_text(
+            search_query,
+            &mut self.search_caret,
+            &mut self.search_sel_anchor,
+            &mut self.text_selected_all,
+            vk,
+            ctrl,
+            shift,
+        )
     }
 
     pub fn has_text_focus(&self) -> bool {
@@ -1505,42 +1863,26 @@ impl VeltUi {
     }
 
     pub fn search_selection_range(&self, text_len: usize) -> Option<(usize, usize)> {
-        if self.text_selected_all && text_len > 0 {
-            return Some((0, text_len));
-        }
-        let anchor = self.search_sel_anchor?.min(text_len);
-        let caret = self.search_caret.min(text_len);
-        if anchor != caret {
-            Some((anchor.min(caret), anchor.max(caret)))
-        } else {
-            None
-        }
+        text_input::selection_range(
+            text_len,
+            self.search_caret,
+            self.search_sel_anchor,
+            self.text_selected_all,
+        )
     }
 
     pub fn sync_search_caret_bounds(&mut self, text: &str) {
-        let clamp_boundary = |idx: usize| -> usize {
-            let mut i = idx.min(text.len());
-            while i > 0 && !text.is_char_boundary(i) {
-                i -= 1;
-            }
-            i
-        };
-        self.search_caret = clamp_boundary(self.search_caret);
-        if let Some(a) = self.search_sel_anchor {
-            self.search_sel_anchor = Some(clamp_boundary(a));
-        }
+        text_input::sync_caret_bounds(text, &mut self.search_caret, &mut self.search_sel_anchor);
     }
 
     pub fn select_all_search(&mut self, text: &str) {
-        self.search_focused = true;
-        self.search_caret = text.len();
-        if text.is_empty() {
-            self.search_sel_anchor = None;
-            self.text_selected_all = false;
-        } else {
-            self.search_sel_anchor = Some(0);
-            self.text_selected_all = true;
-        }
+        self.focused_input = FocusedInput::Search;
+        text_input::select_all_text(
+            text,
+            &mut self.search_caret,
+            &mut self.search_sel_anchor,
+            &mut self.text_selected_all,
+        );
     }
 
     pub fn search_hit_test_x(&self, text: &str, x: f32) -> usize {
@@ -1567,7 +1909,7 @@ impl VeltUi {
         }
         let pos = self.search_hit_test_x(text, x);
         self.clear_text_focus();
-        self.search_focused = true;
+        self.focused_input = FocusedInput::Search;
         self.search_caret = pos;
         self.search_sel_anchor = Some(pos);
         self.search_dragging = true;
@@ -1654,7 +1996,7 @@ impl VeltUi {
         if let Some(pos) = self.active_ime_pos.get() {
             return Some(pos);
         }
-        if self.search_focused && self.search_rect.w > 0.0 {
+        if self.focused_input == FocusedInput::Search && self.search_rect.w > 0.0 {
             Some((
                 self.search_rect.x + 12.0,
                 self.search_rect.y + self.search_rect.h + 4.0,
@@ -2138,7 +2480,6 @@ impl VeltUi {
             self.list_scroll.offset,
             self.drawer_scroll.offset,
         );
-        let switch_before = self.switch_anim;
         let toast_before = (self.toast_alpha, self.status_toast.is_some());
         let now = Instant::now();
         let dt = self
@@ -2204,9 +2545,14 @@ impl VeltUi {
                 fast_decay,
             );
         }
-        for i in 0..self.switch_anim.len() {
-            if self.switch_init[i] {
-                active |= step_toward(&mut self.switch_anim[i], self.switch_targets[i], fast_decay);
+        let mut switch_changed = false;
+        for entry in self.switch_anims.values_mut() {
+            let prev = entry.pos;
+            if step_toward(&mut entry.pos, entry.target, fast_decay) {
+                active = true;
+            }
+            if entry.pos != prev {
+                switch_changed = true;
             }
         }
 
@@ -2304,7 +2650,7 @@ impl VeltUi {
             active,
             before_a != after_a
                 || before_b != after_b
-                || switch_before != self.switch_anim
+                || switch_changed
                 || toast_before != (self.toast_alpha, self.status_toast.is_some()),
         )
     }
@@ -2798,7 +3144,7 @@ impl VeltUi {
         self.list_scroll.content_h = 0.0;
         self.drawer_scroll.viewport = Rect::default();
         self.drawer_scroll.content_h = 0.0;
-        self.switch_counter = 0;
+        self.switch_anim_gen = self.switch_anim_gen.wrapping_add(1);
 
         let (sidebar_r, header_r, body_r) = self.compute_shell_layout();
         self.header_rect = header_r;
@@ -3338,7 +3684,8 @@ impl VeltUi {
         let left_edge = left_content_end + 12.0;
         let avail = (right_edge - left_edge).max(0.0);
         if avail >= 120.0 {
-            let max_w = if self.search_focused { 400.0 } else { 360.0 };
+            let search_focused = self.is_input_focused(FocusedInput::Search);
+            let max_w = if search_focused { 400.0 } else { 360.0 };
             let search_w = avail.min(max_w);
             let search_x = safe_clamp(
                 r.x + (r.w - search_w) * 0.5,
@@ -3353,21 +3700,13 @@ impl VeltUi {
             self.painter.fill_rounded_rect(
                 search_r,
                 8.0,
-                if self.search_focused {
-                    t.surface
-                } else {
-                    t.subtle
-                },
+                if search_focused { t.surface } else { t.subtle },
             );
             self.painter.stroke_rounded_rect(
                 search_r,
                 8.0,
                 1.0,
-                if self.search_focused {
-                    t.accent
-                } else {
-                    t.border
-                },
+                if search_focused { t.accent } else { t.border },
             );
 
             let has_query = !state.search_query.is_empty();
@@ -3411,7 +3750,7 @@ impl VeltUi {
                 placeholder,
                 search_inner,
                 FontStyle::Small,
-                self.search_focused,
+                search_focused,
                 1.0,
                 Some((self.search_caret, sel_range)),
             );
@@ -3831,6 +4170,7 @@ impl VeltUi {
         );
 
         let inp = Rect::new(px, card.y + 68.0, pw, 34.0);
+        let run_input_focused = self.is_input_focused(FocusedInput::RunInput);
         self.painter
             .fill_rounded_rect(inp, 8.0, fade_color(t.subtle, alpha));
         self.painter.stroke_rounded_rect(
@@ -3838,7 +4178,7 @@ impl VeltUi {
             8.0,
             1.0,
             fade_color(
-                if self.run_input_focused {
+                if run_input_focused {
                     t.ink
                 } else {
                     t.border_strong
@@ -3851,7 +4191,7 @@ impl VeltUi {
             "例如: cmd.exe, wt, powershell",
             Rect::new(inp.x + 10.0, inp.y, inp.w - 20.0, inp.h),
             FontStyle::Mono,
-            self.run_input_focused,
+            run_input_focused,
             alpha,
         );
         self.hit_regions.push(HitRegion {
@@ -4430,22 +4770,29 @@ impl VeltUi {
     }
 
     pub(crate) fn draw_pill_switch(&mut self, sw_r: Rect, on: bool, action: UiAction) {
-        let pos = if self.active_tab == ActiveTab::Settings
-            && self.switch_counter < self.switch_anim.len()
-        {
-            let idx = self.switch_counter;
-            self.switch_counter += 1;
-            let target = if on { 1.0 } else { 0.0 };
-            self.switch_targets[idx] = target;
-            if !self.switch_init[idx] {
-                self.switch_init[idx] = true;
-                self.switch_anim[idx] = target;
-            }
-            self.switch_anim[idx].clamp(0.0, 1.0)
-        } else if on {
-            1.0
+        let key = switch_anim_key(&action);
+        let target = if on { 1.0 } else { 0.0 };
+        let anim_gen = self.switch_anim_gen;
+        let pos = if let Some(entry) = self.switch_anims.get_mut(&key) {
+            entry.target = target;
+            entry.last_gen = anim_gen;
+            entry.pos.clamp(0.0, 1.0)
         } else {
-            0.0
+            if self.switch_anims.len() >= 64
+                && let Some((&evict_key, _)) =
+                    self.switch_anims.iter().min_by_key(|(_, v)| v.last_gen)
+            {
+                self.switch_anims.remove(&evict_key);
+            }
+            self.switch_anims.insert(
+                key,
+                SwitchAnimState {
+                    pos: target,
+                    target,
+                    last_gen: anim_gen,
+                },
+            );
+            target
         };
         widgets::draw_pill_switch(
             &self.painter,
@@ -5209,11 +5556,24 @@ mod tests {
         assert!(!ui.start_scrollbar_drag(300.0, 200.0));
         ui.palette_open = false;
 
-        ui.search_focused = true;
-        ui.rule_input_focused = true;
+        ui.set_focused_input(FocusedInput::Search);
         ui.set_active_tab(ActiveTab::Settings);
-        assert!(!ui.search_focused);
-        assert!(!ui.rule_input_focused);
+        assert_eq!(ui.focused_input, FocusedInput::None);
+
+        // Switch animation states are keyed by stable action ID, never positional cursor.
+        let r = Rect::new(0.0, 0.0, 32.0, 18.0);
+        let id_a: Arc<str> = Arc::from("startup-a");
+        let id_b: Arc<str> = Arc::from("startup-b");
+        ui.draw_pill_switch(r, true, UiAction::ToggleStartup(Arc::clone(&id_a)));
+        ui.draw_pill_switch(r, false, UiAction::ToggleStartup(Arc::clone(&id_b)));
+        let key_a = switch_anim_key(&UiAction::ToggleStartup(Arc::clone(&id_a)));
+        let key_b = switch_anim_key(&UiAction::ToggleStartup(Arc::clone(&id_b)));
+        assert_ne!(key_a, key_b);
+        assert_eq!(ui.switch_anims.get(&key_a).map(|e| e.pos), Some(1.0));
+        assert_eq!(ui.switch_anims.get(&key_b).map(|e| e.pos), Some(0.0));
+        // Drawing B first (simulating virtualized scroll) never leaks A's animation state.
+        ui.draw_pill_switch(r, false, UiAction::ToggleStartup(Arc::clone(&id_b)));
+        assert_eq!(ui.switch_anims.get(&key_b).map(|e| e.pos), Some(0.0));
         Ok(())
     }
 
@@ -6157,7 +6517,7 @@ mod tests {
 
             let mut ui = VeltUi::new(96)?;
             ui.set_render_preference(RenderPreference::Software);
-            ui.search_focused = true;
+            ui.set_focused_input(FocusedInput::Search);
             ui.text_selected_all = true;
             ui.paint(hwnd, &state);
 
