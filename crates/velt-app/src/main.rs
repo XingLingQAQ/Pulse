@@ -139,6 +139,7 @@ impl Drop for CleanInFlightGuard {
 struct PillShared {
     maintenance: Option<Arc<MaintenanceQueue>>,
     settings: VeltSettings,
+    settings_save_failed: bool,
     theme: Theme,
     cpu_pct: f32,
     mem_pct: f32,
@@ -153,6 +154,17 @@ struct PillShared {
     main_hwnd: Option<HWND>,
     pending_clean: PendingCleanQueue,
     clean_in_flight: Arc<AtomicBool>,
+}
+
+impl PillShared {
+    fn save_settings(&mut self) {
+        self.settings_save_failed = save_settings(&self.settings).is_err();
+        if self.settings_save_failed
+            && let Some(hwnd) = self.main_hwnd
+        {
+            post_snapshot_ready(hwnd.0 as isize);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -465,7 +477,7 @@ impl PillHandler for AppPillHandler {
             return;
         }
         st.settings.floating_pill_pos = Some((x, y));
-        let _ = save_settings(&st.settings);
+        st.save_settings();
     }
 
     fn on_pill_workarea_changed(&mut self, _hwnd: HWND) {
@@ -660,7 +672,7 @@ impl PillHandler for AppPillHandler {
                 let (main_hwnd, ph, sh) = {
                     let mut st = self.shared.borrow_mut();
                     st.settings.floating_pill_style = next_style;
-                    let _ = save_settings(&st.settings);
+                    st.save_settings();
                     (st.main_hwnd, st.pill_hwnd, st.pill_hwnd_secondary)
                 };
                 if self.shared.borrow().settings.dock_to_taskbar {
@@ -687,7 +699,7 @@ impl PillHandler for AppPillHandler {
                 let (main_hwnd, ph, sh) = {
                     let mut st = self.shared.borrow_mut();
                     st.settings.floating_pill_opacity = next_op;
-                    let _ = save_settings(&st.settings);
+                    st.save_settings();
                     (st.main_hwnd, st.pill_hwnd, st.pill_hwnd_secondary)
                 };
                 if let Some(p) = ph {
@@ -704,7 +716,7 @@ impl PillHandler for AppPillHandler {
                 let main_hwnd = {
                     let mut st = self.shared.borrow_mut();
                     st.settings.floating_pill_locked = !st.settings.floating_pill_locked;
-                    let _ = save_settings(&st.settings);
+                    st.save_settings();
                     st.main_hwnd
                 };
                 if let Some(mh) = main_hwnd {
@@ -716,7 +728,7 @@ impl PillHandler for AppPillHandler {
                     let mut st = self.shared.borrow_mut();
                     st.settings.floating_pill_enabled = false;
                     st.pill_split_active = false;
-                    let _ = save_settings(&st.settings);
+                    st.save_settings();
                     (st.main_hwnd, st.pill_hwnd, st.pill_hwnd_secondary)
                 };
                 if let Some(p) = ph {
@@ -733,7 +745,7 @@ impl PillHandler for AppPillHandler {
                 let main_hwnd = {
                     let mut st = self.shared.borrow_mut();
                     st.settings.dock_to_taskbar = !st.settings.dock_to_taskbar;
-                    let _ = save_settings(&st.settings);
+                    st.save_settings();
                     st.main_hwnd
                 };
                 sync_pills_layout(&self.shared);
@@ -749,7 +761,7 @@ impl PillHandler for AppPillHandler {
                         TaskbarDockSide::Right => TaskbarDockSide::Left,
                     };
                     st.settings.pill_taskbar_side = next;
-                    let _ = save_settings(&st.settings);
+                    st.save_settings();
                     (st.main_hwnd, next)
                 };
                 sync_pills_layout(&self.shared);
@@ -808,7 +820,7 @@ enum Maintenance {
 enum MaintenanceResult {
     RulesSaved(Arc<[WatchdogRule]>, Result<(), CoreError>),
     History(u64, Arc<[HistoryPoint]>),
-    Alert(String),
+    Alert(velt_core::RuleAlert, u64),
 }
 
 enum UpdateWorkerMsg {
@@ -851,7 +863,7 @@ struct VeltApp {
     maintenance_ready: mpsc::Receiver<MaintenanceResult>,
     maintenance_output: Option<mpsc::Sender<MaintenanceResult>>,
     rules: Arc<[WatchdogRule]>,
-    wait_worker: Option<QueryWorker<u32, Result<WaitChainReport, String>>>,
+    wait_worker: Option<QueryWorker<velt_core::ProcessKey, Result<WaitChainReport, String>>>,
     smart_worker: Option<QueryWorker<u32, DiskSmartHealth>>,
     pending_toast: Arc<Mutex<Option<String>>>,
     pending_clipboard: Arc<Mutex<Option<String>>>,
@@ -1051,7 +1063,7 @@ impl VeltApp {
         )
         .ok();
         self.wait_worker = QueryWorker::start(
-            |pid| analyze_process_wait_chain(pid).map_err(|e| e.to_string()),
+            |key| analyze_process_wait_chain(key).map_err(|e| e.to_string()),
             move || post_snapshot_ready(raw_hwnd),
         )
         .ok();
@@ -1150,6 +1162,7 @@ impl VeltApp {
                 let mut published_history: Arc<[HistoryPoint]> =
                     history.entries().iter().cloned().collect::<Vec<_>>().into();
                 let mut evaluator = RuleEvaluator::new();
+                let mut rule_alerts = Vec::with_capacity(64);
                 let mut last_history_sample = None;
                 let mut history_page = None;
                 loop {
@@ -1171,8 +1184,10 @@ impl VeltApp {
                             post_snapshot_ready(raw_hwnd);
                         }
                         Maintenance::Snapshot(snap, rules) => {
-                            for alert in evaluator.evaluate(&rules, &snap.processes) {
-                                let _ = output.send(MaintenanceResult::Alert(alert.message));
+                            evaluator.evaluate_into(&rules, &snap.processes, &mut rule_alerts);
+                            for alert in rule_alerts.drain(..) {
+                                let _ =
+                                    output.send(MaintenanceResult::Alert(alert, snap.timestamp_ms));
                                 post_snapshot_ready(raw_hwnd);
                             }
                             let now = now_unix_secs();
@@ -1285,6 +1300,7 @@ impl VeltApp {
             icon_queued: HashSet::new(),
             pill_shared: Rc::new(RefCell::new(PillShared {
                 maintenance: None,
+                settings_save_failed: false,
                 settings: data_dir
                     .map(|dir| velt_core::load_settings_from(&dir.join("settings.json")))
                     .unwrap_or_default(),
@@ -1418,7 +1434,7 @@ impl VeltApp {
         {
             let mut st = self.pill_shared.borrow_mut();
             st.settings.floating_pill_enabled = enabled;
-            let _ = save_settings(&st.settings);
+            st.save_settings();
         }
         if let Some(ui) = &mut self.ui {
             ui.floating_pill_enabled = enabled;
@@ -2018,7 +2034,7 @@ impl VeltApp {
                     let mut st = self.pill_shared.borrow_mut();
                     st.theme = theme;
                     st.settings.theme_dark = dark;
-                    let _ = save_settings(&st.settings);
+                    st.save_settings();
                 }
                 if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
                     invalidate(ph);
@@ -2353,6 +2369,7 @@ impl WindowHandler for VeltApp {
             st.mem_pct,
             to_win32_tray_style(st.settings.tray_icon_style),
             &st.cpu_spark,
+            self.state.leak_detector.active_process_count(),
         );
     }
 
@@ -2532,6 +2549,7 @@ impl WindowHandler for VeltApp {
             let next_focus = match action {
                 UiAction::FocusSearch | UiAction::ClearSearch => FocusedInput::Search,
                 UiAction::FocusRuleInput => FocusedInput::RuleInput,
+                UiAction::FocusRuleMemory => FocusedInput::RuleMemory,
                 UiAction::FocusCustomAccentInput => FocusedInput::CustomAccent,
                 UiAction::FocusHunterInput => ui.focused_input,
                 UiAction::FocusRunInput if ui.run_modal_open => FocusedInput::RunInput,
@@ -2560,6 +2578,7 @@ impl WindowHandler for VeltApp {
             UiAction::FocusSearch
                 | UiAction::FocusHunterInput
                 | UiAction::FocusRuleInput
+                | UiAction::FocusRuleMemory
                 | UiAction::FocusRunInput
                 | UiAction::OpenPalette
                 | UiAction::OpenRunModal
@@ -2919,6 +2938,10 @@ impl WindowHandler for VeltApp {
                 } else if ui.is_context_menu_open() {
                     ui.close_context_menu();
                     handled = true;
+                } else if ui.is_input_focused(FocusedInput::RuleMemory) {
+                    ui.clear_text_focus();
+                    ui.text_selected_all = false;
+                    handled = true;
                 } else if ui.is_input_focused(FocusedInput::RuleInput) {
                     if !ui.rule_input.is_empty() {
                         ui.rule_input.clear();
@@ -3050,11 +3073,10 @@ impl WindowHandler for VeltApp {
             return;
         }
 
-        if self
-            .ui
-            .as_ref()
-            .is_some_and(|u| u.is_input_focused(FocusedInput::RuleInput))
-        {
+        if self.ui.as_ref().is_some_and(|u| {
+            u.is_input_focused(FocusedInput::RuleInput)
+                || u.is_input_focused(FocusedInput::RuleMemory)
+        }) {
             if vk == 0x2E && self.ui.as_ref().is_some_and(|u| u.text_selected_all) {
                 self.clear_focused_text();
                 self.sync_caret_timer(hwnd, true);
@@ -3416,6 +3438,12 @@ impl WindowHandler for VeltApp {
         {
             let _ = copy_to_clipboard(hwnd, &text);
         }
+        if let Some(ui) = &mut self.ui
+            && std::mem::take(&mut self.pill_shared.borrow_mut().settings_save_failed)
+        {
+            ui.queue_alert("设置未能保存，请检查磁盘空间和写入权限".to_owned());
+            dirty = true;
+        }
         if let Some(msg) = self.pending_toast.lock().ok().and_then(|mut g| g.take()) {
             if let Some(ui) = &mut self.ui {
                 dirty = true;
@@ -3535,6 +3563,11 @@ impl WindowHandler for VeltApp {
             }
         }
         while let Ok(result) = self.maintenance_ready.try_recv() {
+            if let MaintenanceResult::Alert(alert, timestamp) = &result {
+                self.state
+                    .leak_detector
+                    .observe_rule_alert(*alert, *timestamp);
+            }
             if let MaintenanceResult::RulesSaved(rules, result) = &result {
                 acknowledge_rules(&mut self.unsaved_rules, rules, result);
             }
@@ -3551,21 +3584,8 @@ impl WindowHandler for VeltApp {
                         dirty = true;
                         ui.set_history(points);
                     }
-                    MaintenanceResult::Alert(msg) => {
-                        dirty = true;
-                        ui.queue_alert(msg);
-                    }
                     _ => {}
                 }
-            }
-        }
-        if let Some(res) = self.wait_worker.as_ref().and_then(QueryWorker::take)
-            && let Some(ui) = &mut self.ui
-        {
-            dirty = true;
-            match res {
-                Ok(report) => ui.wait_chain_modal = Some(report),
-                Err(e) => ui.show_toast(format!("等待链分析失败: {e}")),
             }
         }
         if let Some(health) = self.smart_worker.as_ref().and_then(QueryWorker::take)
@@ -3584,8 +3604,9 @@ impl WindowHandler for VeltApp {
                 (snap.summary.memory_used_bytes as f64 / snap.summary.memory_total_bytes as f64
                     * 100.0) as f32
             };
-            dirty |= !self.state.paused && !self.state.ctrl_frozen;
+            self.state.leak_detector.set_rules(&self.rules);
             self.state.apply_snapshot(snap.clone());
+            dirty = true;
             if !self.state.paused && !self.state.ctrl_frozen {
                 self.state.record_process_watch(now_unix_secs());
             }
@@ -3622,6 +3643,7 @@ impl WindowHandler for VeltApp {
                 mem_pct,
                 to_win32_tray_style(tray_style),
                 &cpu_spark,
+                self.state.leak_detector.active_process_count(),
             );
             if let Some(tx) = &self.maintenance {
                 tx.send(Maintenance::Snapshot(snap.clone(), self.rules.clone()));
@@ -3705,6 +3727,50 @@ impl WindowHandler for VeltApp {
             if self.state.mode == ViewMode::Pro {
                 self.refresh_selected_detail();
             }
+        }
+        if let Some(res) = self.wait_worker.as_ref().and_then(QueryWorker::take)
+            && let Some(ui) = &mut self.ui
+        {
+            dirty = true;
+            match res {
+                Ok(report)
+                    if self.state.selected_process.is_some_and(|(pid, created)| {
+                        velt_core::ProcessKey::new(pid, created) == report.key
+                    }) && self.state.contains_process_instance(report.key) =>
+                {
+                    ui.wait_chain_modal = Some(report)
+                }
+                Ok(_) => ui.show_toast("目标进程已变化，请重新选择"),
+                Err(e) => ui.show_toast(format!("等待链分析失败: {e}")),
+            }
+        }
+        if let Some(ui) = &mut self.ui {
+            ui.sync_anomaly_notifications(&self.state.leak_detector);
+        }
+        while let Some(event) = self.state.leak_detector.pop_event() {
+            if let Some(ui) = &mut self.ui {
+                if event.transition == velt_state::AnomalyTransition::Activated
+                    && self
+                        .state
+                        .leak_detector
+                        .alerts_for(event.anomaly.key)
+                        .any(|a| {
+                            a.kind == event.anomaly.kind
+                                && a.since_ms == event.anomaly.since_ms
+                                && !a.muted
+                        })
+                {
+                    ui.queue_anomaly_alert(event);
+                } else if !self
+                    .state
+                    .leak_detector
+                    .alerts_for(event.anomaly.key)
+                    .any(|a| !a.muted)
+                {
+                    ui.dismiss_anomaly_notifications(event.anomaly.key);
+                }
+            }
+            dirty = true;
         }
         // SAFETY: visibility queries only inspect the live main window.
         if dirty && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
@@ -3975,7 +4041,7 @@ impl WindowHandler for VeltApp {
                     let mut st = self.pill_shared.borrow_mut();
                     st.theme = theme;
                     st.settings.theme_dark = dark;
-                    let _ = save_settings(&st.settings);
+                    st.save_settings();
                 }
                 if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
                     invalidate(ph);
@@ -3992,7 +4058,7 @@ impl WindowHandler for VeltApp {
                 let next = {
                     let mut st = self.pill_shared.borrow_mut();
                     st.settings.always_on_top = !st.settings.always_on_top;
-                    let _ = save_settings(&st.settings);
+                    st.save_settings();
                     st.settings.always_on_top
                 };
                 set_window_topmost(hwnd, next);
@@ -4874,6 +4940,62 @@ mod tests {
         assert!(!app.is_pid_visible(1001));
         app.on_key_down(hwnd, 0x2E, false);
         assert_eq!(app.state.selected_pid(), None);
+
+        let old = velt_core::ProcessKey::new(1001, 100);
+        let mut reused = make_proc(1001, "replacement.exe", ProcessCategory::App);
+        reused.create_time += 1;
+        let key = velt_core::ProcessKey::from(&reused);
+        app.state.paused = true;
+        app.state.apply_snapshot(Arc::new(SystemSnapshot {
+            timestamp_ms: 1000,
+            processes: vec![reused],
+            summary: Default::default(),
+            ports: Vec::new(),
+        }));
+        actions::dispatch(&mut app, hwnd, &UiAction::RevealAnomaly(old));
+        assert_eq!(app.state.selected_pid(), None);
+        assert!(app.state.paused);
+        actions::dispatch(&mut app, hwnd, &UiAction::RevealAnomaly(key));
+        assert_eq!(
+            app.state.selected_process,
+            Some((key.pid, key.create_time as i64))
+        );
+        assert!(!app.state.paused);
+        assert_eq!(app.state.mode, ViewMode::Pro);
+        assert!(
+            app.ui
+                .as_ref()
+                .is_some_and(|ui| ui.drawer_open && ui.active_tab == ActiveTab::Processes)
+        );
+        assert!(app.state.visible_rows().iter().any(|r| r.pid == key.pid));
+        Ok(())
+    }
+
+    #[test]
+    fn rule_memory_escape_keeps_search_and_save_errors_survive_other_toasts()
+    -> windows::core::Result<()> {
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
+        app.ui = Some(VeltUi::new(96)?);
+        app.state.search_query = "worker".into();
+        app.ui
+            .as_mut()
+            .unwrap()
+            .set_focused_input(FocusedInput::RuleMemory);
+        app.on_key_down(HWND::default(), 0x1B, false);
+        assert_eq!(app.state.search_query, "worker");
+        assert!(!app.ui.as_ref().unwrap().has_focused_text_input());
+        app.pill_shared.borrow_mut().settings_save_failed = true;
+        *app.pending_toast.lock().unwrap() = Some("已完成".into());
+        app.on_snapshot_ready(HWND::default());
+        let ui = app.ui.as_mut().unwrap();
+        assert_eq!(ui.status_toast.as_deref(), Some("已完成"));
+        ui.clear_toast();
+        ui.tick_animations(&app.state);
+        assert!(
+            ui.status_toast
+                .as_deref()
+                .is_some_and(|s| s.contains("设置未能保存"))
+        );
         Ok(())
     }
 

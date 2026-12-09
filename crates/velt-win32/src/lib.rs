@@ -1160,9 +1160,56 @@ type TrayIconKey = (
     u32,
     bool,
     [u8; TRAY_SPARK_SAMPLES],
+    usize,
 );
 thread_local! {
     static LAST_TRAY_ICON: Cell<Option<TrayIconKey>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+mod anomaly_tip_tests {
+    #[test]
+    fn tooltip_includes_live_process_count_and_nul_terminator() {
+        let mut buffer = [0u16; 128];
+        super::write_tray_tip(&mut buffer, 42.0, 60.0, 3);
+        let end = buffer.iter().position(|u| *u == 0).unwrap();
+        let text = String::from_utf16(&buffer[..end]).unwrap();
+        assert!(text.contains("3 个异常进程"));
+        assert!(text.contains("CPU 42%"));
+        super::write_tray_tip(&mut buffer, 0.0, 0.0, 0);
+        let end = buffer.iter().position(|u| *u == 0).unwrap();
+        assert!(
+            String::from_utf16(&buffer[..end])
+                .unwrap()
+                .ends_with("0 个异常进程")
+        );
+    }
+}
+
+fn write_tray_tip(out: &mut [u16; 128], cpu: f32, mem: f32, anomalies: usize) {
+    use std::fmt::Write;
+    struct Tip<'a> {
+        out: &'a mut [u16; 128],
+        len: usize,
+    }
+    impl std::fmt::Write for Tip<'_> {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            for unit in text.encode_utf16() {
+                if self.len >= 127 {
+                    return Err(std::fmt::Error);
+                }
+                self.out[self.len] = unit;
+                self.len += 1;
+            }
+            self.out[self.len] = 0;
+            Ok(())
+        }
+    }
+    let mut writer = Tip { out, len: 0 };
+    let _ = write!(
+        writer,
+        "Velt · CPU {cpu:.0}% · 内存 {mem:.0}% · {anomalies} 个异常进程"
+    );
 }
 
 pub fn update_tray_icon_metrics(
@@ -1171,6 +1218,7 @@ pub fn update_tray_icon_metrics(
     mem_pct: f32,
     style: TrayIconStyle,
     spark_history: &[f32],
+    anomaly_count: usize,
 ) {
     // SAFETY: GetDpiForWindow reads DPI for the live main window handle.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -1190,6 +1238,7 @@ pub fn update_tray_icon_metrics(
         tray_bar_rows(icon_size, mem_pct),
         cpu_pct >= 80.0,
         spark_heights,
+        anomaly_count,
     );
     let previous = LAST_TRAY_ICON.with(Cell::get);
     if previous == Some(key) {
@@ -1206,7 +1255,8 @@ pub fn update_tray_icon_metrics(
                 TrayIconStyle::Number => (old.3.min(99), old.7) != (key.3.min(99), key.7),
             }
     });
-    let tip_str = format!("Velt · CPU {cpu_pct:.0}% · 内存 {mem_pct:.0}%");
+    let mut tip = [0u16; 128];
+    write_tray_tip(&mut tip, cpu_pct, mem_pct, anomaly_count);
     // SAFETY: Shell copies the icon; only dynamically created icons are owned here.
     let set_icon_and_tip = |hicon: HICON| unsafe {
         let mut nid = NOTIFYICONDATAW {
@@ -1221,9 +1271,7 @@ pub fn update_tray_icon_metrics(
             hIcon: hicon,
             ..Default::default()
         };
-        for (out, unit) in nid.szTip.iter_mut().take(127).zip(tip_str.encode_utf16()) {
-            *out = unit;
-        }
+        nid.szTip = tip;
         if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
             LAST_TRAY_ICON.with(|last| last.set(Some(key)));
         }
@@ -2197,6 +2245,7 @@ mod tests {
             6,
             false,
             [0; TRAY_SPARK_SAMPLES],
+            0,
         );
         LAST_TRAY_ICON.with(|last| last.set(Some(key)));
         assert!(taskbar_created_message() >= 0xC000);
@@ -2394,6 +2443,7 @@ mod tests {
                         0,
                         false,
                         [0; TRAY_SPARK_SAMPLES],
+                        0,
                     )))
                 });
                 SendMessageW(hwnd, taskbar_created_message(), None, None);

@@ -7,7 +7,11 @@ use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+pub mod anomaly;
 pub mod csv;
+pub use anomaly::{
+    Anomaly, AnomalyDetector, AnomalyEvent, AnomalyKind, AnomalyPhase, AnomalyTransition,
+};
 pub mod leak;
 pub mod watch;
 pub use csv::{
@@ -17,11 +21,12 @@ pub use csv::{
 };
 pub use leak::{LeakAlert, LeakDetector, LeakKind};
 pub use watch::{
-    ANOMALY_CPU_THRESHOLD, ANOMALY_MEM_THRESHOLD, ANOMALY_MIN_SAMPLES, AnomalyEvent, AnomalyKind,
-    DAY_SECS, HEATMAP_DAYS, HOURS_PER_DAY, HeatmapCell, HourlyHeatmap30d, MAX_RUNS_PER_PROGRAM,
-    MAX_SAMPLES_PER_RUN, MAX_WATCHED_PROGRAMS, ProcessWatchRun, ProcessWatchSample,
-    ProcessWatchStore, ProcessWatchWriter, RunStats, WATCH_RETENTION_SECS, WatchLimitReached,
-    WatchedProgram, build_30d_heatmap, detect_anomalies,
+    ANOMALY_CPU_THRESHOLD, ANOMALY_MEM_THRESHOLD, ANOMALY_MIN_SAMPLES,
+    AnomalyEvent as HistoryAnomalyEvent, AnomalyKind as HistoryAnomalyKind, DAY_SECS, HEATMAP_DAYS,
+    HOURS_PER_DAY, HeatmapCell, HourlyHeatmap30d, MAX_RUNS_PER_PROGRAM, MAX_SAMPLES_PER_RUN,
+    MAX_WATCHED_PROGRAMS, ProcessWatchRun, ProcessWatchSample, ProcessWatchStore,
+    ProcessWatchWriter, RunStats, WATCH_RETENTION_SECS, WatchLimitReached, WatchedProgram,
+    build_30d_heatmap, detect_anomalies,
 };
 
 use velt_core::{
@@ -744,7 +749,61 @@ impl AppState {
     }
 
     pub fn leak_alert_for(&self, pid: u32) -> Option<&LeakAlert> {
-        self.leak_detector.alert_for(pid)
+        let p = self
+            .latest
+            .as_ref()?
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)?;
+        self.leak_detector.alert_for(velt_core::ProcessKey::from(p))
+    }
+
+    /// Counts affected instances, not overlapping diagnoses, on an aggregate row.
+    pub fn anomaly_count_for_row(&self, row: &ProcessRow, aggregate: bool) -> usize {
+        if !aggregate {
+            return usize::from(
+                self.leak_detector
+                    .alert_for(velt_core::ProcessKey::new(row.pid, row.create_time))
+                    .is_some(),
+            );
+        }
+        self.latest.as_ref().map_or(0, |s| {
+            s.processes
+                .iter()
+                .filter(|p| {
+                    p.name.eq_ignore_ascii_case(&row.name)
+                        && self.leak_detector.alert_for((*p).into()).is_some()
+                })
+                .count()
+        })
+    }
+
+    /// Checks the newest received snapshot, even while the displayed view is frozen.
+    pub fn contains_process_instance(&self, key: velt_core::ProcessKey) -> bool {
+        self.deferred_snapshot
+            .as_ref()
+            .or(self.latest.as_ref())
+            .is_some_and(|s| {
+                s.processes
+                    .iter()
+                    .any(|p| velt_core::ProcessKey::from(p) == key)
+            })
+    }
+
+    pub fn reveal_anomaly(&mut self, key: velt_core::ProcessKey) -> bool {
+        if !self.contains_process_instance(key) {
+            return false;
+        }
+        self.paused = false;
+        self.ctrl_frozen = false;
+        self.mode = ViewMode::Pro;
+        if self.leak_detector.alert_for(key).is_none() {
+            self.leak_filter_only = false;
+        }
+        if let Some(snapshot) = self.deferred_snapshot.take() {
+            self.apply_snapshot(snapshot);
+        }
+        self.reveal_process(key.pid)
     }
 
     pub fn is_process_watched(&self, exe_path: &str, name: &str) -> bool {
@@ -766,7 +825,7 @@ impl AppState {
         self.leak_filter_only = !self.leak_filter_only;
         if self.leak_filter_only {
             self.filter = ProcessFilter::All;
-            if let Some(first_pid) = self.leak_detector.alerts().first().map(|a| a.pid) {
+            if let Some(first_pid) = self.leak_detector.alerts().first().map(|a| a.key.pid) {
                 self.reveal_process(first_pid);
             }
         }
@@ -800,8 +859,8 @@ impl AppState {
 
         self.selected_process = Some((pid, target.create_time));
 
+        self.collapsed_categories[target_category.index()] = false;
         if self.mode == ViewMode::Normal {
-            self.collapsed_categories[target_category.index()] = false;
             self.expanded_groups.insert(target_name.to_lowercase());
         } else if self.tree_view {
             let mut cur_ppid = target.ppid;
@@ -829,7 +888,7 @@ impl AppState {
         if !self
             .visible_process_items()
             .iter()
-            .any(|item| item.row.pid == pid)
+            .any(|item| Some((item.row.pid, item.row.create_time)) == self.selected_process)
         {
             self.search_query.clear();
             self.filter = ProcessFilter::All;
@@ -1004,13 +1063,13 @@ impl AppState {
     }
 
     pub fn apply_snapshot(&mut self, snapshot: Arc<SystemSnapshot>) {
-        if self.paused {
-            return;
-        }
-        if self.ctrl_frozen {
+        self.leak_detector
+            .update(&snapshot.processes, snapshot.timestamp_ms);
+        if self.paused || self.ctrl_frozen {
             self.deferred_snapshot = Some(snapshot);
             return;
         }
+        self.deferred_snapshot = None;
         self.view_rev = self.view_rev.wrapping_add(1);
         let summary = &snapshot.summary;
         if !summary.telemetry_pending {
@@ -1132,10 +1191,6 @@ impl AppState {
             self.initialized_lifecycle = true;
         }
 
-        self.leak_detector.update(&snapshot.processes);
-        if self.leak_filter_only && self.leak_detector.alerts().is_empty() {
-            self.leak_filter_only = false;
-        }
         self.latest = Some(snapshot);
     }
 
@@ -1194,13 +1249,7 @@ impl AppState {
                         .is_some_and(|p| p.to_string().contains(&query))
             };
             let matches_leak = !self.leak_filter_only
-                || self.leak_detector.alert_for(row.pid).is_some()
-                || (self.mode == ViewMode::Normal
-                    && self
-                        .leak_detector
-                        .alerts()
-                        .iter()
-                        .any(|a| a.name.eq_ignore_ascii_case(&row.name)));
+                || self.anomaly_count_for_row(row, self.mode == ViewMode::Normal) > 0;
             matches_filter && matches_query && matches_leak
         });
         sort_rows(&mut rows, self.sort, self.sort_asc);
@@ -1361,7 +1410,7 @@ impl AppState {
                 }
             }
         }
-        for (exited, _) in &self.exited_rows {
+        for (exited, _) in self.exited_rows.iter().filter(|_| !self.leak_filter_only) {
             items.push(ProcessListItem {
                 row: exited.clone(),
                 category_header: None,

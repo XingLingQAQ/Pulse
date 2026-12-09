@@ -167,7 +167,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.selected_net_adapter_luid = *luid;
-                let _ = velt_core::save_settings(&st.settings);
+                st.save_settings();
             }
             let label = if let Some(target) = *luid {
                 app.state
@@ -257,7 +257,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     }
                     _ => return Some(DispatchFlow::Continue),
                 };
-                let _ = velt_core::save_settings(&st.settings);
+                st.save_settings();
                 next
             };
             if let Some(ui) = &mut app.ui {
@@ -381,7 +381,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::SubmitRunModal => submit_run_modal(app),
-        UiAction::FocusSearch | UiAction::FocusRunInput | UiAction::FocusRuleInput => {}
+        UiAction::FocusSearch
+        | UiAction::FocusRunInput
+        | UiAction::FocusRuleInput
+        | UiAction::FocusRuleMemory => {}
         UiAction::ClearSearch => {
             app.state.search_query.clear();
             app.clear_selection_if_hidden();

@@ -1,7 +1,7 @@
 use velt_core::autostart_task::{RemoveOutcome, TaskStatus};
 use velt_core::{
     CloseBehavior, CoreError, TaskbarDockSide, WatchdogRule, is_run_at_startup,
-    is_taskmgr_replaced, save_settings, set_run_at_startup, set_taskmgr_replacement,
+    is_taskmgr_replaced, set_run_at_startup, set_taskmgr_replacement,
 };
 use velt_ui::theme::{AccentColor, Theme, ThemeMode};
 use velt_ui::{AutostartState, UiAction, UpdateStatus};
@@ -196,7 +196,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     st.theme = theme;
                     st.settings.accent_color = AccentColor::Custom as u8;
                     st.settings.custom_accent_hex = Some(hex);
-                    let _ = save_settings(&st.settings);
+                    st.save_settings();
                 }
                 if let Some(ph) = app.pill_shared.borrow().pill_hwnd {
                     invalidate(ph);
@@ -225,7 +225,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 let mut st = app.pill_shared.borrow_mut();
                 st.theme = theme;
                 st.settings.theme_dark = dark;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ph) = app.pill_shared.borrow().pill_hwnd {
                 invalidate(ph);
@@ -247,7 +247,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 let mut st = app.pill_shared.borrow_mut();
                 st.theme = theme;
                 st.settings.accent_color = v;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ph) = app.pill_shared.borrow().pill_hwnd {
                 invalidate(ph);
@@ -263,7 +263,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.row_density = v;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 ui.row_density = v;
@@ -273,7 +273,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.font_scale_pct = pct;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 ui.set_font_scale_pct(pct);
@@ -283,7 +283,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.sample_interval_ms = ms;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 ui.sample_interval_ms = ms;
@@ -295,7 +295,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.close_behavior = behavior;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 ui.close_behavior = behavior;
@@ -316,7 +316,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if remember {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.close_behavior = CloseBehavior::MinimizeToTray;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 if remember {
@@ -332,7 +332,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if remember {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.close_behavior = CloseBehavior::Exit;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 if remember {
@@ -347,7 +347,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.always_on_top = !st.settings.always_on_top;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.always_on_top
             };
             set_window_topmost(hwnd, next);
@@ -364,7 +364,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.trim_on_tray_hide = !st.settings.trim_on_tray_hide;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.trim_on_tray_hide
             };
             if let Some(ui) = &mut app.ui {
@@ -380,7 +380,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.hardware_acceleration = !st.settings.hardware_acceleration;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.hardware_acceleration
             };
             let pref = if next {
@@ -401,7 +401,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.auto_check_update = !st.settings.auto_check_update;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.auto_check_update
             };
             if let Some(ui) = &mut app.ui {
@@ -412,7 +412,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.auto_update = !st.settings.auto_update;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.auto_update
             };
             if let Some(ui) = &mut app.ui {
@@ -452,7 +452,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.default_tab = (st.settings.default_tab + 1) % 8;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.default_tab
             };
             if let Some(ui) = &mut app.ui {
@@ -463,7 +463,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.tray_icon_style = style;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 ui.tray_icon_style = style;
@@ -472,13 +472,20 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 let st = app.pill_shared.borrow();
                 (st.cpu_pct, st.mem_pct, st.cpu_spark)
             };
-            update_tray_icon_metrics(hwnd, cpu, mem, to_win32_tray_style(style), &spark);
+            update_tray_icon_metrics(
+                hwnd,
+                cpu,
+                mem,
+                to_win32_tray_style(style),
+                &spark,
+                app.state.leak_detector.active_process_count(),
+            );
         }
         UiAction::TogglePillClickThrough => {
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.pill_click_through = !st.settings.pill_click_through;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.pill_click_through
             };
             if let Some(ui) = &mut app.ui {
@@ -495,7 +502,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.floating_pill_style = style;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 ui.floating_pill_style = style;
@@ -510,7 +517,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.floating_pill_opacity = op;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 ui.floating_pill_opacity = op;
@@ -530,7 +537,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.floating_pill_show_cpu = !st.settings.floating_pill_show_cpu;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.floating_pill_show_cpu
             };
             if let Some(ui) = &mut app.ui {
@@ -542,7 +549,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.floating_pill_show_mem = !st.settings.floating_pill_show_mem;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.floating_pill_show_mem
             };
             if let Some(ui) = &mut app.ui {
@@ -554,7 +561,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.floating_pill_show_net = !st.settings.floating_pill_show_net;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.floating_pill_show_net
             };
             if let Some(ui) = &mut app.ui {
@@ -566,7 +573,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.floating_pill_show_gpu = !st.settings.floating_pill_show_gpu;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.floating_pill_show_gpu
             };
             if let Some(ui) = &mut app.ui {
@@ -578,7 +585,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.floating_pill_show_bars = !st.settings.floating_pill_show_bars;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.floating_pill_show_bars
             };
             if let Some(ui) = &mut app.ui {
@@ -599,7 +606,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.floating_pill_locked = !st.settings.floating_pill_locked;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.floating_pill_locked
             };
             if let Some(ui) = &mut app.ui {
@@ -610,7 +617,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.floating_pill_snap_edge = !st.settings.floating_pill_snap_edge;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.floating_pill_snap_edge
             };
             if let Some(ui) = &mut app.ui {
@@ -622,7 +629,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.floating_pill_auto_hide_fullscreen =
                     !st.settings.floating_pill_auto_hide_fullscreen;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.floating_pill_auto_hide_fullscreen
             };
             if let Some(ui) = &mut app.ui {
@@ -638,7 +645,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.pill_taskbar_side = next_side;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 ui.pill_taskbar_side = u8::from(next_side == TaskbarDockSide::Right);
@@ -660,7 +667,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 if st.settings.dock_to_taskbar && !st.settings.floating_pill_enabled {
                     st.settings.floating_pill_enabled = true;
                 }
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 (
                     st.settings.dock_to_taskbar,
                     st.settings.floating_pill_enabled,
@@ -712,7 +719,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.cpu_use_utility = !st.settings.cpu_use_utility;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.cpu_use_utility
             };
             if let Some(collector) = &app.collector {
@@ -783,6 +790,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         ui.show_toast("无法再添加规则，已有规则仍可使用");
                         return Some(DispatchFlow::Continue);
                     };
+                    if ui.rule_action_idx % 3 == 2 && ui.rule_memory_threshold().is_none() {
+                        ui.show_toast("请输入有效的内存阈值（MB），至少为 1");
+                        return Some(DispatchFlow::Continue);
+                    }
                     let action = ui.current_rule_action();
                     ui.rules.push(WatchdogRule {
                         id: next_id,
@@ -829,20 +840,18 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let enabled = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.leak_detection_enabled = !st.settings.leak_detection_enabled;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.leak_detection_enabled
             };
             app.state.leak_detector.set_enabled(enabled);
-            if !enabled {
-                app.state.leak_filter_only = false;
-            }
             app.state.view_rev = app.state.view_rev.wrapping_add(1);
             if let Some(ui) = &mut app.ui {
                 ui.leak_detection_enabled = enabled;
+                ui.sync_anomaly_notifications(&app.state.leak_detector);
                 ui.show_toast(if enabled {
-                    "已开启资源泄漏检测"
+                    "已开启进程异常检测"
                 } else {
-                    "已关闭资源泄漏检测"
+                    "已关闭进程异常检测"
                 });
             }
         }
@@ -850,7 +859,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let enabled = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.hover_pause_sort = !st.settings.hover_pause_sort;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.hover_pause_sort
             };
             if let Some(ui) = &mut app.ui {
@@ -866,7 +875,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.byte_unit = unit;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 ui.byte_unit = unit;
@@ -894,7 +903,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next_mask = {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.proc_extra_cols ^= bit;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
                 st.settings.proc_extra_cols
             };
             if let Some(collector) = &app.collector {
@@ -909,7 +918,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.reset_proc_columns();
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(collector) = &app.collector {
                 collector.set_extra_cols_mask(0);
@@ -930,7 +939,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 let mut st = app.pill_shared.borrow_mut();
                 if idx < st.settings.leak_ignored_processes.len() {
                     let name = st.settings.leak_ignored_processes.remove(idx);
-                    let _ = save_settings(&st.settings);
+                    st.save_settings();
                     Some(name)
                 } else {
                     None
@@ -951,7 +960,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.leak_ignored_processes.clear();
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             app.state.leak_detector.set_ignored_names(Vec::new());
             app.state.view_rev = app.state.view_rev.wrapping_add(1);

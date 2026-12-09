@@ -11,9 +11,43 @@ use velt_core::{
     format_process_uptime, now_unix_secs,
 };
 use velt_state::{
-    AppState, DrawerTab, LeakKind, LifecycleState, ProcessFilter, ProcessListItem, ProcessRow,
-    SortColumn, ViewMode,
+    AppState, DrawerTab, LifecycleState, ProcessFilter, ProcessListItem, ProcessRow, SortColumn,
+    ViewMode,
 };
+
+pub(crate) fn anomaly_suggestion(
+    alert: &velt_state::Anomaly,
+    row: &ProcessRow,
+) -> (&'static str, UiAction) {
+    use velt_state::AnomalyKind;
+    match alert.kind {
+        AnomalyKind::Memory | AnomalyKind::RuleMemory => (
+            "一键修剪内存",
+            UiAction::EmptyWorkingSetPid(row.pid, row.create_time),
+        ),
+        AnomalyKind::Hung => ("分析等待链", UiAction::AnalyzeWaitChain(alert.key)),
+        AnomalyKind::Handles => (
+            "查看线程与句柄",
+            UiAction::SetDrawerTab(DrawerTab::ThreadsHandles),
+        ),
+        AnomalyKind::ChildProcesses | AnomalyKind::Cpu => {
+            ("查看进程", UiAction::RevealAnomaly(alert.key))
+        }
+    }
+}
+
+fn write_anomaly_value(out: &mut String, kind: velt_state::AnomalyKind, value: u64) {
+    if kind.is_memory() {
+        write_mem(out, value);
+    } else if kind == velt_state::AnomalyKind::Hung {
+        out.push_str(if value == 0 { "已响应" } else { "无响应" });
+    } else {
+        let _ = write!(out, "{value}");
+        if kind == velt_state::AnomalyKind::Cpu {
+            out.push('%');
+        }
+    }
+}
 
 pub(crate) struct ProcessColumnWidths {
     pub(crate) name: f32,
@@ -209,6 +243,7 @@ impl VeltUi {
         state: &AppState,
         items: &[ProcessListItem],
     ) {
+        self.anomaly_hover_text.clear();
         let kpi_r = Rect::new(r.x, r.y, r.w, KPI_H);
         self.draw_kpi_strip(kpi_r, state);
 
@@ -257,6 +292,36 @@ impl VeltUi {
             let drawer_r = Rect::new(r.x + list_w, work_y, dw, work_h);
             self.drawer_edge_x = Some((drawer_r.x, drawer_r.y, drawer_r.y + drawer_r.h));
             self.draw_pro_drawer(drawer_r, state, items);
+        }
+        if state.leak_filter_only && !items.iter().any(|i| i.category_header.is_none()) {
+            self.painter.draw_text(
+                if state.leak_detector.enabled {
+                    "暂无异常进程 · 检测仍在继续"
+                } else {
+                    "异常检测已关闭"
+                },
+                Rect::new(list_r.x + 12.0, list_r.y + 60.0, list_r.w - 24.0, 28.0),
+                FontStyle::Body,
+                TextAlign::Center,
+                self.theme.text_2,
+            );
+        }
+        if !self.anomaly_hover_text.is_empty() {
+            let w = 360.0f32.min(r.w - 16.0);
+            let hint = Rect::new(
+                self.hover_pos.0.min(self.width - w - 8.0),
+                (self.hover_pos.1 + 24.0).min(self.height - 54.0),
+                w,
+                44.0,
+            );
+            self.painter.fill_rounded_rect(hint, 6.0, self.theme.ink);
+            self.painter.draw_text(
+                &self.anomaly_hover_text,
+                Rect::new(hint.x + 10.0, hint.y, hint.w - 20.0, hint.h),
+                FontStyle::Small,
+                TextAlign::Left,
+                self.theme.ink_inv,
+            );
         }
     }
 
@@ -769,7 +834,7 @@ impl VeltUi {
             }
         }
         let leak_count = state.leak_alerts().len();
-        if leak_count > 0 {
+        if leak_count > 0 || state.leak_filter_only {
             let badge_w = 104.0;
             let badge_x = left_cluster_x - 8.0 - badge_w;
             if badge_x >= x + 6.0 {
@@ -807,7 +872,7 @@ impl VeltUi {
                 );
                 self.painter
                     .fill_circle(badge_r.x + 10.0, badge_r.y + 12.0, 2.5, t.amber);
-                let lbl = format_text(&mut self.fmt_buf, format_args!("{leak_count} 项资源异常"));
+                let lbl = format_text(&mut self.fmt_buf, format_args!("{leak_count} 项异常"));
                 self.painter.draw_text(
                     lbl,
                     Rect::new(badge_r.x + 17.0, badge_r.y, badge_r.w - 22.0, badge_r.h),
@@ -1338,6 +1403,50 @@ impl VeltUi {
 
             let icon_r = Rect::new(cell_x + 20.0, rr.y + 9.0, 18.0, 18.0);
             self.draw_process_icon(&row.exe_path, icon_r);
+            let aggregate = !is_pro && !item.is_group_child && row.child_count > 1;
+            let anomaly_count = state.anomaly_count_for_row(row, aggregate);
+            let badge_w = if anomaly_count > 0 { 50.0 } else { 0.0 };
+            if anomaly_count > 0 {
+                let key = velt_core::ProcessKey::new(row.pid, row.create_time);
+                let affected = |a: &&velt_state::Anomaly| {
+                    a.key == key
+                        || (aggregate
+                            && state.latest.as_ref().is_some_and(|s| {
+                                s.processes.iter().any(|p| {
+                                    velt_core::ProcessKey::from(p) == a.key
+                                        && p.name.eq_ignore_ascii_case(&row.name)
+                                })
+                            }))
+                };
+                let worst = state
+                    .leak_alerts()
+                    .iter()
+                    .filter(affected)
+                    .max_by_key(|a| a.kind.severity());
+                let color = if worst.is_some_and(|a| a.kind.severity() >= 2) {
+                    t.danger
+                } else {
+                    t.amber
+                };
+                let badge = Rect::new(rr.x + name_w - 40.0, rr.y + (rr.h - 22.0) * 0.5, 44.0, 22.0);
+                self.painter.stroke_rounded_rect(badge, 5.0, 1.0, color);
+                let text = format_text(&mut self.label_buf, format_args!("异常 {anomaly_count}"));
+                self.painter
+                    .draw_text(text, badge, FontStyle::Small, TextAlign::Center, color);
+                if !aggregate {
+                    self.painter.stroke_rounded_rect(rr, 8.0, 1.0, color);
+                }
+                if !self.any_overlay_open() && badge.contains(self.hover_pos.0, self.hover_pos.1) {
+                    let total = state.leak_alerts().iter().filter(affected).count();
+                    if let Some(worst) = worst {
+                        let _ = write!(
+                            self.anomaly_hover_text,
+                            "{anomaly_count} 个进程 · {} · 共 {total} 项异常",
+                            worst.kind.label()
+                        );
+                    }
+                }
+            }
 
             let (primary_raw, secondary_exe) = row.display_name();
             let has_group_count = !is_pro && !item.is_group_child && row.child_count > 1;
@@ -1351,7 +1460,7 @@ impl VeltUi {
             };
 
             let label_x = icon_r.x + icon_r.w + 8.0;
-            let label_w = (rr.x + 10.0 + name_w - label_x - 8.0).max(40.0);
+            let label_w = (rr.x + 10.0 + name_w - label_x - 8.0 - badge_w).max(20.0);
             let primary_style = if selected {
                 FontStyle::BodyMedium
             } else if item.is_group_child {
@@ -1822,7 +1931,7 @@ impl VeltUi {
             action: UiAction::ToggleColMenu,
         });
         let pop_w = 168.0;
-        let pop_h = 298.0;
+        let pop_h = 328.0;
         let pop_x =
             (cols_r.x + cols_r.w - pop_w).clamp(12.0, (self.width - pop_w - 12.0).max(12.0));
         let pop_r = Rect::new(pop_x, cols_r.y + cols_r.h + 4.0, pop_w, pop_h);
@@ -1922,6 +2031,15 @@ impl VeltUi {
                 2,
                 "导出当前页为 CSV…",
                 UiAction::ExportCsv(ActiveTab::Processes),
+            ),
+            (
+                3,
+                if self.proc_leak_filter {
+                    "✓ 仅显示异常进程"
+                } else {
+                    "仅显示异常进程"
+                },
+                UiAction::ToggleLeakFilter,
             ),
         ];
         for (idx, lbl, action) in ops {
@@ -2063,6 +2181,8 @@ impl VeltUi {
                 row.ppid,
                 if row.is_suspended {
                     "已挂起"
+                } else if row.is_hung {
+                    "无响应"
                 } else {
                     "运行中"
                 },
@@ -2174,8 +2294,8 @@ impl VeltUi {
             .map(|d| d.system_affinity_mask.count_ones().min(16) as usize)
             .unwrap_or(8);
         let core_rows = cores.div_ceil(4);
-        let leak_alert = state.leak_alert_for(row.pid);
-        let leak_card_h = if leak_alert.is_some() { 94.0 } else { 0.0 };
+        let key = velt_core::ProcessKey::new(row.pid, row.create_time);
+        let leak_card_h = state.leak_detector.alerts_for(key).count() as f32 * 180.0;
         let cw = (r.w - 16.0).max(80.0);
         let content_h = 466.0 + 204.0 + leak_card_h + core_rows as f32 * 30.0 + 16.0;
         self.drawer_scroll.viewport = r;
@@ -2190,95 +2310,92 @@ impl VeltUi {
         let mut y = r.y - self.drawer_scroll.offset;
         let mut buf = std::mem::take(&mut self.fmt_buf);
 
-        if let Some(alert) = leak_alert {
-            let card_r = Rect::new(r.x, y, cw, 84.0);
-            self.painter.fill_rounded_rect(
-                card_r,
-                8.0,
-                D2D1_COLOR_F {
-                    r: t.amber.r,
-                    g: t.amber.g,
-                    b: t.amber.b,
-                    a: 0.09,
-                },
+        for alert in state.leak_detector.alerts_for(key) {
+            let card_r = Rect::new(r.x, y, cw, 170.0);
+            let color = if alert.kind.severity() >= 2 {
+                t.danger
+            } else {
+                t.amber
+            };
+            self.painter.fill_rounded_rect(card_r, 8.0, t.subtle);
+            let title = format_text(
+                &mut buf,
+                format_args!("{} · {}", alert.kind.label(), alert.phase.label()),
             );
-            self.painter.stroke_rounded_rect(
-                card_r,
-                8.0,
-                1.0,
-                D2D1_COLOR_F {
-                    r: t.amber.r,
-                    g: t.amber.g,
-                    b: t.amber.b,
-                    a: 0.35,
-                },
-            );
-            let title_txt =
-                format_text(&mut buf, format_args!("资源异常 · {}", alert.kind.label()));
             self.painter.draw_text(
-                title_txt,
-                Rect::new(card_r.x + 10.0, card_r.y + 8.0, card_r.w - 20.0, 16.0),
+                title,
+                Rect::new(r.x + 10.0, y + 8.0, cw - 20.0, 18.0),
                 FontStyle::BodyMedium,
                 TextAlign::Left,
-                t.amber,
+                color,
             );
             label_buf.clear();
-            match alert.kind {
-                LeakKind::Memory => {
-                    let _ = write!(label_buf, "{} 次采样单调上升 · ", alert.consecutive_samples);
-                    write_mem(&mut label_buf, alert.baseline_value);
-                    label_buf.push_str(" → ");
-                    write_mem(&mut label_buf, alert.current_value);
-                    label_buf.push_str(" (+");
-                    write_mem(&mut label_buf, alert.delta_value);
-                    label_buf.push(')');
-                }
-                LeakKind::Handles => {
-                    let _ = write!(
-                        label_buf,
-                        "{} 次采样单调上升 · {} → {} (+{} 句柄)",
-                        alert.consecutive_samples,
-                        alert.baseline_value,
-                        alert.current_value,
-                        alert.delta_value
-                    );
-                }
-                LeakKind::ChildProcesses => {
-                    let _ = write!(
-                        label_buf,
-                        "{} 次采样累积 · {} → {} (+{} 个子进程)",
-                        alert.consecutive_samples,
-                        alert.baseline_value,
-                        alert.current_value,
-                        alert.delta_value
-                    );
-                }
-            }
+            let _ = write!(
+                label_buf,
+                "{} 秒 · ",
+                alert.updated_ms.saturating_sub(alert.since_ms) / 1000
+            );
+            write_anomaly_value(&mut label_buf, alert.kind, alert.baseline_value);
+            label_buf.push_str(" → ");
+            write_anomaly_value(&mut label_buf, alert.kind, alert.current_value);
             self.painter.draw_text(
                 &label_buf,
-                Rect::new(card_r.x + 10.0, card_r.y + 27.0, card_r.w - 20.0, 16.0),
+                Rect::new(r.x + 10.0, y + 30.0, cw - 20.0, 18.0),
                 FontStyle::SmallMono,
                 TextAlign::Left,
                 t.text_2,
             );
-            let btn_w = ((card_r.w - 28.0) * 0.5).max(80.0);
-            let trim_r = Rect::new(card_r.x + 10.0, card_r.y + 50.0, btn_w, 24.0);
-            let ignore_r = Rect::new(trim_r.x + btn_w + 8.0, card_r.y + 50.0, btn_w, 24.0);
+            label_buf.clear();
+            if alert.kind == velt_state::AnomalyKind::Hung {
+                label_buf.push_str("恢复条件：连续响应 5 秒");
+            } else {
+                label_buf.push_str("触发 ≥ ");
+                write_anomaly_value(&mut label_buf, alert.kind, alert.threshold);
+                label_buf.push_str(" · 恢复 ≤ ");
+                write_anomaly_value(&mut label_buf, alert.kind, alert.recovery_threshold);
+            }
+            self.painter.draw_text(
+                &label_buf,
+                Rect::new(r.x + 10.0, y + 51.0, cw - 20.0, 18.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_2,
+            );
+            self.painter.draw_text(
+                alert.kind.threshold_label(),
+                Rect::new(r.x + 10.0, y + 72.0, cw - 20.0, 18.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
+            let action = anomaly_suggestion(alert, row);
             self.draw_outline_btn(
-                trim_r,
-                "一键修剪内存",
+                Rect::new(r.x + 10.0, y + 99.0, cw - 20.0, 26.0),
+                action.0,
                 false,
                 false,
-                UiAction::EmptyWorkingSetPid(row.pid, row.create_time),
+                action.1,
+            );
+            let bw = (cw - 28.0) / 2.0;
+            self.draw_outline_btn(
+                Rect::new(r.x + 10.0, y + 132.0, bw, 26.0),
+                if alert.muted {
+                    "本实例已静音"
+                } else {
+                    "本实例静音"
+                },
+                alert.muted,
+                false,
+                UiAction::MuteAnomaly(key),
             );
             self.draw_outline_btn(
-                ignore_r,
+                Rect::new(r.x + 18.0 + bw, y + 132.0, bw, 26.0),
                 "忽略此程序",
                 false,
                 false,
-                UiAction::IgnoreLeakProcessPid(row.pid),
+                UiAction::IgnoreAnomalyProgram(key),
             );
-            y += leak_card_h;
+            y += 180.0;
         }
 
         let c3_w = cw / 3.0;

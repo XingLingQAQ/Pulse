@@ -236,7 +236,9 @@ pub enum UiAction {
     SetMode(ViewMode),
     SetFilter(ProcessFilter),
     ToggleLeakFilter,
-    IgnoreLeakProcessPid(u32),
+    RevealAnomaly(velt_core::ProcessKey),
+    MuteAnomaly(velt_core::ProcessKey),
+    IgnoreAnomalyProgram(velt_core::ProcessKey),
     ToggleLeakDetection,
     RestoreLeakIgnored(usize),
     RestoreAllLeakIgnored,
@@ -300,7 +302,7 @@ pub enum UiAction {
     EmptyWorkingSetPid(u32, i64),
     WriteMinidumpPid(u32, i64),
     AttachDebuggerPid(u32, i64),
-    AnalyzeWaitChainPid(u32),
+    AnalyzeWaitChain(velt_core::ProcessKey),
     AddProcessRulePid(u32),
     CloseWaitChainModal,
     ToggleStartup(Arc<str>),
@@ -409,6 +411,7 @@ pub enum UiAction {
     AddRule,
     CycleRuleAction,
     FocusRuleInput,
+    FocusRuleMemory,
     ToggleHoverPauseSort,
     SetByteUnit(ByteUnit),
     RequestDeleteService(Arc<str>),
@@ -778,7 +781,12 @@ pub struct VeltUi {
     pub is_maximized: bool,
     pub height: f32,
     pub status_toast: Option<String>,
-    pending_alerts: VecDeque<String>,
+    pending_alerts: VecDeque<(
+        String,
+        Option<(velt_core::ProcessKey, velt_state::AnomalyKind)>,
+    )>,
+    toast_target: Option<(velt_core::ProcessKey, velt_state::AnomalyKind)>,
+    anomaly_hover_text: String,
     pub selected_detail: Option<ProcessDetail>,
     pub detail_loading: bool,
     pub selected_env: Option<ProcessEnvInfo>,
@@ -869,7 +877,7 @@ pub struct VeltUi {
     pub history_pinned_idx: Option<usize>,
     pub(crate) heatmap_cache_key: Option<(usize, u64, i64)>,
     pub(crate) heatmap_data: velt_state::HourlyHeatmap30d,
-    pub(crate) heatmap_anomalies: Vec<velt_state::AnomalyEvent>,
+    pub(crate) heatmap_anomalies: Vec<velt_state::HistoryAnomalyEvent>,
     pub watch_selected_prog: usize,
     pub watch_selected_run: usize,
     pub watch_compare_run: Option<usize>,
@@ -901,6 +909,7 @@ pub struct VeltUi {
     pub palette_selected: usize,
     pub rules: Vec<WatchdogRule>,
     pub rule_input: String,
+    pub rule_memory_input: String,
     pub rule_action_idx: usize,
     pub leak_detection_enabled: bool,
     pub leak_ignored_processes: Vec<String>,
@@ -933,6 +942,7 @@ pub struct VeltUi {
     pub(crate) proc_collapsed_nodes: HashSet<(u32, i64)>,
     pub(crate) proc_collapsed_categories: [bool; 3],
     pub(crate) proc_leak_filter: bool,
+    proc_anomaly_timestamp: u64,
     pub(crate) cached_proc_items: Vec<ProcessListItem>,
     pub(crate) port_cache_key: Option<(u64, String, PortProtoFilter, PortStateFilter)>,
     pub(crate) cached_ports: Vec<usize>,
@@ -1198,7 +1208,9 @@ impl VeltUi {
             is_maximized: false,
             height: 780.0,
             status_toast: None,
-            pending_alerts: VecDeque::new(),
+            pending_alerts: VecDeque::with_capacity(64),
+            toast_target: None,
+            anomaly_hover_text: String::with_capacity(512),
             selected_detail: None,
             detail_loading: false,
             selected_env: None,
@@ -1318,6 +1330,7 @@ impl VeltUi {
             palette_selected: 0,
             rules: Vec::new(),
             rule_input: String::new(),
+            rule_memory_input: "1024".into(),
             rule_action_idx: 0,
             leak_detection_enabled: true,
             leak_ignored_processes: Vec::new(),
@@ -1352,6 +1365,7 @@ impl VeltUi {
             proc_collapsed_nodes: HashSet::new(),
             proc_collapsed_categories: [false; 3],
             proc_leak_filter: false,
+            proc_anomaly_timestamp: 0,
             cached_proc_items: Vec::new(),
             port_cache_key: None,
             cached_ports: Vec::new(),
@@ -1674,6 +1688,8 @@ impl VeltUi {
             self.proc_cache_key = None;
         }
         if same_view_params
+            && (!state.leak_filter_only
+                || self.proc_anomaly_timestamp == state.leak_detector.timestamp_ms())
             && self
                 .proc_cache_key
                 .as_ref()
@@ -1746,6 +1762,7 @@ impl VeltUi {
         }
         self.proc_collapsed_categories = state.collapsed_categories;
         self.proc_leak_filter = state.leak_filter_only;
+        self.proc_anomaly_timestamp = state.leak_detector.timestamp_ms();
     }
 
     pub fn resize(&mut self, phys_w: u32, phys_h: u32, dpi: u32) {
@@ -1825,9 +1842,14 @@ impl VeltUi {
         if self.toast_is_alert
             && let Some(alert) = self.status_toast.take()
         {
-            self.pending_alerts.push_front(alert);
+            if self.pending_alerts.len() == 64 {
+                self.pending_alerts.pop_back();
+            }
+            self.pending_alerts
+                .push_front((alert, self.toast_target.take()));
         }
         self.toast_is_alert = false;
+        self.toast_target = None;
         self.status_toast = Some(msg.into());
         self.toast_alpha = 1.0;
         self.toast_hold_ticks = 110;
@@ -1835,15 +1857,56 @@ impl VeltUi {
 
     /// Keeps simultaneous rule alerts visible one at a time.
     pub fn queue_alert(&mut self, message: String) {
+        self.queue_targeted_alert(message, None);
+    }
+
+    pub fn queue_anomaly_alert(&mut self, event: velt_state::AnomalyEvent) {
+        let a = event.anomaly;
+        self.queue_targeted_alert(
+            format!("{} · PID {} · 查看", a.kind.label(), a.key.pid),
+            Some((a.key, a.kind)),
+        );
+    }
+
+    fn queue_targeted_alert(
+        &mut self,
+        message: String,
+        target: Option<(velt_core::ProcessKey, velt_state::AnomalyKind)>,
+    ) {
         if self.status_toast.is_none() && self.pending_alerts.is_empty() {
             self.show_toast(message);
+            self.toast_target = target;
             self.toast_is_alert = true;
         } else {
-            self.pending_alerts.push_back(message);
+            if self.pending_alerts.len() == 64 {
+                self.pending_alerts.pop_front();
+            }
+            self.pending_alerts.push_back((message, target));
+        }
+    }
+
+    pub fn sync_anomaly_notifications(&mut self, detector: &velt_state::AnomalyDetector) {
+        let active = |(key, kind)| detector.alerts_for(key).any(|a| a.kind == kind && !a.muted);
+        self.pending_alerts
+            .retain(|(_, target)| target.is_none_or(active));
+        if self.toast_target.is_some_and(|key| !active(key)) {
+            self.clear_toast();
+        }
+    }
+
+    pub fn dismiss_anomaly_notifications(&mut self, key: velt_core::ProcessKey) {
+        self.pending_alerts
+            .retain(|(_, target)| target.is_none_or(|(target_key, _)| target_key != key));
+        if self
+            .toast_target
+            .is_some_and(|(target_key, _)| target_key == key)
+        {
+            self.clear_toast();
         }
     }
 
     pub fn clear_toast(&mut self) {
+        self.toast_target = None;
         self.toast_is_alert = false;
         self.status_toast = None;
         self.toast_alpha = 0.0;
@@ -2001,6 +2064,7 @@ impl VeltUi {
             match self.focused_input {
                 FocusedInput::RunInput if self.run_modal_open => self.run_input.is_empty(),
                 FocusedInput::RuleInput => self.rule_input.is_empty(),
+                FocusedInput::RuleMemory => self.rule_memory_input.is_empty(),
                 FocusedInput::CustomAccent => self.custom_accent_input.is_empty(),
                 FocusedInput::HunterFile => self.hunter_file_input.is_empty(),
                 FocusedInput::HunterPort => self.hunter_port_input.is_empty(),
@@ -2024,6 +2088,10 @@ impl VeltUi {
                 }
                 FocusedInput::RuleInput => {
                     self.rule_input.clear();
+                    true
+                }
+                FocusedInput::RuleMemory => {
+                    self.rule_memory_input.clear();
                     true
                 }
                 FocusedInput::CustomAccent => {
@@ -2089,6 +2157,10 @@ impl VeltUi {
                     self.rule_input.pop();
                     true
                 }
+                FocusedInput::RuleMemory => {
+                    self.rule_memory_input.pop();
+                    true
+                }
                 FocusedInput::CustomAccent => {
                     self.custom_accent_input.pop();
                     true
@@ -2136,6 +2208,10 @@ impl VeltUi {
                 }
                 FocusedInput::RuleInput => {
                     pop_word_segment(&mut self.rule_input);
+                    true
+                }
+                FocusedInput::RuleMemory => {
+                    pop_word_segment(&mut self.rule_memory_input);
                     true
                 }
                 FocusedInput::CustomAccent => {
@@ -2192,6 +2268,14 @@ impl VeltUi {
                         self.text_selected_all = false;
                     }
                     self.rule_input.push_str(text);
+                    true
+                }
+                FocusedInput::RuleMemory => {
+                    if self.text_selected_all {
+                        self.rule_memory_input.clear();
+                        self.text_selected_all = false;
+                    }
+                    self.rule_memory_input.push_str(text);
                     true
                 }
                 FocusedInput::CustomAccent => {
@@ -2260,6 +2344,14 @@ impl VeltUi {
                         self.text_selected_all = false;
                     }
                     self.rule_input.push(ch);
+                    true
+                }
+                FocusedInput::RuleMemory => {
+                    if self.text_selected_all {
+                        self.rule_memory_input.clear();
+                        self.text_selected_all = false;
+                    }
+                    self.rule_memory_input.push(ch);
                     true
                 }
                 FocusedInput::CustomAccent => text_input::insert_hex_char(
@@ -3404,9 +3496,10 @@ impl VeltUi {
         }
 
         if self.status_toast.is_none()
-            && let Some(message) = self.pending_alerts.pop_front()
+            && let Some((message, target)) = self.pending_alerts.pop_front()
         {
             self.show_toast(message);
+            self.toast_target = target;
             self.toast_is_alert = true;
             active = true;
         }
@@ -3757,7 +3850,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::AnalyzeWaitChainPid(pid),
+                        UiAction::AnalyzeWaitChain(velt_core::ProcessKey::new(pid, create_time)),
                     ),
                     ContextMenuItem::action(
                         "创建内存转储文件",
@@ -4315,6 +4408,12 @@ impl VeltUi {
                 self.painter.fill_rounded_rect(tr, 8.0, bg);
                 self.painter
                     .draw_text(toast, tr, FontStyle::Small, TextAlign::Center, fg);
+                if let Some((key, _)) = self.toast_target {
+                    self.hit_regions.push(HitRegion {
+                        rect: tr,
+                        action: UiAction::RevealAnomaly(key),
+                    });
+                }
             }
         }
 
@@ -5733,7 +5832,7 @@ impl VeltUi {
         self.painter.draw_text(
             format_text(
                 &mut self.fmt_buf,
-                format_args!("线程等待链分析 · PID {}", report.pid),
+                format_args!("线程等待链分析 · PID {}", report.key.pid),
             ),
             Rect::new(px, card.y + 16.0, pw, 22.0),
             FontStyle::Brand,
@@ -5752,11 +5851,28 @@ impl VeltUi {
             },
         );
 
-        let mut ny = card.y + 72.0;
+        self.painter.draw_text(
+            format_text(
+                &mut self.fmt_buf,
+                format_args!(
+                    "已检查 {} · 查询失败 {} · 未检查 {}",
+                    report.queried_threads, report.failed_threads, report.skipped_threads
+                ),
+            ),
+            Rect::new(px, card.y + 64.0, pw, 18.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            if report.failed_threads + report.skipped_threads > 0 {
+                t.amber
+            } else {
+                t.text_3
+            },
+        );
+        let mut ny = card.y + 92.0;
         let max_y = card.y + card.h - 54.0;
         if report.nodes.is_empty() {
             self.painter.draw_text(
-                "所有被检线程均运行正常，未发现阻塞锁链。",
+                "没有可显示的等待节点",
                 Rect::new(px, ny + 40.0, pw, 24.0),
                 FontStyle::Small,
                 TextAlign::Center,

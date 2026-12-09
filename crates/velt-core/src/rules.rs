@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
-    CoreError, PriorityClass, ProcessSample, set_efficiency_mode_for_instance,
+    CoreError, PriorityClass, ProcessKey, ProcessSample, set_efficiency_mode_for_instance,
     set_process_priority_for_instance,
 };
 
@@ -94,11 +94,23 @@ pub struct WatchdogRule {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A memory rule transition, without presentation text or a reusable PID alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuleAlert {
-    pub pid: u32,
-    pub process_name: String,
-    pub message: String,
+    pub key: ProcessKey,
+    pub rule_id: u64,
+    pub threshold_bytes: u64,
+    pub current_bytes: u64,
+    pub active: bool,
+}
+
+/// Matches a pre-normalized substring without allocating a lowercase process name.
+pub fn process_name_matches(name: &str, normalized_pattern: &str) -> bool {
+    !normalized_pattern.is_empty()
+        && name.char_indices().any(|(start, _)| {
+            let mut chars = name[start..].chars().flat_map(char::to_lowercase);
+            normalized_pattern.chars().all(|c| chars.next() == Some(c))
+        })
 }
 
 pub fn rules_file_path() -> Option<PathBuf> {
@@ -214,8 +226,10 @@ fn save_rules_to(path: &Path, rules: &[WatchdogRule]) -> std::io::Result<()> {
 
 #[derive(Default)]
 pub struct RuleEvaluator {
-    applied: HashSet<(u32, i64, u64)>,
+    applied: HashSet<(ProcessKey, u64)>,
     rules: HashMap<u64, WatchdogRule>,
+    patterns: HashMap<u64, String>,
+    live: HashSet<ProcessKey>,
 }
 
 impl RuleEvaluator {
@@ -229,12 +243,18 @@ impl RuleEvaluator {
         {
             return;
         }
-        let next: HashMap<_, _> = rules.iter().map(|r| (r.id, r.clone())).collect();
-        self.applied.retain(|(_, _, id)| {
-            next.get(id)
-                .is_some_and(|r| r.enabled && self.rules.get(id) == Some(r))
+        self.applied.retain(|(_, id)| {
+            rules
+                .iter()
+                .any(|r| r.id == *id && r.enabled && self.rules.get(id) == Some(r))
         });
-        self.rules = next;
+        self.rules.clear();
+        self.patterns.clear();
+        for rule in rules {
+            self.rules.insert(rule.id, rule.clone());
+            self.patterns
+                .insert(rule.id, rule.process_pattern.trim().to_lowercase());
+        }
     }
 
     pub fn evaluate(
@@ -242,64 +262,75 @@ impl RuleEvaluator {
         rules: &[WatchdogRule],
         processes: &[ProcessSample],
     ) -> Vec<RuleAlert> {
-        self.update_rules(rules);
         let mut alerts = Vec::new();
-        if rules.is_empty() {
-            return alerts;
-        }
-        let live: HashSet<(u32, i64)> = processes.iter().map(|p| (p.pid, p.create_time)).collect();
-        self.applied
-            .retain(|(pid, ct, _)| live.contains(&(*pid, *ct)));
+        self.evaluate_into(rules, processes, &mut alerts);
+        alerts
+    }
 
+    /// Reuses both the live-instance index and the caller's event storage.
+    pub fn evaluate_into(
+        &mut self,
+        rules: &[WatchdogRule],
+        processes: &[ProcessSample],
+        alerts: &mut Vec<RuleAlert>,
+    ) {
+        self.update_rules(rules);
+        alerts.clear();
+        self.live.clear();
+        self.live.extend(processes.iter().map(ProcessKey::from));
+        self.applied.retain(|(key, _)| self.live.contains(key));
         for p in processes {
             if p.pid <= 4 {
                 continue;
             }
-            let pname = p.name.to_lowercase();
             for rule in rules {
-                if !rule.enabled || rule.process_pattern.trim().is_empty() {
+                if !rule.enabled
+                    || !self
+                        .patterns
+                        .get(&rule.id)
+                        .is_some_and(|pat| process_name_matches(&p.name, pat))
+                {
                     continue;
                 }
-                let pat = rule.process_pattern.trim().to_lowercase();
-                if pname != pat && !pname.contains(&pat) {
+                let key = (ProcessKey::from(p), rule.id);
+                if let RuleAction::MemoryAlertMb(mb) = rule.action {
+                    let threshold = mb.saturating_mul(1024 * 1024);
+                    let active = self.applied.contains(&key);
+                    let high = threshold > 0 && p.commit_bytes >= threshold;
+                    let recovered = p.commit_bytes <= (u128::from(threshold) * 4 / 5) as u64;
+                    if (!active && high) || (active && recovered) {
+                        if high {
+                            self.applied.insert(key);
+                        } else {
+                            self.applied.remove(&key);
+                        }
+                        alerts.push(RuleAlert {
+                            key: key.0,
+                            rule_id: rule.id,
+                            threshold_bytes: threshold,
+                            current_bytes: p.commit_bytes,
+                            active: high,
+                        });
+                    }
                     continue;
                 }
-                let key = (p.pid, p.create_time, rule.id);
                 if self.applied.contains(&key) {
                     continue;
                 }
-                match rule.action {
+                let result = match rule.action {
                     RuleAction::Priority(class) => {
-                        if set_process_priority_for_instance(p.pid, Some(p.create_time), class)
-                            .is_ok()
-                        {
-                            self.applied.insert(key);
-                        }
+                        set_process_priority_for_instance(p.pid, Some(p.create_time), class)
                     }
                     RuleAction::EcoQoS(enabled) => {
-                        if set_efficiency_mode_for_instance(p.pid, Some(p.create_time), enabled)
-                            .is_ok()
-                        {
-                            self.applied.insert(key);
-                        }
+                        set_efficiency_mode_for_instance(p.pid, Some(p.create_time), enabled)
                     }
-                    RuleAction::MemoryAlertMb(mb) => {
-                        if p.private_working_set >= mb.saturating_mul(1024 * 1024) {
-                            self.applied.insert(key);
-                            alerts.push(RuleAlert {
-                                pid: p.pid,
-                                process_name: p.name.clone(),
-                                message: format!(
-                                    "规则告警: {} (PID {}) 内存超过 {mb} MB",
-                                    p.name, p.pid
-                                ),
-                            });
-                        }
-                    }
+                    RuleAction::MemoryAlertMb(_) => continue,
+                };
+                if result.is_ok() {
+                    self.applied.insert(key);
                 }
             }
         }
-        alerts
     }
 }
 
@@ -509,7 +540,7 @@ mod tests {
             priority_base: 8,
             is_suspended: false,
             session_id: 1,
-            commit_bytes: 0,
+            commit_bytes: 600 * 1024 * 1024,
             kernel_percent: 0.0,
             user_percent: 0.0,
             read_total_bytes: 0,
@@ -541,6 +572,25 @@ mod tests {
         assert_eq!(first.len(), 1);
         let second = eval.evaluate(&rules, std::slice::from_ref(&sample));
         assert!(second.is_empty());
+        assert_eq!(first[0].key, ProcessKey::from(&sample));
+        assert!(first[0].active);
+        let mut low = sample.clone();
+        low.commit_bytes = 450 * 1024 * 1024;
+        assert!(eval.evaluate(&rules, std::slice::from_ref(&low)).is_empty());
+        low.commit_bytes = 400 * 1024 * 1024;
+        let recovered = eval.evaluate(&rules, std::slice::from_ref(&low));
+        assert_eq!(recovered.len(), 1);
+        assert!(!recovered[0].active);
+        assert_eq!(
+            eval.evaluate(&rules, std::slice::from_ref(&sample)).len(),
+            1
+        );
+        low = sample.clone();
+        low.create_time += 1;
+        assert_eq!(
+            eval.evaluate(&rules, std::slice::from_ref(&low))[0].key,
+            ProcessKey::from(&low)
+        );
         let mut edited = rules.clone();
         edited[0].action = RuleAction::MemoryAlertMb(550);
         assert_eq!(
@@ -566,6 +616,14 @@ mod tests {
             2
         );
         assert!(eval.evaluate(&edited, &[sample]).is_empty());
+    }
+
+    #[test]
+    fn normalized_rule_matching_handles_case_and_unicode_without_false_substrings() {
+        assert!(process_name_matches("Worker.EXE", "worker"));
+        assert!(process_name_matches("程序Ä.EXE", "ä.exe"));
+        assert!(!process_name_matches("worker.exe", ""));
+        assert!(!process_name_matches("worker.exe", "worker.exe.bak"));
     }
 
     #[test]

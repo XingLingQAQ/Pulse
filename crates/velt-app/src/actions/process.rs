@@ -259,12 +259,38 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.show_toast(format!("创建转储失败: {error}"));
             }
         }
-        UiAction::AnalyzeWaitChainPid(pid) => {
-            if let Some(ui) = &mut app.ui {
-                ui.show_toast(format!("正在分析 PID {pid} 等待链..."));
+        UiAction::AnalyzeWaitChain(key) => {
+            if app.state.contains_process_instance(key)
+                && let Some(worker) = &app.wait_worker
+            {
+                app.state
+                    .select_process_instance(key.pid, key.create_time as i64);
+                worker.request(key);
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast("正在分析等待链…");
+                }
             }
-            if let Some(worker) = &app.wait_worker {
-                worker.request(pid);
+        }
+        UiAction::RevealAnomaly(key) => {
+            if app.state.reveal_anomaly(key) {
+                app.select_tab(velt_ui::ActiveTab::Processes);
+                if let Some(ui) = &mut app.ui {
+                    ui.drawer_open = true;
+                    ui.reset_drawer_scroll();
+                    ui.scroll_to_pid(&app.state, key.pid);
+                    ui.clear_toast();
+                }
+                app.refresh_selected_detail();
+            } else if let Some(ui) = &mut app.ui {
+                ui.show_toast("该进程已退出");
+            }
+        }
+        UiAction::MuteAnomaly(key) => {
+            app.state.leak_detector.mute_instance(key);
+            app.state.view_rev = app.state.view_rev.wrapping_add(1);
+            if let Some(ui) = &mut app.ui {
+                ui.dismiss_anomaly_notifications(key);
+                ui.show_toast("本次运行不再提醒");
             }
         }
         UiAction::EndSelected => {
@@ -606,23 +632,20 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             app.refresh_selected_detail();
         }
-        UiAction::IgnoreLeakProcessPid(pid) => {
+        UiAction::IgnoreAnomalyProgram(key) => {
             let name = app
                 .state
-                .leak_alert_for(pid)
-                .map(|a| a.name.clone())
-                .or_else(|| {
-                    app.state
-                        .latest
-                        .as_ref()
-                        .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
-                        .map(|p| p.name.clone())
-                });
+                .latest
+                .as_ref()
+                .and_then(|s| {
+                    s.processes
+                        .iter()
+                        .find(|p| velt_core::ProcessKey::from(*p) == key)
+                })
+                .filter(|_| app.state.contains_process_instance(key))
+                .map(|p| p.name.clone());
             if let Some(name) = name {
                 app.state.leak_detector.ignore_process(&name);
-                if app.state.leak_filter_only && app.state.leak_alerts().is_empty() {
-                    app.state.leak_filter_only = false;
-                }
                 app.state.view_rev = app.state.view_rev.wrapping_add(1);
                 {
                     let mut st = app.pill_shared.borrow_mut();
@@ -633,7 +656,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         .any(|n| n.eq_ignore_ascii_case(&name))
                     {
                         st.settings.leak_ignored_processes.push(name.clone());
-                        let _ = velt_core::save_settings(&st.settings);
+                        st.save_settings();
                     }
                 }
                 if let Some(ui) = &mut app.ui {
@@ -644,7 +667,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     {
                         ui.leak_ignored_processes.push(name.clone());
                     }
-                    ui.show_toast(format!("已忽略 {name} 的资源异常提示"));
+                    ui.sync_anomaly_notifications(&app.state.leak_detector);
+                    ui.show_toast(format!("已忽略 {name} 的异常提示"));
                 }
             }
         }

@@ -705,7 +705,7 @@ impl VeltUi {
         self.settings_switch(
             page,
             "资源异常提醒",
-            "发现持续增长的内存等用量时提示，不自动结束进程",
+            "提醒持续高占用、资源增长或无响应，不自动结束进程",
             self.leak_detection_enabled,
             UiAction::ToggleLeakDetection,
         );
@@ -1097,7 +1097,9 @@ impl VeltUi {
         let row_h = if pw < 540.0 { 66.0 } else { 46.0 };
         let rule_rows_h = (self.rules.len() as f32 * row_h).max(row_h);
         let add_bar_stacked = pw < 460.0;
-        let add_bar_h = if add_bar_stacked { 92.0 } else { 56.0 };
+        let memory_rule = self.rule_action_idx % 3 == 2;
+        let base_bar_h = if add_bar_stacked { 92.0 } else { 56.0 };
+        let add_bar_h = base_bar_h + if memory_rule { 44.0 } else { 0.0 };
         let card4_h = add_bar_h + rule_rows_h;
         let card4 = Rect::new(px, y, pw, card4_h);
         self.painter.fill_rounded_rect(card4, 8.0, t.panel);
@@ -1134,7 +1136,7 @@ impl VeltUi {
         let act_label = match self.rule_action_idx % 3 {
             0 => "启用效率模式",
             1 => "优先级: 低于正常",
-            _ => "内存 ≥ 1024 MB",
+            _ => "内存告警",
         };
         let (act_btn, add_btn) = if add_bar_stacked {
             let ab = Rect::new(add_bar.x + 14.0, add_bar.y + 50.0, 152.0, 30.0);
@@ -1147,6 +1149,37 @@ impl VeltUi {
         };
         self.draw_outline_btn(act_btn, act_label, false, false, UiAction::CycleRuleAction);
         self.draw_outline_btn(add_btn, "+ 添加", false, false, UiAction::AddRule);
+        if memory_rule {
+            let input = Rect::new(px + 112.0, y + base_bar_h, (pw - 126.0).min(160.0), 30.0);
+            let focused = self.is_input_focused(FocusedInput::RuleMemory);
+            self.painter.draw_text(
+                "内存阈值 (MB)",
+                Rect::new(px + 14.0, input.y, 94.0, 30.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_2,
+            );
+            self.painter.fill_rounded_rect(input, 7.0, t.subtle);
+            self.painter.stroke_rounded_rect(
+                input,
+                7.0,
+                1.0,
+                if focused { t.ink } else { t.border },
+            );
+            self.draw_text_with_caret(
+                &self.rule_memory_input,
+                "例如 2048",
+                Rect::new(input.x + 10.0, input.y, input.w - 20.0, input.h),
+                FontStyle::SmallMono,
+                focused,
+                1.0,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: input,
+                action: UiAction::FocusRuleMemory,
+            });
+            self.text_input_rects.push(input);
+        }
 
         self.painter.draw_line(
             px,
@@ -1241,11 +1274,19 @@ impl VeltUi {
         self.label_buf = label_buf;
     }
 
+    pub fn rule_memory_threshold(&self) -> Option<u64> {
+        self.rule_memory_input
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|mb| *mb > 0 && mb.checked_mul(1024 * 1024).is_some())
+    }
+
     pub fn current_rule_action(&self) -> RuleAction {
         match self.rule_action_idx % 3 {
             0 => RuleAction::EcoQoS(true),
             1 => RuleAction::Priority(PriorityClass::BelowNormal),
-            _ => RuleAction::MemoryAlertMb(1024),
+            _ => RuleAction::MemoryAlertMb(self.rule_memory_threshold().unwrap_or(0)),
         }
     }
 

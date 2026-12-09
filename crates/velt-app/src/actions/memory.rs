@@ -1,6 +1,5 @@
 use velt_core::{
     MemoryCleanMode, MemoryCleanTargets, ONE_DAY_SECS, SEVEN_DAYS_SECS, now_unix_secs,
-    save_settings,
 };
 use velt_ui::{ActiveTab, HistoryViewMode, UiAction};
 use windows::Win32::Foundation::HWND;
@@ -46,7 +45,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.mem_clean_targets = ui.mem_targets;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
         }
         UiAction::ApplyMemPreset(preset) => {
@@ -65,7 +64,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.mem_clean_targets = targets;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 ui.mem_targets = targets;
@@ -98,7 +97,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.auto_clean_mem_threshold = val;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
                 ui.auto_clean_mem_threshold = val;
@@ -112,7 +111,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let mut st = app.pill_shared.borrow_mut();
                 st.settings.auto_clean_interval_mins = mins;
-                let _ = save_settings(&st.settings);
+                st.save_settings();
             }
             app.last_interval_clean = mins.map(|_| std::time::Instant::now());
             if let Some(ui) = &mut app.ui {

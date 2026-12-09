@@ -8,7 +8,8 @@ use velt_core::{
     summarize_history,
 };
 use velt_state::{
-    AnomalyKind, AppState, HEATMAP_DAYS, HOURS_PER_DAY, build_30d_heatmap, detect_anomalies,
+    AppState, HEATMAP_DAYS, HOURS_PER_DAY, HistoryAnomalyKind as AnomalyKind, build_30d_heatmap,
+    detect_anomalies,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 

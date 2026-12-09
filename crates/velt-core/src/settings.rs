@@ -720,10 +720,7 @@ pub(crate) fn save_settings_to(
     path: &std::path::Path,
     settings: &VeltSettings,
 ) -> Result<(), CoreError> {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(path, serialize_settings(settings))
+    crate::atomic_write_file(path, serialize_settings(settings).as_bytes())
         .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(5) as u32))
 }
 
@@ -735,9 +732,7 @@ pub fn load_settings() -> VeltSettings {
 }
 
 pub fn save_settings(settings: &VeltSettings) -> Result<(), CoreError> {
-    let Some(path) = settings_file_path() else {
-        return Ok(());
-    };
+    let path = settings_file_path().ok_or(CoreError::NotFound)?;
     save_settings_to(&path, settings)
 }
 
@@ -932,6 +927,27 @@ mod tests {
         let loaded = load_settings_from(&path);
         assert_eq!(loaded, custom);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_replace_atomically_and_report_blocked_destinations() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("velt-settings-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("settings.json");
+        let first = VeltSettings::default();
+        assert!(save_settings_to(&path, &first).is_ok());
+        let next = VeltSettings {
+            theme_dark: !first.theme_dark,
+            ..first
+        };
+        assert!(save_settings_to(&path, &next).is_ok());
+        assert_eq!(load_settings_from(&path), next);
+        let blocked = dir.join("blocked.json");
+        std::fs::create_dir_all(&blocked)?;
+        assert!(save_settings_to(&blocked, &next).is_err());
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 2);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

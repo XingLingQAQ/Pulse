@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "anomaly_allocation_tests.rs"]
+mod anomaly_allocation_tests;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 

@@ -75,7 +75,7 @@ pub use process::{
 };
 pub use rules::{
     PaletteCommand, RuleAction, RuleAlert, RuleEvaluator, ServiceOp, WatchdogRule,
-    allocate_rule_id, load_rules, parse_palette_command, save_rules,
+    allocate_rule_id, load_rules, parse_palette_command, process_name_matches, save_rules,
 };
 pub use semantic::{MAX_SEMANTIC_TAG_CHARS, SemanticTagCache, extract_semantic_tag};
 pub use service::{
@@ -220,6 +220,28 @@ pub fn classify_process_category(
         ProcessCategory::Windows
     } else {
         ProcessCategory::Background
+    }
+}
+
+/// A PID paired with its Windows creation time; never identifies a replacement process.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProcessKey {
+    pub pid: u32,
+    pub create_time: u64,
+}
+
+impl ProcessKey {
+    pub const fn new(pid: u32, create_time: i64) -> Self {
+        Self {
+            pid,
+            create_time: create_time as u64,
+        }
+    }
+}
+
+impl From<&ProcessSample> for ProcessKey {
+    fn from(process: &ProcessSample) -> Self {
+        Self::new(process.pid, process.create_time)
     }
 }
 

@@ -35,13 +35,16 @@ fn pid_reuse_resets_selection_collapse_and_lifecycle_identity() {
 fn reused_pid_ignored_process_cannot_keep_old_leak_alert() {
     let mut detector = LeakDetector::new();
     detector.ignore_process("ignored.exe");
-    for i in 0..10 {
-        detector.update(&[process(10, "leak.exe", (80 + i * 5) * 1024 * 1024, 0.0)]);
+    for i in 0..90 {
+        detector.update(
+            &[process(10, "leak.exe", (80 + i * 5) * 1024 * 1024, 0.0)],
+            i * 1000,
+        );
     }
     assert_eq!(detector.alerts().len(), 1);
     let mut replacement = process(10, "ignored.exe", 200 * 1024 * 1024, 0.0);
     replacement.create_time = 2000;
-    detector.update(&[replacement]);
+    detector.update(&[replacement], 90_000);
     assert!(detector.alerts().is_empty());
 }
 
@@ -64,7 +67,7 @@ fn younger_reused_parent_is_not_a_tree_parent_or_child_leak() {
             child.ppid = 10;
             processes.push(child);
         }
-        detector.update(&processes);
+        detector.update(&processes, u64::from(step) * 5_000);
     }
     assert!(detector.alerts().is_empty());
 }
@@ -1824,64 +1827,8 @@ fn reveal_process_clears_occluding_filters_and_expands_collapsed_groups_and_tree
     assert!(!app.reveal_process(999_999));
 }
 
-#[test]
-fn leak_detector_detects_memory_handle_child_leaks_and_respects_ignore() {
-    let mut detector = LeakDetector::new();
-
-    // 1. Memory leak: 10 monotonic samples from 80 MB to 125 MB (+5 MB/tick)
-    for i in 0..10u64 {
-        let mut p = process(101, "leaky_mem.exe", (80 + i * 5) * 1024 * 1024, 2.0);
-        p.handles = 200;
-        detector.update(&[p]);
-    }
-    assert_eq!(detector.alerts().len(), 1);
-    assert_eq!(detector.alerts()[0].pid, 101);
-    assert_eq!(detector.alerts()[0].kind, LeakKind::Memory);
-    assert_eq!(detector.alerts()[0].delta_value, 45 * 1024 * 1024);
-
-    // Ignoring by name clears the alert immediately
-    assert!(detector.ignore_process("LEAKY_MEM.EXE"));
-    assert!(detector.alerts().is_empty());
-
-    // Unignoring restores detection on next tick
-    assert!(detector.unignore_process("leaky_mem.exe"));
-    let mut p = process(101, "leaky_mem.exe", 130 * 1024 * 1024, 2.0);
-    p.handles = 200;
-    detector.update(&[p]);
-    assert_eq!(detector.alerts().len(), 1);
-
-    // 2. Handle leak: 10 monotonic samples from 900 to 1260 (+40/tick)
-    let mut h_detector = LeakDetector::new();
-    for i in 0..10u32 {
-        let mut p = process(202, "leaky_handles.exe", 20 * 1024 * 1024, 1.0);
-        p.handles = 900 + i * 40;
-        h_detector.update(&[p]);
-    }
-    assert_eq!(h_detector.alerts().len(), 1);
-    assert_eq!(h_detector.alerts()[0].pid, 202);
-    assert_eq!(h_detector.alerts()[0].kind, LeakKind::Handles);
-    assert_eq!(h_detector.alerts()[0].delta_value, 360);
-
-    // 3. Child process accumulation: parent spawns increasing children
-    let mut c_detector = LeakDetector::new();
-    for step in 0..6u32 {
-        let mut list = vec![process(300, "spawner.exe", 30 * 1024 * 1024, 1.0)];
-        let child_count = 4 + step * 2; // 4, 6, 8, 10, 12, 14
-        for c in 0..child_count {
-            let mut child = process(1000 + c, "worker.exe", 10 * 1024 * 1024, 0.2);
-            child.ppid = 300;
-            list.push(child);
-        }
-        c_detector.update(&list);
-    }
-    assert_eq!(c_detector.alerts().len(), 1);
-    assert_eq!(c_detector.alerts()[0].pid, 300);
-    assert_eq!(c_detector.alerts()[0].kind, LeakKind::ChildProcesses);
-
-    // Disabling detector clears state and alerts
-    c_detector.set_enabled(false);
-    assert!(c_detector.alerts().is_empty());
-}
+#[path = "anomaly_tests.rs"]
+mod anomaly_tests;
 
 #[test]
 fn csv_escaping_and_export_formatting_follow_rfc4180_with_utf8_bom() {
