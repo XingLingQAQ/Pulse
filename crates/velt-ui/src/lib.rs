@@ -17,7 +17,7 @@ mod allocation_tests;
 use velt_core::{SessionState, StartupSource, now_unix_secs};
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write};
 use std::ops::Range;
 use std::sync::Arc;
@@ -249,7 +249,7 @@ pub enum UiAction {
     SortBy(SortColumn),
     TogglePause,
     EndSelected,
-    SelectProcess(u32),
+    SelectProcess(u32, i64),
     ToggleExpandPid(u32),
     SetDrawerTab(DrawerTab),
     SuspendThread(u32),
@@ -735,6 +735,7 @@ pub struct VeltUi {
     pub is_maximized: bool,
     pub height: f32,
     pub status_toast: Option<String>,
+    pending_alerts: VecDeque<String>,
     pub selected_detail: Option<ProcessDetail>,
     pub detail_loading: bool,
     pub selected_env: Option<ProcessEnvInfo>,
@@ -817,7 +818,7 @@ pub struct VeltUi {
     pub history_view_mode: HistoryViewMode,
     pub history_zoom_range: Option<(u64, u64)>,
     pub history_pinned_idx: Option<usize>,
-    pub(crate) heatmap_cache_key: Option<(usize, u64)>,
+    pub(crate) heatmap_cache_key: Option<(usize, u64, i64)>,
     pub(crate) heatmap_data: velt_state::HourlyHeatmap30d,
     pub(crate) heatmap_anomalies: Vec<velt_state::AnomalyEvent>,
     pub watch_selected_prog: usize,
@@ -875,8 +876,12 @@ pub struct VeltUi {
     pub(crate) icon_key: String,
     pub(crate) proc_cache_key:
         Option<(u64, ViewMode, ProcessFilter, SortColumn, bool, bool, String)>,
+    pub(crate) proc_expanded_groups: HashSet<String>,
+    pub(crate) proc_collapsed_nodes: HashSet<(u32, i64)>,
+    pub(crate) proc_collapsed_categories: [bool; 3],
+    pub(crate) proc_leak_filter: bool,
     pub(crate) cached_proc_items: Vec<ProcessListItem>,
-    pub(crate) port_cache_key: Option<(u64, String)>,
+    pub(crate) port_cache_key: Option<(u64, String, PortProtoFilter, PortStateFilter)>,
     pub(crate) cached_ports: Vec<usize>,
     pub(crate) port_proto_filter: PortProtoFilter,
     pub(crate) port_state_filter: PortStateFilter,
@@ -904,7 +909,7 @@ pub struct VeltUi {
     pub(crate) cached_shell_layout: (Rect, Rect, Rect),
     pub(crate) last_hover_action: UiAction,
     pub(crate) last_hover_row: Option<isize>,
-    pub(crate) selected_row_key: Option<(u64, Option<u32>)>,
+    pub(crate) selected_row_key: Option<(u64, Option<(u32, i64)>)>,
     pub(crate) selected_row_index: Option<usize>,
     pub(crate) header_rect: Rect,
     pub(crate) search_rect: Rect,
@@ -1133,6 +1138,7 @@ impl VeltUi {
             is_maximized: false,
             height: 780.0,
             status_toast: None,
+            pending_alerts: VecDeque::new(),
             selected_detail: None,
             detail_loading: false,
             selected_env: None,
@@ -1272,6 +1278,10 @@ impl VeltUi {
             pending_icon_set: HashSet::new(),
             icon_key: String::with_capacity(260),
             proc_cache_key: None,
+            proc_expanded_groups: HashSet::new(),
+            proc_collapsed_nodes: HashSet::new(),
+            proc_collapsed_categories: [false; 3],
+            proc_leak_filter: false,
             cached_proc_items: Vec::new(),
             port_cache_key: None,
             cached_ports: Vec::new(),
@@ -1449,6 +1459,7 @@ impl VeltUi {
     pub fn set_history(&mut self, points: Arc<[HistoryPoint]>) {
         self.history_points = points;
         self.history_cache_key = None;
+        self.heatmap_cache_key = None;
     }
 
     pub fn set_startups(&mut self, items: Vec<StartupItem>) {
@@ -1481,7 +1492,8 @@ impl VeltUi {
             .cached_proc_items
             .iter()
             .position(|item| {
-                item.category_header.is_none() && Some(item.row.pid) == state.selected_pid
+                item.category_header.is_none()
+                    && Some((item.row.pid, item.row.create_time)) == state.selected_process
             })
             .unwrap_or(0);
         let mut next = if previous {
@@ -1563,17 +1575,21 @@ impl VeltUi {
         if self.active_tab != ActiveTab::Processes {
             return;
         }
-        let same_view_params = self.proc_cache_key.as_ref().is_some_and(|k| {
-            (k.1, k.2, k.3, k.4, k.5, k.6.as_str())
-                == (
-                    state.mode,
-                    state.filter,
-                    state.sort,
-                    state.sort_asc,
-                    state.tree_view,
-                    state.search_query.as_str(),
-                )
-        });
+        let same_view_params = self.proc_expanded_groups == state.expanded_groups
+            && self.proc_collapsed_nodes == state.collapsed_tree_pids
+            && self.proc_collapsed_categories == state.collapsed_categories
+            && self.proc_leak_filter == state.leak_filter_only
+            && self.proc_cache_key.as_ref().is_some_and(|k| {
+                (k.1, k.2, k.3, k.4, k.5, k.6.as_str())
+                    == (
+                        state.mode,
+                        state.filter,
+                        state.sort,
+                        state.sort_asc,
+                        state.tree_view,
+                        state.search_query.as_str(),
+                    )
+            });
         let now_hover_paused = self.is_process_hover_sort_paused();
         if self.hover_sort_paused && !now_hover_paused {
             self.proc_cache_key = None;
@@ -1642,6 +1658,15 @@ impl VeltUi {
         self.cached_proc_items = next_items;
         self.selected_row_key = None;
         self.proc_cache_key = Some(key);
+        if self.proc_expanded_groups != state.expanded_groups {
+            self.proc_expanded_groups.clone_from(&state.expanded_groups);
+        }
+        if self.proc_collapsed_nodes != state.collapsed_tree_pids {
+            self.proc_collapsed_nodes
+                .clone_from(&state.collapsed_tree_pids);
+        }
+        self.proc_collapsed_categories = state.collapsed_categories;
+        self.proc_leak_filter = state.leak_filter_only;
     }
 
     pub fn resize(&mut self, phys_w: u32, phys_h: u32, dpi: u32) {
@@ -1718,6 +1743,15 @@ impl VeltUi {
         self.status_toast = Some(msg.into());
         self.toast_alpha = 1.0;
         self.toast_hold_ticks = 110;
+    }
+
+    /// Keeps simultaneous rule alerts visible one at a time.
+    pub fn queue_alert(&mut self, message: String) {
+        if self.status_toast.is_none() {
+            self.show_toast(message);
+        } else {
+            self.pending_alerts.push_back(message);
+        }
     }
 
     pub fn clear_toast(&mut self) {
@@ -3027,12 +3061,12 @@ impl VeltUi {
         };
         active |= step_toward(&mut self.drawer_progress, drawer_target, fast_decay);
 
-        let dock_target = if self.active_tab == ActiveTab::Processes && state.selected_pid.is_some()
-        {
-            1.0
-        } else {
-            0.0
-        };
+        let dock_target =
+            if self.active_tab == ActiveTab::Processes && state.selected_pid().is_some() {
+                1.0
+            } else {
+                0.0
+            };
         active |= step_toward(&mut self.dock_progress, dock_target, fast_decay);
 
         let modal_target = if self.run_modal_open { 1.0 } else { 0.0 };
@@ -3145,6 +3179,13 @@ impl VeltUi {
                 self.status_toast = None;
                 self.toast_alpha = 0.0;
             }
+        }
+
+        if self.status_toast.is_none()
+            && let Some(message) = self.pending_alerts.pop_front()
+        {
+            self.show_toast(message);
+            active = true;
         }
 
         if !active {
@@ -6528,6 +6569,78 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_rule_alerts_are_displayed_in_order() -> windows_core::Result<()> {
+        let mut ui = VeltUi::new(96)?;
+        let state = AppState::new();
+        ui.queue_alert("First".into());
+        ui.queue_alert("Second".into());
+        ui.queue_alert("Third".into());
+        assert_eq!(ui.status_toast.as_deref(), Some("First"));
+        for expected in ["Second", "Third"] {
+            ui.toast_hold_ticks = 0;
+            ui.toast_alpha = 0.0;
+            ui.tick_animations(&state);
+            assert_eq!(ui.status_toast.as_deref(), Some(expected));
+        }
+        assert!(ui.pending_alerts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn port_list_count_and_export_share_all_filters() -> windows_core::Result<()> {
+        let mut ui = VeltUi::new(96)?;
+        let ports = vec![
+            ListeningPort {
+                protocol: PortProtocol::Tcp,
+                local_addr: "::".into(),
+                local_port: 80,
+                pid: 10,
+                process_name: "Server.exe".into(),
+                state: "LISTENING",
+            },
+            ListeningPort {
+                protocol: PortProtocol::Tcp,
+                local_addr: "127.0.0.1".into(),
+                local_port: 80,
+                pid: 11,
+                process_name: "Other.exe".into(),
+                state: "LISTENING",
+            },
+            ListeningPort {
+                protocol: PortProtocol::Udp,
+                local_addr: "::".into(),
+                local_port: 80,
+                pid: 12,
+                process_name: "Bound.exe".into(),
+                state: "BOUND",
+            },
+        ];
+        let mut state = AppState::new();
+        state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+            timestamp_ms: 1000,
+            summary: Default::default(),
+            processes: Vec::new(),
+            ports,
+        }));
+        ui.port_proto_filter = PortProtoFilter::TcpV6;
+        ui.port_state_filter = PortStateFilter::Listening;
+        ui.hunter_port_input = "tcpv6".into();
+        ui.ensure_port_display_cache(&state);
+        assert_eq!(ui.cached_port_matched_count, 1);
+        let filtered = ui.hunter_filtered_ports(&state);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].pid, 10);
+        let csv = velt_state::export_ports_csv(&filtered);
+        assert!(csv.contains("Server.exe"));
+        assert!(!csv.contains("Other.exe"));
+        ui.set_port_state_filter(PortStateFilter::Bound);
+        ui.ensure_port_display_cache(&state);
+        assert_eq!(ui.cached_port_matched_count, 0);
+        assert!(ui.hunter_filtered_ports(&state).is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn history_zoom_heatmap_and_process_watch_modes_render_cleanly() -> windows_core::Result<()> {
         let mut ui = VeltUi::new(96)?;
         ui.set_active_tab(ActiveTab::Performance);
@@ -6580,7 +6693,8 @@ mod tests {
 
         state
             .process_watch
-            .toggle_watch(r"C:\Apps\demo.exe", "demo.exe", None, now);
+            .toggle_watch(r"C:\Apps\demo.exe", "demo.exe", None, now)
+            .unwrap();
         ui.history_view_mode = HistoryViewMode::ProcessWatch;
         ui.hit_regions.clear();
         ui.draw_history_panel(rect, 426.0, 748.0, &state);
@@ -6622,7 +6736,8 @@ mod tests {
             ui.user_cache_key = Some((1, 256, String::new()));
             ui.startups = Vec::with_capacity(256);
             ui.cached_ports = vec![0; 256];
-            ui.port_cache_key = Some((1, String::new()));
+            ui.port_cache_key =
+                Some((1, String::new(), PortProtoFilter::All, PortStateFilter::All));
             ui.hunter_lockers = Vec::with_capacity(256);
             ui.history_points = Arc::from([]);
             ui.selected_threads = Vec::with_capacity(256);
@@ -6673,7 +6788,7 @@ mod tests {
         ui.hunter_mode = HunterMode::Port;
         assert!(ui.needs_ports(&state));
         ui.cached_ports = vec![0; 256];
-        ui.port_cache_key = Some((1, String::new()));
+        ui.port_cache_key = Some((1, String::new(), PortProtoFilter::All, PortStateFilter::All));
         ui.hunter_mode = HunterMode::File;
         ui.release_inactive_tab_data();
         assert_eq!(ui.cached_ports.capacity(), 0);
@@ -7765,7 +7880,6 @@ mod tests {
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             let mut state = AppState::new();
             state.mode = ViewMode::Pro;
-            state.selected_pid = Some(100);
             state.apply_snapshot(Arc::new(SystemSnapshot {
                 timestamp_ms: 1_000,
                 summary: SystemSummary::default(),
@@ -7776,6 +7890,7 @@ mod tests {
                 ],
                 ports: Vec::new(),
             }));
+            state.select_process(100);
 
             let mut ui = VeltUi::new(96)?;
             ui.set_render_preference(RenderPreference::Software);
@@ -8426,7 +8541,6 @@ mod tests {
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             let mut state = AppState::new();
             let pid = std::process::id();
-            state.selected_pid = Some(pid);
             let mut snap = SystemSnapshot {
                 timestamp_ms: 1_000,
                 summary: SystemSummary::default(),
@@ -8476,6 +8590,7 @@ mod tests {
                 file_version: Arc::from(""),
             });
             state.apply_snapshot(Arc::new(snap));
+            state.select_process(pid);
 
             let mut ui = VeltUi::new(96)?;
             ui.set_render_preference(RenderPreference::Software);

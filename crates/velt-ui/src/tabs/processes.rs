@@ -221,12 +221,12 @@ impl VeltUi {
 
         let anim_drawer_w = (self.drawer_width * self.drawer_progress).round();
         let list_w = (r.w - anim_drawer_w).max(200.0);
-        let key = (state.view_rev, state.selected_pid);
+        let key = (state.view_rev, state.selected_process);
         if self.selected_row_key != Some(key) {
-            self.selected_row_index = state.selected_pid.and_then(|pid| {
-                items
-                    .iter()
-                    .position(|i| i.category_header.is_none() && i.row.pid == pid)
+            self.selected_row_index = state.selected_process.and_then(|identity| {
+                items.iter().position(|i| {
+                    i.category_header.is_none() && (i.row.pid, i.row.create_time) == identity
+                })
             });
             self.selected_row_key = Some(key);
         }
@@ -1202,10 +1202,11 @@ impl VeltUi {
             let rr = Rect::new(r.x + 10.0, ry, r.w - 22.0, self.row_height());
             self.hit_regions.push(HitRegion {
                 rect: rr,
-                action: UiAction::SelectProcess(row.pid),
+                action: UiAction::SelectProcess(row.pid, row.create_time),
             });
             let ctx_selected = self.is_context_pid(row.pid);
-            let selected = state.selected_pid == Some(row.pid) || ctx_selected;
+            let selected =
+                state.selected_process == Some((row.pid, row.create_time)) || ctx_selected;
             let hovered = !self.run_modal_open
                 && !self.context_menu.open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1);
@@ -1912,12 +1913,12 @@ impl VeltUi {
             action: UiAction::CloseDrawer,
         });
 
-        let key = (state.view_rev, state.selected_pid);
+        let key = (state.view_rev, state.selected_process);
         if self.selected_row_key != Some(key) {
-            self.selected_row_index = state.selected_pid.and_then(|pid| {
-                items
-                    .iter()
-                    .position(|i| i.category_header.is_none() && i.row.pid == pid)
+            self.selected_row_index = state.selected_process.and_then(|identity| {
+                items.iter().position(|i| {
+                    i.category_header.is_none() && (i.row.pid, i.row.create_time) == identity
+                })
             });
             self.selected_row_key = Some(key);
         }

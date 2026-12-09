@@ -20,8 +20,8 @@ pub use watch::{
     ANOMALY_CPU_THRESHOLD, ANOMALY_MEM_THRESHOLD, ANOMALY_MIN_SAMPLES, AnomalyEvent, AnomalyKind,
     DAY_SECS, HEATMAP_DAYS, HOURS_PER_DAY, HeatmapCell, HourlyHeatmap30d, MAX_RUNS_PER_PROGRAM,
     MAX_SAMPLES_PER_RUN, MAX_WATCHED_PROGRAMS, ProcessWatchRun, ProcessWatchSample,
-    ProcessWatchStore, RunStats, WATCH_RETENTION_SECS, WatchedProgram, build_30d_heatmap,
-    detect_anomalies,
+    ProcessWatchStore, ProcessWatchWriter, RunStats, WATCH_RETENTION_SECS, WatchLimitReached,
+    WatchedProgram, build_30d_heatmap, detect_anomalies,
 };
 
 use velt_core::{
@@ -637,14 +637,14 @@ pub struct AppState {
     pub search_query: String,
     pub paused: bool,
     pub ctrl_frozen: bool,
-    pub selected_pid: Option<u32>,
+    pub selected_process: Option<(u32, i64)>,
     pub drawer_tab: DrawerTab,
     pub selected_gpu_luid: Option<u64>,
     pub selected_npu_luid: Option<u64>,
     pub selected_net_adapter: Option<u64>,
     pub selected_disk_instance: Option<String>,
     pub expanded_groups: HashSet<String>,
-    pub collapsed_tree_pids: HashSet<u32>,
+    pub collapsed_tree_pids: HashSet<(u32, i64)>,
     pub cpu_history: RingBuffer<60>,
     pub mem_history: RingBuffer<60>,
     pub disk_history: RingBuffer<60>,
@@ -656,7 +656,7 @@ pub struct AppState {
     pub npu_history: RingBuffer<60>,
     pub npu_histories: HashMap<u64, RingBuffer<60>>,
     pub disk_histories: HashMap<String, RingBuffer<60>>,
-    pub new_pids: HashMap<u32, u64>,
+    pub new_pids: HashMap<(u32, i64), u64>,
     pub exited_rows: Vec<(ProcessRow, u64)>,
     initialized_lifecycle: bool,
     pub view_rev: u64,
@@ -685,7 +685,7 @@ impl AppState {
             search_query: String::new(),
             paused: false,
             ctrl_frozen: false,
-            selected_pid: None,
+            selected_process: None,
             drawer_tab: DrawerTab::Overview,
             selected_gpu_luid: None,
             selected_npu_luid: None,
@@ -716,6 +716,29 @@ impl AppState {
         }
     }
 
+    pub fn selected_pid(&self) -> Option<u32> {
+        self.selected_process.map(|(pid, _)| pid)
+    }
+
+    /// Rejects selections captured from an older snapshot after PID reuse.
+    pub fn select_process_instance(&mut self, pid: u32, create_time: i64) {
+        if self.latest.as_ref().is_some_and(|s| {
+            s.processes
+                .iter()
+                .any(|p| p.pid == pid && p.create_time == create_time)
+        }) {
+            self.selected_process = Some((pid, create_time));
+        }
+    }
+
+    pub fn select_process(&mut self, pid: u32) {
+        self.selected_process = self
+            .latest
+            .as_ref()
+            .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+            .map(|p| (p.pid, p.create_time));
+    }
+
     pub fn leak_alerts(&self) -> &[LeakAlert] {
         self.leak_detector.alerts()
     }
@@ -729,6 +752,9 @@ impl AppState {
     }
 
     pub fn record_process_watch(&mut self, now_secs: u64) -> bool {
+        if self.paused || self.ctrl_frozen {
+            return false;
+        }
         let Some(snap) = &self.latest else {
             return false;
         };
@@ -772,19 +798,26 @@ impl AppState {
         let target_name = target.name.clone();
         let target_category = target.category;
 
-        self.selected_pid = Some(pid);
+        self.selected_process = Some((pid, target.create_time));
 
         if self.mode == ViewMode::Normal {
             self.collapsed_categories[target_category.index()] = false;
             self.expanded_groups.insert(target_name.to_lowercase());
         } else if self.tree_view {
             let mut cur_ppid = target.ppid;
+            let mut child_time = target.create_time;
             let mut hops = 0usize;
             while cur_ppid != 0 && hops < 64 {
-                self.collapsed_tree_pids.remove(&cur_ppid);
-                let Some(parent) = snapshot.processes.iter().find(|p| p.pid == cur_ppid) else {
+                let Some(parent) = snapshot
+                    .processes
+                    .iter()
+                    .find(|p| p.pid == cur_ppid && p.create_time <= child_time)
+                else {
                     break;
                 };
+                self.collapsed_tree_pids
+                    .remove(&(parent.pid, parent.create_time));
+                child_time = parent.create_time;
                 if parent.ppid == cur_ppid {
                     break;
                 }
@@ -826,8 +859,16 @@ impl AppState {
     }
 
     pub fn toggle_tree_node(&mut self, pid: u32) {
-        if !self.collapsed_tree_pids.remove(&pid) {
-            self.collapsed_tree_pids.insert(pid);
+        let Some(identity) = self
+            .latest
+            .as_ref()
+            .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+            .map(|p| (p.pid, p.create_time))
+        else {
+            return;
+        };
+        if !self.collapsed_tree_pids.remove(&identity) {
+            self.collapsed_tree_pids.insert(identity);
         }
         self.view_rev = self.view_rev.wrapping_add(1);
     }
@@ -1043,17 +1084,32 @@ impl AppState {
             self.exited_rows.shrink_to(self.exited_rows.len().max(64));
         }
 
+        let curr_pids: HashSet<(u32, i64)> = snapshot
+            .processes
+            .iter()
+            .map(|p| (p.pid, p.create_time))
+            .collect();
+        self.collapsed_tree_pids.retain(|id| curr_pids.contains(id));
+        if self
+            .selected_process
+            .is_some_and(|id| !curr_pids.contains(&id))
+        {
+            self.selected_process = None;
+        }
         if self.initialized_lifecycle {
             if let Some(prev) = &self.latest {
-                let prev_pids: HashSet<u32> = prev.processes.iter().map(|p| p.pid).collect();
-                let curr_pids: HashSet<u32> = snapshot.processes.iter().map(|p| p.pid).collect();
+                let prev_pids: HashSet<(u32, i64)> = prev
+                    .processes
+                    .iter()
+                    .map(|p| (p.pid, p.create_time))
+                    .collect();
                 for p in &snapshot.processes {
-                    if !prev_pids.contains(&p.pid) {
-                        self.new_pids.insert(p.pid, now);
+                    if !prev_pids.contains(&(p.pid, p.create_time)) {
+                        self.new_pids.insert((p.pid, p.create_time), now);
                     }
                 }
                 for p in &prev.processes {
-                    if !curr_pids.contains(&p.pid) {
+                    if !curr_pids.contains(&(p.pid, p.create_time)) {
                         self.exited_rows.push((ProcessRow::from(p), now));
                     }
                 }
@@ -1062,9 +1118,7 @@ impl AppState {
             self.initialized_lifecycle = true;
         }
 
-        if !self.latest.as_ref().is_some_and(|_| false) {
-            self.leak_detector.update(&snapshot.processes);
-        }
+        self.leak_detector.update(&snapshot.processes);
         if self.leak_filter_only && self.leak_detector.alerts().is_empty() {
             self.leak_filter_only = false;
         }
@@ -1156,12 +1210,15 @@ impl AppState {
                     skip_depth = None;
                 }
                 let has_children = rows.peek().is_some_and(|next| next.depth > row.depth);
-                let is_collapsed = has_children && self.collapsed_tree_pids.contains(&row.pid);
+                let is_collapsed = has_children
+                    && self
+                        .collapsed_tree_pids
+                        .contains(&(row.pid, row.create_time));
                 if is_collapsed {
                     skip_depth = Some(row.depth);
                 }
                 items.push(ProcessListItem {
-                    lifecycle: if self.new_pids.contains_key(&row.pid) {
+                    lifecycle: if self.new_pids.contains_key(&(row.pid, row.create_time)) {
                         LifecycleState::New
                     } else {
                         LifecycleState::Normal
@@ -1214,7 +1271,7 @@ impl AppState {
                     None
                 };
                 let is_expanded = expanded_key.is_some();
-                let lifecycle = if self.new_pids.contains_key(&row.pid) {
+                let lifecycle = if self.new_pids.contains_key(&(row.pid, row.create_time)) {
                     LifecycleState::New
                 } else {
                     LifecycleState::Normal
@@ -1240,11 +1297,12 @@ impl AppState {
                         .collect();
                     sort_rows(&mut children, self.sort, self.sort_asc);
                     for child in children {
-                        let child_life = if self.new_pids.contains_key(&child.pid) {
-                            LifecycleState::New
-                        } else {
-                            LifecycleState::Normal
-                        };
+                        let child_life =
+                            if self.new_pids.contains_key(&(child.pid, child.create_time)) {
+                                LifecycleState::New
+                            } else {
+                                LifecycleState::Normal
+                            };
                         items.push(ProcessListItem {
                             row: child,
                             category_header: None,
@@ -1460,9 +1518,9 @@ fn tree_rows(rows: Vec<ProcessRow>) -> Vec<ProcessRow> {
     let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut roots = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        let parent = indices
-            .get(&row.ppid)
-            .filter(|&&parent| row.ppid != 0 && parent != index);
+        let parent = indices.get(&row.ppid).filter(|&&parent| {
+            row.ppid != 0 && parent != index && rows[parent].create_time <= row.create_time
+        });
         if let Some(&parent) = parent {
             children.entry(parent).or_default().push(index);
         } else {
@@ -1510,6 +1568,11 @@ fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> 
                 {
                     row.pid = process.pid;
                     row.ppid = process.ppid;
+                    row.create_time = process.create_time;
+                    row.exe_path.clone_from(&process.exe_path);
+                    row.user.clone_from(&process.user);
+                    row.session_id = process.session_id;
+                    row.arch.clone_from(&process.arch);
                     row.name.clone_from(&process.name);
                     row.desc.clone_from(&process.file_description);
                     row.group = process.group;
@@ -1577,60 +1640,78 @@ fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> 
     groups.into_values().map(|(row, _)| row).collect()
 }
 
-/// Preserves the relative order of `prev_items` while refreshing row metrics from `next_items`.
-/// Newly appearing items are appended after the stabilized items.
+/// Stabilizes siblings in O(n), keeping each group and subtree contiguous.
 pub fn stabilize_process_list_order(
     prev_items: &[ProcessListItem],
     next_items: &mut Vec<ProcessListItem>,
 ) {
-    if prev_items.is_empty() || next_items.len() <= 1 {
-        return;
+    #[derive(Hash, PartialEq, Eq)]
+    enum Key {
+        Category(usize),
+        Group(String),
+        Process(u32, i64, bool),
     }
-    let mut pool: Vec<Option<ProcessListItem>> = next_items.drain(..).map(Some).collect();
-    let mut ordered = Vec::with_capacity(pool.len());
-
-    for prev in prev_items {
-        let pos = if let Some(cat) = prev.category_header {
-            pool.iter().position(|cand| {
-                cand.as_ref()
-                    .and_then(|c| c.category_header)
-                    .is_some_and(|h| h.category == cat.category)
-            })
+    let key = |item: &ProcessListItem| {
+        if let Some(header) = item.category_header {
+            Key::Category(header.category.index())
+        } else if item.row.child_count > 1 && !item.is_group_child {
+            Key::Group(item.row.name.to_lowercase())
         } else {
-            pool.iter()
-                .position(|cand| {
-                    cand.as_ref().is_some_and(|c| {
-                        c.category_header.is_none()
-                            && c.is_group_child == prev.is_group_child
-                            && c.row.pid == prev.row.pid
-                            && c.row.create_time == prev.row.create_time
-                    })
-                })
-                .or_else(|| {
-                    if !prev.is_group_child {
-                        pool.iter().position(|cand| {
-                            cand.as_ref().is_some_and(|c| {
-                                c.category_header.is_none()
-                                    && !c.is_group_child
-                                    && c.row.name.eq_ignore_ascii_case(&prev.row.name)
-                            })
-                        })
-                    } else {
-                        None
-                    }
-                })
+            Key::Process(item.row.pid, item.row.create_time, item.is_group_child)
+        }
+    };
+    let count = next_items.len();
+    let indices: HashMap<_, _> = next_items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (key(item), i))
+        .collect();
+    let mut parents = vec![count; count];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut in_category = false;
+    for (i, item) in next_items.iter().enumerate() {
+        let depth = if item.category_header.is_some() {
+            in_category = true;
+            0
+        } else if item.lifecycle == LifecycleState::Exited {
+            in_category = false;
+            0
+        } else if in_category {
+            1 + usize::from(item.is_group_child)
+        } else {
+            usize::from(item.row.depth)
         };
-        if let Some(idx) = pos
-            && let Some(item) = pool[idx].take()
+        while stack.last().is_some_and(|&(_, d)| d >= depth) {
+            stack.pop();
+        }
+        if let Some(&(parent, _)) = stack.last() {
+            parents[i] = parent;
+        }
+        stack.push((i, depth));
+    }
+    let mut children = vec![Vec::new(); count + 1];
+    let mut placed = vec![false; count];
+    for prev in prev_items {
+        if let Some(&i) = indices.get(&key(prev))
+            && !placed[i]
         {
-            ordered.push(item);
+            children[parents[i]].push(i);
+            placed[i] = true;
         }
     }
-
-    for item in pool.into_iter().flatten() {
-        ordered.push(item);
+    for i in 0..count {
+        if !placed[i] {
+            children[parents[i]].push(i);
+        }
     }
-    *next_items = ordered;
+    let mut pool: Vec<_> = next_items.drain(..).map(Some).collect();
+    let mut pending: Vec<_> = children[count].iter().rev().copied().collect();
+    while let Some(i) = pending.pop() {
+        if let Some(item) = pool[i].take() {
+            next_items.push(item);
+        }
+        pending.extend(children[i].iter().rev().copied());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1703,16 +1784,13 @@ pub enum PortDisplayItem {
     Port(usize),
 }
 
-/// Filters `ports` by query, protocol, and state, optionally grouping by application name.
-/// When `query` is non-empty in grouped mode, matching groups are automatically expanded.
-pub fn build_port_display_items(
+/// Shared by the port list, count, and CSV export.
+pub fn filter_port_indices(
     ports: &[ListeningPort],
     query: &str,
     proto_filter: PortProtoFilter,
     state_filter: PortStateFilter,
-    group_by_app: bool,
-    expanded_groups: &HashSet<String>,
-) -> (Vec<PortDisplayItem>, usize) {
+) -> Vec<usize> {
     let raw = query.trim().to_lowercase();
     let mut matched_indices = Vec::new();
     for (idx, p) in ports.iter().enumerate() {
@@ -1747,6 +1825,20 @@ pub fn build_port_display_items(
         }
     }
 
+    matched_indices
+}
+
+/// Filters `ports` by query, protocol, and state, optionally grouping by application name.
+/// When `query` is non-empty in grouped mode, matching groups are automatically expanded.
+pub fn build_port_display_items(
+    ports: &[ListeningPort],
+    query: &str,
+    proto_filter: PortProtoFilter,
+    state_filter: PortStateFilter,
+    group_by_app: bool,
+    expanded_groups: &HashSet<String>,
+) -> (Vec<PortDisplayItem>, usize) {
+    let matched_indices = filter_port_indices(ports, query, proto_filter, state_filter);
     let matched_count = matched_indices.len();
     if !group_by_app {
         let items = matched_indices
@@ -1756,7 +1848,7 @@ pub fn build_port_display_items(
         return (items, matched_count);
     }
 
-    let mut groups: Vec<(String, u32, Vec<usize>)> = Vec::new();
+    let mut groups: Vec<(String, u32, Vec<usize>, String)> = Vec::new();
     let mut group_map: HashMap<String, usize> = HashMap::new();
     for idx in matched_indices {
         let p = &ports[idx];
@@ -1765,20 +1857,15 @@ pub fn build_port_display_items(
             groups[gi].2.push(idx);
         } else {
             let gi = groups.len();
-            group_map.insert(key, gi);
-            groups.push((p.process_name.clone(), p.pid, vec![idx]));
+            group_map.insert(key.clone(), gi);
+            groups.push((p.process_name.clone(), p.pid, vec![idx], key));
         }
     }
-    groups.sort_by(|a, b| {
-        a.0.to_lowercase()
-            .cmp(&b.0.to_lowercase())
-            .then_with(|| a.1.cmp(&b.1))
-    });
+    groups.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.1.cmp(&b.1)));
 
-    let force_expand = !raw.is_empty();
+    let force_expand = !query.trim().is_empty();
     let mut items = Vec::with_capacity(groups.len() + matched_count);
-    for (process_name, pid, indices) in groups {
-        let key = process_name.to_lowercase();
+    for (process_name, pid, indices, key) in groups {
         let expanded = force_expand || expanded_groups.contains(&key);
         items.push(PortDisplayItem::GroupHeader {
             process_name,

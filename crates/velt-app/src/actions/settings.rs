@@ -634,7 +634,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 if pat.is_empty() {
                     ui.show_toast("请输入进程名 (如 chrome.exe)");
                 } else {
-                    let next_id = ui.rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+                    let Some(next_id) = velt_core::allocate_rule_id(&ui.rules) else {
+                        ui.show_toast("无法再添加规则，已有规则仍可使用");
+                        return Some(DispatchFlow::Continue);
+                    };
                     let action = ui.current_rule_action();
                     ui.rules.push(WatchdogRule {
                         id: next_id,

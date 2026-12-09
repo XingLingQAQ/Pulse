@@ -1,10 +1,26 @@
-use std::collections::HashSet;
+//! Persistent watchdog rules and per-instance application tracking.
+
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::{CoreError, PriorityClass, ProcessSample, set_efficiency_mode, set_process_priority};
+
+static LAST_RULE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Allocates above the persisted high-water mark, including deleted rules.
+pub fn allocate_rule_id(rules: &[WatchdogRule]) -> Option<u64> {
+    LAST_RULE_ID.fetch_max(
+        rules.iter().map(|r| r.id).max().unwrap_or(0),
+        Ordering::Relaxed,
+    );
+    LAST_RULE_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .ok()
+        .and_then(|id| id.checked_add(1))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleAction {
@@ -88,7 +104,12 @@ pub fn rules_file_path() -> Option<PathBuf> {
 }
 
 pub(crate) fn serialize_rules(rules: &[WatchdogRule]) -> String {
-    let mut out = String::from("[\n");
+    LAST_RULE_ID.fetch_max(
+        rules.iter().map(|r| r.id).max().unwrap_or(0),
+        Ordering::Relaxed,
+    );
+    let last_id = LAST_RULE_ID.load(Ordering::Relaxed);
+    let mut out = format!("{{\"last_id\":{last_id},\n\"rules\":[\n");
     for (idx, r) in rules.iter().enumerate() {
         let pat = r.process_pattern.replace('\\', "\\\\").replace('"', "\\\"");
         let act = r.action.serialize();
@@ -98,7 +119,7 @@ pub(crate) fn serialize_rules(rules: &[WatchdogRule]) -> String {
             r.id, pat, act, r.enabled, comma
         ));
     }
-    out.push(']');
+    out.push_str("]\n}");
     out
 }
 
@@ -135,12 +156,17 @@ pub(crate) fn parse_rules(content: &str) -> Vec<WatchdogRule> {
     let mut rules = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
+        if let Some(id) = extract_json_token(trimmed, "last_id").and_then(|s| s.parse::<u64>().ok())
+        {
+            LAST_RULE_ID.fetch_max(id, Ordering::Relaxed);
+        }
         if !trimmed.starts_with('{') {
             continue;
         }
         let Some(id) = extract_json_token(trimmed, "id").and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
+        LAST_RULE_ID.fetch_max(id, Ordering::Relaxed);
         let Some(pattern) = extract_json_str(trimmed, "pattern") else {
             continue;
         };
@@ -199,6 +225,7 @@ fn save_rules_to(path: &Path, rules: &[WatchdogRule]) -> std::io::Result<()> {
 #[derive(Default)]
 pub struct RuleEvaluator {
     applied: HashSet<(u32, i64, u64)>,
+    rules: HashMap<u64, WatchdogRule>,
 }
 
 impl RuleEvaluator {
@@ -206,11 +233,26 @@ impl RuleEvaluator {
         Self::default()
     }
 
+    /// Discards application records for removed, disabled, or edited rules.
+    pub fn update_rules(&mut self, rules: &[WatchdogRule]) {
+        if self.rules.len() == rules.len() && rules.iter().all(|r| self.rules.get(&r.id) == Some(r))
+        {
+            return;
+        }
+        let next: HashMap<_, _> = rules.iter().map(|r| (r.id, r.clone())).collect();
+        self.applied.retain(|(_, _, id)| {
+            next.get(id)
+                .is_some_and(|r| r.enabled && self.rules.get(id) == Some(r))
+        });
+        self.rules = next;
+    }
+
     pub fn evaluate(
         &mut self,
         rules: &[WatchdogRule],
         processes: &[ProcessSample],
     ) -> Vec<RuleAlert> {
+        self.update_rules(rules);
         let mut alerts = Vec::new();
         if rules.is_empty() {
             return alerts;
@@ -389,6 +431,21 @@ mod tests {
     }
 
     #[test]
+    fn rule_ids_are_not_reused_after_deletion_or_reload() {
+        let first = allocate_rule_id(&[]).unwrap();
+        let second = allocate_rule_id(&[]).unwrap();
+        assert!(second > first);
+        let saved = serialize_rules(&[]);
+        assert!(parse_rules(&saved).is_empty());
+        assert!(allocate_rule_id(&[]).unwrap() > second);
+        let legacy =
+            "[\n{\"id\":1000,\"pattern\":\"a.exe\",\"action\":\"mem_mb:1\",\"enabled\":true}\n]";
+        let loaded = parse_rules(legacy);
+        assert_eq!(loaded.len(), 1);
+        assert!(allocate_rule_id(&loaded).unwrap() > 1000);
+    }
+
+    #[test]
     fn rules_round_trip_serialization_and_parsing() {
         let rules = vec![
             WatchdogRule {
@@ -468,8 +525,33 @@ mod tests {
         };
         let first = eval.evaluate(&rules, std::slice::from_ref(&sample));
         assert_eq!(first.len(), 1);
-        let second = eval.evaluate(&rules, &[sample]);
+        let second = eval.evaluate(&rules, std::slice::from_ref(&sample));
         assert!(second.is_empty());
+        let mut edited = rules.clone();
+        edited[0].action = RuleAction::MemoryAlertMb(550);
+        assert_eq!(
+            eval.evaluate(&edited, std::slice::from_ref(&sample)).len(),
+            1
+        );
+        edited[0].enabled = false;
+        eval.update_rules(&edited);
+        assert!(eval.applied.is_empty());
+        edited[0].enabled = true;
+        assert_eq!(
+            eval.evaluate(&edited, std::slice::from_ref(&sample)).len(),
+            1
+        );
+        eval.update_rules(&[]);
+        assert!(eval.applied.is_empty());
+        edited.push(WatchdogRule {
+            id: 8,
+            ..edited[0].clone()
+        });
+        assert_eq!(
+            eval.evaluate(&edited, std::slice::from_ref(&sample)).len(),
+            2
+        );
+        assert!(eval.evaluate(&edited, &[sample]).is_empty());
     }
 
     #[test]

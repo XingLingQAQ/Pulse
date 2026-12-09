@@ -15,8 +15,8 @@ use crate::{
 
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
     match *action {
-        UiAction::SelectProcess(pid) => {
-            app.state.selected_pid = Some(pid);
+        UiAction::SelectProcess(pid, create_time) => {
+            app.state.select_process_instance(pid, create_time);
             if let Some(ui) = &mut app.ui {
                 ui.reset_drawer_scroll();
             }
@@ -36,12 +36,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     Some(&proc_item),
                     now_unix_secs(),
                 );
-                app.state.process_watch.save_async();
+                app.save_process_watch();
                 if let Some(ui) = &mut app.ui {
-                    ui.show_toast(if watching {
-                        format!("已开启进程观察: {}", proc_item.name)
-                    } else {
-                        format!("已停止进程观察: {}", proc_item.name)
+                    ui.show_toast(match watching {
+                        Ok(true) => format!("已开启进程观察: {}", proc_item.name),
+                        Ok(false) => format!("已停止进程观察: {}", proc_item.name),
+                        Err(_) => "最多保留 32 个程序的观察记录，已有记录未受影响".to_owned(),
                     });
                 }
             }
@@ -87,7 +87,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             app.refresh_selected_detail();
         }
         UiAction::ToggleSuspendSelected => {
-            if let Some(pid) = app.state.selected_pid {
+            if let Some(pid) = app.state.selected_pid() {
                 app.toggle_suspend_pid(pid);
             }
         }
@@ -95,7 +95,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             app.toggle_suspend_pid(pid);
         }
         UiAction::OpenSelectedLocation => {
-            if let Some(pid) = app.state.selected_pid {
+            if let Some(pid) = app.state.selected_pid() {
                 let path = app.process_exe_path(pid);
                 app.run_task(move || {
                     let path = resolve_process_path(pid, path);
@@ -258,7 +258,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::EndSelected => {
-            if let Some(pid) = app.state.selected_pid {
+            if let Some(pid) = app.state.selected_pid() {
                 if app.is_pid_visible(pid) {
                     app.terminate_pid_with_toast(pid);
                 } else {
@@ -270,7 +270,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             app.terminate_pid_with_toast(pid);
         }
         UiAction::EndTreeSelected => {
-            if let (Some(pid), Some(snap)) = (app.state.selected_pid, app.state.latest.clone()) {
+            if let (Some(pid), Some(snap)) = (app.state.selected_pid(), app.state.latest.clone()) {
                 if app.is_pid_visible(pid) {
                     app.run_task(move || match terminate_process_tree(pid, &snap.processes) {
                         Ok(n) => format!("已结束进程树 ({n} 个进程)"),
@@ -300,7 +300,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::SetPrioritySelected(class) => {
-            if let Some(pid) = app.state.selected_pid {
+            if let Some(pid) = app.state.selected_pid() {
                 let msg = match set_process_priority(pid, class) {
                     Ok(()) => {
                         app.detail_request = None;
@@ -317,7 +317,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::SetProcessPriorityPid(pid, class) => {
             let msg = match set_process_priority(pid, class) {
                 Ok(()) => {
-                    if app.state.selected_pid == Some(pid) {
+                    if app.state.selected_pid() == Some(pid) {
                         app.detail_request = None;
                         app.refresh_selected_detail();
                     }
@@ -330,7 +330,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::SetIoPrioritySelected(io) => {
-            if let Some(pid) = app.state.selected_pid {
+            if let Some(pid) = app.state.selected_pid() {
                 let msg = match set_process_io_priority(pid, io) {
                     Ok(()) => {
                         app.detail_request = None;
@@ -358,7 +358,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::SetMemoryPrioritySelected(level) => {
-            if let Some(pid) = app.state.selected_pid {
+            if let Some(pid) = app.state.selected_pid() {
                 let msg = match set_process_memory_priority(pid, level) {
                     Ok(()) => {
                         app.detail_request = None;
@@ -393,7 +393,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             });
         }
         UiAction::ToggleCoreAffinity(core_idx) => {
-            if let Some(pid) = app.state.selected_pid {
+            if let Some(pid) = app.state.selected_pid() {
                 let cur_mask = app
                     .ui
                     .as_ref()
@@ -420,7 +420,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::SetAffinityPreset(preset) => {
-            if let Some(pid) = app.state.selected_pid {
+            if let Some(pid) = app.state.selected_pid() {
                 let sys_mask = app
                     .ui
                     .as_ref()

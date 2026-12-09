@@ -829,6 +829,7 @@ struct VeltApp {
     pill_shared: Rc<RefCell<PillShared>>,
     last_auto_clean: Option<std::time::Instant>,
     last_watch_save: Option<std::time::Instant>,
+    watch_writer: Option<velt_state::ProcessWatchWriter>,
     last_interval_clean: Option<std::time::Instant>,
     collector: Option<CollectorLoop>,
     ui: Option<VeltUi>,
@@ -847,8 +848,28 @@ struct VeltApp {
     update_toast_shown: bool,
 }
 
+fn history_sample_due(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    if last.is_some_and(|t| now.duration_since(t).as_secs() < velt_core::HISTORY_SAMPLE_SECS) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 impl Drop for VeltApp {
     fn drop(&mut self) {
+        if let Some(mut writer) = self.watch_writer.take() {
+            if self.state.process_watch.dirty || writer.take_error().is_some() {
+                writer.save_async(&mut self.state.process_watch);
+            }
+            if let Err(error) = writer.finish() {
+                eprintln!("Could not save process watch: {error}");
+            }
+        } else if self.state.process_watch.dirty
+            && let Some(path) = velt_state::ProcessWatchStore::default_file_path()
+        {
+            let _ = self.state.process_watch.save_to_path(&path);
+        }
         if let Some(tx) = self.maintenance.take() {
             let _ = tx.send(Maintenance::Shutdown);
         }
@@ -859,7 +880,17 @@ impl Drop for VeltApp {
 }
 
 impl VeltApp {
+    fn save_process_watch(&mut self) {
+        if let Some(writer) = &self.watch_writer {
+            writer.save_async(&mut self.state.process_watch);
+            self.last_watch_save = Some(std::time::Instant::now());
+        }
+    }
+
     fn start_workers(&mut self, raw_hwnd: isize) {
+        if let Some(path) = velt_state::ProcessWatchStore::default_file_path() {
+            self.watch_writer = velt_state::ProcessWatchWriter::new(path).ok();
+        }
         self.tab_worker = QueryWorker::start(
             |(tab, page)| {
                 let data = match tab {
@@ -1044,6 +1075,7 @@ impl VeltApp {
                 let mut published_history: Arc<[HistoryPoint]> =
                     history.entries().iter().cloned().collect::<Vec<_>>().into();
                 let mut evaluator = RuleEvaluator::new();
+                let mut last_history_sample = None;
                 let mut history_page = None;
                 while let Ok(command) = rx.recv() {
                     match command {
@@ -1052,6 +1084,7 @@ impl VeltApp {
                             break;
                         }
                         Maintenance::Rules(rules) => {
+                            evaluator.update_rules(&rules);
                             let _ = save_rules(&rules);
                         }
                         Maintenance::History(page) => {
@@ -1061,22 +1094,15 @@ impl VeltApp {
                             post_snapshot_ready(raw_hwnd);
                         }
                         Maintenance::Snapshot(snap, rules) => {
-                            if let Some(alert) = evaluator
-                                .evaluate(&rules, &snap.processes)
-                                .into_iter()
-                                .next()
-                            {
+                            for alert in evaluator.evaluate(&rules, &snap.processes) {
                                 let _ = output.send(MaintenanceResult::Alert(alert.message));
                                 post_snapshot_ready(raw_hwnd);
                             }
                             let now = now_unix_secs();
-                            if now
-                                < history
-                                    .entries()
-                                    .back()
-                                    .map_or(0, |p| p.timestamp_secs)
-                                    .saturating_add(60)
-                            {
+                            if !history_sample_due(
+                                &mut last_history_sample,
+                                std::time::Instant::now(),
+                            ) {
                                 continue;
                             }
                             let s = &snap.summary;
@@ -1187,6 +1213,7 @@ impl VeltApp {
             })),
             last_auto_clean: None,
             last_watch_save: None,
+            watch_writer: None,
             last_interval_clean: None,
             collector: None,
             ui: None,
@@ -1576,12 +1603,8 @@ impl VeltApp {
             self.detail_in_flight = false;
             return;
         }
-        let pid = self
-            .state
-            .selected_pid
-            .or_else(|| ui.first_process_pid(&self.state));
+        let pid = self.state.selected_pid();
         let Some(pid) = pid else { return };
-        self.state.selected_pid = Some(pid);
         let sample = self
             .state
             .latest
@@ -1632,11 +1655,11 @@ impl VeltApp {
     }
 
     fn clear_selection_if_hidden(&mut self) {
-        let Some(pid) = self.state.selected_pid else {
+        let Some(pid) = self.state.selected_pid() else {
             return;
         };
         if !self.is_pid_visible(pid) {
-            self.state.selected_pid = None;
+            self.state.selected_process = None;
             self.detail_request = None;
             self.detail_in_flight = false;
             if let Some(ui) = &mut self.ui {
@@ -1953,7 +1976,7 @@ impl VeltApp {
                 if let Some(pid_str) = lower.strip_prefix("pid ")
                     && let Ok(pid) = pid_str.trim().parse::<u32>()
                 {
-                    self.state.selected_pid = Some(pid);
+                    self.state.select_process(pid);
                     self.state.mode = ViewMode::Pro;
                     if let Some(ui) = &mut self.ui {
                         ui.drawer_open = true;
@@ -2316,7 +2339,7 @@ impl WindowHandler for VeltApp {
             .is_some_and(|ui| ui.open_context_menu_at(x, y));
         if opened {
             if let Some(pid) = self.ui.as_ref().and_then(|ui| ui.context_process_pid()) {
-                self.state.selected_pid = Some(pid);
+                self.state.select_process(pid);
                 if self.state.mode == ViewMode::Pro {
                     self.refresh_selected_detail();
                 }
@@ -2540,7 +2563,7 @@ impl WindowHandler for VeltApp {
                 && let Some(ui) = &self.ui
                 && !ui.any_input_focused()
                 && ui.active_tab == ActiveTab::Processes
-                && let Some(pid) = self.state.selected_pid
+                && let Some(pid) = self.state.selected_pid()
             {
                 let action = if is_shift_down() {
                     UiAction::CopyProcessRowPid(pid)
@@ -2941,7 +2964,7 @@ impl WindowHandler for VeltApp {
                 let query = self.state.search_query.trim().to_owned();
                 if query.starts_with(':') {
                     if let Some(first_pid) = self.state.visible_rows().first().map(|r| r.pid) {
-                        self.state.selected_pid = Some(first_pid);
+                        self.state.select_process(first_pid);
                         self.state.mode = ViewMode::Pro;
                         if let Some(ui) = &mut self.ui {
                             ui.drawer_open = true;
@@ -3005,7 +3028,7 @@ impl WindowHandler for VeltApp {
                         .as_mut()
                         .and_then(|ui| ui.adjacent_process(&self.state, vk == 0x26))
                     {
-                        self.state.selected_pid = Some(pid);
+                        self.state.select_process(pid);
                         self.refresh_selected_detail();
                         if let Some(ui) = &mut self.ui {
                             ui.ensure_row_visible(next_idx);
@@ -3016,7 +3039,7 @@ impl WindowHandler for VeltApp {
                 }
                 // Enter: expand/collapse group or open Pro inspector
                 0x0D => {
-                    if let Some(pid) = self.state.selected_pid {
+                    if let Some(pid) = self.state.selected_pid() {
                         if active_tab == Some(ActiveTab::Processes) {
                             let items = self.state.visible_process_items();
                             if let Some(item) = items.iter().find(|i| i.row.pid == pid)
@@ -3044,7 +3067,7 @@ impl WindowHandler for VeltApp {
                 }
                 // Delete: terminate selected process
                 0x2E => {
-                    if let Some(pid) = self.state.selected_pid {
+                    if let Some(pid) = self.state.selected_pid() {
                         if self.is_pid_visible(pid) {
                             self.terminate_pid_with_toast(pid);
                         } else {
@@ -3306,7 +3329,7 @@ impl WindowHandler for VeltApp {
             && let Some(ui) = &mut self.ui
             && ui.active_tab == ActiveTab::Processes
             && ui.page_generation == page
-            && self.state.selected_pid == Some(pid)
+            && self.state.selected_pid() == Some(pid)
         {
             dirty = true;
             if let Some(trust) = trust {
@@ -3318,7 +3341,7 @@ impl WindowHandler for VeltApp {
         if let Some(result) = self.detail_worker.as_ref().and_then(QueryWorker::take) {
             let key = (result.pid, result.create_time, result.tab, result.page);
             if self.detail_request == Some(key)
-                && self.state.selected_pid == Some(result.pid)
+                && self.state.selected_pid() == Some(result.pid)
                 && self.state.mode == ViewMode::Pro
                 && let Some(ui) = &mut self.ui
                 && ui.active_tab == ActiveTab::Processes
@@ -3350,7 +3373,7 @@ impl WindowHandler for VeltApp {
             && self
                 .detail_request
                 .is_some_and(|key| (key.0, key.1, key.3) == (pid, created, page))
-            && self.state.selected_pid == Some(pid)
+            && self.state.selected_pid() == Some(pid)
             && self.state.mode == ViewMode::Pro
             && let Some(ui) = &mut self.ui
             && ui.active_tab == ActiveTab::Processes
@@ -3408,7 +3431,7 @@ impl WindowHandler for VeltApp {
                     }
                     MaintenanceResult::Alert(msg) => {
                         dirty = true;
-                        ui.show_toast(msg);
+                        ui.queue_alert(msg);
                     }
                     _ => {}
                 }
@@ -3441,13 +3464,26 @@ impl WindowHandler for VeltApp {
             };
             dirty |= !self.state.paused && !self.state.ctrl_frozen;
             self.state.apply_snapshot(snap.clone());
-            if self.state.record_process_watch(now_unix_secs())
+            if !self.state.paused && !self.state.ctrl_frozen {
+                self.state.record_process_watch(now_unix_secs());
+            }
+            if self
+                .watch_writer
+                .as_ref()
+                .and_then(|w| w.take_error())
+                .is_some()
+            {
+                self.state.process_watch.dirty = true;
+                if let Some(ui) = &mut self.ui {
+                    ui.show_toast("观察记录未能保存，请检查磁盘空间和写入权限");
+                }
+            }
+            if self.state.process_watch.dirty
                 && self
                     .last_watch_save
                     .is_none_or(|t| t.elapsed().as_secs() >= 30)
             {
-                self.last_watch_save = Some(std::time::Instant::now());
-                self.state.process_watch.save_async();
+                self.save_process_watch();
             }
             let mut spark_full = [0.0f32; 60];
             let vals = self.state.cpu_history.copy_values(&mut spark_full);
@@ -4007,6 +4043,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn app_drop_flushes_watch_changes_inside_the_throttle_window() -> std::io::Result<()> {
+        let path = std::env::temp_dir().join(format!("velt-watch-drop-{}.bin", std::process::id()));
+        let mut app = VeltApp::new(None, None, None);
+        app.state.process_watch = velt_state::ProcessWatchStore::new();
+        app.state
+            .process_watch
+            .toggle_watch("", "test.exe", None, 1000)
+            .unwrap();
+        app.watch_writer = Some(velt_state::ProcessWatchWriter::new(path.clone())?);
+        app.save_process_watch();
+        assert!(!app.state.process_watch.dirty);
+        app.state.process_watch.stop_watch_by_key("name:test.exe");
+        assert!(
+            app.last_watch_save
+                .is_some_and(|t| t.elapsed().as_secs() < 30)
+        );
+        drop(app);
+        let saved = velt_state::ProcessWatchStore::load_from_path(&path);
+        assert_eq!(saved.programs.len(), 1);
+        assert!(!saved.programs[0].watching);
+        std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn history_sampling_uses_elapsed_time_not_wall_clock() {
+        let start = std::time::Instant::now();
+        let mut last = None;
+        assert!(history_sample_due(&mut last, start));
+        assert!(!history_sample_due(
+            &mut last,
+            start + Duration::from_secs(59)
+        ));
+        assert!(history_sample_due(
+            &mut last,
+            start + Duration::from_secs(60)
+        ));
+        assert!(history_sample_due(
+            &mut last,
+            start + Duration::from_secs(120)
+        ));
+    }
+
+    #[test]
     fn launch_args_parse_takeover_bounds_and_tab() {
         let parsed = parse_launch_args([
             "--takeover-pid".to_string(),
@@ -4088,7 +4167,7 @@ mod tests {
         ui.drawer_open = true;
         app.ui = Some(ui);
         app.state.mode = ViewMode::Pro;
-        app.state.selected_pid = Some(std::process::id());
+        app.state.selected_process = Some((std::process::id(), 0));
         let detail = inspect_process(std::process::id())?;
         let (started, running) = mpsc::channel();
         let (release, gate) = mpsc::channel();
@@ -4456,30 +4535,30 @@ mod tests {
         app.state.apply_snapshot(snap);
 
         // Selecting a visible process and switching filter hides it and clears selection.
-        app.state.selected_pid = Some(1001);
+        app.state.select_process(1001);
         assert!(app.is_pid_visible(1001));
         app.state.filter = ProcessFilter::System;
         app.clear_selection_if_hidden();
-        assert_eq!(app.state.selected_pid, None);
+        assert_eq!(app.state.selected_pid(), None);
 
         // Searching for another process hides a stale selected_pid and Del refuses to act on it.
         app.state.filter = ProcessFilter::All;
-        app.state.selected_pid = Some(1001);
+        app.state.select_process(1001);
         app.on_key_down(hwnd, b'F' as u16, true);
         for ch in "svchost".chars() {
             app.on_char(hwnd, ch);
         }
-        assert_eq!(app.state.selected_pid, None);
+        assert_eq!(app.state.selected_pid(), None);
 
         // Even if selected_pid were manually set to a hidden PID, pressing Del clears it safely.
         if let Some(ui) = &mut app.ui {
             ui.clear_text_focus();
             ui.set_active_tab(ActiveTab::Processes);
         }
-        app.state.selected_pid = Some(1001);
+        app.state.select_process(1001);
         assert!(!app.is_pid_visible(1001));
         app.on_key_down(hwnd, 0x2E, false);
-        assert_eq!(app.state.selected_pid, None);
+        assert_eq!(app.state.selected_pid(), None);
         Ok(())
     }
 

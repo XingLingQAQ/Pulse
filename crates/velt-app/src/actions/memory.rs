@@ -11,7 +11,7 @@ use crate::VeltApp;
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
     if let UiAction::StopWatchProgram(key) = action {
         if app.state.process_watch.stop_watch_by_key(key) {
-            app.state.process_watch.save_async();
+            app.save_process_watch();
             if let Some(ui) = &mut app.ui {
                 ui.show_toast("已停止观察该进程");
             }

@@ -135,7 +135,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::LocatePortPid(pid) => {
-            app.state.selected_pid = Some(*pid);
+            app.state.select_process(*pid);
             app.state.mode = ViewMode::Pro;
             app.state.search_query.clear();
             if let Some(ui) = &mut app.ui {

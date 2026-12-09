@@ -7,7 +7,7 @@ use super::DispatchFlow;
 use crate::VeltApp;
 
 pub(crate) fn open_pro_inspector(app: &mut VeltApp, pid: u32) {
-    app.state.selected_pid = Some(pid);
+    app.state.select_process(pid);
     app.state.mode = ViewMode::Pro;
     if let Some(ui) = &mut app.ui {
         ui.drawer_open = true;

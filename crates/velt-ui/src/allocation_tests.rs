@@ -217,7 +217,7 @@ fn warmed_frames_do_not_allocate_rust_heap_storage() -> Result<(), Box<dyn std::
         state.mode = ViewMode::Pro;
         state.search_query.clear();
         let pid = std::process::id();
-        state.selected_pid = Some(pid);
+        state.select_process(pid);
         ui.selected_detail = Some(velt_core::inspect_process(pid)?);
         ui.selected_env = Some(velt_core::inspect_process_env(pid)?);
         ui.selected_threads = velt_core::inspect_process_threads(pid)?;

@@ -327,8 +327,14 @@ impl LeakDetector {
         let epoch = self.epoch;
 
         self.child_counts.clear();
+        let identities: HashMap<_, _> = processes.iter().map(|p| (p.pid, p.create_time)).collect();
         for p in processes {
-            if p.ppid != 0 && p.ppid != p.pid {
+            if p.ppid != 0
+                && p.ppid != p.pid
+                && identities
+                    .get(&p.ppid)
+                    .is_some_and(|&created| created <= p.create_time)
+            {
                 let entry = self.child_counts.entry(p.ppid).or_insert(0);
                 *entry = entry.saturating_add(1);
             }
@@ -349,6 +355,7 @@ impl LeakDetector {
                 .entry(p.pid)
                 .or_insert_with(|| ProcessTracker::new(p.create_time, epoch));
             if tracker.create_time != p.create_time {
+                self.alerts.retain(|a| a.pid != p.pid);
                 *tracker = ProcessTracker::new(p.create_time, epoch);
             }
             tracker.push(mem, p.handles, children, epoch);

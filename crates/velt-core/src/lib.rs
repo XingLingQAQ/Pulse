@@ -32,8 +32,9 @@ mod wait_chain;
 mod window_ops;
 
 pub use history::{
-    HistoryPoint, HistoryStore, HistorySummary, ONE_DAY_SECS, SEVEN_DAYS_SECS, TopProcessStat,
-    format_filetime_local, format_process_uptime, format_unix_local, now_unix_secs,
+    HISTORY_RETENTION_SECS, HISTORY_SAMPLE_SECS, HistoryPoint, HistoryStore, HistorySummary,
+    ONE_DAY_SECS, SEVEN_DAYS_SECS, TopProcessStat, format_filetime_local, format_process_uptime,
+    format_unix_local, local_utc_offset_secs, now_unix_secs, round_history_percent,
     summarize_history, top5_from_processes,
 };
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
@@ -67,8 +68,8 @@ pub use process::{
     trim_current_working_set, write_minidump,
 };
 pub use rules::{
-    PaletteCommand, RuleAction, RuleAlert, RuleEvaluator, ServiceOp, WatchdogRule, load_rules,
-    parse_palette_command, save_rules,
+    PaletteCommand, RuleAction, RuleAlert, RuleEvaluator, ServiceOp, WatchdogRule,
+    allocate_rule_id, load_rules, parse_palette_command, save_rules,
 };
 pub use semantic::{MAX_SEMANTIC_TAG_CHARS, SemanticTagCache, extract_semantic_tag};
 pub use service::{

@@ -3,7 +3,7 @@
 use crate::painter::{ChartColors, FontStyle, Rect, TextAlign};
 use crate::theme::{MetricKind, ThemeMode};
 use crate::*;
-use velt_core::{format_unix_local, now_unix_secs, summarize_history};
+use velt_core::{format_unix_local, local_utc_offset_secs, now_unix_secs, summarize_history};
 use velt_state::{
     AnomalyKind, AppState, HEATMAP_DAYS, HOURS_PER_DAY, build_30d_heatmap, detect_anomalies,
 };
@@ -551,9 +551,10 @@ impl VeltUi {
     fn draw_history_heatmap(&mut self, right_r: Rect, px: f32, pw: f32, overlay_open: bool) {
         let t = self.theme;
         let now = now_unix_secs();
-        let cache_key = (self.history_points.len(), now / 60);
+        let offset = local_utc_offset_secs(now);
+        let cache_key = (self.history_points.len(), now / 60, offset);
         if self.heatmap_cache_key != Some(cache_key) {
-            self.heatmap_data = build_30d_heatmap(&self.history_points, now, 0);
+            self.heatmap_data = build_30d_heatmap(&self.history_points, now, offset);
             self.heatmap_anomalies = detect_anomalies(&self.history_points);
             self.heatmap_cache_key = Some(cache_key);
         }

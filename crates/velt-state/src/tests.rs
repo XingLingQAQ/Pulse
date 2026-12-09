@@ -5,6 +5,173 @@ use velt_core::SystemSummary;
 
 use super::*;
 
+#[test]
+fn pid_reuse_resets_selection_collapse_and_lifecycle_identity() {
+    let old = process(10, "old.exe", 100, 1.0);
+    let mut app = state(vec![old]);
+    app.select_process(10);
+    app.toggle_tree_node(10);
+    let mut replacement = process(10, "new.exe", 100, 1.0);
+    replacement.create_time = 2000;
+    let mut next = snapshot(vec![replacement]);
+    next.timestamp_ms = 2000;
+    app.apply_snapshot(Arc::new(next));
+    assert_eq!(app.selected_process, None);
+    assert!(app.collapsed_tree_pids.is_empty());
+    app.select_process_instance(10, 1000);
+    assert_eq!(app.selected_process, None);
+    app.select_process_instance(10, 2000);
+    assert_eq!(app.selected_process, Some((10, 2000)));
+    assert!(app.new_pids.contains_key(&(10, 2000)));
+    assert_eq!(app.exited_rows[0].0.create_time, 1000);
+    assert!(
+        app.visible_process_items()
+            .iter()
+            .any(|i| i.row.create_time == 2000 && i.lifecycle == LifecycleState::New)
+    );
+}
+
+#[test]
+fn reused_pid_ignored_process_cannot_keep_old_leak_alert() {
+    let mut detector = LeakDetector::new();
+    detector.ignore_process("ignored.exe");
+    for i in 0..10 {
+        detector.update(&[process(10, "leak.exe", (80 + i * 5) * 1024 * 1024, 0.0)]);
+    }
+    assert_eq!(detector.alerts().len(), 1);
+    let mut replacement = process(10, "ignored.exe", 200 * 1024 * 1024, 0.0);
+    replacement.create_time = 2000;
+    detector.update(&[replacement]);
+    assert!(detector.alerts().is_empty());
+}
+
+#[test]
+fn younger_reused_parent_is_not_a_tree_parent_or_child_leak() {
+    let mut parent = process(10, "parent.exe", 100, 1.0);
+    parent.ppid = 0;
+    parent.create_time = 2000;
+    let mut child = process(11, "child.exe", 100, 1.0);
+    child.ppid = 10;
+    let mut app = state(vec![parent.clone(), child]);
+    app.mode = ViewMode::Pro;
+    app.tree_view = true;
+    assert!(app.visible_rows().iter().all(|r| r.depth == 0));
+    let mut detector = LeakDetector::new();
+    for step in 0..6 {
+        let mut processes = vec![parent.clone()];
+        for pid in 20..24 + step * 2 {
+            let mut child = process(pid, "child.exe", 100, 1.0);
+            child.ppid = 10;
+            processes.push(child);
+        }
+        detector.update(&processes);
+    }
+    assert!(detector.alerts().is_empty());
+}
+
+#[test]
+fn aggregate_representative_keeps_its_identity_and_metadata() {
+    let a = process(10, "app.exe", 100, 1.0);
+    let mut b = process(20, "app.exe", 200, 2.0);
+    b.create_time = 2000;
+    b.exe_path = Arc::from("new.exe");
+    b.user = Arc::from("Other");
+    b.session_id = 7;
+    b.arch = "x86".into();
+    let rows = aggregate(&[a, b.clone()], &HashMap::new());
+    let row = &rows[0];
+    assert_eq!((row.pid, row.create_time), (b.pid, b.create_time));
+    assert_eq!(
+        (&row.exe_path, &row.user, row.session_id, &row.arch),
+        (&b.exe_path, &b.user, b.session_id, &b.arch)
+    );
+    assert_eq!(row.memory_bytes, 300);
+}
+
+#[test]
+fn paused_and_ctrl_frozen_watch_does_not_record_stale_snapshots() {
+    let p = process(10, "app.exe", 100, 1.0);
+    let mut app = state(vec![p.clone()]);
+    app.process_watch
+        .toggle_watch(&p.exe_path, &p.name, Some(&p), 1000)
+        .unwrap();
+    app.process_watch.dirty = false;
+    app.paused = true;
+    assert!(!app.record_process_watch(1060));
+    app.paused = false;
+    app.ctrl_frozen = true;
+    assert!(!app.record_process_watch(1120));
+    assert_eq!(app.process_watch.programs[0].runs[0].samples.len(), 1);
+    assert!(!app.process_watch.dirty);
+}
+
+#[test]
+fn stabilized_tree_keeps_new_children_with_their_parent() {
+    let make = |pid, ppid, cpu| {
+        let mut p = process(pid, "same.exe", 100, cpu);
+        p.ppid = ppid;
+        p
+    };
+    let mut app = state(vec![
+        make(10, 0, 50.0),
+        make(11, 10, 10.0),
+        make(20, 0, 40.0),
+        make(21, 20, 9.0),
+    ]);
+    app.mode = ViewMode::Pro;
+    app.tree_view = true;
+    app.sort = SortColumn::Cpu;
+    let prev = app.visible_process_items();
+    app.apply_snapshot(Arc::new(snapshot(vec![
+        make(10, 0, 30.0),
+        make(11, 10, 10.0),
+        make(12, 10, 100.0),
+        make(20, 0, 99.0),
+        make(21, 20, 9.0),
+    ])));
+    let mut next = app.visible_process_items();
+    stabilize_process_list_order(&prev, &mut next);
+    assert_eq!(
+        next.iter().map(|i| i.row.pid).collect::<Vec<_>>(),
+        [10, 11, 12, 20, 21]
+    );
+    assert_eq!(
+        next.iter().map(|i| i.row.depth).collect::<Vec<_>>(),
+        [0, 1, 1, 0, 1]
+    );
+}
+
+#[test]
+fn stabilized_groups_keep_children_and_categories_contiguous() {
+    let mut app = state(vec![
+        process(10, "a.exe", 100, 1.0),
+        process(11, "a.exe", 90, 1.0),
+        process(20, "b.exe", 50, 1.0),
+        process(21, "b.exe", 40, 1.0),
+    ]);
+    app.toggle_group_expanded("a.exe");
+    app.toggle_group_expanded("b.exe");
+    let prev = app.visible_process_items();
+    app.apply_snapshot(Arc::new(snapshot(vec![
+        process(10, "a.exe", 100, 1.0),
+        process(11, "a.exe", 90, 1.0),
+        process(12, "a.exe", 200, 1.0),
+        process(20, "b.exe", 500, 1.0),
+        process(21, "b.exe", 40, 1.0),
+    ])));
+    let mut next = app.visible_process_items();
+    stabilize_process_list_order(&prev, &mut next);
+    assert!(next[0].category_header.is_some());
+    let names: Vec<_> = next.iter().skip(1).map(|i| i.row.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "a.exe", "a.exe", "a.exe", "a.exe", "b.exe", "b.exe", "b.exe"
+        ]
+    );
+    assert_eq!(next.iter().skip(1).filter(|i| !i.is_group_child).count(), 2);
+}
+
 fn nic(luid: u64, rx: u64, tx: u64, hardware: bool) -> NetworkAdapterSample {
     NetworkAdapterSample {
         luid,
@@ -1539,7 +1706,7 @@ fn reveal_process_clears_occluding_filters_and_expands_collapsed_groups_and_tree
     app.filter = ProcessFilter::App;
     app.search_query = "unrelated".to_owned();
     assert!(app.reveal_process(201));
-    assert_eq!(app.selected_pid, Some(201));
+    assert_eq!(app.selected_pid(), Some(201));
     assert_eq!(app.filter, ProcessFilter::All);
     assert!(app.search_query.is_empty());
     assert!(!app.collapsed_categories[ProcessCategory::Background.index()]);
@@ -1552,11 +1719,11 @@ fn reveal_process_clears_occluding_filters_and_expands_collapsed_groups_and_tree
     // Pro tree mode: collapsed parent + occluding filter
     app.mode = ViewMode::Pro;
     app.tree_view = true;
-    app.collapsed_tree_pids.insert(100);
+    app.toggle_tree_node(100);
     app.filter = ProcessFilter::HighUsage;
     assert!(app.reveal_process(200));
     assert_eq!(app.filter, ProcessFilter::All);
-    assert!(!app.collapsed_tree_pids.contains(&100));
+    assert!(!app.collapsed_tree_pids.iter().any(|&(pid, _)| pid == 100));
     assert!(
         app.visible_process_items()
             .iter()

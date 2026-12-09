@@ -23,33 +23,12 @@ impl VeltUi {
         let Some(snap) = &state.latest else {
             return Vec::new();
         };
-        let raw = self.hunter_port_input.trim().to_lowercase();
-        snap.ports
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| {
-                if raw.is_empty() {
-                    return true;
-                }
-                if let Some(rest) = raw.strip_prefix(':') {
-                    return rest.is_empty()
-                        || match rest.parse::<u16>() {
-                            Ok(port) => p.local_port == port,
-                            Err(_) => p.local_port.to_string().starts_with(rest),
-                        };
-                }
-                let proto = match p.protocol {
-                    PortProtocol::Tcp => "tcp",
-                    PortProtocol::Udp => "udp",
-                };
-                p.local_port.to_string().contains(&raw)
-                    || proto.contains(&raw)
-                    || p.process_name.to_lowercase().contains(&raw)
-                    || p.local_addr.to_lowercase().contains(&raw)
-                    || p.pid.to_string().contains(&raw)
-            })
-            .map(|(i, _)| i)
-            .collect()
+        velt_state::filter_port_indices(
+            &snap.ports,
+            &self.hunter_port_input,
+            self.port_proto_filter,
+            self.port_state_filter,
+        )
     }
 
     pub(crate) fn ensure_port_display_cache(&mut self, state: &AppState) {
@@ -104,9 +83,20 @@ impl VeltUi {
         }
         let filtered_ports = if self.hunter_mode == HunterMode::Port {
             if !self.port_cache_key.as_ref().is_some_and(|k| {
-                (k.0, k.1.as_str()) == (state.view_rev, self.hunter_port_input.as_str())
+                (k.0, k.1.as_str(), k.2, k.3)
+                    == (
+                        state.view_rev,
+                        self.hunter_port_input.as_str(),
+                        self.port_proto_filter,
+                        self.port_state_filter,
+                    )
             }) {
-                let pkey = (state.view_rev, self.hunter_port_input.clone());
+                let pkey = (
+                    state.view_rev,
+                    self.hunter_port_input.clone(),
+                    self.port_proto_filter,
+                    self.port_state_filter,
+                );
                 self.cached_ports = self.hunter_filtered_port_indices(state);
                 self.port_cache_key = Some(pkey);
             }

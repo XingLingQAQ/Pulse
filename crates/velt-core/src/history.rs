@@ -1,4 +1,7 @@
+//! Bounded 30-day history storage and local-time formatting.
+
 use std::collections::VecDeque;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,7 +15,15 @@ const VERSION_V1: u32 = 1;
 const VERSION_V2: u32 = 2;
 const RECORD_BYTES_V1: usize = 110;
 const RECORD_BYTES_V2: usize = 170;
-pub const MAX_HISTORY_ENTRIES: usize = 10_080;
+pub const HISTORY_SAMPLE_SECS: u64 = 60;
+pub const HISTORY_RETENTION_SECS: u64 = 30 * 24 * 3600;
+pub const MAX_HISTORY_ENTRIES: usize = (HISTORY_RETENTION_SECS / HISTORY_SAMPLE_SECS) as usize;
+const MAX_HISTORY_FILE_BYTES: u64 = 8 + MAX_HISTORY_ENTRIES as u64 * RECORD_BYTES_V2 as u64;
+
+/// Matches the one-decimal precision stored in history.bin.
+pub fn round_history_percent(value: f32) -> f32 {
+    (value.clamp(0.0, 100.0) * 10.0).round() / 10.0
+}
 pub const SEVEN_DAYS_SECS: u64 = 7 * 24 * 3600;
 pub const ONE_DAY_SECS: u64 = 24 * 3600;
 
@@ -87,7 +98,12 @@ pub fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-pub fn format_unix_local(unix_secs: u64) -> String {
+/// Uses the same Windows local-time conversion as history labels.
+pub fn local_utc_offset_secs(unix_secs: u64) -> i64 {
+    local_unix_secs(unix_secs).saturating_sub(unix_secs.min(i64::MAX as u64) as i64)
+}
+
+fn local_unix_secs(unix_secs: u64) -> i64 {
     const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
     let ft_ticks = unix_secs
         .saturating_add(EPOCH_DIFF_SECS)
@@ -105,7 +121,11 @@ pub fn format_unix_local(unix_secs: u64) -> String {
             ft_ticks
         }
     };
-    let local_unix = (local_ticks / 10_000_000).saturating_sub(EPOCH_DIFF_SECS) as i64;
+    (local_ticks / 10_000_000).saturating_sub(EPOCH_DIFF_SECS) as i64
+}
+
+pub fn format_unix_local(unix_secs: u64) -> String {
+    let local_unix = local_unix_secs(unix_secs);
     let days = local_unix.div_euclid(86_400);
     let rem = local_unix.rem_euclid(86_400);
     let hour = rem / 3600;
@@ -208,8 +228,13 @@ impl HistoryStore {
         &self.entries
     }
 
-    pub fn push(&mut self, point: HistoryPoint) {
-        let cutoff = point.timestamp_secs.saturating_sub(SEVEN_DAYS_SECS);
+    pub fn push(&mut self, mut point: HistoryPoint) {
+        point.cpu_percent = round_history_percent(point.cpu_percent);
+        point.memory_percent = round_history_percent(point.memory_percent);
+        for top in &mut point.top_processes {
+            top.cpu_percent = round_history_percent(top.cpu_percent);
+        }
+        let cutoff = point.timestamp_secs.saturating_sub(HISTORY_RETENTION_SECS);
         while let Some(front) = self.entries.front() {
             if front.timestamp_secs < cutoff || self.entries.len() >= MAX_HISTORY_ENTRIES {
                 self.entries.pop_front();
@@ -314,9 +339,24 @@ impl HistoryStore {
     }
 
     pub fn load_from_path(path: &Path) -> Self {
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok(file) = std::fs::File::open(path) else {
             return Self::new();
         };
+        if file
+            .metadata()
+            .map_or(true, |m| m.len() > MAX_HISTORY_FILE_BYTES)
+        {
+            return Self::new();
+        }
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_HISTORY_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_HISTORY_FILE_BYTES
+        {
+            return Self::new();
+        }
         Self::decode(&bytes)
     }
 
@@ -380,6 +420,50 @@ mod tests {
     }
 
     #[test]
+    fn thirty_days_survive_capacity_and_binary_round_trip() {
+        let mut store = HistoryStore::new();
+        let base = 1_700_000_000;
+        for minute in 0..MAX_HISTORY_ENTRIES {
+            store.push(sample_point(
+                base + minute as u64 * HISTORY_SAMPLE_SECS,
+                84.96,
+                87.96,
+            ));
+        }
+        assert_eq!(store.len(), 30 * 24 * 60);
+        assert_eq!(store.entries().front().unwrap().timestamp_secs, base);
+        let decoded = HistoryStore::decode(&store.encode());
+        assert_eq!(decoded.entries(), store.entries());
+        assert_eq!(decoded.entries()[0].cpu_percent, 85.0);
+        assert_eq!(decoded.entries()[0].memory_percent, 88.0);
+    }
+
+    #[test]
+    fn oversized_history_file_is_rejected() -> std::io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("velt-history-limit-{}.bin", std::process::id()));
+        let file = std::fs::File::create(&path)?;
+        file.set_len(MAX_HISTORY_FILE_BYTES + 1)?;
+        drop(file);
+        assert!(HistoryStore::load_from_path(&path).is_empty());
+        std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn local_offset_and_labels_use_the_same_clock() {
+        for timestamp in [1_700_000_000, 1_720_000_000] {
+            let offset = local_utc_offset_secs(timestamp);
+            let local = timestamp as i64 + offset;
+            let time = format!(
+                "{:02}:{:02}",
+                local.rem_euclid(86400) / 3600,
+                local.rem_euclid(3600) / 60
+            );
+            assert!(format_unix_local(timestamp).ends_with(&time));
+        }
+    }
+
+    #[test]
     fn binary_history_round_trips_accurately() {
         let mut store = HistoryStore::new();
         store.push(sample_point(1_700_000_000, 23.4, 61.8));
@@ -424,14 +508,14 @@ mod tests {
     }
 
     #[test]
-    fn ring_caps_entries_and_prunes_older_than_seven_days() {
+    fn ring_caps_entries_and_prunes_older_than_thirty_days() {
         let mut store = HistoryStore::new();
         store.push(sample_point(100, 10.0, 20.0));
-        store.push(sample_point(100 + SEVEN_DAYS_SECS + 10, 30.0, 40.0));
+        store.push(sample_point(100 + HISTORY_RETENTION_SECS + 10, 30.0, 40.0));
         assert_eq!(store.len(), 1);
         assert_eq!(
             store.entries()[0].timestamp_secs,
-            100 + SEVEN_DAYS_SECS + 10
+            100 + HISTORY_RETENTION_SECS + 10
         );
 
         let base = 2_000_000_000_u64;
