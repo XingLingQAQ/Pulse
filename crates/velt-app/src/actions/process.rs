@@ -579,7 +579,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .unwrap_or_default();
             app.select_tab(velt_ui::ActiveTab::Settings);
             if let Some(ui) = &mut app.ui {
-                ui.set_settings_category(5);
+                ui.reveal_process_rules();
                 if !proc_name.is_empty() {
                     ui.rule_input = proc_name.clone();
                     ui.set_focused_input(velt_ui::FocusedInput::RuleInput);

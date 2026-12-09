@@ -6,6 +6,6 @@ mod memory_cleaner;
 mod performance;
 pub(crate) mod processes;
 mod services;
-mod settings;
+pub(crate) mod settings;
 mod startup;
 mod users;

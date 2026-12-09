@@ -85,6 +85,209 @@ fn assert_warmed_no_alloc(mut paint: impl FnMut()) {
 }
 
 #[test]
+fn settings_pages_reflow_and_scroll_without_allocating_or_overlapping()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (width, height, dpi) in [(720, 480, 96), (992, 624, 144), (1240, 780, 192)] {
+        let scale = dpi as f32 / 96.0;
+        let (w, h) = (
+            (width as f32 * scale) as i32,
+            (height as f32 * scale) as i32,
+        );
+        with_render_window(w, h, |hwnd| {
+            let mut ui = VeltUi::new_with_font_scale(dpi, 110)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize(w as u32, h as u32, dpi);
+            ui.set_active_tab(ActiveTab::Settings);
+            ui.floating_pill_enabled = true;
+            ui.accent_color = AccentColor::Custom;
+            ui.leak_ignored_processes = vec!["程序名称很长的示例.exe".into(), "example.exe".into()];
+            ui.rules = (0..12)
+                .map(|id| velt_core::WatchdogRule {
+                    id,
+                    process_pattern: format!("example-with-a-long-name-{id}.exe"),
+                    action: velt_core::RuleAction::EcoQoS(true),
+                    enabled: id % 2 == 0,
+                })
+                .collect();
+            let state = AppState::new();
+            for theme in [Theme::light(), Theme::dark()] {
+                ui.theme = theme;
+                for category in 0..tabs::settings::SETTINGS_CATEGORIES.len() {
+                    ui.set_settings_category(category);
+                    ui.paint(hwnd, &state);
+                    for fraction in [0.0, 0.5, 1.0] {
+                        ui.list_scroll.offset = ui.list_scroll.max_scroll() * fraction;
+                        ui.list_scroll.target = ui.list_scroll.offset;
+                        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                        for (i, a) in ui.hit_regions.iter().enumerate() {
+                            for b in ui.hit_regions.iter().skip(i + 1) {
+                                let (a_rect, b_rect) = (a.rect, b.rect);
+                                assert!(
+                                    a_rect.x + a_rect.w <= b_rect.x + 0.01
+                                        || b_rect.x + b_rect.w <= a_rect.x + 0.01
+                                        || a_rect.y + a_rect.h <= b_rect.y + 0.01
+                                        || b_rect.y + b_rect.h <= a_rect.y + 0.01,
+                                    "{width}x{height}@{dpi}, page {category}: {:?} overlaps {:?}",
+                                    a.action,
+                                    b.action
+                                );
+                            }
+                        }
+                        let viewport = ui.list_scroll.viewport;
+                        for hit in &ui.hit_regions {
+                            if hit.rect.y >= viewport.y {
+                                assert!(hit.rect.y + hit.rect.h <= viewport.y + viewport.h + 0.01);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_children_follow_parents_without_changing_saved_choices()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1240, 2400, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 2400, 96);
+        ui.set_active_tab(ActiveTab::Settings);
+        let state = AppState::new();
+        let has = |ui: &VeltUi, action: UiAction| ui.hit_regions.iter().any(|r| r.action == action);
+        ui.set_settings_category(2);
+        ui.floating_pill_enabled = false;
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        let collapsed_h = ui.list_scroll.content_h;
+        assert!(has(&ui, UiAction::ToggleFloatingPill));
+        assert!(has(
+            &ui,
+            UiAction::SetTrayIconStyle(velt_core::TrayIconStyle::Sparkline)
+        ));
+        assert!(!has(&ui, UiAction::SetFloatingPillStyle(0)));
+        for (dock, locked, through) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+        ] {
+            ui.floating_pill_enabled = true;
+            ui.dock_to_taskbar = dock;
+            ui.floating_pill_locked = locked;
+            ui.pill_click_through = through;
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            assert!(ui.list_scroll.content_h > collapsed_h);
+            assert_eq!(has(&ui, UiAction::SetPillTaskbarSide(0)), dock);
+            assert_eq!(
+                has(&ui, UiAction::ToggleFloatingPillLocked),
+                !dock && !through
+            );
+            assert_eq!(
+                has(&ui, UiAction::ToggleFloatingPillSnapEdge),
+                !dock && !locked && !through
+            );
+            assert!(ui.floating_pill_snap_edge);
+        }
+        ui.set_settings_category(1);
+        for accent in [AccentColor::Custom, AccentColor::Mono] {
+            ui.accent_color = accent;
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            assert_eq!(
+                has(&ui, UiAction::FocusCustomAccentInput),
+                accent == AccentColor::Custom
+            );
+        }
+        ui.set_focused_input(FocusedInput::CustomAccent);
+        ui.set_accent_color(AccentColor::Mono);
+        assert_eq!(ui.focused_input, FocusedInput::None);
+        ui.set_settings_category(3);
+        ui.leak_ignored_processes = vec!["example.exe".into()];
+        for enabled in [true, false] {
+            ui.leak_detection_enabled = enabled;
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            assert_eq!(has(&ui, UiAction::RestoreLeakIgnored(0)), enabled);
+            assert_eq!(ui.leak_ignored_processes, ["example.exe"]);
+        }
+        assert_eq!(
+            ui.hit_regions
+                .iter()
+                .filter(|r| r.action == UiAction::ToggleHardwareAcceleration)
+                .count(),
+            1
+        );
+        assert!(!has(&ui, UiAction::SetAutoCleanThreshold(None)));
+        assert!(has(&ui, UiAction::SelectTab(ActiveTab::MemoryCleaner)));
+        ui.set_focused_input(FocusedInput::RuleInput);
+        ui.set_settings_category(usize::MAX);
+        assert_eq!(ui.settings_category, 4);
+        assert_eq!(ui.focused_input, FocusedInput::None);
+        Ok(())
+    })
+}
+
+#[test]
+fn settings_rule_shortcut_and_collapsing_groups_keep_controls_in_view()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(720, 480, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(720, 480, 96);
+        ui.set_active_tab(ActiveTab::Settings);
+        ui.leak_ignored_processes = (0..20).map(|i| format!("ignored-{i}.exe")).collect();
+        ui.reveal_process_rules();
+        ui.rule_input = "example.exe".into();
+        ui.set_focused_input(FocusedInput::RuleInput);
+        let state = AppState::new();
+        ui.paint(hwnd, &state);
+        assert!(ui.list_scroll.offset > 0.0);
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|hit| hit.action == UiAction::AddRule)
+        );
+        let input = ui
+            .hit_regions
+            .iter()
+            .find(|hit| hit.action == UiAction::FocusRuleInput)
+            .unwrap();
+        assert_eq!(
+            ui.hit_test(input.rect.x + 5.0, input.rect.y + 5.0),
+            UiAction::FocusRuleInput
+        );
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+
+        ui.set_settings_category(2);
+        ui.floating_pill_enabled = true;
+        ui.paint(hwnd, &state);
+        ui.scroll_to_edge(true, 0);
+        ui.paint(hwnd, &state);
+        ui.floating_pill_enabled = false;
+        ui.paint(hwnd, &state);
+        assert_eq!(ui.list_scroll.offset, ui.list_scroll.max_scroll());
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|hit| hit.action == UiAction::ToggleFloatingPill)
+        );
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        Ok(())
+    })
+}
+
+#[test]
+fn ui_display_defaults_match_persisted_settings() -> Result<(), Box<dyn std::error::Error>> {
+    let ui = VeltUi::new(96)?;
+    let defaults = velt_core::VeltSettings::default();
+    assert_eq!(ui.show_col_gpu, defaults.proc_col_gpu);
+    assert_eq!(ui.show_col_net, defaults.proc_col_net);
+    assert_eq!(ui.tray_icon_style, defaults.tray_icon_style);
+    Ok(())
+}
+
+#[test]
 fn elevated_autostart_settings_have_zero_allocation_steady_frames()
 -> Result<(), Box<dyn std::error::Error>> {
     with_render_window(1240, 780, |hwnd| {
@@ -92,18 +295,20 @@ fn elevated_autostart_settings_have_zero_allocation_steady_frames()
         ui.set_render_preference(RenderPreference::Software);
         ui.resize(1240, 780, 96);
         ui.set_active_tab(ActiveTab::Settings);
-        ui.set_settings_category(2);
         let state = AppState::new();
         for elevated in [false, true] {
             ui.is_elevated = elevated;
             for enabled in [false, true] {
                 ui.elevated_autostart = enabled;
                 ui.launch_at_startup = !enabled;
-                assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
-                for action in [
-                    UiAction::ToggleElevatedAutostart,
-                    UiAction::ToggleLaunchAtStartup,
+                for (category, action) in [
+                    (4, UiAction::ToggleElevatedAutostart),
+                    (0, UiAction::ToggleLaunchAtStartup),
                 ] {
+                    ui.set_settings_category(category);
+                    ui.paint(hwnd, &state);
+                    ui.scroll_to_edge(true, 0);
+                    assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
                     let region = ui
                         .hit_regions
                         .iter()

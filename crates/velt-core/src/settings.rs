@@ -1,3 +1,5 @@
+//! User preferences, missing-field defaults, and JSON persistence.
+
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
@@ -241,7 +243,7 @@ impl Default for VeltSettings {
             close_behavior: CloseBehavior::Ask,
             always_on_top: false,
             default_tab: 0,
-            tray_icon_style: TrayIconStyle::AppIcon,
+            tray_icon_style: TrayIconStyle::Sparkline,
             theme_dark: false,
             accent_color: 0,
             custom_accent_hex: None,
@@ -256,9 +258,9 @@ impl Default for VeltSettings {
             leak_ignored_processes: Vec::new(),
             hover_pause_sort: true,
             proc_col_status: true,
-            proc_col_gpu: false,
+            proc_col_gpu: true,
             proc_col_disk: true,
-            proc_col_net: false,
+            proc_col_net: true,
             proc_col_threads: false,
             proc_extra_cols: 0,
             byte_unit: ByteUnit::Legacy,
@@ -270,12 +272,13 @@ impl Default for VeltSettings {
 
 impl VeltSettings {
     pub fn reset_proc_columns(&mut self) {
-        self.proc_col_status = true;
-        self.proc_col_gpu = false;
-        self.proc_col_disk = true;
-        self.proc_col_net = false;
-        self.proc_col_threads = false;
-        self.proc_extra_cols = 0;
+        let defaults = Self::default();
+        self.proc_col_status = defaults.proc_col_status;
+        self.proc_col_gpu = defaults.proc_col_gpu;
+        self.proc_col_disk = defaults.proc_col_disk;
+        self.proc_col_net = defaults.proc_col_net;
+        self.proc_col_threads = defaults.proc_col_threads;
+        self.proc_extra_cols = defaults.proc_extra_cols;
     }
 }
 
@@ -744,6 +747,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn defaults_enable_passive_visibility_without_automatic_system_changes() {
+        let s = VeltSettings::default();
+        assert!(s.proc_col_status && s.proc_col_gpu && s.proc_col_disk && s.proc_col_net);
+        assert_eq!(s.tray_icon_style, TrayIconStyle::Sparkline);
+        assert!(s.hover_pause_sort && s.leak_detection_enabled);
+        assert!(s.hardware_acceleration && s.trim_on_tray_hide && s.auto_check_update);
+        assert!(s.floating_pill_show_cpu && s.floating_pill_show_mem && s.floating_pill_show_net);
+        assert!(s.floating_pill_show_gpu && s.floating_pill_show_bars);
+        assert!(s.floating_pill_snap_edge && s.floating_pill_auto_hide_fullscreen);
+        assert!(!s.launch_at_startup && !s.auto_update);
+        assert!(!s.floating_pill_enabled && !s.dock_to_taskbar && !s.always_on_top);
+        assert!(!s.floating_pill_locked && !s.pill_click_through);
+        assert!(!s.cpu_use_utility && !s.proc_col_threads && !s.theme_dark);
+        assert_eq!(s.proc_extra_cols, 0);
+        assert_eq!(s.auto_clean_mem_threshold, None);
+        assert_eq!(s.auto_clean_interval_mins, None);
+        assert_eq!(s.mem_clean_targets, MemoryCleanTargets::gentle());
+        assert_eq!(s.sample_interval_ms, 1000);
+        assert_eq!(s.close_behavior, CloseBehavior::Ask);
+    }
+
+    #[test]
+    fn missing_display_preferences_use_defaults_but_saved_choices_win() {
+        let defaults = VeltSettings::default();
+        assert_eq!(parse_settings("{}"), defaults);
+        let legacy = parse_settings(r#"{"theme_dark": true}"#);
+        assert!(legacy.proc_col_gpu && legacy.proc_col_net && legacy.theme_dark);
+        assert_eq!(legacy.tray_icon_style, defaults.tray_icon_style);
+
+        for raw in [
+            r#"{"proc_col_gpu": false, "proc_col_net": false, "tray_icon_style": "app_icon"}"#,
+            r#"{"proc_col_gpu": false, "proc_col_net": false, "tray_icon_style": 0}"#,
+        ] {
+            let saved = parse_settings(raw);
+            assert!(!saved.proc_col_gpu && !saved.proc_col_net);
+            assert_eq!(saved.tray_icon_style, TrayIconStyle::AppIcon);
+            assert_eq!(parse_settings(&serialize_settings(&saved)), saved);
+        }
+        let partial = parse_settings(r#"{"proc_col_gpu": false}"#);
+        assert!(!partial.proc_col_gpu && partial.proc_col_net);
+    }
+
+    #[test]
     fn startup_values_are_owned_by_full_executable_path() {
         let exe = std::path::Path::new(r"C:\Apps\Velt\velt.exe");
         assert!(startup_command_matches(
@@ -950,18 +996,18 @@ mod tests {
     fn reset_proc_columns_restores_defaults() {
         let mut s = VeltSettings {
             proc_col_status: false,
-            proc_col_gpu: true,
+            proc_col_gpu: false,
             proc_col_disk: false,
-            proc_col_net: true,
+            proc_col_net: false,
             proc_col_threads: true,
             proc_extra_cols: EXTRA_COL_ALL_MASK,
             ..VeltSettings::default()
         };
         s.reset_proc_columns();
         assert!(s.proc_col_status);
-        assert!(!s.proc_col_gpu);
+        assert!(s.proc_col_gpu);
         assert!(s.proc_col_disk);
-        assert!(!s.proc_col_net);
+        assert!(s.proc_col_net);
         assert!(!s.proc_col_threads);
         assert_eq!(s.proc_extra_cols, 0);
     }

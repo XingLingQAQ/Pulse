@@ -372,7 +372,6 @@ pub enum UiAction {
     ToggleExtraProcCol(u32),
     ResetProcCols,
     RequestElevation,
-    SetRenderPref(RenderPreference),
     SetMemoryCleanMode(bool),
     CleanSystemMemory,
     SetAutoCleanThreshold(Option<u8>),
@@ -812,6 +811,7 @@ pub struct VeltUi {
     pub custom_accent_hex: Option<u32>,
     pub custom_accent_input: String,
     pub settings_category: usize,
+    pub(crate) settings_reveal_rules: bool,
     pub row_density: u8,
     pub font_scale_pct: u8,
     pub sample_interval_ms: u64,
@@ -1099,6 +1099,7 @@ impl VeltUi {
             95 | 100 | 110 => font_scale_pct,
             _ => 100,
         };
+        let defaults = velt_core::VeltSettings::default();
         let mut shell_tree = TaffyTree::new();
         let shell_nodes = (|| -> Result<_, taffy::TaffyError> {
             let sidebar = shell_tree.new_leaf(Style {
@@ -1225,11 +1226,12 @@ impl VeltUi {
             always_on_top: false,
             trim_on_tray_hide: true,
             default_tab: 0,
-            tray_icon_style: velt_core::TrayIconStyle::AppIcon,
+            tray_icon_style: defaults.tray_icon_style,
             accent_color: AccentColor::Mono,
             custom_accent_hex: None,
             custom_accent_input: "#2563EB".to_owned(),
             settings_category: 0,
+            settings_reveal_rules: false,
             row_density: 1,
             font_scale_pct: clamped_scale,
             sample_interval_ms: 1000,
@@ -1289,9 +1291,9 @@ impl VeltUi {
             col_menu_open: false,
             col_menu_anchor: Rect::default(),
             show_col_status: true,
-            show_col_gpu: false,
+            show_col_gpu: defaults.proc_col_gpu,
             show_col_disk: true,
-            show_col_net: false,
+            show_col_net: defaults.proc_col_net,
             show_col_threads: false,
             col_picker_open: false,
             proc_extra_cols: 0,
@@ -1779,6 +1781,9 @@ impl VeltUi {
     }
 
     pub fn set_accent_color(&mut self, accent: AccentColor) {
+        if accent != AccentColor::Custom && self.is_input_focused(FocusedInput::CustomAccent) {
+            self.clear_text_focus();
+        }
         self.accent_color = accent;
         self.theme = Theme::with_custom_accent(self.theme.mode, accent, self.custom_accent_hex);
     }
@@ -1933,8 +1938,16 @@ impl VeltUi {
     }
 
     pub fn set_settings_category(&mut self, idx: usize) {
-        self.settings_category = idx.min(5);
+        self.settings_category = idx.min(tabs::settings::SETTINGS_CATEGORIES.len() - 1);
+        self.clear_text_focus();
+        self.settings_reveal_rules = false;
         self.reset_scroll();
+    }
+
+    /// Opens monitoring settings and brings the rule editor into view on the next frame.
+    pub fn reveal_process_rules(&mut self) {
+        self.set_settings_category(3);
+        self.settings_reveal_rules = true;
     }
 
     pub fn scroll_to_pid(&mut self, state: &AppState, pid: u32) {
@@ -7950,7 +7963,7 @@ mod tests {
             ui.resize(960, 560, 96);
             ui.paint(hwnd, &state);
 
-            // Appearance page exceeds 560px height and can scroll smoothly.
+            // General settings exceed the viewport at this height.
             assert!(ui.scroll(-2.0, 0));
             assert!(ui.list_scroll.target > 0.0);
             let _ = ui.tick_animations(&state);
@@ -7958,11 +7971,10 @@ mod tests {
 
             for (idx, expected_action) in [
                 (4usize, UiAction::CheckForUpdates),
-                (5, UiAction::AddRule),
-                (1, UiAction::ToggleFloatingPill),
-                (2, UiAction::ToggleIfeo),
-                (3, UiAction::SetRenderPref(RenderPreference::Auto)),
-                (0, UiAction::SetThemeDark(true)),
+                (2, UiAction::ToggleFloatingPill),
+                (3, UiAction::SetSampleInterval(1000)),
+                (1, UiAction::SetThemeDark(true)),
+                (0, UiAction::CycleDefaultTab),
             ] {
                 let hr = ui
                     .hit_regions

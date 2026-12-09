@@ -317,9 +317,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.set_render_preference(pref);
                 ui.show_toast(if next {
-                    "已开启硬件加速（Direct2D）"
+                    "已开启硬件加速"
                 } else {
-                    "已切换为纯 CPU 软件渲染"
+                    "已关闭硬件加速"
                 });
             }
         }
@@ -673,17 +673,6 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 });
             }
         }
-        UiAction::SetRenderPref(pref) => {
-            {
-                let mut st = app.pill_shared.borrow_mut();
-                st.settings.hardware_acceleration =
-                    pref != velt_ui::painter::RenderPreference::Software;
-                let _ = save_settings(&st.settings);
-            }
-            if let Some(ui) = &mut app.ui {
-                ui.set_render_preference(pref);
-            }
-        }
         UiAction::CycleRuleAction => {
             if let Some(ui) = &mut app.ui {
                 ui.rule_action_idx = (ui.rule_action_idx + 1) % 3;
@@ -831,12 +820,13 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 collector.set_extra_cols_mask(0);
             }
             if let Some(ui) = &mut app.ui {
-                ui.show_col_status = true;
-                ui.show_col_gpu = false;
-                ui.show_col_disk = true;
-                ui.show_col_net = false;
-                ui.show_col_threads = false;
-                ui.proc_extra_cols = 0;
+                let defaults = velt_core::VeltSettings::default();
+                ui.show_col_status = defaults.proc_col_status;
+                ui.show_col_gpu = defaults.proc_col_gpu;
+                ui.show_col_disk = defaults.proc_col_disk;
+                ui.show_col_net = defaults.proc_col_net;
+                ui.show_col_threads = defaults.proc_col_threads;
+                ui.proc_extra_cols = defaults.proc_extra_cols;
                 ui.show_toast("已恢复默认进程列");
             }
         }
