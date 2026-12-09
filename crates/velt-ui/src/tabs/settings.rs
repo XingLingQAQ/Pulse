@@ -13,6 +13,7 @@ const GROUP_GAP: f32 = 24.0;
 const CHILD_INDENT: f32 = 16.0;
 
 impl VeltUi {
+    #[inline(never)]
     pub(crate) fn draw_settings_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
         let body = self.draw_page_header(r, "设置", "按你的习惯调整 Velt", "更改自动保存");
@@ -28,14 +29,14 @@ impl VeltUi {
         for (idx, label) in SETTINGS_CATEGORIES.iter().enumerate() {
             let tab = Rect::new(px + idx as f32 * tab_w, ay, tab_w, 32.0);
             if !self.any_overlay_open() && tab.contains(self.hover_pos.0, self.hover_pos.1) {
-                self.painter.fill_rounded_rect(tab, 6.0, t.hover);
+                self.painter.fill_rounded_rect(tab, 6.0, &t.hover);
             }
             self.painter.draw_text(
                 label,
                 tab,
                 FontStyle::BodyMedium,
                 TextAlign::Center,
-                if idx == active { t.text_1 } else { t.text_2 },
+                &if idx == active { t.text_1 } else { t.text_2 },
             );
             self.hit_regions.push(HitRegion {
                 rect: tab,
@@ -50,7 +51,7 @@ impl VeltUi {
                 3.0,
             ),
             1.5,
-            t.accent,
+            &t.accent,
         );
         let viewport = Rect::new(body.x, body.y + 48.0, body.w, (body.h - 48.0).max(1.0));
         self.list_scroll.viewport = viewport;
@@ -63,7 +64,7 @@ impl VeltUi {
         for pass in 0..2 {
             let offset = self.list_scroll.offset;
             let mut page = Rect::new(px, viewport.y + 16.0 - offset, pw, 0.0);
-            self.painter.fill_rect(viewport, t.surface);
+            self.painter.fill_rect(viewport, &t.surface);
             match active {
                 0 => self.draw_general_settings(&mut page),
                 1 => self.draw_appearance_settings(&mut page),
@@ -102,16 +103,14 @@ impl VeltUi {
             Rect::new(page.x, page.y, page.w, 24.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            self.theme.text_1,
+            &self.theme.text_1,
         );
         page.y += 32.0;
     }
 
     fn settings_card(&self, page: &mut Rect, height: f32) -> Rect {
         let row = Rect::new(page.x, page.y, page.w, height);
-        self.painter.fill_rounded_rect(row, 8.0, self.theme.panel);
-        self.painter
-            .stroke_rounded_rect(row, 8.0, 1.0, self.theme.border);
+        widgets::draw_card_frame(&self.painter, row, 8.0, self.theme.panel, self.theme.border);
         page.y += height + ROW_GAP;
         row
     }
@@ -128,6 +127,7 @@ impl VeltUi {
         self.draw_setting_row_switch(row, title, desc, on, action);
     }
 
+    #[inline(never)]
     fn draw_autostart_setting(&mut self, page: &mut Rect, elevated: bool) {
         let (title, desc, state, action) = if elevated {
             (
@@ -174,14 +174,14 @@ impl VeltUi {
             Rect::new(row.x + 16.0, row.y + 10.0, row.w - 156.0, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            self.theme.text_1,
+            &self.theme.text_1,
         );
         self.painter.draw_text(
             desc,
             Rect::new(row.x + 16.0, row.y + 30.0, row.w - 32.0, 18.0),
             FontStyle::Small,
             TextAlign::Left,
-            self.theme.text_2,
+            &self.theme.text_2,
         );
         let label = Rect::new(
             row.x + row.w - if known { 126.0 } else { 96.0 },
@@ -194,7 +194,7 @@ impl VeltUi {
             label,
             FontStyle::Small,
             TextAlign::Right,
-            if repairable {
+            &if repairable {
                 self.theme.accent
             } else {
                 self.theme.text_2
@@ -242,14 +242,14 @@ impl VeltUi {
             Rect::new(row.x + 16.0, row.y + 10.0, text_w, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            self.theme.text_1,
+            &self.theme.text_1,
         );
         self.painter.draw_text(
             desc,
             Rect::new(row.x + 16.0, row.y + 30.0, text_w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            self.theme.text_2,
+            &self.theme.text_2,
         );
         let button = if stacked {
             Rect::new(row.x + 16.0, row.y + 50.0, 128.0, 28.0)
@@ -259,6 +259,7 @@ impl VeltUi {
         self.draw_outline_btn(button, label, false, false, action);
     }
 
+    #[inline(never)]
     fn draw_general_settings(&mut self, page: &mut Rect) {
         self.settings_heading(page, "窗口与启动");
         let tab = match self.default_tab {
@@ -320,6 +321,7 @@ impl VeltUi {
         self.draw_autostart_setting(page, false);
     }
 
+    #[inline(never)]
     fn draw_appearance_settings(&mut self, page: &mut Rect) {
         self.settings_heading(page, "主题与文字");
         self.settings_segment(
@@ -422,6 +424,7 @@ impl VeltUi {
         );
     }
 
+    #[inline(never)]
     fn draw_custom_accent_setting(&mut self, page: &mut Rect) {
         let t = self.theme;
         let row = self.settings_card(page, Self::setting_seg_row_h(page.w, 178.0, 240.0));
@@ -432,14 +435,14 @@ impl VeltUi {
             Rect::new(row.x + 16.0, row.y + 10.0, text_w, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            t.text_1,
+            &t.text_1,
         );
         self.painter.draw_text(
             "输入颜色代码，例如 #3B82F6",
             Rect::new(row.x + 16.0, row.y + 30.0, text_w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_2,
+            &t.text_2,
         );
         let x = if stacked {
             row.x + 16.0
@@ -449,12 +452,12 @@ impl VeltUi {
         let y = row.y + if stacked { 50.0 } else { 15.0 };
         let input = Rect::new(x, y, 110.0, 28.0);
         let focused = self.is_input_focused(FocusedInput::CustomAccent);
-        self.painter.fill_rounded_rect(input, 6.0, t.surface);
+        self.painter.fill_rounded_rect(input, 6.0, &t.surface);
         self.painter.stroke_rounded_rect(
             input,
             6.0,
             1.0,
-            if focused { t.accent } else { t.border },
+            &if focused { t.accent } else { t.border },
         );
         self.draw_text_with_caret(
             &self.custom_accent_input,
@@ -478,6 +481,7 @@ impl VeltUi {
         );
     }
 
+    #[inline(never)]
     fn draw_pill_settings(&mut self, page: &mut Rect) {
         self.settings_heading(page, "桌面浮窗");
         self.settings_switch(
@@ -670,6 +674,7 @@ impl VeltUi {
         );
     }
 
+    #[inline(never)]
     fn draw_monitoring_settings(&mut self, page: &mut Rect) {
         self.settings_heading(page, "监控");
         self.settings_segment(
@@ -735,6 +740,7 @@ impl VeltUi {
         self.draw_rule_settings(page);
     }
 
+    #[inline(never)]
     fn draw_system_settings(&mut self, page: &mut Rect, state: &AppState) {
         self.settings_heading(page, "版本与更新");
         self.draw_update_setting(page);
@@ -775,7 +781,7 @@ impl VeltUi {
             Rect::new(row.x + 16.0, row.y + 10.0, row.w - 32.0, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            self.theme.text_1,
+            &self.theme.text_1,
         );
         self.painter.draw_text(
             format_text(
@@ -788,7 +794,7 @@ impl VeltUi {
             Rect::new(row.x + 16.0, row.y + 30.0, row.w - 32.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            self.theme.text_2,
+            &self.theme.text_2,
         );
         self.label_buf = label;
         page.y += GROUP_GAP;
@@ -817,7 +823,7 @@ impl VeltUi {
                 Rect::new(row.x + 16.0, row.y, row.w - 32.0, row.h),
                 FontStyle::Body,
                 TextAlign::Left,
-                self.theme.text_2,
+                &self.theme.text_2,
             );
         } else {
             self.settings_button(
@@ -830,6 +836,7 @@ impl VeltUi {
         }
     }
 
+    #[inline(never)]
     fn draw_update_setting(&mut self, page: &mut Rect) {
         let t = self.theme;
         let (px, y, pw) = (page.x, page.y, page.w);
@@ -892,9 +899,9 @@ impl VeltUi {
         let upd_r0_h = Self::setting_seg_row_h(pw, upd_ctrl_w, 240.0);
         let upd_card_h = upd_r0_h;
         let upd_card = Rect::new(px, y, pw, upd_card_h);
-        self.painter.fill_rounded_rect(upd_card, 8.0, t.panel);
+        self.painter.fill_rounded_rect(upd_card, 8.0, &t.panel);
         self.painter
-            .stroke_rounded_rect(upd_card, 8.0, 1.0, t.border);
+            .stroke_rounded_rect(upd_card, 8.0, 1.0, &t.border);
 
         let uy = y;
         let upd_row = Rect::new(px, uy, pw, upd_r0_h);
@@ -909,14 +916,14 @@ impl VeltUi {
             Rect::new(upd_row.x + 16.0, upd_row.y + 10.0, upd_text_w, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            t.text_1,
+            &t.text_1,
         );
         self.painter.draw_text(
             upd_desc,
             Rect::new(upd_row.x + 16.0, upd_row.y + 30.0, upd_text_w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         let (mut ubx, uby) = if upd_stacked {
             (upd_row.x + 16.0, upd_row.y + 50.0)
@@ -939,37 +946,37 @@ impl VeltUi {
         match upd_btn_kind {
             1 => {
                 let br = Rect::new(ubx, uby, 84.0, 28.0);
-                self.painter.fill_rounded_rect(br, 7.0, t.subtle);
-                self.painter.stroke_rounded_rect(br, 7.0, 1.0, t.border);
+                self.painter.fill_rounded_rect(br, 7.0, &t.subtle);
+                self.painter.stroke_rounded_rect(br, 7.0, 1.0, &t.border);
                 self.painter.draw_text(
                     "检查中...",
                     br,
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.text_3,
+                    &t.text_3,
                 );
             }
             2 => {
                 let br = Rect::new(ubx, uby, 84.0, 28.0);
-                self.painter.fill_rounded_rect(br, 7.0, t.subtle);
-                self.painter.stroke_rounded_rect(br, 7.0, 1.0, t.border);
+                self.painter.fill_rounded_rect(br, 7.0, &t.subtle);
+                self.painter.stroke_rounded_rect(br, 7.0, 1.0, &t.border);
                 self.painter.draw_text(
                     "下载中...",
                     br,
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.text_3,
+                    &t.text_3,
                 );
             }
             3 => {
                 let br = Rect::new(ubx, uby, 84.0, 28.0);
-                self.painter.fill_rounded_rect(br, 7.0, t.accent_soft);
+                self.painter.fill_rounded_rect(br, 7.0, &t.accent_soft);
                 self.painter.draw_text(
                     "即将重启",
                     br,
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.accent,
+                    &t.accent,
                 );
             }
             4 => {
@@ -1021,6 +1028,7 @@ impl VeltUi {
         self.label_buf = label_buf;
     }
 
+    #[inline(never)]
     fn draw_ignored_process_settings(&mut self, page: &mut Rect) {
         let t = self.theme;
         let ignored_h = if self.leak_ignored_processes.is_empty() {
@@ -1035,7 +1043,7 @@ impl VeltUi {
             Rect::new(px + 16.0, ly, pw - 150.0, 42.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            t.text_1,
+            &t.text_1,
         );
         if !self.leak_ignored_processes.is_empty() {
             let restore_all_r = Rect::new(px + pw - 116.0, ly + 8.0, 100.0, 26.0);
@@ -1049,7 +1057,7 @@ impl VeltUi {
         }
         ly += 42.0;
         self.painter
-            .draw_line(px, ly + 0.5, px + pw, ly + 0.5, 1.0, t.border);
+            .draw_line(px, ly + 0.5, px + pw, ly + 0.5, 1.0, &t.border);
 
         if self.leak_ignored_processes.is_empty() {
             self.painter.draw_text(
@@ -1057,21 +1065,21 @@ impl VeltUi {
                 Rect::new(px, ly, pw, 44.0),
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_3,
+                &t.text_3,
             );
         } else {
             let ignored = std::mem::take(&mut self.leak_ignored_processes);
             for (idx, proc_name) in ignored.iter().enumerate() {
                 if idx > 0 {
                     self.painter
-                        .draw_line(px, ly + 0.5, px + pw, ly + 0.5, 1.0, t.border);
+                        .draw_line(px, ly + 0.5, px + pw, ly + 0.5, 1.0, &t.border);
                 }
                 self.painter.draw_text(
                     proc_name,
                     Rect::new(px + 16.0, ly, pw - 120.0, 42.0),
                     FontStyle::Mono,
                     TextAlign::Left,
-                    t.text_1,
+                    &t.text_1,
                 );
                 let restore_r = Rect::new(px + pw - 78.0, ly + 8.0, 62.0, 26.0);
                 self.draw_outline_btn(
@@ -1087,6 +1095,7 @@ impl VeltUi {
         }
     }
 
+    #[inline(never)]
     fn draw_rule_settings(&mut self, page: &mut Rect) {
         page.y += GROUP_GAP;
         self.settings_heading(page, "进程自动规则");
@@ -1102,8 +1111,8 @@ impl VeltUi {
         let add_bar_h = base_bar_h + if memory_rule { 44.0 } else { 0.0 };
         let card4_h = add_bar_h + rule_rows_h;
         let card4 = Rect::new(px, y, pw, card4_h);
-        self.painter.fill_rounded_rect(card4, 8.0, t.panel);
-        self.painter.stroke_rounded_rect(card4, 8.0, 1.0, t.border);
+        self.painter.fill_rounded_rect(card4, 8.0, &t.panel);
+        self.painter.stroke_rounded_rect(card4, 8.0, 1.0, &t.border);
 
         let add_bar = Rect::new(px, y, pw, add_bar_h);
         let inp_r = if add_bar_stacked {
@@ -1112,12 +1121,12 @@ impl VeltUi {
             Rect::new(add_bar.x + 14.0, add_bar.y + 13.0, pw - 270.0, 30.0)
         };
         let rule_focused = self.is_input_focused(FocusedInput::RuleInput);
-        self.painter.fill_rounded_rect(inp_r, 7.0, t.subtle);
+        self.painter.fill_rounded_rect(inp_r, 7.0, &t.subtle);
         self.painter.stroke_rounded_rect(
             inp_r,
             7.0,
             1.0,
-            if rule_focused { t.ink } else { t.border },
+            &if rule_focused { t.ink } else { t.border },
         );
         self.draw_text_with_caret(
             &self.rule_input,
@@ -1157,14 +1166,14 @@ impl VeltUi {
                 Rect::new(px + 14.0, input.y, 94.0, 30.0),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_2,
+                &t.text_2,
             );
-            self.painter.fill_rounded_rect(input, 7.0, t.subtle);
+            self.painter.fill_rounded_rect(input, 7.0, &t.subtle);
             self.painter.stroke_rounded_rect(
                 input,
                 7.0,
                 1.0,
-                if focused { t.ink } else { t.border },
+                &if focused { t.ink } else { t.border },
             );
             self.draw_text_with_caret(
                 &self.rule_memory_input,
@@ -1187,7 +1196,7 @@ impl VeltUi {
             px + pw,
             y + add_bar_h + 0.5,
             1.0,
-            t.border,
+            &t.border,
         );
 
         let mut ry = y + add_bar_h;
@@ -1197,7 +1206,7 @@ impl VeltUi {
                 Rect::new(px, ry, pw, row_h),
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_3,
+                &t.text_3,
             );
             ry += row_h;
         } else {
@@ -1210,7 +1219,7 @@ impl VeltUi {
                 if ry + row_h >= body.y && ry <= body.y + body.h {
                     if idx > 0 {
                         self.painter
-                            .draw_line(px, ry + 0.5, px + pw, ry + 0.5, 1.0, t.border);
+                            .draw_line(px, ry + 0.5, px + pw, ry + 0.5, 1.0, &t.border);
                     }
                     self.painter.draw_text(
                         &rule.process_pattern,
@@ -1222,7 +1231,7 @@ impl VeltUi {
                         ),
                         FontStyle::Mono,
                         TextAlign::Left,
-                        t.text_1,
+                        &t.text_1,
                     );
                     match rule.action {
                         RuleAction::EcoQoS(on) => {
@@ -1244,7 +1253,7 @@ impl VeltUi {
                         },
                         FontStyle::Small,
                         TextAlign::Left,
-                        t.text_2,
+                        &t.text_2,
                     );
                     self.draw_pill_switch(
                         Rect::new(px + pw - 92.0, ry + (row_h - 18.0) * 0.5, 32.0, 18.0),
@@ -1257,7 +1266,7 @@ impl VeltUi {
                         del_r,
                         FontStyle::Small,
                         TextAlign::Right,
-                        t.danger,
+                        &t.danger,
                     );
                     self.hit_regions.push(HitRegion {
                         rect: del_r,
@@ -1324,14 +1333,14 @@ impl VeltUi {
             Rect::new(row.x + 16.0, row.y + 10.0, row.w - 32.0, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            t.text_1,
+            &t.text_1,
         );
         self.painter.draw_text(
             "选择预设强调色或自定义颜色",
             Rect::new(row.x + 16.0, row.y + 30.0, row.w - 32.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_2,
+            &t.text_2,
         );
 
         let custom_dot = if let Some(hex) = self.custom_accent_hex {
@@ -1428,16 +1437,16 @@ impl VeltUi {
                 !self.any_overlay_open() && pr.contains(self.hover_pos.0, self.hover_pos.1);
 
             if active {
-                self.painter.fill_rounded_rect(pr, 14.0, t.accent_soft);
-                self.painter.stroke_rounded_rect(pr, 14.0, 1.5, t.accent);
+                self.painter.fill_rounded_rect(pr, 14.0, &t.accent_soft);
+                self.painter.stroke_rounded_rect(pr, 14.0, 1.5, &t.accent);
             } else {
                 self.painter
-                    .fill_rounded_rect(pr, 14.0, if hovered { t.hover } else { t.subtle });
+                    .fill_rounded_rect(pr, 14.0, &if hovered { t.hover } else { t.subtle });
                 self.painter.stroke_rounded_rect(
                     pr,
                     14.0,
                     1.0,
-                    if hovered { t.border_strong } else { t.border },
+                    &if hovered { t.border_strong } else { t.border },
                 );
             }
 
@@ -1469,18 +1478,18 @@ impl VeltUi {
                     a: 1.0,
                 };
                 self.painter
-                    .fill_circle(dot_cx - 2.3, dot_cy - 2.3, 2.2, c1);
+                    .fill_circle(dot_cx - 2.3, dot_cy - 2.3, 2.2, &c1);
                 self.painter
-                    .fill_circle(dot_cx + 2.3, dot_cy - 2.3, 2.2, c2);
+                    .fill_circle(dot_cx + 2.3, dot_cy - 2.3, 2.2, &c2);
                 self.painter
-                    .fill_circle(dot_cx - 2.3, dot_cy + 2.3, 2.2, c3);
+                    .fill_circle(dot_cx - 2.3, dot_cy + 2.3, 2.2, &c3);
                 self.painter
-                    .fill_circle(dot_cx + 2.3, dot_cy + 2.3, 2.2, c4);
+                    .fill_circle(dot_cx + 2.3, dot_cy + 2.3, 2.2, &c4);
             } else {
-                self.painter.fill_circle(dot_cx, dot_cy, 4.8, dot_col);
+                self.painter.fill_circle(dot_cx, dot_cy, 4.8, &dot_col);
                 if variant == AccentColor::Mono {
                     self.painter
-                        .fill_circle(dot_cx + 1.5, dot_cy, 2.2, t.ink_inv);
+                        .fill_circle(dot_cx + 1.5, dot_cy, 2.2, &t.ink_inv);
                 }
             }
 
@@ -1493,7 +1502,7 @@ impl VeltUi {
                     FontStyle::Small
                 },
                 TextAlign::Left,
-                if active { t.text_1 } else { t.text_2 },
+                &if active { t.text_1 } else { t.text_2 },
             );
             self.hit_regions.push(HitRegion {
                 rect: pr,
@@ -1523,14 +1532,14 @@ impl VeltUi {
             Rect::new(row.x + 16.0, row.y + 10.0, text_w, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            t.text_1,
+            &t.text_1,
         );
         self.painter.draw_text(
             desc,
             Rect::new(row.x + 16.0, row.y + 30.0, text_w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_2,
+            &t.text_2,
         );
 
         let seg_r = if stacked {
@@ -1538,19 +1547,19 @@ impl VeltUi {
         } else {
             Rect::new(row.x + row.w - 16.0 - seg_w, row.y + 16.0, seg_w, 26.0)
         };
-        self.painter.fill_rounded_rect(seg_r, 7.0, t.track);
+        self.painter.fill_rounded_rect(seg_r, 7.0, &t.track);
         let btn_w = (seg_r.w - 4.0) / options.len().max(1) as f32;
         for (i, (lbl, active, action)) in options.iter().enumerate() {
             let br = Rect::new(seg_r.x + 2.0 + i as f32 * btn_w, seg_r.y + 2.0, btn_w, 22.0);
             if *active {
-                self.painter.fill_rounded_rect(br, 5.0, t.surface);
+                self.painter.fill_rounded_rect(br, 5.0, &t.surface);
             }
             self.painter.draw_text(
                 lbl,
                 br,
                 FontStyle::Small,
                 TextAlign::Center,
-                if *active { t.text_1 } else { t.text_2 },
+                &if *active { t.text_1 } else { t.text_2 },
             );
             self.hit_regions.push(HitRegion {
                 rect: br,
@@ -1573,14 +1582,14 @@ impl VeltUi {
             Rect::new(row.x + 16.0, row.y + 10.0, row.w - 80.0, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            t.text_1,
+            &t.text_1,
         );
         self.painter.draw_text(
             desc,
             Rect::new(row.x + 16.0, row.y + 30.0, row.w - 80.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_2,
+            &t.text_2,
         );
         self.draw_pill_switch(
             Rect::new(row.x + row.w - 48.0, row.y + 20.0, 32.0, 18.0),

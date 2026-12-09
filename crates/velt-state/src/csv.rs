@@ -1,6 +1,7 @@
 //! RFC 4180 CSV formatting with UTF-8 BOM and row-detail helpers.
 
 use std::fmt::Write;
+use velt_core::Fixed;
 use velt_core::{
     ListeningPort, PortProtocol, ServiceInfo, ServiceStartType, ServiceStatus, StartupItem,
     StartupSource,
@@ -55,11 +56,11 @@ fn push_csv_row(out: &mut String, fields: &[&str]) {
 }
 
 fn format_bytes_mb(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    format!("{:.1} MB", Fixed::new(bytes as f64 / (1024.0 * 1024.0)))
 }
 
 fn format_rate_mb_s(bps: u64) -> String {
-    format!("{:.2} MB/s", bps as f64 / (1024.0 * 1024.0))
+    format!("{:.2} MB/s", Fixed::new(bps as f64 / (1024.0 * 1024.0)))
 }
 
 pub fn format_process_row_detail(row: &ProcessRow) -> String {
@@ -72,11 +73,11 @@ pub fn format_process_row_detail(row: &ProcessRow) -> String {
         row.name,
         row.pid,
         status,
-        row.cpu_percent,
-        row.gpu_percent,
-        mem_mb,
-        disk_mb,
-        net_mb,
+        Fixed::new(row.cpu_percent),
+        Fixed::new(row.gpu_percent),
+        Fixed::new(mem_mb),
+        Fixed::new(disk_mb),
+        Fixed::new(net_mb),
         row.threads,
         row.handles
     )
@@ -198,11 +199,11 @@ pub fn export_processes_csv(items: &[ProcessListItem], cols: ProcessCsvColumns) 
             fields.push(r.status_label().unwrap_or("运行中").to_owned());
         }
         buf.clear();
-        let _ = write!(buf, "{:.1}%", r.cpu_percent);
+        let _ = write!(buf, "{:.1}%", Fixed::new(r.cpu_percent));
         fields.push(buf.clone());
         if cols.show_gpu {
             buf.clear();
-            let _ = write!(buf, "{:.1}%", r.gpu_percent);
+            let _ = write!(buf, "{:.1}%", Fixed::new(r.gpu_percent));
             fields.push(buf.clone());
         }
         fields.push(format_bytes_mb(r.memory_bytes));

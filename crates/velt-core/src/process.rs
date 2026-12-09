@@ -3,7 +3,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -474,13 +473,7 @@ pub fn attach_debugger_for_instance(pid: u32, created: Option<i64>) -> Result<()
     let template = query_aedebug_command().ok_or(CoreError::NotFound)?;
     let (exe, args) =
         format_aedebug_command(&template, pid).ok_or(CoreError::Win32(ERROR_INVALID_DATA.0))?;
-    let mut cmd = std::process::Command::new(&exe);
-    if !args.is_empty() {
-        cmd.raw_arg(&args);
-    }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(2) as u32))
+    shell_execute(&exe, &args, false)
 }
 
 pub fn suspend_process(pid: u32) -> Result<(), CoreError> {
@@ -977,6 +970,13 @@ pub fn run_new_task(command: &str, as_admin: bool) -> Result<(), CoreError> {
     if !as_admin && current_token_elevated()? {
         return shell_execute_unelevated(&file, &args);
     }
+    shell_execute(&file, &args, as_admin)
+}
+
+fn shell_execute(file: &str, args: &str, as_admin: bool) -> Result<(), CoreError> {
+    if file.contains('\0') || args.contains('\0') {
+        return Err(CoreError::Win32(ERROR_INVALID_PARAMETER.0));
+    }
     let file_w: Vec<u16> = file.encode_utf16().chain(std::iter::once(0)).collect();
     let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
     let verb = if as_admin { w!("runas") } else { w!("open") };
@@ -1060,8 +1060,7 @@ pub fn restart_explorer(pids: &[u32]) -> Result<(), CoreError> {
     if let Some(token) = token {
         start_explorer_with_token(HANDLE(token.as_raw_handle()), &path)
     } else {
-        std::process::Command::new(&path)
-            .spawn()
+        crate::native_process::spawn(Path::new(&path), &[], PROCESS_CREATION_FLAGS(0), None)
             .map(|_| ())
             .map_err(crate::registry::io_error)
     }

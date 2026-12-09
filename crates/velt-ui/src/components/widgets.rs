@@ -11,11 +11,12 @@ use crate::{HitRegion, UiAction, fade_color, lerp_color};
 /// Draws an expand/collapse chevron vector icon via the painter.
 #[inline]
 pub fn draw_chevron(painter: &Painter, rect: Rect, expanded: bool, color: D2D1_COLOR_F) {
-    painter.draw_chevron(rect, expanded, color);
+    painter.draw_chevron(rect, expanded, &color);
 }
 
 /// Draws a rounded card container and returns the inner `body` rectangle.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub fn draw_card(
     painter: &Painter,
     rect: Rect,
@@ -25,8 +26,7 @@ pub fn draw_card(
     pad_x: f32,
     pad_y: f32,
 ) -> Rect {
-    painter.fill_rounded_rect(rect, radius, bg);
-    painter.stroke_rounded_rect(rect, radius, 1.0, border);
+    draw_card_frame(painter, rect, radius, bg, border);
     Rect::new(
         rect.x + pad_x,
         rect.y + pad_y,
@@ -35,19 +35,73 @@ pub fn draw_card(
     )
 }
 
+/// Draws a rounded surface with a one-pixel border.
+#[inline(never)]
+pub(crate) fn draw_card_frame(
+    painter: &Painter,
+    rect: Rect,
+    radius: f32,
+    bg: D2D1_COLOR_F,
+    border: D2D1_COLOR_F,
+) {
+    painter.fill_rounded_rect(rect, radius, &bg);
+    painter.stroke_rounded_rect(rect, radius, 1.0, &border);
+}
+
+#[inline(never)]
+pub(crate) fn draw_modal_card(
+    painter: &Painter,
+    theme: &Theme,
+    hit_regions: &mut Vec<HitRegion>,
+    screen: Rect,
+    size: (f32, f32),
+    opacity: f32,
+    dismiss: UiAction,
+) -> Rect {
+    let (width, height) = size;
+    painter.fill_rect(
+        screen,
+        &D2D1_COLOR_F {
+            r: 0.06,
+            g: 0.09,
+            b: 0.16,
+            a: opacity,
+        },
+    );
+    hit_regions.push(HitRegion {
+        rect: screen,
+        action: dismiss,
+    });
+    let card = Rect::new(
+        (screen.w - width) * 0.5,
+        (screen.h - height) * 0.5,
+        width,
+        height,
+    );
+    painter.draw_shadow_rounded_rect(card, 12.0, 1.0);
+    draw_card_frame(painter, card, 12.0, theme.surface, theme.border_strong);
+    hit_regions.push(HitRegion {
+        rect: card,
+        action: UiAction::None,
+    });
+    card
+}
+
 /// Draws a compact outlined monospace badge.
-pub fn draw_mini_badge(painter: &Painter, theme: Theme, rect: Rect, text: &str) {
-    painter.stroke_rounded_rect(rect, 5.0, 1.0, theme.border_strong);
+#[inline(never)]
+pub fn draw_mini_badge(painter: &Painter, theme: &Theme, rect: Rect, text: &str) {
+    painter.stroke_rounded_rect(rect, 5.0, 1.0, &theme.border_strong);
     painter.draw_text(
         text,
         rect,
         FontStyle::SmallMono,
         TextAlign::Center,
-        theme.text_2,
+        &theme.text_2,
     );
 }
 
 /// Draws a filled pill/capsule badge with optional border.
+#[inline(never)]
 pub fn draw_pill_badge(
     painter: &Painter,
     rect: Rect,
@@ -58,17 +112,18 @@ pub fn draw_pill_badge(
     font: FontStyle,
 ) {
     let radius = (rect.h * 0.5).max(4.0);
-    painter.fill_rounded_rect(rect, radius, bg);
+    painter.fill_rounded_rect(rect, radius, &bg);
     if let Some(stroke) = border {
-        painter.stroke_rounded_rect(rect, radius, 1.0, stroke);
+        painter.stroke_rounded_rect(rect, radius, 1.0, &stroke);
     }
-    painter.draw_text(text, rect, font, TextAlign::Center, fg);
+    painter.draw_text(text, rect, font, TextAlign::Center, &fg);
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub(crate) fn draw_outline_btn(
     painter: &Painter,
-    theme: Theme,
+    theme: &Theme,
     hover_pos: (f32, f32),
     mouse_down: bool,
     hit_regions: &mut Vec<HitRegion>,
@@ -84,17 +139,17 @@ pub(crate) fn draw_outline_btn(
     let hovered = allow_hover && rect.contains(hover_pos.0, hover_pos.1);
     let pressed = hovered && mouse_down;
     if pressed {
-        painter.fill_rounded_rect(rect, 6.0, fade_color(theme.selected, alpha));
+        painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.selected, alpha));
     } else if active {
-        painter.fill_rounded_rect(rect, 6.0, fade_color(theme.accent_soft, alpha));
+        painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.accent_soft, alpha));
     } else if hovered {
-        painter.fill_rounded_rect(rect, 6.0, fade_color(theme.hover, alpha));
+        painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.hover, alpha));
     }
     painter.stroke_rounded_rect(
         rect,
         6.0,
         1.0,
-        fade_color(
+        &fade_color(
             if active || hovered {
                 theme.accent
             } else {
@@ -108,7 +163,7 @@ pub(crate) fn draw_outline_btn(
         rect,
         font,
         TextAlign::Center,
-        fade_color(
+        &fade_color(
             if danger && hovered {
                 theme.danger
             } else if active || hovered {
@@ -123,9 +178,10 @@ pub(crate) fn draw_outline_btn(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub(crate) fn draw_primary_btn(
     painter: &Painter,
-    theme: Theme,
+    theme: &Theme,
     hover_pos: (f32, f32),
     mouse_down: bool,
     hit_regions: &mut Vec<HitRegion>,
@@ -144,21 +200,22 @@ pub(crate) fn draw_primary_btn(
     } else {
         bg.a *= alpha;
     }
-    painter.fill_rounded_rect(rect, 6.0, bg);
+    painter.fill_rounded_rect(rect, 6.0, &bg);
     painter.draw_text(
         label,
         rect,
         FontStyle::Small,
         TextAlign::Center,
-        fade_color(theme.accent_inv, alpha),
+        &fade_color(theme.accent_inv, alpha),
     );
     hit_regions.push(HitRegion { rect, action });
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub(crate) fn draw_segmented_two(
     painter: &Painter,
-    theme: Theme,
+    theme: &Theme,
     hover_pos: (f32, f32),
     allow_hover: bool,
     hit_regions: &mut Vec<HitRegion>,
@@ -188,8 +245,8 @@ pub(crate) fn draw_segmented_two(
         seg_h,
     );
 
-    painter.fill_rounded_rect(track_r, 7.0, theme.track);
-    painter.stroke_rounded_rect(track_r, 7.0, 1.0, theme.border);
+    painter.fill_rounded_rect(track_r, 7.0, &theme.track);
+    painter.stroke_rounded_rect(track_r, 7.0, 1.0, &theme.border);
 
     let clamped = anim_t.clamp(0.0, 1.0);
     let thumb_r = Rect::new(
@@ -202,12 +259,12 @@ pub(crate) fn draw_segmented_two(
     for (seg_r, active) in [(seg1_r, first_active), (seg2_r, !first_active)] {
         let hovered = allow_hover && seg_r.contains(hover_pos.0, hover_pos.1);
         if !active && hovered {
-            painter.fill_rounded_rect(seg_r, 5.0, theme.hover);
+            painter.fill_rounded_rect(seg_r, 5.0, &theme.hover);
         }
     }
 
-    painter.fill_rounded_rect(thumb_r, 5.0, theme.surface);
-    painter.stroke_rounded_rect(thumb_r, 5.0, 1.0, theme.border);
+    painter.fill_rounded_rect(thumb_r, 5.0, &theme.surface);
+    painter.stroke_rounded_rect(thumb_r, 5.0, 1.0, &theme.border);
 
     for (seg_r, label, active, action) in [
         (seg1_r, first_label, first_active, first_action),
@@ -218,7 +275,7 @@ pub(crate) fn draw_segmented_two(
             seg_r,
             FontStyle::Small,
             TextAlign::Center,
-            if active { theme.text_1 } else { theme.text_2 },
+            &if active { theme.text_1 } else { theme.text_2 },
         );
         hit_regions.push(HitRegion {
             rect: seg_r,
@@ -227,9 +284,10 @@ pub(crate) fn draw_segmented_two(
     }
 }
 
+#[inline(never)]
 pub(crate) fn draw_pill_switch(
     painter: &Painter,
-    theme: Theme,
+    theme: &Theme,
     hit_regions: &mut Vec<HitRegion>,
     sw_r: Rect,
     pos: f32,
@@ -238,19 +296,20 @@ pub(crate) fn draw_pill_switch(
     let pos = pos.clamp(0.0, 1.0);
     let track_col = lerp_color(theme.border_strong, theme.accent, pos);
     let knob_col = lerp_color(theme.ink_inv, theme.accent_inv, pos);
-    painter.fill_rounded_rect(sw_r, 9.0, track_col);
+    painter.fill_rounded_rect(sw_r, 9.0, &track_col);
     let knob_x = sw_r.x + 9.0 + 14.0 * pos;
-    painter.fill_circle(knob_x, sw_r.y + 9.0, 7.0, knob_col);
+    painter.fill_circle(knob_x, sw_r.y + 9.0, 7.0, &knob_col);
     hit_regions.push(HitRegion { rect: sw_r, action });
 }
 
-pub fn draw_kv(painter: &Painter, theme: Theme, r: Rect, k: &str, v: &str, mono: bool) {
+#[inline(never)]
+pub fn draw_kv(painter: &Painter, theme: &Theme, r: Rect, k: &str, v: &str, mono: bool) {
     painter.draw_text(
         k,
         Rect::new(r.x, r.y, r.w, 14.0),
         FontStyle::Small,
         TextAlign::Left,
-        theme.text_3,
+        &theme.text_3,
     );
     painter.draw_text(
         v,
@@ -261,14 +320,14 @@ pub fn draw_kv(painter: &Painter, theme: Theme, r: Rect, k: &str, v: &str, mono:
             FontStyle::Small
         },
         TextAlign::Left,
-        theme.text_1,
+        &theme.text_1,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_with_caret_sel(
     painter: &Painter,
-    theme: Theme,
+    theme: &Theme,
     text_selected_all: bool,
     window_focused: bool,
     caret_visible: bool,
@@ -296,7 +355,7 @@ pub fn draw_text_with_caret_sel(
                 rect,
                 style,
                 TextAlign::Left,
-                fade_color(theme.text_3, alpha),
+                &fade_color(theme.text_3, alpha),
             );
         }
     } else {
@@ -347,7 +406,7 @@ pub fn draw_text_with_caret_sel(
                     sel_h,
                 ),
                 3.0,
-                fade_color(theme.accent, sel_a * alpha),
+                &fade_color(theme.accent, sel_a * alpha),
             );
         }
         painter.draw_text(
@@ -355,7 +414,7 @@ pub fn draw_text_with_caret_sel(
             text_rect,
             style,
             TextAlign::Left,
-            fade_color(theme.text_1, alpha),
+            &fade_color(theme.text_1, alpha),
         );
     }
     if search_state.is_some() {
@@ -381,7 +440,7 @@ pub fn draw_text_with_caret_sel(
         if window_focused && caret_visible && !has_nonempty_sel {
             painter.fill_rect(
                 Rect::new(caret_x, caret_y, 1.5, caret_h),
-                fade_color(theme.ink, alpha),
+                &fade_color(theme.ink, alpha),
             );
         }
     }

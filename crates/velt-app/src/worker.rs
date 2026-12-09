@@ -23,7 +23,7 @@ impl<Q: Send + 'static, R: Send + 'static> QueryWorker<Q, R> {
         let epoch = generation.clone();
         std::thread::Builder::new()
             .name("velt-query".into())
-            .spawn(move || {
+            .spawn(Box::new(move || {
                 while rx.recv().is_ok() {
                     let request = input.lock().ok().and_then(|mut slot| slot.take());
                     let Some((id, request)) = request else {
@@ -39,7 +39,7 @@ impl<Q: Send + 'static, R: Send + 'static> QueryWorker<Q, R> {
                         notify();
                     }
                 }
-            })?;
+            }) as Box<dyn FnOnce() + Send>)?;
         Ok(Self {
             wake,
             pending,

@@ -766,7 +766,7 @@ fn resolve_disk_file_handle_path(source_proc: HANDLE, remote_handle: usize) -> F
     let (tx, rx) = mpsc::channel();
     let spawned = thread::Builder::new()
         .name("velt-file-path".into())
-        .spawn(move || {
+        .spawn(Box::new(move || {
             let _permit = permit;
             let mut buf = [0u16; 1024];
             // SAFETY: owned_dup stays alive inside this worker thread for the duration of GetFinalPathNameByHandleW.
@@ -785,7 +785,7 @@ fn resolve_disk_file_handle_path(source_proc: HANDLE, remote_handle: usize) -> F
             };
             drop(owned_dup);
             let _ = tx.send(path);
-        });
+        }) as Box<dyn FnOnce() + Send>);
     if spawned.is_err() {
         return FileProbeResult::Failed;
     }

@@ -615,7 +615,7 @@ impl ProcessWatchWriter {
         let shared = pending.clone();
         let thread = std::thread::Builder::new()
             .name("velt-watch-save".into())
-            .spawn(move || {
+            .spawn(Box::new(move || {
                 let (lock, ready) = &*shared;
                 loop {
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -630,7 +630,7 @@ impl ProcessWatchWriter {
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                     state.error = result.err();
                 }
-            })?;
+            }) as Box<dyn FnOnce() + Send>)?;
         Ok(Self {
             pending,
             thread: Some(thread),

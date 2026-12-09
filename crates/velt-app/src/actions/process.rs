@@ -242,7 +242,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let raw_hwnd = hwnd.0 as isize;
             let spawned = std::thread::Builder::new()
                 .name("velt-minidump".into())
-                .spawn(move || {
+                .spawn(Box::new(move || {
                     let path = default_minidump_path(&name, pid);
                     let msg = match write_minidump_for_instance(pid, Some(created), &path) {
                         Ok(()) => format!("已生成转储: {}", path.display()),
@@ -252,7 +252,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         *g = Some(msg);
                     }
                     post_snapshot_ready(raw_hwnd);
-                });
+                }) as Box<dyn FnOnce() + Send>);
             if let Err(error) = spawned
                 && let Some(ui) = &mut app.ui
             {

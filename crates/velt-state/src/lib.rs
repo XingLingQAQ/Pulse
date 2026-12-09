@@ -489,7 +489,7 @@ impl CollectorLoop {
         let mut interval = Duration::from_millis(interval_ms.max(100));
         let thread = thread::Builder::new()
             .name("velt-collector".to_owned())
-            .spawn(move || {
+            .spawn(Box::new(move || {
                 let Ok(mut collector) = SystemCollector::new_fast() else {
                     return;
                 };
@@ -569,7 +569,7 @@ impl CollectorLoop {
                         }
                     }
                 }
-            })
+            }) as Box<dyn FnOnce() + Send>)
             .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(8) as u32))?;
         Ok(Self {
             command_sender,
@@ -1493,87 +1493,66 @@ impl AppState {
     }
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum TextSortKey {
+    Ascending(String),
+    Descending(std::cmp::Reverse<String>),
+}
+
+#[inline(never)]
 fn sort_rows(rows: &mut [ProcessRow], sort: SortColumn, asc: bool) {
-    match sort {
-        SortColumn::Memory => rows.sort_unstable_by(|a, b| {
-            let cmp = a.memory_bytes.cmp(&b.memory_bytes);
-            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
-        }),
-        SortColumn::Cpu => rows.sort_unstable_by(|a, b| {
-            let cmp = a.cpu_percent.total_cmp(&b.cpu_percent);
-            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
-        }),
-        SortColumn::Gpu => rows.sort_unstable_by(|a, b| {
-            let cmp = a.gpu_percent.total_cmp(&b.gpu_percent);
-            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
-        }),
-        SortColumn::Disk => rows.sort_unstable_by(|a, b| {
-            let cmp = a.disk_bytes_per_sec.cmp(&b.disk_bytes_per_sec);
-            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
-        }),
-        SortColumn::Net => rows.sort_unstable_by(|a, b| {
-            let cmp = a.net_bps.cmp(&b.net_bps);
-            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
-        }),
-        SortColumn::Threads => rows.sort_unstable_by(|a, b| {
-            let cmp = a.threads.cmp(&b.threads).then(a.handles.cmp(&b.handles));
-            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
-        }),
-        SortColumn::Pid => rows.sort_unstable_by(|a, b| {
-            let cmp = a.pid.cmp(&b.pid);
-            if asc { cmp } else { cmp.reverse() }
-        }),
-        SortColumn::Status => rows.sort_unstable_by(|a, b| {
-            let cmp = a
+    if matches!(
+        sort,
+        SortColumn::Name | SortColumn::User | SortColumn::Description
+    ) {
+        rows.sort_by_cached_key(|row| {
+            let text = match sort {
+                SortColumn::Name => row.name.as_str(),
+                SortColumn::User => row.user.as_ref(),
+                _ => row.desc.as_ref(),
+            }
+            .to_lowercase();
+            let key = if asc {
+                TextSortKey::Ascending(text)
+            } else {
+                TextSortKey::Descending(std::cmp::Reverse(text))
+            };
+            (key, row.pid)
+        });
+        return;
+    }
+
+    rows.sort_unstable_by(|a, b| {
+        let cmp = match sort {
+            SortColumn::Memory => a.memory_bytes.cmp(&b.memory_bytes),
+            SortColumn::Cpu => a.cpu_percent.total_cmp(&b.cpu_percent),
+            SortColumn::Gpu => a.gpu_percent.total_cmp(&b.gpu_percent),
+            SortColumn::Disk => a.disk_bytes_per_sec.cmp(&b.disk_bytes_per_sec),
+            SortColumn::Net => a.net_bps.cmp(&b.net_bps),
+            SortColumn::Threads => a.threads.cmp(&b.threads).then(a.handles.cmp(&b.handles)),
+            SortColumn::Pid => a.pid.cmp(&b.pid),
+            SortColumn::Status => a
                 .status_label()
                 .unwrap_or("")
-                .cmp(b.status_label().unwrap_or(""));
-            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
-        }),
-        SortColumn::Port => rows.sort_unstable_by(|a, b| {
-            let ord = match (a.primary_port, b.primary_port) {
-                (Some(pa), Some(pb)) => {
-                    let cmp = pa.cmp(&pb);
-                    if asc { cmp } else { cmp.reverse() }
+                .cmp(b.status_label().unwrap_or("")),
+            SortColumn::Port => match (a.primary_port, b.primary_port) {
+                (Some(pa), Some(pb)) => pa.cmp(&pb),
+                // Missing ports stay last in both directions.
+                _ => {
+                    return b
+                        .primary_port
+                        .is_some()
+                        .cmp(&a.primary_port.is_some())
+                        .then(a.pid.cmp(&b.pid));
                 }
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            };
-            ord.then(a.pid.cmp(&b.pid))
-        }),
-        SortColumn::Name => {
-            if asc {
-                rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.pid));
-            } else {
-                rows.sort_by_cached_key(|row| {
-                    (std::cmp::Reverse(row.name.to_lowercase()), row.pid)
-                });
+            },
+            SortColumn::Arch => a.arch.cmp(&b.arch),
+            SortColumn::Name | SortColumn::User | SortColumn::Description => {
+                std::cmp::Ordering::Equal
             }
-        }
-        SortColumn::User => {
-            if asc {
-                rows.sort_by_cached_key(|row| (row.user.to_lowercase(), row.pid));
-            } else {
-                rows.sort_by_cached_key(|row| {
-                    (std::cmp::Reverse(row.user.to_lowercase()), row.pid)
-                });
-            }
-        }
-        SortColumn::Arch => rows.sort_unstable_by(|a, b| {
-            let cmp = a.arch.cmp(&b.arch);
-            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
-        }),
-        SortColumn::Description => {
-            if asc {
-                rows.sort_by_cached_key(|row| (row.desc.to_lowercase(), row.pid));
-            } else {
-                rows.sort_by_cached_key(|row| {
-                    (std::cmp::Reverse(row.desc.to_lowercase()), row.pid)
-                });
-            }
-        }
-    }
+        };
+        (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
+    });
 }
 
 fn tree_rows(rows: Vec<ProcessRow>) -> Vec<ProcessRow> {

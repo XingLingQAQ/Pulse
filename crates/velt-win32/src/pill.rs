@@ -740,7 +740,7 @@ fn cached_taskbar_uia_intervals(
     if should_spawn {
         let spawned = std::thread::Builder::new()
             .name("velt-taskbar-uia".to_string())
-            .spawn(move || {
+            .spawn(Box::new(move || {
                 let tray = HWND(tray_raw as *mut c_void);
                 let mut notify_copy = notify_seed;
                 let detected = query_taskbar_uia_intervals(tray, tray_rect, &mut notify_copy);
@@ -755,7 +755,7 @@ fn cached_taskbar_uia_intervals(
                     cache.last_query = Some(Instant::now());
                 }
                 cache.in_flight = false;
-            });
+            }) as Box<dyn FnOnce() + Send>);
         if spawned.is_err() {
             TASKBAR_UIA_CACHE
                 .lock()

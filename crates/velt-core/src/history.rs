@@ -398,9 +398,9 @@ impl HistoryStore {
             return;
         };
         let bytes = self.encode();
-        std::thread::spawn(move || {
+        std::thread::spawn(Box::new(move || {
             let _ = crate::atomic_write_file(&path, &bytes);
-        });
+        }) as Box<dyn FnOnce() + Send>);
     }
 
     pub fn save(&self) {

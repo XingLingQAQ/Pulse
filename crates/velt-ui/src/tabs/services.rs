@@ -9,6 +9,7 @@ use velt_core::{ServiceStartType, ServiceStatus};
 use velt_state::AppState;
 
 impl VeltUi {
+    #[inline(never)]
     pub(crate) fn draw_services_tab(&mut self, r: Rect, state: &AppState) {
         let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
@@ -50,7 +51,7 @@ impl VeltUi {
             Rect::new(export_btn.x - 132.0, r.y + 18.0, 120.0, 20.0),
             FontStyle::SmallMono,
             TextAlign::Right,
-            t.text_3,
+            &t.text_3,
         );
         self.draw_outline_btn(
             export_btn,
@@ -76,7 +77,7 @@ impl VeltUi {
             Rect::new(hdr.x + 12.0, hdr.y, (name_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         let c0 = ColSide {
             col_idx: 0,
@@ -97,7 +98,7 @@ impl VeltUi {
             Rect::new(cx, hdr.y, pid_w, hdr.h),
             FontStyle::SmallMono,
             TextAlign::Center,
-            t.text_3,
+            &t.text_3,
         );
         cx += pid_w;
         self.push_col_divider(cx, hdr, 2, Some(c1), None);
@@ -106,7 +107,7 @@ impl VeltUi {
             Rect::new(cx + 12.0, hdr.y, (desc_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         cx += desc_w;
         self.draw_static_col_divider(cx, hdr);
@@ -115,7 +116,7 @@ impl VeltUi {
             Rect::new(cx, hdr.y, st_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            &t.text_3,
         );
         cx += st_w;
         self.draw_static_col_divider(cx, hdr);
@@ -124,7 +125,7 @@ impl VeltUi {
             Rect::new(cx, hdr.y, type_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            &t.text_3,
         );
         cx += type_w;
         self.draw_static_col_divider(cx, hdr);
@@ -133,7 +134,7 @@ impl VeltUi {
             Rect::new(cx, hdr.y, act_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            &t.text_3,
         );
 
         let list_y = body.y + COLHDR_H;
@@ -162,13 +163,13 @@ impl VeltUi {
             let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
             let ctx_selected = self.is_context_service(&s.name);
             if ctx_selected {
-                self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+                self.painter.fill_rounded_rect(rr, 8.0, &t.selected);
                 self.draw_row_accent(rr);
             } else if !self.run_modal_open
                 && !self.context_menu.open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1)
             {
-                self.painter.fill_rounded_rect(rr, 8.0, t.hover);
+                self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
             }
 
             let mut vx = rr.x + 10.0;
@@ -177,7 +178,7 @@ impl VeltUi {
                 Rect::new(vx + 12.0, rr.y, (name_w - 18.0).max(20.0), rr.h),
                 FontStyle::Mono,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
             vx += name_w;
             let pid_str = if let Some(pid) = s.pid {
@@ -190,7 +191,7 @@ impl VeltUi {
                 Rect::new(vx, rr.y, pid_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Center,
-                t.text_3,
+                &t.text_3,
             );
             vx += pid_w;
             let desc = if !s.display_name.is_empty() {
@@ -203,7 +204,7 @@ impl VeltUi {
                 Rect::new(vx + 12.0, rr.y, desc_w - 20.0, rr.h),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_2,
+                &t.text_2,
             );
             vx += desc_w;
 
@@ -234,7 +235,7 @@ impl VeltUi {
                 Rect::new(vx, rr.y, type_w, rr.h),
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_3,
+                &t.text_3,
             );
             vx += type_w;
 
@@ -247,14 +248,14 @@ impl VeltUi {
                 toggle_r,
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_2,
+                &t.text_2,
             );
             self.painter.draw_text(
                 "重启",
                 restart_r,
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_2,
+                &t.text_2,
             );
             let name_key = self
                 .service_name_keys

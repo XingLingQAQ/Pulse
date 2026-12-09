@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use velt_core::Fixed;
 use worker::QueryWorker;
 
 use velt_core::{
@@ -523,7 +524,7 @@ impl PillHandler for AppPillHandler {
                 )
             };
             if let Some(guard) = CleanInFlightGuard::try_acquire(&clean_in_flight) {
-                std::thread::spawn(move || {
+                std::thread::spawn(Box::new(move || {
                     let _guard = guard;
                     let report = clean_system_memory(MemoryCleanMode::Gentle);
                     if let Ok(mut queue) = pending_clean.lock() {
@@ -532,7 +533,7 @@ impl PillHandler for AppPillHandler {
                     if raw_main != 0 {
                         post_snapshot_ready(raw_main);
                     }
-                });
+                }) as Box<dyn FnOnce() + Send>);
             }
             return true;
         }
@@ -554,7 +555,11 @@ impl PillHandler for AppPillHandler {
             )
         };
         let entries = vec![
-            PopupMenuEntry::Header(format!("桌面浮窗 · CPU {cpu:.0}% · MEM {mem:.0}%")),
+            PopupMenuEntry::Header(format!(
+                "桌面浮窗 · CPU {cpu:.0}% · MEM {mem:.0}%",
+                cpu = Fixed::new(cpu),
+                mem = Fixed::new(mem)
+            )),
             PopupMenuEntry::Action {
                 id: 1,
                 label: "一键清理内存".to_owned(),
@@ -655,7 +660,7 @@ impl PillHandler for AppPillHandler {
                     )
                 };
                 if let Some(guard) = CleanInFlightGuard::try_acquire(&clean_in_flight) {
-                    std::thread::spawn(move || {
+                    std::thread::spawn(Box::new(move || {
                         let _guard = guard;
                         let report = clean_system_memory(MemoryCleanMode::Gentle);
                         if let Ok(mut queue) = pending_clean.lock() {
@@ -664,7 +669,7 @@ impl PillHandler for AppPillHandler {
                         if raw_main != 0 {
                             post_snapshot_ready(raw_main);
                         }
-                    });
+                    }) as Box<dyn FnOnce() + Send>);
                 }
             }
             2..=4 => {
@@ -1157,7 +1162,7 @@ impl VeltApp {
         };
         let spawned = std::thread::Builder::new()
             .name("velt-maintenance".into())
-            .spawn(move || {
+            .spawn(Box::new(move || {
                 let mut history = HistoryStore::load();
                 let mut published_history: Arc<[HistoryPoint]> =
                     history.entries().iter().cloned().collect::<Vec<_>>().into();
@@ -1230,7 +1235,7 @@ impl VeltApp {
                         }
                     }
                 }
-            });
+            }) as Box<dyn FnOnce() + Send>);
         if let Ok(handle) = spawned {
             self.maintenance = Some(tx);
             self.maintenance_thread = Some(handle);
@@ -1353,14 +1358,14 @@ impl VeltApp {
             ui.update_status = UpdateStatus::Checking;
         }
         let tx = self.update_tx.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(Box::new(move || {
             if delay_secs > 0 {
                 std::thread::sleep(std::time::Duration::from_secs(delay_secs));
             }
             let res = check_latest_release(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string());
             let _ = tx.send(UpdateWorkerMsg::Checked(res));
             post_snapshot_ready(raw_hwnd);
-        });
+        }) as Box<dyn FnOnce() + Send>);
     }
 
     fn spawn_update_download(&mut self, raw_hwnd: isize, tag_name: String, download_url: String) {
@@ -1374,7 +1379,7 @@ impl VeltApp {
             };
         }
         let tx = self.update_tx.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(Box::new(move || {
             let res = download_and_apply_update(&download_url)
                 .map(|_| ())
                 .map_err(|e| e.to_string());
@@ -1383,7 +1388,7 @@ impl VeltApp {
                 result: res,
             });
             post_snapshot_ready(raw_hwnd);
-        });
+        }) as Box<dyn FnOnce() + Send>);
     }
 
     fn request_elevated_takeover(&self, hwnd: Option<HWND>) -> bool {
@@ -1456,13 +1461,13 @@ impl VeltApp {
     fn run_task(&mut self, task: impl FnOnce() -> String + Send + 'static) {
         let slot = self.pending_toast.clone();
         let hwnd = self.hwnd.map_or(0, |h| h.0 as isize);
-        std::thread::spawn(move || {
+        std::thread::spawn(Box::new(move || {
             let msg = task();
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(msg);
             }
             post_snapshot_ready(hwnd);
-        });
+        }) as Box<dyn FnOnce() + Send>);
     }
 
     fn run_flush_dns(&mut self) {
@@ -1962,7 +1967,7 @@ impl VeltApp {
                 let toast_slot = self.pending_toast.clone();
                 let svc_slot = self.pending_services.clone();
                 let raw_hwnd = self.hwnd.map_or(0, |h| h.0 as isize);
-                std::thread::spawn(move || {
+                std::thread::spawn(Box::new(move || {
                     let res = match op {
                         ServiceOp::Start => start_service(&name),
                         ServiceOp::Stop => stop_service(&name),
@@ -1983,7 +1988,7 @@ impl VeltApp {
                     if raw_hwnd != 0 {
                         post_snapshot_ready(raw_hwnd);
                     }
-                });
+                }) as Box<dyn FnOnce() + Send>);
             }
             PaletteCommand::EcoMode(target) => {
                 let instances = self.resolve_target_instances(&target);
@@ -2266,7 +2271,7 @@ impl WindowHandler for VeltApp {
         let (tx, rx) = mpsc::channel::<String>();
         let ready = self.icon_ready.clone();
         let raw_hwnd = hwnd.0 as isize;
-        std::thread::spawn(move || {
+        std::thread::spawn(Box::new(move || {
             while let Ok(path) = rx.recv() {
                 let pixels = extract_exe_icon(&path);
                 let notify = if let Ok(mut guard) = ready.lock() {
@@ -2280,7 +2285,7 @@ impl WindowHandler for VeltApp {
                     post_icon_ready(raw_hwnd);
                 }
             }
-        });
+        }) as Box<dyn FnOnce() + Send>);
         self.icon_tx = Some(tx);
     }
 
@@ -2481,6 +2486,7 @@ impl WindowHandler for VeltApp {
         invalidate(hwnd);
     }
 
+    #[inline(never)]
     fn on_mouse_down(&mut self, hwnd: HWND, x: f32, y: f32) {
         if let Some(ui) = &mut self.ui {
             ui.mouse_down = true;
@@ -2653,6 +2659,7 @@ impl WindowHandler for VeltApp {
         }
     }
 
+    #[inline(never)]
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool) {
         self.sync_ctrl_freeze(hwnd, ctrl);
         if ctrl && (vk == b'A' as u16) {
@@ -3296,6 +3303,7 @@ impl WindowHandler for VeltApp {
         }
     }
 
+    #[inline(never)]
     fn on_snapshot_ready(&mut self, hwnd: HWND) {
         let mut dirty = false;
         while let Ok(msg) = self.update_rx.try_recv() {
@@ -3790,9 +3798,9 @@ impl WindowHandler for VeltApp {
             if let Some(ui) = &mut self.ui {
                 ui.release_gpu_resources();
             }
-            std::thread::spawn(|| {
+            std::thread::spawn(Box::new(|| {
                 let _ = trim_current_working_set();
-            });
+            }) as Box<dyn FnOnce() + Send>);
         }
     }
 
@@ -3871,6 +3879,7 @@ impl WindowHandler for VeltApp {
         }
     }
 
+    #[inline(never)]
     fn on_tray_right_click(&mut self, hwnd: HWND) {
         let (theme, cpu, mem, pill_enabled, always_on_top) = {
             let st = self.pill_shared.borrow();
@@ -3909,12 +3918,14 @@ impl WindowHandler for VeltApp {
             .unwrap_or_default();
 
         let mut entries = vec![PopupMenuEntry::Header(format!(
-            "Velt · CPU {cpu:.0}% · MEM {mem:.0}%"
+            "Velt · CPU {cpu:.0}% · MEM {mem:.0}%",
+            cpu = Fixed::new(cpu),
+            mem = Fixed::new(mem)
         ))];
         for (idx, (_, name, proc_cpu)) in top_procs.iter().enumerate() {
             entries.push(PopupMenuEntry::Action {
                 id: 101 + idx,
-                label: format!("{name}  {proc_cpu:.1}%"),
+                label: format!("{name}  {proc_cpu:.1}%", proc_cpu = Fixed::new(*proc_cpu)),
                 checked: false,
                 danger: false,
             });
@@ -4609,7 +4620,7 @@ mod tests {
         let (done, completed) = mpsc::channel();
         app.pill_shared.borrow_mut().maintenance = Some(tx.clone());
         app.maintenance = Some(tx.clone());
-        app.maintenance_thread = Some(std::thread::spawn(move || {
+        app.maintenance_thread = Some(std::thread::spawn(Box::new(move || {
             let mut writes = 0;
             loop {
                 match rx.recv() {
@@ -4619,7 +4630,7 @@ mod tests {
                 }
             }
             done.send(writes).unwrap();
-        }));
+        }) as Box<dyn FnOnce() + Send>));
         tx.send(Maintenance::Rules(Arc::from([])));
         drop(app);
         assert_eq!(completed.try_recv().unwrap(), 1);

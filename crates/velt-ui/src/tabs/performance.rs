@@ -76,6 +76,7 @@ fn memory_bar_segments(bar: Rect, ratios: [f32; 3]) -> [Rect; 3] {
 }
 
 impl VeltUi {
+    #[inline(never)]
     pub(crate) fn draw_performance_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
         let left_w = 204.0;
@@ -84,7 +85,7 @@ impl VeltUi {
 
         let div_x = (left_r.x + left_r.w).round() - 0.5;
         self.painter
-            .draw_line(div_x, left_r.y, div_x, left_r.y + left_r.h, 1.0, t.border);
+            .draw_line(div_x, left_r.y, div_x, left_r.y + left_r.h, 1.0, &t.border);
 
         let has_npu = state
             .latest
@@ -117,7 +118,7 @@ impl VeltUi {
                     } else if s.gpu_name.is_empty() {
                         "—".to_owned()
                     } else {
-                        format!("{:.0}%", s.gpu_utilization_percent)
+                        format!("{:.0}%", Fixed::new(s.gpu_utilization_percent))
                     };
                     let gpu_sub = if s.telemetry_pending {
                         "初始化中".to_owned()
@@ -127,13 +128,13 @@ impl VeltUi {
                         s.gpu_name.clone()
                     };
                     (
-                        format!("{:.0}%", s.total_cpu_percent),
+                        format!("{:.0}%", Fixed::new(s.total_cpu_percent)),
                         format!(
                             "{:.2} GHz · {} 核",
-                            s.cpu_mhz as f64 / 1000.0,
+                            Fixed::new(s.cpu_mhz as f64 / 1000.0),
                             s.logical_cpus
                         ),
-                        format!("{mem_pct:.0}%"),
+                        format!("{mem_pct:.0}%", mem_pct = Fixed::new(mem_pct)),
                         format!(
                             "{} / {}",
                             format_mem_unit(s.memory_used_bytes, self.byte_unit),
@@ -197,7 +198,7 @@ impl VeltUi {
                     .and_then(|s| state.active_npu(&s.summary));
                 let npu_v = npu.map_or_else(
                     || "0%".to_owned(),
-                    |n| format!("{:.0}%", n.utilization_percent),
+                    |n| format!("{:.0}%", Fixed::new(n.utilization_percent)),
                 );
                 let npu_sub = npu.map_or_else(String::new, |n| n.name.clone());
                 self.perf_cards = Some((
@@ -236,7 +237,7 @@ impl VeltUi {
             Rect::new(left_r.x + 16.0, left_r.y + 10.0, left_w - 32.0, 14.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         let nav_r = Rect::new(
             left_r.x,
@@ -260,14 +261,14 @@ impl VeltUi {
                     left_r.x + left_w - 16.0,
                     sep_y,
                     1.0,
-                    t.border,
+                    &t.border,
                 );
                 self.painter.draw_text(
                     "历史记录",
                     Rect::new(left_r.x + 16.0, cy + 8.0, left_w - 32.0, 14.0),
                     FontStyle::Small,
                     TextAlign::Left,
-                    t.text_3,
+                    &t.text_3,
                 );
                 cy += 26.0;
             }
@@ -299,23 +300,23 @@ impl VeltUi {
                     0.13
                 };
                 self.painter
-                    .fill_rounded_rect(cr, 9.0, fade_color(metric_col, soft_a));
+                    .fill_rounded_rect(cr, 9.0, &fade_color(metric_col, soft_a));
                 self.painter
-                    .stroke_rounded_rect(cr, 9.0, 1.5, fade_color(metric_col, 0.55));
+                    .stroke_rounded_rect(cr, 9.0, 1.5, &fade_color(metric_col, 0.55));
                 self.painter.fill_circle(
                     cr.x + 12.0,
                     cr.y + 16.0,
                     6.0,
-                    fade_color(metric_col, 0.22),
+                    &fade_color(metric_col, 0.22),
                 );
                 self.painter
-                    .fill_circle(cr.x + 12.0, cr.y + 16.0, 3.5, metric_col);
+                    .fill_circle(cr.x + 12.0, cr.y + 16.0, 3.5, &metric_col);
             } else {
                 self.painter
-                    .fill_rounded_rect(cr, 9.0, if hovered { t.hover } else { t.panel });
-                self.painter.stroke_rounded_rect(cr, 9.0, 1.0, t.border);
+                    .fill_rounded_rect(cr, 9.0, &if hovered { t.hover } else { t.panel });
+                self.painter.stroke_rounded_rect(cr, 9.0, 1.0, &t.border);
                 self.painter
-                    .fill_circle(cr.x + 12.0, cr.y + 16.0, 2.8, t.text_3);
+                    .fill_circle(cr.x + 12.0, cr.y + 16.0, 2.8, &t.text_3);
             }
             self.painter.draw_text(
                 title,
@@ -326,21 +327,21 @@ impl VeltUi {
                     FontStyle::Body
                 },
                 TextAlign::Left,
-                if active { metric_col } else { t.text_2 },
+                &if active { metric_col } else { t.text_2 },
             );
             self.painter.draw_text(
                 val,
                 Rect::new(cr.x + 76.0, cr.y + 6.0, cr.w - 88.0, 20.0),
                 FontStyle::SmallMono,
                 TextAlign::Right,
-                if active { metric_col } else { t.text_2 },
+                &if active { metric_col } else { t.text_2 },
             );
             self.painter.draw_text(
                 sub,
                 Rect::new(cr.x + 12.0, cr.y + 26.0, cr.w - 24.0, 15.0),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_3,
+                &t.text_3,
             );
             if *metric != PerfMetric::History {
                 let (vals, max_v) = match metric {
@@ -418,13 +419,13 @@ impl VeltUi {
                         .map(|x| format!("CPU · {}", x.cpu_name))
                         .unwrap_or_else(|| "CPU".to_owned());
                     let big = s
-                        .map(|x| format!("{:.1}%", x.total_cpu_percent))
+                        .map(|x| format!("{:.1}%", Fixed::new(x.total_cpu_percent)))
                         .unwrap_or_else(|| "—".to_owned());
                     let stats = if let Some(x) = s {
                         [
                             (
                                 "当前估算频率",
-                                format!("{:.2} GHz", x.cpu_mhz as f64 / 1000.0),
+                                format!("{:.2} GHz", Fixed::new(x.cpu_mhz as f64 / 1000.0)),
                             ),
                             (
                                 "进程 / 线程",
@@ -450,11 +451,13 @@ impl VeltUi {
                         .map(|x| {
                             format!(
                                 "内存 · {:.1} GB",
-                                x.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                                Fixed::new(
+                                    x.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                                )
                             )
                         })
                         .unwrap_or_else(|| "内存".to_owned());
-                    let big = format!("{:.1}%", state.mem_history.latest());
+                    let big = format!("{:.1}%", Fixed::new(state.mem_history.latest()));
                     let stats = if let Some(x) = s {
                         [
                             (
@@ -476,7 +479,10 @@ impl VeltUi {
                                     format_mem_unit(x.memory_commit_limit_bytes, self.byte_unit),
                                 ),
                             ),
-                            ("占用率", format!("{:.1}%", state.mem_history.latest())),
+                            (
+                                "占用率",
+                                format!("{:.1}%", Fixed::new(state.mem_history.latest())),
+                            ),
                         ]
                     } else {
                         [
@@ -521,7 +527,7 @@ impl VeltUi {
                             (
                                 "活动时间",
                                 if d.active_available {
-                                    format!("{:.1}%", d.active_percent)
+                                    format!("{:.1}%", Fixed::new(d.active_percent))
                                 } else {
                                     "—".to_owned()
                                 },
@@ -567,7 +573,7 @@ impl VeltUi {
                                 if !x.disk_active_available {
                                     "—".to_owned()
                                 } else {
-                                    format!("{:.1}%", x.disk_active_percent)
+                                    format!("{:.1}%", Fixed::new(x.disk_active_percent))
                                 },
                             ),
                             ("读取", read_str),
@@ -649,11 +655,11 @@ impl VeltUi {
                     let big = if s.is_some_and(|x| x.telemetry_pending) {
                         "待采样".to_owned()
                     } else if let Some(g) = active_gpu {
-                        format!("{:.1}%", g.utilization_percent)
+                        format!("{:.1}%", Fixed::new(g.utilization_percent))
                     } else if let Some(x) = s
                         && !x.gpu_name.is_empty()
                     {
-                        format!("{:.1}%", x.gpu_utilization_percent)
+                        format!("{:.1}%", Fixed::new(x.gpu_utilization_percent))
                     } else {
                         "—".to_owned()
                     };
@@ -669,9 +675,11 @@ impl VeltUi {
                         };
                         let shared_str = format_mem_unit(g.shared_vram_used_bytes, self.byte_unit);
                         let nvml_str = match (g.temp_celsius, g.power_watts) {
-                            (Some(temp), Some(w)) => format!("{temp}°C · {w:.0}W"),
+                            (Some(temp), Some(w)) => {
+                                format!("{temp}°C · {w:.0}W", w = Fixed::new(w))
+                            }
                             (Some(temp), None) => format!("{temp}°C"),
-                            (None, Some(w)) => format!("{w:.0}W"),
+                            (None, Some(w)) => format!("{w:.0}W", w = Fixed::new(w)),
                             (None, None) => "—".to_owned(),
                         };
                         let engine_peak = g
@@ -683,7 +691,10 @@ impl VeltUi {
                             ("专用显存", vram_str),
                             ("共享显存", shared_str),
                             ("温度 / 功耗", nvml_str),
-                            ("当前引擎峰值", format!("{engine_peak:.1}%")),
+                            (
+                                "当前引擎峰值",
+                                format!("{engine_peak:.1}%", engine_peak = Fixed::new(engine_peak)),
+                            ),
                         ]
                     } else if let Some(x) = s {
                         let vram_str = if x.gpu_vram_total_bytes > 0 {
@@ -725,7 +736,7 @@ impl VeltUi {
                         "NPU".to_owned()
                     };
                     let util = active_npu.map_or(0.0, |n| n.utilization_percent);
-                    let big = format!("{util:.0}%");
+                    let big = format!("{util:.0}%", util = Fixed::new(util));
                     let peak = vals.iter().copied().fold(0.0_f32, f32::max);
                     let avg = if vals.is_empty() {
                         0.0
@@ -733,9 +744,9 @@ impl VeltUi {
                         vals.iter().sum::<f32>() / vals.len() as f32
                     };
                     let stats = [
-                        ("当前利用率", format!("{util:.1}%")),
-                        ("60s 峰值", format!("{peak:.1}%")),
-                        ("60s 均值", format!("{avg:.1}%")),
+                        ("当前利用率", format!("{util:.1}%", util = Fixed::new(util))),
+                        ("60s 峰值", format!("{peak:.1}%", peak = Fixed::new(peak))),
+                        ("60s 均值", format!("{avg:.1}%", avg = Fixed::new(avg))),
                         ("设备数量", format!("{npu_count} 个")),
                     ];
                     (title, big, vals, 100.0, stats)
@@ -790,7 +801,7 @@ impl VeltUi {
                 Rect::new(px, right_r.y + 20.0, 44.0, 26.0),
                 FontStyle::Brand,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
             self.painter.draw_text(
                 &big_val,
@@ -802,7 +813,7 @@ impl VeltUi {
                 ),
                 FontStyle::KpiValue,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
             if text_changed {
                 self.cpu_labels.1 = s
@@ -820,7 +831,7 @@ impl VeltUi {
                 Rect::new(px, right_r.y + 48.0, (pw - track_w - 16.0).max(120.0), 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_3,
+                &t.text_3,
             );
 
             let cpu_labels = std::mem::take(&mut self.cpu_labels);
@@ -848,7 +859,7 @@ impl VeltUi {
                 Rect::new(px, right_r.y + 20.0, 140.0, 24.0),
                 FontStyle::Brand,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
             self.painter.draw_text(
                 &big_val,
@@ -860,7 +871,7 @@ impl VeltUi {
                 ),
                 FontStyle::KpiValue,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
             self.painter.draw_text(
                 "最近 60 秒 · 温和模式仅释放工作集与低优先级备用页",
@@ -872,7 +883,7 @@ impl VeltUi {
                 ),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_3,
+                &t.text_3,
             );
 
             self.draw_segmented_two(
@@ -901,7 +912,7 @@ impl VeltUi {
                 Rect::new(px, right_r.y + 22.0, (pw - btn_w - 154.0).max(120.0), 22.0),
                 FontStyle::Brand,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
             let net_sub = if state.selected_net_adapter.is_some() {
                 "最近 60 秒 · 单网卡视图"
@@ -913,14 +924,14 @@ impl VeltUi {
                 Rect::new(px, right_r.y + 44.0, (pw - btn_w - 154.0).max(120.0), 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_3,
+                &t.text_3,
             );
             self.painter.draw_text(
                 &big_val,
                 Rect::new(dns_r.x - 142.0, ctrl_y, 128.0, 28.0),
                 FontStyle::KpiValue,
                 TextAlign::Right,
-                t.text_1,
+                &t.text_1,
             );
             self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
         } else {
@@ -961,25 +972,25 @@ impl VeltUi {
                     Rect::new(px, right_r.y + 22.0, title_w, 22.0),
                     FontStyle::Brand,
                     TextAlign::Left,
-                    t.text_1,
+                    &t.text_1,
                 );
                 self.painter.draw_text(
                     "最近 60 秒 · 每秒刷新",
                     Rect::new(px, right_r.y + 44.0, title_w, 16.0),
                     FontStyle::Small,
                     TextAlign::Left,
-                    t.text_3,
+                    &t.text_3,
                 );
                 self.painter.draw_text(
                     &big_val,
                     Rect::new(track_r.x - big_w - 10.0, right_r.y + 20.0, big_w, 28.0),
                     FontStyle::KpiValue,
                     TextAlign::Right,
-                    t.text_1,
+                    &t.text_1,
                 );
-                self.painter.fill_rounded_rect(track_r, 8.0, t.subtle);
+                self.painter.fill_rounded_rect(track_r, 8.0, &t.subtle);
                 self.painter
-                    .stroke_rounded_rect(track_r, 8.0, 1.0, t.border);
+                    .stroke_rounded_rect(track_r, 8.0, 1.0, &t.border);
                 let active_luid = state
                     .selected_gpu_luid
                     .or_else(|| gpus.first().map(|g| g.luid));
@@ -992,15 +1003,15 @@ impl VeltUi {
                     );
                     let active = Some(gpu.luid) == active_luid;
                     if active {
-                        self.painter.fill_rounded_rect(sr, 6.0, t.panel);
-                        self.painter.stroke_rounded_rect(sr, 6.0, 1.0, t.border);
+                        self.painter.fill_rounded_rect(sr, 6.0, &t.panel);
+                        self.painter.stroke_rounded_rect(sr, 6.0, 1.0, &t.border);
                     }
                     self.painter.draw_text(
                         format_text(&mut self.fmt_buf, format_args!("GPU {idx}")),
                         sr,
                         FontStyle::Small,
                         TextAlign::Center,
-                        if active { t.text_1 } else { t.text_3 },
+                        &if active { t.text_1 } else { t.text_3 },
                     );
                     self.hit_regions.push(HitRegion {
                         rect: sr,
@@ -1026,37 +1037,36 @@ impl VeltUi {
                     Rect::new(px, right_r.y + 22.0, title_w, 22.0),
                     FontStyle::Brand,
                     TextAlign::Left,
-                    t.text_1,
+                    &t.text_1,
                 );
                 self.painter.draw_text(
                     "最近 60 秒 · 每秒刷新",
                     Rect::new(px, right_r.y + 44.0, title_w, 16.0),
                     FontStyle::Small,
                     TextAlign::Left,
-                    t.text_3,
+                    &t.text_3,
                 );
                 self.painter.draw_text(
                     &big_val,
                     Rect::new(track_r.x - big_w - 10.0, right_r.y + 20.0, big_w, 28.0),
                     FontStyle::KpiValue,
                     TextAlign::Right,
-                    t.text_1,
+                    &t.text_1,
                 );
-                self.painter.fill_rounded_rect(track_r, 8.0, t.subtle);
+                self.painter.fill_rounded_rect(track_r, 8.0, &t.subtle);
                 self.painter
-                    .stroke_rounded_rect(track_r, 8.0, 1.0, t.border);
+                    .stroke_rounded_rect(track_r, 8.0, 1.0, &t.border);
                 let all_r = Rect::new(track_r.x + 2.0, track_r.y + 2.0, all_w, track_r.h - 4.0);
                 let all_active = state.selected_disk_instance.is_none();
                 if all_active {
-                    self.painter.fill_rounded_rect(all_r, 6.0, t.panel);
-                    self.painter.stroke_rounded_rect(all_r, 6.0, 1.0, t.border);
+                    widgets::draw_card_frame(&self.painter, all_r, 6.0, t.panel, t.border);
                 }
                 self.painter.draw_text(
                     "全部磁盘",
                     all_r,
                     FontStyle::Small,
                     TextAlign::Center,
-                    if all_active { t.text_1 } else { t.text_3 },
+                    &if all_active { t.text_1 } else { t.text_3 },
                 );
                 self.hit_regions.push(HitRegion {
                     rect: all_r,
@@ -1072,15 +1082,15 @@ impl VeltUi {
                     let active =
                         state.selected_disk_instance.as_deref() == Some(disk.instance.as_str());
                     if active {
-                        self.painter.fill_rounded_rect(sr, 6.0, t.panel);
-                        self.painter.stroke_rounded_rect(sr, 6.0, 1.0, t.border);
+                        self.painter.fill_rounded_rect(sr, 6.0, &t.panel);
+                        self.painter.stroke_rounded_rect(sr, 6.0, 1.0, &t.border);
                     }
                     self.painter.draw_text(
                         format_text(&mut self.fmt_buf, format_args!("磁盘 {idx}")),
                         sr,
                         FontStyle::Small,
                         TextAlign::Center,
-                        if active { t.text_1 } else { t.text_3 },
+                        &if active { t.text_1 } else { t.text_3 },
                     );
                     self.hit_regions.push(HitRegion {
                         rect: sr,
@@ -1093,21 +1103,21 @@ impl VeltUi {
                     Rect::new(px, right_r.y + 22.0, pw - 150.0, 22.0),
                     FontStyle::Brand,
                     TextAlign::Left,
-                    t.text_1,
+                    &t.text_1,
                 );
                 self.painter.draw_text(
                     "最近 60 秒 · 每秒刷新",
                     Rect::new(px, right_r.y + 44.0, pw - 150.0, 16.0),
                     FontStyle::Small,
                     TextAlign::Left,
-                    t.text_3,
+                    &t.text_3,
                 );
                 self.painter.draw_text(
                     &big_val,
                     Rect::new(px + pw - 134.0, right_r.y + 22.0, 134.0, 28.0),
                     FontStyle::KpiValue,
                     TextAlign::Right,
-                    t.text_1,
+                    &t.text_1,
                 );
             }
         }
@@ -1116,8 +1126,7 @@ impl VeltUi {
         let chart_y = if self.active_metric == PerfMetric::Memory {
             let comp_r = Rect::new(px, right_r.y + 74.0, pw, 40.0);
             self.mem_comp_rect = comp_r;
-            self.painter.fill_rounded_rect(comp_r, 9.0, t.panel);
-            self.painter.stroke_rounded_rect(comp_r, 9.0, 1.0, t.border);
+            widgets::draw_card_frame(&self.painter, comp_r, 9.0, t.panel, t.border);
             let (total_b, used_b, cache_b) = if self.memory_overview.phys_total_bytes > 0 {
                 (
                     self.memory_overview.phys_total_bytes,
@@ -1141,7 +1150,7 @@ impl VeltUi {
                 Rect::new(comp_r.x + 12.0, comp_r.y + 5.0, 72.0, 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_2,
+                &t.text_2,
             );
             let base = self.byte_unit.base();
             let gb_unit = self.byte_unit.size_units()[3];
@@ -1155,28 +1164,40 @@ impl VeltUi {
                     format_text(
                         &mut self.fmt_buf,
                         format_args!(
-                            "使用中 {active_gb:.1}{gb_unit} · 已压缩 {comp_gb:.1}{gb_unit} · 缓存 {cache_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}"
+                            "使用中 {active_gb:.1}{gb_unit} · 已压缩 {comp_gb:.1}{gb_unit} · 缓存 {cache_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}",
+                            active_gb = Fixed::new(active_gb),
+                            comp_gb = Fixed::new(comp_gb),
+                            cache_gb = Fixed::new(cache_gb),
+                            avail_gb = Fixed::new(avail_gb)
                         ),
                     )
                 } else if compressed_b.is_some() {
                     format_text(
                         &mut self.fmt_buf,
                         format_args!(
-                            "使用中 {active_gb:.1}{gb_unit} · 已压缩 {comp_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}"
+                            "使用中 {active_gb:.1}{gb_unit} · 已压缩 {comp_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}",
+                            active_gb = Fixed::new(active_gb),
+                            comp_gb = Fixed::new(comp_gb),
+                            avail_gb = Fixed::new(avail_gb)
                         ),
                     )
                 } else if comp.cache_bytes > 0 {
                     format_text(
                         &mut self.fmt_buf,
                         format_args!(
-                            "使用中 {active_gb:.1}{gb_unit} · 缓存 {cache_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}"
+                            "使用中 {active_gb:.1}{gb_unit} · 缓存 {cache_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}",
+                            active_gb = Fixed::new(active_gb),
+                            cache_gb = Fixed::new(cache_gb),
+                            avail_gb = Fixed::new(avail_gb)
                         ),
                     )
                 } else {
                     format_text(
                         &mut self.fmt_buf,
                         format_args!(
-                            "使用中 {active_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}"
+                            "使用中 {active_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}",
+                            active_gb = Fixed::new(active_gb),
+                            avail_gb = Fixed::new(avail_gb)
                         ),
                     )
                 }
@@ -1193,7 +1214,7 @@ impl VeltUi {
                 ),
                 FontStyle::SmallMono,
                 TextAlign::Right,
-                t.text_3,
+                &t.text_3,
             );
             let bar_r = Rect::new(
                 comp_r.x + 12.0,
@@ -1201,7 +1222,7 @@ impl VeltUi {
                 (comp_r.w - 24.0).max(12.0),
                 6.0,
             );
-            self.painter.fill_rounded_rect(bar_r, 3.0, t.track);
+            self.painter.fill_rounded_rect(bar_r, 3.0, &t.track);
             if total_b > 0 {
                 let mem_col = t.metric_color(MetricKind::Memory);
                 self.mem_comp_targets = [
@@ -1217,7 +1238,7 @@ impl VeltUi {
                     memory_bar_segments(bar_r, [anim_active, anim_comp, anim_cache]);
                 let active_w = active_seg.w;
                 if active_w > 0.0 {
-                    self.painter.fill_rounded_rect(active_seg, 3.0, mem_col);
+                    self.painter.fill_rounded_rect(active_seg, 3.0, &mem_col);
                 }
                 if comp_seg.w > 0.0 {
                     let comp_bg = D2D1_COLOR_F {
@@ -1226,7 +1247,7 @@ impl VeltUi {
                         b: mem_col.b,
                         a: 0.72,
                     };
-                    self.painter.fill_rounded_rect(comp_seg, 2.0, comp_bg);
+                    self.painter.fill_rounded_rect(comp_seg, 2.0, &comp_bg);
                     let _clip = self.painter.push_clip(comp_seg);
                     let stripe_col = D2D1_COLOR_F {
                         r: 1.0,
@@ -1242,7 +1263,7 @@ impl VeltUi {
                             sx + comp_seg.h,
                             comp_seg.y,
                             1.0,
-                            stripe_col,
+                            &stripe_col,
                         );
                         sx += 4.0;
                     }
@@ -1254,7 +1275,7 @@ impl VeltUi {
                         b: mem_col.b,
                         a: 0.42,
                     };
-                    self.painter.fill_rounded_rect(cache_seg, 2.0, cache_col);
+                    self.painter.fill_rounded_rect(cache_seg, 2.0, &cache_col);
                 }
             }
             if total_b > 0
@@ -1268,9 +1289,7 @@ impl VeltUi {
             let bar_y = right_r.y + 74.0;
             let seg_w = 72.0;
             let track_r = Rect::new(px, bar_y, seg_w * 2.0 + 4.0, 28.0);
-            self.painter.fill_rounded_rect(track_r, 8.0, t.subtle);
-            self.painter
-                .stroke_rounded_rect(track_r, 8.0, 1.0, t.border);
+            widgets::draw_card_frame(&self.painter, track_r, 8.0, t.subtle, t.border);
             for (idx, (label, is_smart)) in [("概览", false), ("健康详情", true)].iter().enumerate()
             {
                 let sr = Rect::new(
@@ -1281,15 +1300,14 @@ impl VeltUi {
                 );
                 let active = self.disk_smart_view == *is_smart;
                 if active {
-                    self.painter.fill_rounded_rect(sr, 6.0, t.panel);
-                    self.painter.stroke_rounded_rect(sr, 6.0, 1.0, t.border);
+                    widgets::draw_card_frame(&self.painter, sr, 6.0, t.panel, t.border);
                 }
                 self.painter.draw_text(
                     label,
                     sr,
                     FontStyle::Small,
                     TextAlign::Center,
-                    if active { t.text_1 } else { t.text_3 },
+                    &if active { t.text_1 } else { t.text_3 },
                 );
                 self.hit_regions.push(HitRegion {
                     rect: sr,
@@ -1334,9 +1352,7 @@ impl VeltUi {
             (right_r.h - 78.0 - 96.0).clamp(180.0, 340.0)
         };
         let chart_r = Rect::new(px, chart_y, pw, chart_h);
-        self.painter.fill_rounded_rect(chart_r, 12.0, t.panel);
-        self.painter
-            .stroke_rounded_rect(chart_r, 12.0, 1.0, t.border);
+        widgets::draw_card_frame(&self.painter, chart_r, 12.0, t.panel, t.border);
 
         if self.active_metric == PerfMetric::Cpu && self.cpu_grid_mode {
             let cores = state
@@ -1350,7 +1366,7 @@ impl VeltUi {
                     chart_r,
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.text_3,
+                    &t.text_3,
                 );
             } else {
                 let cols = if cores.len() <= 4 {
@@ -1391,17 +1407,19 @@ impl VeltUi {
                     if cr.y + cr.h < chart_r.y || cr.y > chart_r.y + chart_r.h {
                         continue;
                     }
-                    self.painter.fill_rounded_rect(cr, 6.0, t.subtle);
-                    self.painter.stroke_rounded_rect(cr, 6.0, 1.0, t.border);
+                    widgets::draw_card_frame(&self.painter, cr, 6.0, t.subtle, t.border);
                     self.painter.draw_text(
                         format_text(&mut self.fmt_buf, format_args!("CPU {idx}")),
                         Rect::new(cr.x + 8.0, cr.y + 6.0, (cr.w * 0.54).max(36.0), 16.0),
                         FontStyle::SmallMono,
                         TextAlign::Left,
-                        t.text_3,
+                        &t.text_3,
                     );
                     self.painter.draw_text(
-                        format_text(&mut self.fmt_buf, format_args!("{pct:.0}%")),
+                        format_text(
+                            &mut self.fmt_buf,
+                            format_args!("{pct:.0}%", pct = Fixed::new(pct)),
+                        ),
                         Rect::new(
                             cr.x + cr.w * 0.45,
                             cr.y + 6.0,
@@ -1410,14 +1428,14 @@ impl VeltUi {
                         ),
                         FontStyle::SmallMono,
                         TextAlign::Right,
-                        t.text_1,
+                        &t.text_1,
                     );
                     let bar_w = (cr.w - 16.0).max(8.0);
                     let bar_y = (cr.y + cr.h - 12.0).round();
                     self.painter.fill_rounded_rect(
                         Rect::new(cr.x + 8.0, bar_y, bar_w, 4.0),
                         2.0,
-                        t.track,
+                        &t.track,
                     );
                     let fill_w = (bar_w * (pct / 100.0).clamp(0.0, 1.0)).max(if pct > 0.5 {
                         2.0
@@ -1428,7 +1446,7 @@ impl VeltUi {
                         self.painter.fill_rounded_rect(
                             Rect::new(cr.x + 8.0, bar_y, fill_w, 4.0),
                             2.0,
-                            t.metric_color(MetricKind::Cpu),
+                            &t.metric_color(MetricKind::Cpu),
                         );
                     }
                 }
@@ -1500,13 +1518,13 @@ impl VeltUi {
                     let x = chart_r.x + 14.0 + index as f32 * 72.0;
                     let y = chart_r.y + 14.0;
                     self.painter
-                        .draw_line(x, y + 4.0, x + 16.0, y + 4.0, 1.6, color);
+                        .draw_line(x, y + 4.0, x + 16.0, y + 4.0, 1.6, &color);
                     self.painter.draw_text(
                         label,
                         Rect::new(x + 22.0, y - 4.0, 40.0, 16.0),
                         FontStyle::Small,
                         TextAlign::Left,
-                        t.text_2,
+                        &t.text_2,
                     );
                 }
                 self.painter.draw_text(
@@ -1514,15 +1532,15 @@ impl VeltUi {
                     Rect::new(chart_r.x + chart_r.w - 124.0, chart_r.y + 10.0, 110.0, 16.0),
                     FontStyle::SmallMono,
                     TextAlign::Right,
-                    t.text_3,
+                    &t.text_3,
                 );
             } else if let Some(&last_v) = series.last() {
                 let mv = max_val.max(1.0);
                 let py = plot_r.y + plot_r.h - (last_v.clamp(0.0, mv) / mv) * plot_r.h;
                 let px_end = plot_r.x + plot_r.w;
                 self.painter
-                    .fill_circle(px_end, py, 10.0, fade_color(stroke_col, 0.22));
-                self.painter.fill_circle(px_end, py, 2.8, stroke_col);
+                    .fill_circle(px_end, py, 10.0, &fade_color(stroke_col, 0.22));
+                self.painter.fill_circle(px_end, py, 2.8, &stroke_col);
             }
         }
 
@@ -1552,17 +1570,19 @@ impl VeltUi {
                     ew,
                     gl.engines_r.h,
                 );
-                self.painter.fill_rounded_rect(er, 8.0, t.panel);
-                self.painter.stroke_rounded_rect(er, 8.0, 1.0, t.border);
+                widgets::draw_card_frame(&self.painter, er, 8.0, t.panel, t.border);
                 self.painter.draw_text(
                     label,
                     Rect::new(er.x + 10.0, er.y + 6.0, (er.w * 0.6).max(36.0), 14.0),
                     FontStyle::Small,
                     TextAlign::Left,
-                    t.text_3,
+                    &t.text_3,
                 );
                 self.painter.draw_text(
-                    format_text(&mut self.fmt_buf, format_args!("{pct:.0}%")),
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!("{pct:.0}%", pct = Fixed::new(*pct)),
+                    ),
                     Rect::new(
                         er.x + er.w * 0.5,
                         er.y + 6.0,
@@ -1571,10 +1591,10 @@ impl VeltUi {
                     ),
                     FontStyle::SmallMono,
                     TextAlign::Right,
-                    t.text_1,
+                    &t.text_1,
                 );
                 let bar_r = Rect::new(er.x + 10.0, er.y + er.h - 11.0, (er.w - 20.0).max(8.0), 5.0);
-                self.painter.fill_rounded_rect(bar_r, 2.5, t.track);
+                self.painter.fill_rounded_rect(bar_r, 2.5, &t.track);
                 let fill_w = (bar_r.w * (pct / 100.0).clamp(0.0, 1.0)).max(if *pct > 0.5 {
                     2.0
                 } else {
@@ -1584,7 +1604,7 @@ impl VeltUi {
                     self.painter.fill_rounded_rect(
                         Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h),
                         2.5,
-                        eng_col,
+                        &eng_col,
                     );
                 }
             }
@@ -1601,21 +1621,20 @@ impl VeltUi {
         for (i, (k, v)) in stats.iter().enumerate() {
             let sx = px + i as f32 * (sw + 10.0);
             let tile = Rect::new(sx, stats_y, sw, stat_h);
-            self.painter.fill_rounded_rect(tile, 9.0, t.panel);
-            self.painter.stroke_rounded_rect(tile, 9.0, 1.0, t.border);
+            widgets::draw_card_frame(&self.painter, tile, 9.0, t.panel, t.border);
             self.painter.draw_text(
                 k,
                 Rect::new(sx + 12.0, stats_y + 10.0, sw - 24.0, 14.0),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_3,
+                &t.text_3,
             );
             self.painter.draw_text(
                 v,
                 Rect::new(sx + 12.0, stats_y + 28.0, sw - 24.0, 20.0),
                 FontStyle::Mono,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
         }
 
@@ -1628,16 +1647,14 @@ impl VeltUi {
                 self.net_adapter_panel_y = panel_y;
             }
             let panel_r = Rect::new(px, panel_y, pw, panel_h);
-            self.painter.fill_rounded_rect(panel_r, 10.0, t.panel);
-            self.painter
-                .stroke_rounded_rect(panel_r, 10.0, 1.0, t.border);
+            widgets::draw_card_frame(&self.painter, panel_r, 10.0, t.panel, t.border);
 
             self.painter.draw_text(
                 "网络适配器",
                 Rect::new(panel_r.x + 14.0, panel_r.y + 10.0, 88.0, 18.0),
                 FontStyle::BodyMedium,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
             self.painter.draw_text(
                 "点击切换单张网卡或查看全部",
@@ -1649,7 +1666,7 @@ impl VeltUi {
                 ),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_3,
+                &t.text_3,
             );
             let all_r = Rect::new(panel_r.x + panel_r.w - 98.0, panel_r.y + 8.0, 84.0, 26.0);
             self.draw_outline_btn(
@@ -1677,7 +1694,7 @@ impl VeltUi {
                     list_r,
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.text_3,
+                    &t.text_3,
                 );
             } else {
                 let row_h = 30.0;
@@ -1698,21 +1715,25 @@ impl VeltUi {
                     let selected = state.selected_net_adapter == Some(adapter.luid);
                     let hovered = !overlay_open && rr.contains(self.hover_pos.0, self.hover_pos.1);
                     if selected {
-                        self.painter.fill_rounded_rect(rr, 7.0, t.nav_active);
-                        self.painter
-                            .stroke_rounded_rect(rr, 7.0, 1.0, t.border_strong);
+                        widgets::draw_card_frame(
+                            &self.painter,
+                            rr,
+                            7.0,
+                            t.nav_active,
+                            t.border_strong,
+                        );
                     } else if hovered {
-                        self.painter.fill_rounded_rect(rr, 7.0, t.hover);
+                        self.painter.fill_rounded_rect(rr, 7.0, &t.hover);
                     } else {
-                        self.painter.fill_rounded_rect(rr, 7.0, t.subtle);
+                        self.painter.fill_rounded_rect(rr, 7.0, &t.subtle);
                     }
 
                     let dot_r = Rect::new(rr.x + 10.0, rr.y + (row_h - 8.0) * 0.5, 8.0, 8.0);
                     if selected {
-                        self.painter.fill_rounded_rect(dot_r, 4.0, t.accent);
+                        self.painter.fill_rounded_rect(dot_r, 4.0, &t.accent);
                     } else {
                         self.painter
-                            .stroke_rounded_rect(dot_r, 4.0, 1.0, t.border_strong);
+                            .stroke_rounded_rect(dot_r, 4.0, 1.0, &t.border_strong);
                     }
 
                     let rates_w = 184.0;
@@ -1738,7 +1759,7 @@ impl VeltUi {
                             FontStyle::Body
                         },
                         TextAlign::Left,
-                        t.text_1,
+                        &t.text_1,
                     );
                     self.painter.draw_text(
                         if adapter.is_hardware {
@@ -1749,7 +1770,7 @@ impl VeltUi {
                         Rect::new(rr.x + 26.0 + name_w + 6.0, rr.y + 7.0, kind_w, 16.0),
                         FontStyle::Small,
                         TextAlign::Left,
-                        t.text_3,
+                        &t.text_3,
                     );
                     if show_desc {
                         let desc_x = rr.x + 26.0 + name_w + 6.0 + kind_w + 4.0;
@@ -1760,7 +1781,7 @@ impl VeltUi {
                             Rect::new(desc_x, rr.y + 7.0, desc_w, 16.0),
                             FontStyle::Small,
                             TextAlign::Left,
-                            t.text_3,
+                            &t.text_3,
                         );
                     }
                     if adapter.is_default_egress {
@@ -1770,13 +1791,13 @@ impl VeltUi {
                             58.0,
                             18.0,
                         );
-                        self.painter.fill_rounded_rect(badge, 4.0, t.track);
+                        self.painter.fill_rounded_rect(badge, 4.0, &t.track);
                         self.painter.draw_text(
                             "默认出口",
                             badge,
                             FontStyle::Small,
                             TextAlign::Center,
-                            t.text_2,
+                            &t.text_2,
                         );
                     }
                     if link_w > 0.0 {
@@ -1788,7 +1809,7 @@ impl VeltUi {
                             Rect::new(link_x, rr.y + 7.0, link_w, 16.0),
                             FontStyle::SmallMono,
                             TextAlign::Right,
-                            t.text_3,
+                            &t.text_3,
                         );
                     }
                     let rate_txt = format_net_pair_into(
@@ -1801,7 +1822,7 @@ impl VeltUi {
                         Rect::new(rr.x + rr.w - rates_w - 10.0, rr.y + 7.0, rates_w, 16.0),
                         FontStyle::SmallMono,
                         TextAlign::Right,
-                        if selected { t.text_1 } else { t.text_2 },
+                        &if selected { t.text_1 } else { t.text_2 },
                     );
                     if let Some(rect) = rr.intersect(list_r) {
                         self.hit_regions.push(HitRegion {
@@ -1822,9 +1843,7 @@ impl VeltUi {
                 tip_h,
             );
             self.painter.draw_shadow_rounded_rect(tip_r, 8.0, 0.9);
-            self.painter.fill_rounded_rect(tip_r, 8.0, t.surface);
-            self.painter
-                .stroke_rounded_rect(tip_r, 8.0, 1.0, t.border_strong);
+            widgets::draw_card_frame(&self.painter, tip_r, 8.0, t.surface, t.border_strong);
             self.fmt_buf.clear();
             self.fmt_buf.push_str(if compressed_b.is_some() {
                 "使用中(未压缩): "
@@ -1837,7 +1856,7 @@ impl VeltUi {
                 Rect::new(tip_r.x + 12.0, tip_r.y + 8.0, tip_r.w - 24.0, 16.0),
                 FontStyle::SmallMono,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
             self.fmt_buf.clear();
             self.fmt_buf.push_str("已压缩内存: ");
@@ -1855,26 +1874,25 @@ impl VeltUi {
                 Rect::new(tip_r.x + 12.0, tip_r.y + 28.0, tip_r.w - 24.0, 16.0),
                 FontStyle::SmallMono,
                 TextAlign::Left,
-                t.text_2,
+                &t.text_2,
             );
             self.painter.draw_text(
                 "物理内存 = 使用中（含已压缩）+ 可用；系统缓存与两者重叠，不单独占一段",
                 Rect::new(tip_r.x + 12.0, tip_r.y + 52.0, tip_r.w - 24.0, 20.0),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_3,
+                &t.text_3,
             );
         }
         self.perf_text = Some((title, big_val, max_val, stats));
     }
 
+    #[inline(never)]
     fn draw_disk_smart_panel(&mut self, r: Rect) {
         let t = self.theme;
         let summary_h = 92.0;
         let summary_r = Rect::new(r.x, r.y, r.w, summary_h);
-        self.painter.fill_rounded_rect(summary_r, 12.0, t.panel);
-        self.painter
-            .stroke_rounded_rect(summary_r, 12.0, 1.0, t.border);
+        widgets::draw_card_frame(&self.painter, summary_r, 12.0, t.panel, t.border);
 
         if self.disk_smart_loading && self.disk_smart_health.is_none() {
             self.painter.draw_text(
@@ -1882,7 +1900,7 @@ impl VeltUi {
                 summary_r,
                 FontStyle::Body,
                 TextAlign::Center,
-                t.text_3,
+                &t.text_3,
             );
             return;
         }
@@ -1893,7 +1911,7 @@ impl VeltUi {
                 summary_r,
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_3,
+                &t.text_3,
             );
             return;
         };
@@ -1927,7 +1945,7 @@ impl VeltUi {
             ),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            t.text_1,
+            &t.text_1,
         );
 
         let badge_w = 160.0;
@@ -1938,13 +1956,13 @@ impl VeltUi {
             24.0,
         );
         self.painter
-            .fill_rounded_rect(badge_r, 6.0, fade_color(status_col, 0.14));
+            .fill_rounded_rect(badge_r, 6.0, &fade_color(status_col, 0.14));
         self.painter.draw_text(
             health.status.label(),
             badge_r,
             FontStyle::Small,
             TextAlign::Center,
-            status_col,
+            &status_col,
         );
 
         if let Some(life) = health.remaining_life_percent {
@@ -1954,7 +1972,7 @@ impl VeltUi {
                 Rect::new(summary_r.x + 16.0, summary_r.y + 42.0, 120.0, 16.0),
                 FontStyle::SmallMono,
                 TextAlign::Left,
-                t.text_2,
+                &t.text_2,
             );
             self.painter.draw_text(
                 &health.status_detail,
@@ -1966,7 +1984,7 @@ impl VeltUi {
                 ),
                 FontStyle::Small,
                 TextAlign::Right,
-                t.text_3,
+                &t.text_3,
             );
             let bar_r = Rect::new(
                 summary_r.x + 16.0,
@@ -1974,12 +1992,12 @@ impl VeltUi {
                 (summary_r.w - 32.0).max(20.0),
                 8.0,
             );
-            self.painter.fill_rounded_rect(bar_r, 4.0, t.track);
+            self.painter.fill_rounded_rect(bar_r, 4.0, &t.track);
             let fill_w = (bar_r.w * (f32::from(life) / 100.0).clamp(0.0, 1.0)).max(2.0);
             self.painter.fill_rounded_rect(
                 Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h),
                 4.0,
-                status_col,
+                &status_col,
             );
         } else {
             self.painter.draw_text(
@@ -1992,7 +2010,7 @@ impl VeltUi {
                 ),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_3,
+                &t.text_3,
             );
         }
 
@@ -2012,8 +2030,7 @@ impl VeltUi {
                 card_w,
                 card_h,
             );
-            self.painter.fill_rounded_rect(cr, 9.0, t.panel);
-            self.painter.stroke_rounded_rect(cr, 9.0, 1.0, t.border);
+            widgets::draw_card_frame(&self.painter, cr, 9.0, t.panel, t.border);
 
             let label = match idx {
                 0 => "健康状态",
@@ -2028,7 +2045,7 @@ impl VeltUi {
                 Rect::new(cr.x + 12.0, cr.y + 10.0, cr.w - 24.0, 14.0),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_3,
+                &t.text_3,
             );
 
             let val_txt = match idx {
@@ -2091,7 +2108,7 @@ impl VeltUi {
                 Rect::new(cr.x + 12.0, cr.y + 32.0, cr.w - 24.0, 20.0),
                 FontStyle::Mono,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
         }
     }

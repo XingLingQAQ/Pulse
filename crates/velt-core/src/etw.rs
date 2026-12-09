@@ -410,12 +410,12 @@ impl EtwCollector {
         let acc_bg = Arc::clone(&accumulator);
         let thread = thread::Builder::new()
             .name("velt-etw".to_owned())
-            .spawn(move || {
+            .spawn(Box::new(move || {
                 let handles = [open_handle];
                 // SAFETY: open_handle is valid and accumulator remains alive until Drop joins this thread.
                 let _ = unsafe { ProcessTrace(&handles, None, None) };
                 acc_bg.active.store(false, Ordering::Release);
-            })
+            }) as Box<dyn FnOnce() + Send>)
             .ok();
 
         let Some(thread) = thread else {

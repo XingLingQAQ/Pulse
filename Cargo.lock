@@ -161,6 +161,7 @@ dependencies = [
 name = "velt-win32"
 version = "0.2.4"
 dependencies = [
+ "velt-core",
  "windows",
  "windows-core",
 ]

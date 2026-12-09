@@ -344,7 +344,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 let toast_slot = app.pending_toast.clone();
                 let svc_slot = app.pending_services.clone();
                 let raw_hwnd = hwnd.0 as isize;
-                std::thread::spawn(move || {
+                std::thread::spawn(Box::new(move || {
                     let msg = match restart_service(&svc.name) {
                         Ok(()) => {
                             if let Ok(mut g) = svc_slot.lock() {
@@ -359,7 +359,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         *g = Some(msg);
                     }
                     post_snapshot_ready(raw_hwnd);
-                });
+                }) as Box<dyn FnOnce() + Send>);
             } else if let Some(ui) = &mut app.ui {
                 ui.show_toast("未找到目标服务（列表已更新）");
             }

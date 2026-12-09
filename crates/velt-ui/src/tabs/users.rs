@@ -8,6 +8,7 @@ use velt_core::SessionState;
 use velt_state::AppState;
 
 impl VeltUi {
+    #[inline(never)]
     pub(crate) fn draw_users_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
         if !self.user_cache_key.as_ref().is_some_and(|k| {
@@ -43,7 +44,7 @@ impl VeltUi {
             Rect::new(hdr.x + 12.0, hdr.y, (user_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         let mut cx = hdr.x + user_w;
         self.draw_static_col_divider(cx, hdr);
@@ -52,7 +53,7 @@ impl VeltUi {
             Rect::new(cx, hdr.y, sess_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            &t.text_3,
         );
         cx += sess_w;
         self.draw_static_col_divider(cx, hdr);
@@ -61,7 +62,7 @@ impl VeltUi {
             Rect::new(cx, hdr.y, st_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            &t.text_3,
         );
         cx += st_w;
         self.draw_static_col_divider(cx, hdr);
@@ -70,7 +71,7 @@ impl VeltUi {
             Rect::new(cx, hdr.y, cpu_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            &t.text_3,
         );
         cx += cpu_w;
         self.draw_static_col_divider(cx, hdr);
@@ -79,7 +80,7 @@ impl VeltUi {
             Rect::new(cx, hdr.y, mem_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            &t.text_3,
         );
         cx += mem_w;
         self.draw_static_col_divider(cx, hdr);
@@ -88,7 +89,7 @@ impl VeltUi {
             Rect::new(cx, hdr.y, act_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            &t.text_3,
         );
 
         let list_y = body.y + COLHDR_H;
@@ -111,13 +112,13 @@ impl VeltUi {
             let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
             let ctx_selected = self.is_context_session(u.session_id);
             if ctx_selected {
-                self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+                self.painter.fill_rounded_rect(rr, 8.0, &t.selected);
                 self.draw_row_accent(rr);
             } else if !self.run_modal_open
                 && !self.context_menu.open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1)
             {
-                self.painter.fill_rounded_rect(rr, 8.0, t.hover);
+                self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
             }
             self.draw_process_icon("", Rect::new(rr.x + 10.0, rr.y + 9.0, 18.0, 18.0));
             let uname = if u.domain.is_empty() {
@@ -136,7 +137,7 @@ impl VeltUi {
                 Rect::new(rr.x + 36.0, rr.y, user_w - 40.0, rr.h),
                 FontStyle::BodyMedium,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
             let mut vx = rr.x + 10.0 + user_w;
             let sname = if u.session_name.is_empty() {
@@ -149,7 +150,7 @@ impl VeltUi {
                 Rect::new(vx, rr.y, sess_w, rr.h),
                 FontStyle::SmallMono,
                 TextAlign::Center,
-                t.text_3,
+                &t.text_3,
             );
             vx += sess_w;
             let st_label = match u.state {
@@ -165,11 +166,14 @@ impl VeltUi {
             self.draw_mini_badge(Rect::new(badge_x, rr.y + 8.0, badge_w, 20.0), st_label);
             vx += st_w;
             self.painter.draw_text(
-                format_text(&mut self.fmt_buf, format_args!("{:.1}%", u.cpu_percent)),
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!("{:.1}%", Fixed::new(u.cpu_percent)),
+                ),
                 Rect::new(vx, rr.y, cpu_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Center,
-                t.text_2,
+                &t.text_2,
             );
             vx += cpu_w;
             self.painter.draw_text(
@@ -177,7 +181,7 @@ impl VeltUi {
                 Rect::new(vx, rr.y, mem_w, rr.h),
                 FontStyle::Mono,
                 TextAlign::Center,
-                t.text_2,
+                &t.text_2,
             );
             vx += mem_w;
 
@@ -189,14 +193,14 @@ impl VeltUi {
                 disc_r,
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_2,
+                &t.text_2,
             );
             self.painter.draw_text(
                 "注销",
                 logoff_r,
                 FontStyle::Small,
                 TextAlign::Center,
-                t.danger,
+                &t.danger,
             );
             self.hit_regions.push(HitRegion {
                 rect: disc_r,

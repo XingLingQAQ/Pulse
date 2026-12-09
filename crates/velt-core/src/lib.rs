@@ -8,12 +8,14 @@ mod cpu;
 mod disk;
 mod etw;
 mod file_ops;
+mod fixed;
 mod gpu;
 mod history;
 mod icon;
 mod ifeo;
 mod lock;
 mod memory;
+mod native_process;
 mod net;
 mod nt;
 mod peb;
@@ -33,6 +35,7 @@ mod updater;
 mod wait_chain;
 mod window_ops;
 
+pub use fixed::Fixed;
 pub use history::{
     HISTORY_RETENTION_SECS, HISTORY_SAMPLE_SECS, HistoryPoint, HistoryStore, HistorySummary,
     ONE_DAY_SECS, SEVEN_DAYS_SECS, TopProcessStat, format_filetime_local, format_process_uptime,

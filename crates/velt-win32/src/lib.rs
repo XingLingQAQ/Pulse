@@ -11,6 +11,7 @@ pub use pill::{
     sync_pill_exact_rect, toggle_main_window_visibility,
 };
 pub use popup_menu::{PopupMenuHandler, show_popup_menu};
+use velt_core::Fixed;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -408,6 +409,26 @@ pub fn pick_folder_dialog(hwnd: HWND) -> Option<String> {
         }
         result
     }
+}
+
+/// Opens a URL with the registered shell handler.
+pub fn open_url(url: &str) -> bool {
+    if url.contains('\0') {
+        return false;
+    }
+    let url = to_wide(url);
+    // SAFETY: url is a live, terminated UTF-16 buffer; no parameter string is interpreted.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    result.0 as isize > 32
 }
 
 pub fn open_file_location(exe_path: &str) -> bool {
@@ -1208,7 +1229,9 @@ fn write_tray_tip(out: &mut [u16; 128], cpu: f32, mem: f32, anomalies: usize) {
     let mut writer = Tip { out, len: 0 };
     let _ = write!(
         writer,
-        "Velt · CPU {cpu:.0}% · 内存 {mem:.0}% · {anomalies} 个异常进程"
+        "Velt · CPU {cpu:.0}% · 内存 {mem:.0}% · {anomalies} 个异常进程",
+        cpu = Fixed::new(cpu),
+        mem = Fixed::new(mem)
     );
 }
 

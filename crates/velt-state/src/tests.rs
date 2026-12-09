@@ -6,6 +6,71 @@ use velt_core::SystemSummary;
 use super::*;
 
 #[test]
+fn text_sort_keeps_case_folding_pid_ties_and_stability() {
+    let rows: Vec<_> = [("é", 9), ("A", 2), ("a", 1), ("a", 1), ("中", 4), ("É", 7)]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (text, pid))| {
+            let mut row = ProcessRow::from(&process(pid, text, index as u64, 0.0));
+            row.user = text.into();
+            row.desc = text.into();
+            row
+        })
+        .collect();
+    for column in [SortColumn::Name, SortColumn::User, SortColumn::Description] {
+        for (asc, expected) in [(true, [2, 3, 1, 5, 0, 4]), (false, [4, 5, 0, 2, 3, 1])] {
+            let mut sorted = rows.clone();
+            sort_rows(&mut sorted, column, asc);
+            assert_eq!(
+                sorted
+                    .iter()
+                    .map(|row| row.memory_bytes)
+                    .collect::<Vec<_>>(),
+                expected,
+                "{column:?}, ascending={asc}",
+            );
+        }
+    }
+}
+
+#[test]
+fn float_sort_retains_total_order_and_ascending_pid_ties() {
+    let rows: Vec<_> = [
+        f32::NAN,
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(0xffc00000),
+        12.5,
+        12.5,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, cpu)| {
+        let mut row = ProcessRow::from(&process(i as u32 + 1, "test", 0, cpu));
+        row.gpu_percent = cpu;
+        row
+    })
+    .collect();
+    for asc in [false, true] {
+        let mut expected = rows.clone();
+        expected.sort_by(|a, b| {
+            let cmp = a.cpu_percent.total_cmp(&b.cpu_percent);
+            (if asc { cmp } else { cmp.reverse() }).then(a.pid.cmp(&b.pid))
+        });
+        for column in [SortColumn::Cpu, SortColumn::Gpu] {
+            let mut sorted = rows.clone();
+            sort_rows(&mut sorted, column, asc);
+            assert_eq!(
+                sorted.iter().map(|row| row.pid).collect::<Vec<_>>(),
+                expected.iter().map(|row| row.pid).collect::<Vec<_>>(),
+            );
+        }
+    }
+}
+
+#[test]
 fn pid_reuse_resets_selection_collapse_and_lifecycle_identity() {
     let old = process(10, "old.exe", 100, 1.0);
     let mut app = state(vec![old]);

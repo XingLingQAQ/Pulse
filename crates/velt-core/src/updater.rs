@@ -6,12 +6,11 @@ use crate::file_ops::{
 use std::ffi::c_void;
 use std::fs;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateEventW, EVENT_MODIFY_STATE, OpenEventW,
+    PROCESS_CREATION_FLAGS, SetEvent, WaitForSingleObject,
 };
 
 use windows::Win32::Networking::WinHttp::{
@@ -27,8 +26,6 @@ const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/XingLingQAQ/Velt/releases/latest";
 const GITHUB_LATEST_WEB_URL: &str = "https://github.com/XingLingQAQ/Velt/releases/latest";
 const GITHUB_TAGS_URL: &str = "https://api.github.com/repos/XingLingQAQ/Velt/tags?per_page=5";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -462,13 +459,17 @@ pub fn download_and_apply_update(download_url: &str) -> Result<PathBuf, String> 
     let helper = dir.path.join("apply-update.exe");
     write_new(&helper, &fs::read(&current_exe).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    Command::new(&helper)
-        .arg("--apply-update")
-        .arg(&current_exe)
-        .arg(std::process::id().to_string())
-        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    crate::native_process::spawn(
+        &helper,
+        &[
+            std::ffi::OsStr::new("--apply-update"),
+            current_exe.as_os_str(),
+            std::ffi::OsStr::new(&std::process::id().to_string()),
+        ],
+        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(new_exe)
 }
 
@@ -580,25 +581,33 @@ pub fn run_update_helper(current: &Path, old_pid: u32) -> Result<(), String> {
     // SAFETY: CreateEventW returned a live, owned handle.
     let event = unsafe { OwnedHandle::from_raw_handle(event.0) };
     replace_and_start(current, &bytes, &backup, || {
-        let mut child = Command::new(current)
-            .arg("--takeover-pid")
-            .arg(old_pid.to_string())
-            .env(UPDATE_READY_ENV, &name)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        let child = crate::native_process::spawn(
+            current,
+            &[
+                std::ffi::OsStr::new("--takeover-pid"),
+                std::ffi::OsStr::new(&old_pid.to_string()),
+            ],
+            PROCESS_CREATION_FLAGS(0),
+            Some((UPDATE_READY_ENV, &name)),
+        )
+        .map_err(|e| e.to_string())?;
         // SAFETY: the event handle remains live throughout this bounded wait.
         let ready =
             unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), 30_000) } == WAIT_OBJECT_0;
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            return Err("新版本启动失败，已尝试恢复旧版本".to_owned());
+        // SAFETY: child is the owned process handle returned by CreateProcessW.
+        match unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 0) } {
+            WAIT_OBJECT_0 => Err("新版本启动失败，已尝试恢复旧版本".to_owned()),
+            WAIT_TIMEOUT => Ok(ready),
+            _ => Err(std::io::Error::last_os_error().to_string()),
         }
-        Ok(ready)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
 
     #[test]
     fn semver_parses_and_compares_versions() {
@@ -719,7 +728,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NO_WINDOW.0)
             .spawn()?;
         let mut reader = BufReader::new(child.stdout.take().ok_or("missing child output")?);
         let mut line = String::new();

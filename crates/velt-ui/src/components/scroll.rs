@@ -34,12 +34,12 @@ impl HorizontalScroll {
         let r = self.viewport;
         let w = (r.w * r.w / self.content_w).max(24.0).min(r.w);
         let x = r.x + (r.w - w) * self.offset / self.max_scroll();
-        painter.fill_rounded_rect(Rect::new(r.x, r.y + r.h - 8.0, r.w, 4.0), 2.0, theme.track);
+        painter.fill_rounded_rect(Rect::new(r.x, r.y + r.h - 8.0, r.w, 4.0), 2.0, &theme.track);
         self.thumb = Rect::new(x, r.y + r.h - 12.0, w, 12.0);
         painter.fill_rounded_rect(
             Rect::new(x, r.y + r.h - 8.0, w, 4.0),
             2.0,
-            theme.border_strong,
+            &theme.border_strong,
         );
     }
 
@@ -208,7 +208,7 @@ impl ScrollState {
             theme.border_strong
         };
         color.a = if hovered { 0.75 } else { 0.55 };
-        painter.fill_rounded_rect(thumb, 2.5, color);
+        painter.fill_rounded_rect(thumb, 2.5, &color);
         self.thumb = Rect::new(thumb.x - 4.0, thumb.y, 12.0, thumb.h);
     }
 
@@ -232,7 +232,7 @@ impl ScrollState {
         let thumb = Rect::new(list_r.x + list_r.w - 5.0, thumb_y, 4.0, thumb_h);
         let mut color = theme.border_strong;
         color.a = 0.6;
-        painter.fill_rounded_rect(thumb, 2.0, color);
+        painter.fill_rounded_rect(thumb, 2.0, &color);
     }
 
     /// Clips all hit, double-click, and right-click regions pushed since the given indices to `clip`.

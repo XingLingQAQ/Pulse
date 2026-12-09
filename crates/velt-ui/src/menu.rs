@@ -108,9 +108,9 @@ impl PopupMenuView {
         let w = self.layout.width;
         let h = self.layout.height;
         let outer = Rect::new(0.5, 0.5, w - 1.0, h - 1.0);
-        self.painter.fill_rounded_rect(outer, 10.0, t.panel);
+        self.painter.fill_rounded_rect(outer, 10.0, &t.panel);
         self.painter
-            .stroke_rounded_rect(outer, 10.0, 1.0, t.border_strong);
+            .stroke_rounded_rect(outer, 10.0, 1.0, &t.border_strong);
 
         let hovered_id = hover.and_then(|(x, y)| self.hit_test_command(x, y));
 
@@ -118,19 +118,19 @@ impl PopupMenuView {
             match &self.entries[idx] {
                 PopupMenuEntry::Header(text) => {
                     self.painter
-                        .fill_circle(r.x + 12.0, r.y + r.h * 0.5, 3.0, t.accent);
+                        .fill_circle(r.x + 12.0, r.y + r.h * 0.5, 3.0, &t.accent);
                     self.painter.draw_text(
                         text,
                         Rect::new(r.x + 22.0, r.y, r.w - 28.0, r.h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
-                        t.text_2,
+                        &t.text_2,
                     );
                 }
                 PopupMenuEntry::Separator => {
                     let sy = (r.y + r.h * 0.5).round() + 0.5;
                     self.painter
-                        .draw_line(r.x + 6.0, sy, r.x + r.w - 6.0, sy, 1.0, t.border);
+                        .draw_line(r.x + 6.0, sy, r.x + r.w - 6.0, sy, 1.0, &t.border);
                 }
                 PopupMenuEntry::Action {
                     id,
@@ -152,7 +152,7 @@ impl PopupMenuView {
                         } else {
                             t.hover
                         };
-                        self.painter.fill_rounded_rect(r, 6.0, bg);
+                        self.painter.fill_rounded_rect(r, 6.0, &bg);
                     }
                     if *checked {
                         self.painter.draw_text(
@@ -160,7 +160,7 @@ impl PopupMenuView {
                             Rect::new(r.x + 6.0, r.y, 16.0, r.h),
                             FontStyle::Small,
                             TextAlign::Center,
-                            t.accent,
+                            &t.accent,
                         );
                     }
                     let fg = if *danger && is_hover {
@@ -173,7 +173,7 @@ impl PopupMenuView {
                         Rect::new(r.x + 26.0, r.y, r.w - 32.0, r.h),
                         FontStyle::Body,
                         TextAlign::Left,
-                        fg,
+                        &fg,
                     );
                 }
             }

@@ -806,13 +806,13 @@ impl Painter {
 
     fn set_color(
         &self,
-        color: D2D1_COLOR_F,
+        color: &D2D1_COLOR_F,
     ) -> Option<(&ID2D1HwndRenderTarget, &ID2D1SolidColorBrush)> {
         let target = self.target.as_ref()?;
         let brush = self.brush.as_ref()?;
         // SAFETY: brush is a live ID2D1SolidColorBrush owned by self.
         unsafe {
-            brush.SetColor(&color);
+            brush.SetColor(color);
         }
         Some((target, brush))
     }
@@ -827,7 +827,8 @@ impl Painter {
         }
     }
 
-    pub fn fill_rect(&self, rect: Rect, color: D2D1_COLOR_F) {
+    #[inline(never)]
+    pub fn fill_rect(&self, rect: Rect, color: &D2D1_COLOR_F) {
         if let Some((target, brush)) = self.set_color(color) {
             self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_ALIASED);
             // SAFETY: target and brush are live resources from the same render target.
@@ -837,18 +838,21 @@ impl Painter {
         }
     }
 
-    pub fn fill_rounded_rect(&self, rect: Rect, radius: f32, color: D2D1_COLOR_F) {
+    #[inline(never)]
+    pub fn fill_rounded_rect(&self, rect: Rect, radius: f32, color: &D2D1_COLOR_F) {
         if let Some(canvas) = self.vector_canvas() {
             canvas.fill_rounded_rect(rect, radius, color);
         }
     }
 
-    pub fn stroke_rounded_rect(&self, rect: Rect, radius: f32, width: f32, color: D2D1_COLOR_F) {
+    #[inline(never)]
+    pub fn stroke_rounded_rect(&self, rect: Rect, radius: f32, width: f32, color: &D2D1_COLOR_F) {
         if let Some(canvas) = self.vector_canvas() {
             canvas.stroke_rounded_rect(rect, radius, width, color);
         }
     }
 
+    #[inline(never)]
     pub fn draw_shadow_rounded_rect(&self, rect: Rect, radius: f32, alpha_scale: f32) {
         for (expand, alpha) in [(6.0, 0.035), (3.0, 0.06), (1.0, 0.09)] {
             let sr = Rect::new(
@@ -860,7 +864,7 @@ impl Painter {
             self.fill_rounded_rect(
                 sr,
                 radius + expand * 0.5,
-                D2D1_COLOR_F {
+                &D2D1_COLOR_F {
                     r: 0.0,
                     g: 0.0,
                     b: 0.0,
@@ -870,7 +874,8 @@ impl Painter {
         }
     }
 
-    pub fn draw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: D2D1_COLOR_F) {
+    #[inline(never)]
+    pub fn draw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: &D2D1_COLOR_F) {
         if let Some((target, brush)) = self.set_color(color) {
             self.set_aa_mode(
                 target,
@@ -893,7 +898,7 @@ impl Painter {
         }
     }
 
-    pub fn draw_chevron(&self, rect: Rect, expanded: bool, color: D2D1_COLOR_F) {
+    pub fn draw_chevron(&self, rect: Rect, expanded: bool, color: &D2D1_COLOR_F) {
         if let Some((target, brush)) = self.set_color(color) {
             self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             let cx = (rect.x + rect.w * 0.5).round();
@@ -944,7 +949,7 @@ impl Painter {
             return;
         }
         let step_x = rect.w / (values.len() - 1) as f32;
-        if let Some((target, brush)) = self.set_color(color) {
+        if let Some((target, brush)) = self.set_color(&color) {
             self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             // SAFETY: target and brush are active render resources from the same target.
             unsafe {
@@ -982,7 +987,7 @@ impl Painter {
             if segs == 0 {
                 return;
             }
-            if let Some((target, brush)) = self.set_color(color) {
+            if let Some((target, brush)) = self.set_color(&color) {
                 self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 // SAFETY: target and brush are active render resources from the same target.
                 unsafe {
@@ -1016,7 +1021,7 @@ impl Painter {
         width: f32,
         color: D2D1_COLOR_F,
     ) {
-        if let Some((target, brush)) = self.set_color(color) {
+        if let Some((target, brush)) = self.set_color(&color) {
             let rr = D2D1_ROUNDED_RECT {
                 rect: Rect::new(
                     rect.x + 0.5,
@@ -1065,13 +1070,14 @@ impl Painter {
         self.clip_depth.get()
     }
 
-    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) {
+    #[inline(never)]
+    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: &D2D1_COLOR_F) {
         if let Some(canvas) = self.vector_canvas() {
             canvas.fill_circle(cx, cy, r, color);
         }
     }
 
-    pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, width: f32, color: D2D1_COLOR_F) {
+    pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, width: f32, color: &D2D1_COLOR_F) {
         if let Some(canvas) = self.vector_canvas() {
             canvas.stroke_circle(cx, cy, r, width, color);
         }
@@ -1217,13 +1223,14 @@ impl Painter {
         }
     }
 
+    #[inline(never)]
     pub fn draw_text(
         &self,
         text: &str,
         rect: Rect,
         style: FontStyle,
         align: TextAlign,
-        color: D2D1_COLOR_F,
+        color: &D2D1_COLOR_F,
     ) {
         let Some((target, brush)) = self.set_color(color) else {
             return;
@@ -1273,7 +1280,7 @@ impl Painter {
             Rect::new(0.0, 0.0, width, height),
             FontStyle::SmallMono,
             TextAlign::Center,
-            color,
+            &color,
         );
         // SAFETY: restores the live target's transform saved above.
         unsafe {
@@ -1307,7 +1314,7 @@ impl Painter {
         let ChartColors { stroke, fill, grid } = colors;
         for i in 1..=4 {
             let y = rect.y + (rect.h / 5.0) * i as f32;
-            self.draw_line(rect.x, y, rect.x + rect.w, y, 1.0, grid);
+            self.draw_line(rect.x, y, rect.x + rect.w, y, 1.0, &grid);
         }
         if values.len() < 2 || max_val <= 0.0 || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
@@ -1604,18 +1611,18 @@ impl VectorCanvas<'_> {
 
     fn draw_placeholder(&self, rect: Rect, colors: [D2D1_COLOR_F; 3]) {
         let [box_bg, box_border, fallback_fg] = colors;
-        self.fill_rounded_rect(rect, 5.0, box_bg);
-        self.stroke_rounded_rect(rect, 5.0, 1.0, box_border);
+        self.fill_rounded_rect(rect, 5.0, &box_bg);
+        self.stroke_rounded_rect(rect, 5.0, 1.0, &box_border);
         let inner = Rect::new(rect.x + 4.5, rect.y + 4.5, rect.w - 9.0, rect.h - 9.0);
-        self.stroke_rounded_rect(inner, 2.0, 1.2, fallback_fg);
+        self.stroke_rounded_rect(inner, 2.0, 1.2, &fallback_fg);
         self.fill_circle(
             rect.x + rect.w * 0.5,
             rect.y + rect.h * 0.5,
             1.5,
-            fallback_fg,
+            &fallback_fg,
         );
     }
-    fn fill_rounded_rect(&self, rect: Rect, radius: f32, color: D2D1_COLOR_F) {
+    fn fill_rounded_rect(&self, rect: Rect, radius: f32, color: &D2D1_COLOR_F) {
         let target = self.target;
         let brush = self.brush;
         let rr = D2D1_ROUNDED_RECT {
@@ -1625,12 +1632,12 @@ impl VectorCanvas<'_> {
         };
         // SAFETY: target and brush are live; rr contains finite UI coordinates.
         unsafe {
-            brush.SetColor(&color);
+            brush.SetColor(color);
             target.FillRoundedRectangle(&rr, brush);
         }
     }
 
-    fn stroke_rounded_rect(&self, rect: Rect, radius: f32, width: f32, color: D2D1_COLOR_F) {
+    fn stroke_rounded_rect(&self, rect: Rect, radius: f32, width: f32, color: &D2D1_COLOR_F) {
         let target = self.target;
         let brush = self.brush;
         let rr = D2D1_ROUNDED_RECT {
@@ -1640,12 +1647,12 @@ impl VectorCanvas<'_> {
         };
         // SAFETY: target and brush are live; rr contains finite UI coordinates.
         unsafe {
-            brush.SetColor(&color);
+            brush.SetColor(color);
             target.DrawRoundedRectangle(&rr, brush, width, None);
         }
     }
 
-    fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) {
+    fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: &D2D1_COLOR_F) {
         let target = self.target;
         let brush = self.brush;
         let ellipse = D2D1_ELLIPSE {
@@ -1655,12 +1662,12 @@ impl VectorCanvas<'_> {
         };
         // SAFETY: target and brush are live; ellipse contains UI coordinates.
         unsafe {
-            brush.SetColor(&color);
+            brush.SetColor(color);
             target.FillEllipse(&ellipse, brush);
         }
     }
 
-    fn stroke_circle(&self, cx: f32, cy: f32, r: f32, width: f32, color: D2D1_COLOR_F) {
+    fn stroke_circle(&self, cx: f32, cy: f32, r: f32, width: f32, color: &D2D1_COLOR_F) {
         let target = self.target;
         let brush = self.brush;
         let ellipse = D2D1_ELLIPSE {
@@ -1670,7 +1677,7 @@ impl VectorCanvas<'_> {
         };
         // SAFETY: target and brush are live; ellipse contains UI coordinates.
         unsafe {
-            brush.SetColor(&color);
+            brush.SetColor(color);
             target.DrawEllipse(&ellipse, brush, width, self.round_style);
         }
     }
@@ -1733,7 +1740,7 @@ impl VectorCanvas<'_> {
                     Rect::new(px(2.0), py(5.0), 9.0 * s, 9.0 * s),
                     1.6 * s,
                     stroke,
-                    color,
+                    &color,
                 );
                 self.draw_round_line(px(2.4), py(7.6), px(10.6), py(7.6), stroke * 0.85, color);
                 let back = [
@@ -1764,7 +1771,7 @@ impl VectorCanvas<'_> {
                 self.draw_round_line(px(3.2), py(13.4), px(12.8), py(13.4), stroke, color);
             }
             SidebarIcon::Users => {
-                self.stroke_circle(px(8.0), py(5.2), 2.5 * s, stroke, color);
+                self.stroke_circle(px(8.0), py(5.2), 2.5 * s, stroke, &color);
                 let shoulders = [
                     (px(2.8), py(13.4)),
                     (px(3.6), py(11.1)),
@@ -1780,38 +1787,38 @@ impl VectorCanvas<'_> {
                     Rect::new(px(2.4), py(2.4), 4.6 * s, 4.6 * s),
                     1.1 * s,
                     stroke,
-                    color,
+                    &color,
                 );
                 self.stroke_rounded_rect(
                     Rect::new(px(2.4), py(9.0), 4.6 * s, 4.6 * s),
                     1.1 * s,
                     stroke,
-                    color,
+                    &color,
                 );
                 self.stroke_rounded_rect(
                     Rect::new(px(9.0), py(9.0), 4.6 * s, 4.6 * s),
                     1.1 * s,
                     stroke,
-                    color,
+                    &color,
                 );
                 self.stroke_rounded_rect(
                     Rect::new(px(9.5), py(1.9), 4.6 * s, 4.6 * s),
                     1.1 * s,
                     stroke,
-                    color,
+                    &color,
                 );
             }
             SidebarIcon::Hunter => {
-                self.stroke_circle(px(6.8), py(6.8), 4.2 * s, stroke, color);
+                self.stroke_circle(px(6.8), py(6.8), 4.2 * s, stroke, &color);
                 self.draw_round_line(px(9.9), py(9.9), px(13.8), py(13.8), stroke * 1.1, color);
-                self.fill_circle(px(6.8), py(6.8), 1.2 * s, color);
+                self.fill_circle(px(6.8), py(6.8), 1.2 * s, &color);
             }
             SidebarIcon::MemoryCleaner => {
                 self.stroke_rounded_rect(
                     Rect::new(px(2.0), py(4.8), 11.6 * s, 6.0 * s),
                     1.2 * s,
                     stroke,
-                    color,
+                    &color,
                 );
                 for x in [5.0, 7.8, 10.6] {
                     self.draw_round_line(px(x), py(6.6), px(x), py(9.0), stroke * 0.9, color);
@@ -1823,8 +1830,8 @@ impl VectorCanvas<'_> {
                 self.draw_round_line(px(13.1), py(1.5), px(13.1), py(3.7), stroke * 0.85, color);
             }
             SidebarIcon::Settings => {
-                self.stroke_circle(px(8.0), py(8.0), 4.0 * s, stroke, color);
-                self.stroke_circle(px(8.0), py(8.0), 1.6 * s, stroke, color);
+                self.stroke_circle(px(8.0), py(8.0), 4.0 * s, stroke, &color);
+                self.stroke_circle(px(8.0), py(8.0), 1.6 * s, stroke, &color);
                 for i in 0..8 {
                     let angle = i as f32 * std::f32::consts::FRAC_PI_4;
                     let (sin_a, cos_a) = angle.sin_cos();
@@ -2344,7 +2351,7 @@ mod tests {
             };
             let rect = Rect::new(1.0, 1.0, 100.0, 24.0);
             painter.begin(hwnd, color)?;
-            painter.fill_rect(rect, color);
+            painter.fill_rect(rect, &color);
             // SAFETY: begin created a live render target; reads only inspect its draw state.
             unsafe {
                 assert_eq!(
@@ -2352,7 +2359,7 @@ mod tests {
                     Some(D2D1_ANTIALIAS_MODE_ALIASED)
                 );
             }
-            painter.fill_rounded_rect(rect, 4.0, color);
+            painter.fill_rounded_rect(rect, 4.0, &color);
             // SAFETY: target remains live between begin and end.
             unsafe {
                 assert_eq!(
@@ -2360,7 +2367,7 @@ mod tests {
                     Some(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
                 );
             }
-            painter.draw_line(0.0, 0.0, 100.0, 0.0, 1.0, color);
+            painter.draw_line(0.0, 0.0, 100.0, 0.0, 1.0, &color);
             // SAFETY: target remains live between begin and end.
             unsafe {
                 assert_eq!(
@@ -2368,7 +2375,7 @@ mod tests {
                     Some(D2D1_ANTIALIAS_MODE_ALIASED)
                 );
             }
-            painter.draw_line(0.0, 0.0, 100.0, 100.0, 1.0, color);
+            painter.draw_line(0.0, 0.0, 100.0, 100.0, 1.0, &color);
             // SAFETY: target remains live between begin and end.
             unsafe {
                 assert_eq!(
@@ -2418,7 +2425,7 @@ mod tests {
                     .GetTransform(&mut transform);
             }
             assert_eq!(transform, Matrix3x2::identity());
-            painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, color);
+            painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, &color);
             let layout_count = painter.text_layout_cache.borrow().len();
             for y in [2.0, 80.25, 3.75, -10.5] {
                 painter.draw_text(
@@ -2426,7 +2433,7 @@ mod tests {
                     Rect { y, ..rect },
                     FontStyle::Body,
                     TextAlign::Left,
-                    color,
+                    &color,
                 );
             }
             assert_eq!(painter.text_layout_cache.borrow().len(), layout_count);
@@ -2435,7 +2442,7 @@ mod tests {
             let buffer_ptr = painter.utf16_buf.borrow().as_ptr();
             for _ in 0..60 {
                 assert_eq!(painter.measure_text_width(label, FontStyle::Body), width);
-                painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, color);
+                painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, &color);
                 assert_eq!(painter.utf16_buf.borrow().as_ptr(), buffer_ptr);
             }
             for idx in 0..1026 {
@@ -2482,7 +2489,7 @@ mod tests {
             assert!(painter.utf16_buf.borrow().capacity() <= 512);
             painter.begin(hwnd, color)?;
             painter.draw_icon("0", Some(&pixels), rect, color, color, color);
-            painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, color);
+            painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, &color);
             assert!(painter.bitmap_cache.get("0").is_some_and(Option::is_some));
             painter.end();
 

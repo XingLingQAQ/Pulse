@@ -444,9 +444,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     _ => None,
                 })
                 .unwrap_or_else(|| "https://github.com/XingLingQAQ/Velt/releases".to_owned());
-            let _ = std::process::Command::new("rundll32.exe")
-                .args(["url.dll,FileProtocolHandler", &url])
-                .spawn();
+            let _ = velt_win32::open_url(&url);
         }
         UiAction::CycleDefaultTab => {
             let next = {

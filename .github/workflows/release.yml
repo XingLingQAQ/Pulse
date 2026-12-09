@@ -54,7 +54,7 @@ jobs:
       - name: Build portable velt.exe (${{ matrix.arch }})
         shell: bash
         env:
-          RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF -Clink-arg=/DEBUG:NONE"
+          RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none -Cllvm-args=-enable-ipra --cfg windows_slim_errors -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF -Clink-arg=/DEBUG:NONE -Clink-arg=/NOCOFFGRPINFO"
         run: |
           cargo build --release --target ${{ matrix.target }} -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -p velt-app
 
@@ -62,7 +62,7 @@ jobs:
         shell: bash
         env:
           VELT_PAYLOAD_PATH: ${{ github.workspace }}/target/${{ matrix.target }}/release/velt.exe
-          RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF -Clink-arg=/DEBUG:NONE"
+          RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none -Zfmt-debug=none -Cllvm-args=-enable-ipra --cfg windows_slim_errors -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF -Clink-arg=/DEBUG:NONE -Clink-arg=/NOCOFFGRPINFO"
         run: |
           cargo build --release --target ${{ matrix.target }} -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -p velt-setup
 

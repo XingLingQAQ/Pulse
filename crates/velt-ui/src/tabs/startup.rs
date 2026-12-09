@@ -8,6 +8,7 @@ use crate::*;
 use velt_core::StartupSource;
 
 impl VeltUi {
+    #[inline(never)]
     pub(crate) fn draw_startup_tab(&mut self, r: Rect) {
         let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
@@ -30,7 +31,7 @@ impl VeltUi {
             Rect::new(export_btn.x - 132.0, r.y + 18.0, 120.0, 20.0),
             FontStyle::SmallMono,
             TextAlign::Right,
-            t.text_3,
+            &t.text_3,
         );
         self.draw_outline_btn(
             export_btn,
@@ -63,7 +64,7 @@ impl VeltUi {
             Rect::new(hdr.x + 12.0, hdr.y, (name_w - 12.0).max(20.0), hdr.h),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         let c0 = ColSide {
             col_idx: 0,
@@ -88,7 +89,7 @@ impl VeltUi {
             ),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         self.push_col_divider(hdr.x + name_w + cmd_w, hdr, 3, None, Some(c1));
         self.painter.draw_text(
@@ -96,7 +97,7 @@ impl VeltUi {
             Rect::new(hdr.x + name_w + cmd_w, hdr.y, src_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            &t.text_3,
         );
         self.draw_static_col_divider(hdr.x + name_w + cmd_w + src_w, hdr);
         self.painter.draw_text(
@@ -104,7 +105,7 @@ impl VeltUi {
             Rect::new(hdr.x + name_w + cmd_w + src_w, hdr.y, state_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
-            t.text_3,
+            &t.text_3,
         );
 
         let list_y = body.y + COLHDR_H;
@@ -132,13 +133,13 @@ impl VeltUi {
             let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
             let ctx_selected = self.is_context_startup(&item.id);
             if ctx_selected {
-                self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+                self.painter.fill_rounded_rect(rr, 8.0, &t.selected);
                 self.draw_row_accent(rr);
             } else if !self.run_modal_open
                 && !self.context_menu.open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1)
             {
-                self.painter.fill_rounded_rect(rr, 8.0, t.hover);
+                self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
             }
             let exe = exes.get(idx).map_or("", String::as_str);
             self.draw_process_icon(exe, Rect::new(rr.x + 10.0, rr.y + 9.0, 18.0, 18.0));
@@ -147,7 +148,7 @@ impl VeltUi {
                 Rect::new(rr.x + 36.0, rr.y, name_w - 40.0, rr.h),
                 FontStyle::BodyMedium,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
             self.painter.draw_text(
                 &item.command,
@@ -159,7 +160,7 @@ impl VeltUi {
                 ),
                 FontStyle::SmallMono,
                 TextAlign::Left,
-                t.text_3,
+                &t.text_3,
             );
             let src_label = match item.source {
                 StartupSource::RegistryCurrentUser => "HKCU\\Run",
@@ -171,7 +172,7 @@ impl VeltUi {
                 Rect::new(rr.x + 10.0 + name_w + cmd_w, rr.y, src_w, rr.h),
                 FontStyle::SmallMono,
                 TextAlign::Center,
-                t.text_3,
+                &t.text_3,
             );
             let state_x = rr.x + 10.0 + name_w + cmd_w + src_w;
             let sw_r = Rect::new(

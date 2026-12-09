@@ -142,9 +142,9 @@ impl VeltUi {
             126.0
         };
         let card_r = Rect::new(px, body.y + 8.0, pw, card_h);
-        self.painter.fill_rounded_rect(card_r, 10.0, t.panel);
+        self.painter.fill_rounded_rect(card_r, 10.0, &t.panel);
         self.painter
-            .stroke_rounded_rect(card_r, 10.0, 1.0, t.border);
+            .stroke_rounded_rect(card_r, 10.0, 1.0, &t.border);
 
         // Top-left segmented switch: 文件占用 | 端口与网络
         let seg_r = Rect::new(
@@ -187,7 +187,7 @@ impl VeltUi {
                     Rect::new(seg_r.x + seg_r.w + 10.0, seg_r.y, hint_w, 28.0),
                     FontStyle::Small,
                     TextAlign::Right,
-                    t.text_3,
+                    &t.text_3,
                 );
             }
         } else {
@@ -211,7 +211,7 @@ impl VeltUi {
                     Rect::new(seg_r.x + seg_r.w + 10.0, seg_r.y, hint_w, 28.0),
                     FontStyle::Small,
                     TextAlign::Right,
-                    t.text_3,
+                    &t.text_3,
                 );
             }
         }
@@ -230,13 +230,13 @@ impl VeltUi {
         match self.hunter_mode {
             HunterMode::File => {
                 let has_inp = !self.hunter_file_input.is_empty();
-                self.painter.fill_rounded_rect(inp_r, 7.0, t.subtle);
+                self.painter.fill_rounded_rect(inp_r, 7.0, &t.subtle);
                 let focused = self.is_input_focused(FocusedInput::HunterFile);
                 self.painter.stroke_rounded_rect(
                     inp_r,
                     7.0,
                     1.0,
-                    if focused { t.accent } else { t.border },
+                    &if focused { t.accent } else { t.border },
                 );
                 let text_pad = if has_inp { 32.0 } else { 10.0 };
                 self.draw_text_with_caret(
@@ -264,13 +264,13 @@ impl VeltUi {
                 self.text_input_rects.push(inp_r);
                 if has_inp {
                     let clr_r = Rect::new(inp_r.x + inp_r.w - 24.0, inp_r.y + 7.0, 18.0, 18.0);
-                    self.painter.fill_rounded_rect(clr_r, 9.0, t.track);
+                    self.painter.fill_rounded_rect(clr_r, 9.0, &t.track);
                     self.painter.draw_text(
                         "×",
                         clr_r,
                         FontStyle::Small,
                         TextAlign::Center,
-                        t.text_2,
+                        &t.text_2,
                     );
                     self.hit_regions.push(HitRegion {
                         rect: clr_r,
@@ -297,7 +297,7 @@ impl VeltUi {
                     drop_r,
                     FontStyle::Small,
                     TextAlign::Center,
-                    if self.hunter_selected_summary.is_some() {
+                    &if self.hunter_selected_summary.is_some() {
                         t.text_2
                     } else {
                         t.text_3
@@ -306,13 +306,13 @@ impl VeltUi {
             }
             HunterMode::Port => {
                 let has_inp = !self.hunter_port_input.is_empty();
-                self.painter.fill_rounded_rect(inp_r, 7.0, t.subtle);
+                self.painter.fill_rounded_rect(inp_r, 7.0, &t.subtle);
                 let focused = self.is_input_focused(FocusedInput::HunterPort);
                 self.painter.stroke_rounded_rect(
                     inp_r,
                     7.0,
                     1.0,
-                    if focused { t.accent } else { t.border },
+                    &if focused { t.accent } else { t.border },
                 );
                 let text_pad = if has_inp { 32.0 } else { 10.0 };
                 self.draw_text_with_caret(
@@ -340,13 +340,13 @@ impl VeltUi {
                 self.text_input_rects.push(inp_r);
                 if has_inp {
                     let clr_r = Rect::new(inp_r.x + inp_r.w - 24.0, inp_r.y + 7.0, 18.0, 18.0);
-                    self.painter.fill_rounded_rect(clr_r, 9.0, t.track);
+                    self.painter.fill_rounded_rect(clr_r, 9.0, &t.track);
                     self.painter.draw_text(
                         "×",
                         clr_r,
                         FontStyle::Small,
                         TextAlign::Center,
-                        t.text_2,
+                        &t.text_2,
                     );
                     self.hit_regions.push(HitRegion {
                         rect: clr_r,
@@ -363,7 +363,7 @@ impl VeltUi {
                     Rect::new(card_r.x + 14.0, pill_y, 56.0, 24.0),
                     FontStyle::Small,
                     TextAlign::Left,
-                    t.text_3,
+                    &t.text_3,
                 );
                 let quick_ports: [u16; 7] = [80, 443, 3000, 5173, 8080, 5432, 6379];
                 let active_port_num = self
@@ -384,21 +384,21 @@ impl VeltUi {
                         && !self.context_menu.open
                         && pr.contains(self.hover_pos.0, self.hover_pos.1);
                     if active {
-                        self.painter.fill_rounded_rect(pr, 12.0, t.ink);
+                        self.painter.fill_rounded_rect(pr, 12.0, &t.ink);
                     } else {
                         self.painter.fill_rounded_rect(
                             pr,
                             12.0,
-                            if hovered { t.hover } else { t.subtle },
+                            &if hovered { t.hover } else { t.subtle },
                         );
-                        self.painter.stroke_rounded_rect(pr, 12.0, 1.0, t.border);
+                        self.painter.stroke_rounded_rect(pr, 12.0, 1.0, &t.border);
                     }
                     self.painter.draw_text(
                         format_text(&mut label_buf, format_args!(":{port}")),
                         pr,
                         FontStyle::SmallMono,
                         TextAlign::Center,
-                        if active { t.ink_inv } else { t.text_2 },
+                        &if active { t.ink_inv } else { t.text_2 },
                     );
                     self.hit_regions.push(HitRegion {
                         rect: pr,
@@ -441,21 +441,21 @@ impl VeltUi {
                     let hovered =
                         !self.any_overlay_open() && pr.contains(self.hover_pos.0, self.hover_pos.1);
                     if active {
-                        self.painter.fill_rounded_rect(pr, 12.0, t.ink);
+                        self.painter.fill_rounded_rect(pr, 12.0, &t.ink);
                     } else {
                         self.painter.fill_rounded_rect(
                             pr,
                             12.0,
-                            if hovered { t.hover } else { t.subtle },
+                            &if hovered { t.hover } else { t.subtle },
                         );
-                        self.painter.stroke_rounded_rect(pr, 12.0, 1.0, t.border);
+                        self.painter.stroke_rounded_rect(pr, 12.0, 1.0, &t.border);
                     }
                     self.painter.draw_text(
                         lbl,
                         pr,
                         FontStyle::Small,
                         TextAlign::Center,
-                        if active { t.ink_inv } else { t.text_2 },
+                        &if active { t.ink_inv } else { t.text_2 },
                     );
                     self.hit_regions.push(HitRegion {
                         rect: pr,
@@ -478,21 +478,21 @@ impl VeltUi {
                     let hovered =
                         !self.any_overlay_open() && sr.contains(self.hover_pos.0, self.hover_pos.1);
                     if active {
-                        self.painter.fill_rounded_rect(sr, 12.0, t.accent);
+                        self.painter.fill_rounded_rect(sr, 12.0, &t.accent);
                     } else {
                         self.painter.fill_rounded_rect(
                             sr,
                             12.0,
-                            if hovered { t.hover } else { t.subtle },
+                            &if hovered { t.hover } else { t.subtle },
                         );
-                        self.painter.stroke_rounded_rect(sr, 12.0, 1.0, t.border);
+                        self.painter.stroke_rounded_rect(sr, 12.0, 1.0, &t.border);
                     }
                     self.painter.draw_text(
                         lbl,
                         sr,
                         FontStyle::Small,
                         TextAlign::Center,
-                        if active { t.accent_inv } else { t.text_2 },
+                        &if active { t.accent_inv } else { t.text_2 },
                     );
                     self.hit_regions.push(HitRegion {
                         rect: sr,
@@ -520,7 +520,7 @@ impl VeltUi {
                     Rect::new(hdr.x + 12.0, hdr.y, (proc_w - 12.0).max(20.0), hdr.h),
                     FontStyle::Small,
                     TextAlign::Left,
-                    t.text_3,
+                    &t.text_3,
                 );
                 let mut cx = hdr.x + proc_w;
                 self.draw_static_col_divider(cx, hdr);
@@ -529,7 +529,7 @@ impl VeltUi {
                     Rect::new(cx, hdr.y, pid_w, hdr.h),
                     FontStyle::SmallMono,
                     TextAlign::Center,
-                    t.text_3,
+                    &t.text_3,
                 );
                 cx += pid_w;
                 self.draw_static_col_divider(cx, hdr);
@@ -538,7 +538,7 @@ impl VeltUi {
                     Rect::new(cx, hdr.y, type_w, hdr.h),
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.text_3,
+                    &t.text_3,
                 );
                 cx += type_w;
                 self.draw_static_col_divider(cx, hdr);
@@ -547,7 +547,7 @@ impl VeltUi {
                     Rect::new(cx + 12.0, hdr.y, (path_w - 12.0).max(20.0), hdr.h),
                     FontStyle::Small,
                     TextAlign::Left,
-                    t.text_3,
+                    &t.text_3,
                 );
                 cx += path_w;
                 self.draw_static_col_divider(cx, hdr);
@@ -556,7 +556,7 @@ impl VeltUi {
                     Rect::new(cx, hdr.y, act_w, hdr.h),
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.text_3,
+                    &t.text_3,
                 );
 
                 if let Some(err) = &self.hunter_error {
@@ -565,7 +565,7 @@ impl VeltUi {
                         self.list_scroll.viewport,
                         FontStyle::Body,
                         TextAlign::Center,
-                        t.danger,
+                        &t.danger,
                     );
                     self.label_buf = label_buf;
                     return;
@@ -576,7 +576,7 @@ impl VeltUi {
                         self.list_scroll.viewport,
                         FontStyle::Small,
                         TextAlign::Center,
-                        t.text_3,
+                        &t.text_3,
                     );
                     self.label_buf = label_buf;
                     return;
@@ -593,7 +593,7 @@ impl VeltUi {
                         ),
                         FontStyle::BodyMedium,
                         TextAlign::Center,
-                        t.text_1,
+                        &t.text_1,
                     );
                     if let Some(q) = &self.hunter_queried_path {
                         self.painter.draw_text(
@@ -606,7 +606,7 @@ impl VeltUi {
                             ),
                             FontStyle::SmallMono,
                             TextAlign::Center,
-                            t.text_3,
+                            &t.text_3,
                         );
                     }
                     self.label_buf = label_buf;
@@ -632,13 +632,13 @@ impl VeltUi {
                     let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
                     let ctx_selected = self.is_context_pid(row.pid);
                     if ctx_selected {
-                        self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+                        self.painter.fill_rounded_rect(rr, 8.0, &t.selected);
                         self.draw_row_accent(rr);
                     } else if !self.run_modal_open
                         && !self.context_menu.open
                         && rr.contains(self.hover_pos.0, self.hover_pos.1)
                     {
-                        self.painter.fill_rounded_rect(rr, 8.0, t.hover);
+                        self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
                     }
 
                     let vx = rr.x + 10.0;
@@ -651,7 +651,7 @@ impl VeltUi {
                         Rect::new(vx + 26.0, rr.y, proc_w - 32.0, rr.h),
                         FontStyle::BodyMedium,
                         TextAlign::Left,
-                        t.text_1,
+                        &t.text_1,
                     );
 
                     let mut rx = vx + proc_w;
@@ -660,7 +660,7 @@ impl VeltUi {
                         Rect::new(rx, rr.y, pid_w, rr.h),
                         FontStyle::Mono,
                         TextAlign::Center,
-                        t.text_3,
+                        &t.text_3,
                     );
                     rx += pid_w;
 
@@ -679,7 +679,7 @@ impl VeltUi {
                         Rect::new(rx + 4.0, rr.y, (type_w - 8.0).max(20.0), rr.h),
                         FontStyle::Small,
                         TextAlign::Center,
-                        t.text_2,
+                        &t.text_2,
                     );
                     rx += type_w;
 
@@ -695,7 +695,7 @@ impl VeltUi {
                         Rect::new(rx + 12.0, rr.y, (path_w - 18.0).max(20.0), rr.h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
-                        t.text_3,
+                        &t.text_3,
                     );
                     rx += path_w;
 
@@ -707,14 +707,14 @@ impl VeltUi {
                         detail_r,
                         FontStyle::Small,
                         TextAlign::Center,
-                        t.text_2,
+                        &t.text_2,
                     );
                     self.painter.draw_text(
                         "结束任务",
                         kill_r,
                         FontStyle::Small,
                         TextAlign::Center,
-                        if row.pid > 4 { t.danger } else { t.text_3 },
+                        &if row.pid > 4 { t.danger } else { t.text_3 },
                     );
                     self.hit_regions.push(HitRegion {
                         rect: detail_r,
@@ -781,7 +781,7 @@ impl VeltUi {
                     Rect::new(hdr.x, hdr.y, proto_w, hdr.h),
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.text_3,
+                    &t.text_3,
                 );
                 let mut cx = hdr.x + proto_w;
                 self.draw_static_col_divider(cx, hdr);
@@ -790,7 +790,7 @@ impl VeltUi {
                     Rect::new(cx, hdr.y, addr_w, hdr.h),
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.text_3,
+                    &t.text_3,
                 );
                 let c0 = ColSide {
                     col_idx: 0,
@@ -811,7 +811,7 @@ impl VeltUi {
                     Rect::new(cx, hdr.y, state_w, hdr.h),
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.text_3,
+                    &t.text_3,
                 );
                 cx += state_w;
                 self.push_col_divider(cx, hdr, 4, Some(c1), None);
@@ -820,7 +820,7 @@ impl VeltUi {
                     Rect::new(cx + 12.0, hdr.y, (proc_w - 12.0).max(20.0), hdr.h),
                     FontStyle::Small,
                     TextAlign::Left,
-                    t.text_3,
+                    &t.text_3,
                 );
                 cx += proc_w;
                 self.draw_static_col_divider(cx, hdr);
@@ -829,7 +829,7 @@ impl VeltUi {
                     Rect::new(cx, hdr.y, pid_w, hdr.h),
                     FontStyle::SmallMono,
                     TextAlign::Center,
-                    t.text_3,
+                    &t.text_3,
                 );
                 cx += pid_w;
                 self.draw_static_col_divider(cx, hdr);
@@ -838,7 +838,7 @@ impl VeltUi {
                     Rect::new(cx, hdr.y, act_w, hdr.h),
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.text_3,
+                    &t.text_3,
                 );
 
                 let port_items = std::mem::take(&mut self.cached_port_items);
@@ -857,7 +857,7 @@ impl VeltUi {
                         self.list_scroll.viewport,
                         FontStyle::Small,
                         TextAlign::Center,
-                        t.text_3,
+                        &t.text_3,
                     );
                     self.cached_port_items = port_items;
                     self.port_group_keys = port_group_keys;
@@ -905,7 +905,7 @@ impl VeltUi {
                         let hovered = !self.any_overlay_open()
                             && rr.contains(self.hover_pos.0, self.hover_pos.1);
                         if hovered {
-                            self.painter.fill_rounded_rect(rr, 8.0, t.hover);
+                            self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
                         }
                         widgets::draw_chevron(
                             &self.painter,
@@ -941,7 +941,7 @@ impl VeltUi {
                             Rect::new(rr.x + 56.0, rr.y, (rr.w - 72.0).max(40.0), rr.h),
                             FontStyle::BodyMedium,
                             TextAlign::Left,
-                            t.text_1,
+                            &t.text_1,
                         );
                         if let Some(key) = current_group_key {
                             self.hit_regions.push(HitRegion {
@@ -960,13 +960,13 @@ impl VeltUi {
                     };
                     let ctx_selected = self.is_context_hunter_port(p);
                     if ctx_selected {
-                        self.painter.fill_rounded_rect(rr, 8.0, t.selected);
+                        self.painter.fill_rounded_rect(rr, 8.0, &t.selected);
                         self.draw_row_accent(rr);
                     } else if !self.run_modal_open
                         && !self.context_menu.open
                         && rr.contains(self.hover_pos.0, self.hover_pos.1)
                     {
-                        self.painter.fill_rounded_rect(rr, 8.0, t.hover);
+                        self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
                     }
 
                     let mut vx = rr.x + 10.0;
@@ -994,7 +994,7 @@ impl VeltUi {
                         Rect::new(vx + 4.0, rr.y, (addr_w - 8.0).max(20.0), rr.h),
                         FontStyle::SmallMono,
                         TextAlign::Center,
-                        t.text_1,
+                        &t.text_1,
                     );
                     vx += addr_w;
 
@@ -1003,7 +1003,7 @@ impl VeltUi {
                         Rect::new(vx, rr.y, state_w, rr.h),
                         FontStyle::Small,
                         TextAlign::Center,
-                        t.text_3,
+                        &t.text_3,
                     );
                     vx += state_w;
 
@@ -1028,7 +1028,7 @@ impl VeltUi {
                         Rect::new(vx + 38.0, rr.y, (proc_w - 44.0).max(20.0), rr.h),
                         FontStyle::BodyMedium,
                         TextAlign::Left,
-                        t.text_1,
+                        &t.text_1,
                     );
                     vx += proc_w;
 
@@ -1037,7 +1037,7 @@ impl VeltUi {
                         Rect::new(vx, rr.y, pid_w, rr.h),
                         FontStyle::Mono,
                         TextAlign::Center,
-                        t.text_3,
+                        &t.text_3,
                     );
                     vx += pid_w;
 
@@ -1049,14 +1049,14 @@ impl VeltUi {
                         detail_r,
                         FontStyle::Small,
                         TextAlign::Center,
-                        t.text_2,
+                        &t.text_2,
                     );
                     self.painter.draw_text(
                         "释放端口",
                         release_r,
                         FontStyle::Small,
                         TextAlign::Center,
-                        if p.pid > 4 { t.danger } else { t.text_3 },
+                        &if p.pid > 4 { t.danger } else { t.text_3 },
                     );
                     self.hit_regions.push(HitRegion {
                         rect: detail_r,

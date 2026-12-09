@@ -6,6 +6,7 @@ use velt_core::{MemoryCleanTargets, format_unix_local_into, write_freed_bytes};
 use velt_state::AppState;
 
 impl VeltUi {
+    #[inline(never)]
     pub(crate) fn draw_memory_cleaner_tab(&mut self, r: Rect, _state: &AppState) {
         let t = self.theme;
         let mut text = std::mem::take(&mut self.fmt_buf);
@@ -60,9 +61,9 @@ impl VeltUi {
         // Top 3-column overview card
         let ov_card_h = 166.0;
         let ov_card = Rect::new(px, y, pw, ov_card_h);
-        self.painter.fill_rounded_rect(ov_card, 10.0, t.panel);
+        self.painter.fill_rounded_rect(ov_card, 10.0, &t.panel);
         self.painter
-            .stroke_rounded_rect(ov_card, 10.0, 1.0, t.border);
+            .stroke_rounded_rect(ov_card, 10.0, 1.0, &t.border);
 
         let col_w = ((pw - 32.0) / 3.0).max(120.0);
         // Col 1: Physical Memory
@@ -72,14 +73,17 @@ impl VeltUi {
             Rect::new(c1.x, c1.y, c1.w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         self.painter.draw_text(
-            format_text(&mut text, format_args!("{phys_pct:.1}%")),
+            format_text(
+                &mut text,
+                format_args!("{phys_pct:.1}%", phys_pct = Fixed::new(phys_pct)),
+            ),
             Rect::new(c1.x, c1.y + 20.0, c1.w, 26.0),
             FontStyle::KpiValue,
             TextAlign::Left,
-            t.text_1,
+            &t.text_1,
         );
         self.draw_clean_progress_bar(c1.x, c1.y + 52.0, c1.w, 5.0, phys_pct);
         text.clear();
@@ -94,7 +98,7 @@ impl VeltUi {
             Rect::new(c1.x, c1.y + 64.0, c1.w, 16.0),
             FontStyle::SmallMono,
             TextAlign::Left,
-            t.text_2,
+            &t.text_2,
         );
 
         // Col 2: Commit / Page File
@@ -105,21 +109,24 @@ impl VeltUi {
             c2.x - 8.0,
             c2.y + 80.0,
             1.0,
-            t.border,
+            &t.border,
         );
         self.painter.draw_text(
             "提交内存 (Commit / Page)",
             Rect::new(c2.x, c2.y, c2.w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         self.painter.draw_text(
-            format_text(&mut text, format_args!("{commit_pct:.1}%")),
+            format_text(
+                &mut text,
+                format_args!("{commit_pct:.1}%", commit_pct = Fixed::new(commit_pct)),
+            ),
             Rect::new(c2.x, c2.y + 20.0, c2.w, 26.0),
             FontStyle::KpiValue,
             TextAlign::Left,
-            t.text_1,
+            &t.text_1,
         );
         self.draw_clean_progress_bar(c2.x, c2.y + 52.0, c2.w, 5.0, commit_pct);
         text.clear();
@@ -132,7 +139,7 @@ impl VeltUi {
             Rect::new(c2.x, c2.y + 64.0, c2.w, 16.0),
             FontStyle::SmallMono,
             TextAlign::Left,
-            t.text_2,
+            &t.text_2,
         );
 
         // Col 3: System Cache & Kernel Pool
@@ -143,14 +150,14 @@ impl VeltUi {
             c3.x - 8.0,
             c3.y + 80.0,
             1.0,
-            t.border,
+            &t.border,
         );
         self.painter.draw_text(
             "系统缓存与内核池",
             Rect::new(c3.x, c3.y, c3.w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         text.clear();
         text.push_str("文件缓存 ");
@@ -160,7 +167,7 @@ impl VeltUi {
             Rect::new(c3.x, c3.y + 24.0, c3.w, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            t.text_1,
+            &t.text_1,
         );
         text.clear();
         text.push_str("分页内核池 ");
@@ -170,7 +177,7 @@ impl VeltUi {
             Rect::new(c3.x, c3.y + 46.0, c3.w, 16.0),
             FontStyle::SmallMono,
             TextAlign::Left,
-            t.text_2,
+            &t.text_2,
         );
         text.clear();
         text.push_str("非分页池 ");
@@ -180,13 +187,13 @@ impl VeltUi {
             Rect::new(c3.x, c3.y + 64.0, c3.w, 16.0),
             FontStyle::SmallMono,
             TextAlign::Left,
-            t.text_2,
+            &t.text_2,
         );
 
         // Overview Card Footer Action Bar (primary action + stats)
         let bar_y = y + 112.0;
         self.painter
-            .draw_line(px, bar_y + 0.5, px + pw, bar_y + 0.5, 1.0, t.border);
+            .draw_line(px, bar_y + 0.5, px + pw, bar_y + 0.5, 1.0, &t.border);
         let btn_y = bar_y + 12.0;
         self.draw_primary_btn(
             Rect::new(px + 16.0, btn_y, 112.0, 30.0),
@@ -219,7 +226,7 @@ impl VeltUi {
             Rect::new(px + 140.0, btn_y, (pw - 156.0).max(80.0), 30.0),
             FontStyle::SmallMono,
             TextAlign::Right,
-            t.text_2,
+            &t.text_2,
         );
         y += ov_card_h + 20.0;
 
@@ -229,7 +236,7 @@ impl VeltUi {
             Rect::new(px, y + 4.0, (pw - 240.0).max(120.0), 18.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         let preset_w = 70.0;
         let preset_x = px + pw - (preset_w * 3.0 + 12.0);
@@ -319,35 +326,35 @@ impl VeltUi {
             let hovered =
                 !self.any_overlay_open() && cr.contains(self.hover_pos.0, self.hover_pos.1);
             self.painter
-                .fill_rounded_rect(cr, 9.0, if hovered { t.hover } else { t.panel });
+                .fill_rounded_rect(cr, 9.0, &if hovered { t.hover } else { t.panel });
             self.painter.stroke_rounded_rect(
                 cr,
                 9.0,
                 1.0,
-                if checked { t.accent } else { t.border },
+                &if checked { t.accent } else { t.border },
             );
 
             let box_r = Rect::new(cr.x + 14.0, cr.y + 14.0, 16.0, 16.0);
             if checked {
-                self.painter.fill_rounded_rect(box_r, 4.0, t.accent);
+                self.painter.fill_rounded_rect(box_r, 4.0, &t.accent);
                 self.painter.draw_text(
                     "✓",
                     box_r,
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.accent_inv,
+                    &t.accent_inv,
                 );
             } else {
-                self.painter.fill_rounded_rect(box_r, 4.0, t.subtle);
+                self.painter.fill_rounded_rect(box_r, 4.0, &t.subtle);
                 self.painter
-                    .stroke_rounded_rect(box_r, 4.0, 1.0, t.border_strong);
+                    .stroke_rounded_rect(box_r, 4.0, 1.0, &t.border_strong);
             }
 
             let tag_r = Rect::new(cr.x + cr.w - 50.0, cr.y + 12.0, 36.0, 18.0);
             self.painter.fill_rounded_rect(
                 tag_r,
                 4.0,
-                if is_power {
+                &if is_power {
                     fade_color(t.amber, 0.16)
                 } else {
                     t.subtle
@@ -358,7 +365,7 @@ impl VeltUi {
                 tag_r,
                 FontStyle::Small,
                 TextAlign::Center,
-                if is_power { t.amber } else { t.text_2 },
+                &if is_power { t.amber } else { t.text_2 },
             );
 
             self.painter.draw_text(
@@ -366,14 +373,14 @@ impl VeltUi {
                 Rect::new(cr.x + 38.0, cr.y + 12.0, (cr.w - 94.0).max(40.0), 20.0),
                 FontStyle::BodyMedium,
                 TextAlign::Left,
-                t.text_1,
+                &t.text_1,
             );
             self.painter.draw_text(
                 desc,
                 Rect::new(cr.x + 38.0, cr.y + 36.0, (cr.w - 52.0).max(40.0), 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
-                t.text_3,
+                &t.text_3,
             );
 
             self.hit_regions.push(HitRegion {
@@ -389,15 +396,15 @@ impl VeltUi {
             Rect::new(px, y, pw, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         y += 22.0;
 
         let policy_h = 116.0;
         let policy_card = Rect::new(px, y, pw, policy_h);
-        self.painter.fill_rounded_rect(policy_card, 10.0, t.panel);
+        self.painter.fill_rounded_rect(policy_card, 10.0, &t.panel);
         self.painter
-            .stroke_rounded_rect(policy_card, 10.0, 1.0, t.border);
+            .stroke_rounded_rect(policy_card, 10.0, 1.0, &t.border);
 
         // Row 1: Threshold
         self.painter.draw_text(
@@ -405,14 +412,14 @@ impl VeltUi {
             Rect::new(px + 16.0, y + 10.0, pw - 310.0, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            t.text_1,
+            &t.text_1,
         );
         self.painter.draw_text(
             "达到设定占用后自动清理，至少间隔 5 分钟",
             Rect::new(px + 16.0, y + 30.0, pw - 310.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         let thresh_opts: [(Option<u8>, &str); 5] = [
             (None, "关闭"),
@@ -435,7 +442,7 @@ impl VeltUi {
             tbx += tb_w + tb_gap;
         }
         self.painter
-            .draw_line(px, y + 58.5, px + pw, y + 58.5, 1.0, t.border);
+            .draw_line(px, y + 58.5, px + pw, y + 58.5, 1.0, &t.border);
 
         // Row 2: Interval
         self.painter.draw_text(
@@ -443,14 +450,14 @@ impl VeltUi {
             Rect::new(px + 16.0, y + 68.0, pw - 290.0, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
-            t.text_1,
+            &t.text_1,
         );
         self.painter.draw_text(
             "按固定周期在后台自动按当前勾选区域清理内存",
             Rect::new(px + 16.0, y + 88.0, pw - 290.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         let int_opts: [(Option<u16>, &str); 4] = [
             (None, "关闭"),
@@ -478,16 +485,16 @@ impl VeltUi {
             Rect::new(px, y, pw, 16.0),
             FontStyle::Small,
             TextAlign::Left,
-            t.text_3,
+            &t.text_3,
         );
         y += 22.0;
 
         let log_rows = self.mem_clean_logs.len().max(1);
         let log_card_h = (log_rows as f32 * 40.0 + 8.0).max(56.0);
         let log_card = Rect::new(px, y, pw, log_card_h);
-        self.painter.fill_rounded_rect(log_card, 10.0, t.panel);
+        self.painter.fill_rounded_rect(log_card, 10.0, &t.panel);
         self.painter
-            .stroke_rounded_rect(log_card, 10.0, 1.0, t.border);
+            .stroke_rounded_rect(log_card, 10.0, 1.0, &t.border);
 
         if self.mem_clean_logs.is_empty() {
             self.painter.draw_text(
@@ -495,7 +502,7 @@ impl VeltUi {
                 log_card,
                 FontStyle::Small,
                 TextAlign::Center,
-                t.text_3,
+                &t.text_3,
             );
         } else {
             for (idx, entry) in self.mem_clean_logs.iter().enumerate() {
@@ -507,7 +514,7 @@ impl VeltUi {
                         px + pw - 16.0,
                         ry + 0.5,
                         1.0,
-                        t.border,
+                        &t.border,
                     );
                 }
                 let time_str = format_unix_local_into(&mut text, entry.timestamp_unix);
@@ -517,16 +524,16 @@ impl VeltUi {
                     Rect::new(px + 16.0, ry, 76.0, 40.0),
                     FontStyle::SmallMono,
                     TextAlign::Left,
-                    t.text_3,
+                    &t.text_3,
                 );
                 let trig_r = Rect::new(px + 96.0, ry + 10.0, 44.0, 20.0);
-                self.painter.fill_rounded_rect(trig_r, 5.0, t.accent_soft);
+                self.painter.fill_rounded_rect(trig_r, 5.0, &t.accent_soft);
                 self.painter.draw_text(
                     entry.trigger,
                     trig_r,
                     FontStyle::Small,
                     TextAlign::Center,
-                    t.text_1,
+                    &t.text_1,
                 );
                 format_text(
                     &mut text,
@@ -543,7 +550,7 @@ impl VeltUi {
                     Rect::new(px + 150.0, ry, pw - 166.0, 40.0),
                     FontStyle::SmallMono,
                     TextAlign::Right,
-                    t.text_1,
+                    &t.text_1,
                 );
             }
         }
@@ -556,7 +563,7 @@ impl VeltUi {
     pub(crate) fn draw_clean_progress_bar(&self, x: f32, y: f32, w: f32, h: f32, pct: f32) {
         let t = self.theme;
         self.painter
-            .fill_rounded_rect(Rect::new(x, y, w, h), h * 0.5, t.track);
+            .fill_rounded_rect(Rect::new(x, y, w, h), h * 0.5, &t.track);
         let fill_w = (w * (pct.clamp(0.0, 100.0) / 100.0)).max(if pct > 0.0 { 3.0 } else { 0.0 });
         if fill_w > 0.0 {
             let color = if pct > 90.0 {
@@ -567,7 +574,7 @@ impl VeltUi {
                 t.accent
             };
             self.painter
-                .fill_rounded_rect(Rect::new(x, y, fill_w, h), h * 0.5, color);
+                .fill_rounded_rect(Rect::new(x, y, fill_w, h), h * 0.5, &color);
         }
     }
 }
