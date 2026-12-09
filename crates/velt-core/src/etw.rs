@@ -3,14 +3,15 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use windows::Win32::Foundation::{ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND};
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Diagnostics::Etw::{
-    CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
-    EVENT_TRACE_FLAG_DISK_IO, EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_LOGFILEW,
+    CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_HEADER_FLAG_32_BIT_HEADER, EVENT_RECORD,
+    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_DISK_IO, EVENT_TRACE_FLAG_DISK_IO_INIT,
+    EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_LOGFILEW,
     EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW,
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
     ProcessTrace, StartTraceW, WNODE_FLAG_TRACED_GUID,
@@ -19,13 +20,19 @@ use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::core::{GUID, PCWSTR, PWSTR};
 
 fn session_name(session_id: u32) -> Vec<u16> {
-    format!("VeltKernelTelemetry-{session_id}")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect()
+    static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+    let sequence = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "VeltKernelTelemetry-{session_id}-{}-{sequence}",
+        std::process::id()
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect()
 }
 
 const DISK_IO_GUID: GUID = GUID::from_u128(0x3d6fa8d4_fe05_11d0_9dda_00c04fd7ba7c);
+const THREAD_GUID: GUID = GUID::from_u128(0x3d6fa8d1_fe05_11d0_9dda_00c04fd7ba7c);
 const TCPIP_GUID: GUID = GUID::from_u128(0x9a280ac0_c8e0_11d1_84e2_00c04fb998a2);
 const UDP_IP_GUID: GUID = GUID::from_u128(0xbf3a50c5_a9c9_4988_a005_2df0b7c80f80);
 
@@ -39,37 +46,107 @@ pub(crate) struct EtwProcessBytes {
 
 #[derive(Default)]
 pub(crate) struct EtwAccumulator {
-    by_pid: Mutex<HashMap<u32, EtwProcessBytes>>,
+    data: Mutex<EtwData>,
     active: AtomicBool,
 }
 
+#[derive(Default)]
+struct EtwData {
+    by_pid: HashMap<u32, EtwProcessBytes>,
+    threads: HashMap<u32, u32>,
+    pending_irps: HashMap<u64, u32>,
+    disk_unattributed: bool,
+}
+
+pub(crate) struct EtwRates {
+    pub by_pid: HashMap<u32, (u64, u64)>,
+    pub disk_valid: bool,
+}
+
+impl EtwRates {
+    pub fn disk_rate(&self, pid: u32, nt_rate: u64) -> u64 {
+        if self.disk_valid {
+            self.by_pid.get(&pid).map_or(0, |rates| rates.0)
+        } else {
+            nt_rate
+        }
+    }
+}
+
 impl EtwAccumulator {
+    #[cfg(test)]
     fn record_disk(&self, pid: u32, bytes: u64) {
         if bytes == 0 {
             return;
         }
-        if let Ok(mut map) = self.by_pid.lock() {
-            let entry = map.entry(pid).or_default();
+        if let Ok(mut data) = self.data.lock() {
+            let entry = data.by_pid.entry(pid).or_default();
             entry.disk_bytes = entry.disk_bytes.saturating_add(bytes);
         }
     }
 
-    fn record_net(&self, pid: u32, bytes: u64) {
-        if bytes == 0 {
+    fn record(&self, event: EtwMetricEvent) {
+        let Ok(mut data) = self.data.lock() else {
             return;
-        }
-        if let Ok(mut map) = self.by_pid.lock() {
-            let entry = map.entry(pid).or_default();
-            entry.net_bytes = entry.net_bytes.saturating_add(bytes);
+        };
+        match event {
+            EtwMetricEvent::Thread { tid, pid, ended } => {
+                if ended {
+                    if data.threads.get(&tid) == Some(&pid) {
+                        data.threads.remove(&tid);
+                    }
+                } else if valid_pid(pid) {
+                    data.threads.insert(tid, pid);
+                }
+            }
+            EtwMetricEvent::DiskInit { irp, pid, tid } => {
+                let pid = if valid_pid(pid) {
+                    Some(pid)
+                } else {
+                    tid.and_then(|t| data.threads.get(&t).copied())
+                };
+                data.pending_irps.remove(&irp);
+                if let Some(pid) = pid.filter(|_| irp != 0) {
+                    // Bound outstanding requests if completion events are lost.
+                    if data.pending_irps.len() >= 65_536 {
+                        data.pending_irps.clear();
+                    }
+                    data.pending_irps.insert(irp, pid);
+                }
+            }
+            EtwMetricEvent::DiskIo { tid, irp, bytes } => {
+                let init_pid = data.pending_irps.remove(&irp);
+                let pid = init_pid.or_else(|| tid.and_then(|t| data.threads.get(&t).copied()));
+                if let Some(pid) = pid.filter(|p| valid_pid(*p)) {
+                    let entry = data.by_pid.entry(pid).or_default();
+                    entry.disk_bytes = entry.disk_bytes.saturating_add(bytes);
+                } else if bytes > 0 {
+                    data.disk_unattributed = true;
+                }
+            }
+            EtwMetricEvent::NetIo { pid, bytes } => {
+                let entry = data.by_pid.entry(pid).or_default();
+                entry.net_bytes = entry.net_bytes.saturating_add(bytes);
+            }
         }
     }
 
-    fn take_rates(&self, elapsed_secs: f64) -> HashMap<u32, (u64, u64)> {
-        let drained = match self.by_pid.lock() {
-            Ok(mut map) => std::mem::take(&mut *map),
-            Err(_) => return HashMap::new(),
+    fn take_rates(&self, elapsed_secs: f64) -> EtwRates {
+        let Ok(mut data) = self.data.lock() else {
+            return EtwRates {
+                by_pid: HashMap::new(),
+                disk_valid: false,
+            };
         };
-        compute_rates_from_bytes(&drained, elapsed_secs)
+        let drained = std::mem::take(&mut data.by_pid);
+        let disk_valid = !std::mem::take(&mut data.disk_unattributed)
+            && elapsed_secs > 0.0
+            && elapsed_secs.is_finite()
+            && drained.values().any(|b| b.disk_bytes > 0);
+        EtwRates {
+            by_pid: compute_rates_from_bytes(&drained, elapsed_secs),
+            disk_valid,
+        }
     }
 }
 
@@ -96,26 +173,91 @@ pub(crate) fn compute_rates_from_bytes(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EtwMetricEvent {
-    DiskIo { pid: u32, bytes: u64 },
-    NetIo { pid: u32, bytes: u64 },
+    Thread {
+        tid: u32,
+        pid: u32,
+        ended: bool,
+    },
+    DiskInit {
+        irp: u64,
+        pid: u32,
+        tid: Option<u32>,
+    },
+    DiskIo {
+        tid: Option<u32>,
+        irp: u64,
+        bytes: u64,
+    },
+    NetIo {
+        pid: u32,
+        bytes: u64,
+    },
+}
+
+fn valid_pid(pid: u32) -> bool {
+    pid != 0 && pid != u32::MAX
+}
+
+fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        data.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+fn read_pointer(data: &[u8], offset: usize, is_32_bit: bool) -> Option<u64> {
+    if is_32_bit {
+        read_u32(data, offset).map(u64::from)
+    } else {
+        Some(u64::from_le_bytes(
+            data.get(offset..offset + 8)?.try_into().ok()?,
+        ))
+    }
 }
 
 pub(crate) fn parse_event_payload(
     provider: &GUID,
     opcode: u8,
+    version: u8,
+    is_32_bit: bool,
     header_pid: u32,
+    header_tid: u32,
     user_data: &[u8],
 ) -> Option<EtwMetricEvent> {
+    if *provider == THREAD_GUID && matches!(opcode, 1..=4) {
+        let (pid_offset, tid_offset) = if version == 0 { (4, 0) } else { (0, 4) };
+        return Some(EtwMetricEvent::Thread {
+            pid: read_u32(user_data, pid_offset)?,
+            tid: read_u32(user_data, tid_offset)?,
+            ended: matches!(opcode, 2 | 4),
+        });
+    }
     if *provider == DISK_IO_GUID {
-        // DiskIo_TypeGroup1: Read (10) / Write (11), TransferSize at offset 8.
-        if !matches!(opcode, 10 | 11) || header_pid == u32::MAX || user_data.len() < 12 {
+        if matches!(opcode, 12 | 13) {
+            let tid = if version >= 3 {
+                read_u32(user_data, if is_32_bit { 4 } else { 8 })
+            } else {
+                Some(header_tid)
+            };
+            return Some(EtwMetricEvent::DiskInit {
+                irp: read_pointer(user_data, 0, is_32_bit)?,
+                pid: header_pid,
+                tid,
+            });
+        }
+        if !matches!(opcode, 10 | 11) || version > 3 {
             return None;
         }
-        let transfer_size =
-            u32::from_le_bytes([user_data[8], user_data[9], user_data[10], user_data[11]]);
+        let pointer_size = if is_32_bit { 4 } else { 8 };
+        // IssuingThreadId follows HighResResponseTime in the extended completion payload.
+        let tid = if version >= 2 {
+            read_u32(user_data, 32 + 2 * pointer_size)
+        } else {
+            None
+        };
         return Some(EtwMetricEvent::DiskIo {
-            pid: header_pid,
-            bytes: u64::from(transfer_size),
+            tid,
+            irp: read_pointer(user_data, 24 + pointer_size, is_32_bit)?,
+            bytes: u64::from(read_u32(user_data, 8)?),
         });
     }
 
@@ -161,13 +303,13 @@ unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
     if let Some(ev) = parse_event_payload(
         &header.ProviderId,
         header.EventDescriptor.Opcode,
+        header.EventDescriptor.Version,
+        header.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER as u16 != 0,
         header.ProcessId,
+        header.ThreadId,
         data,
     ) {
-        match ev {
-            EtwMetricEvent::DiskIo { pid, bytes } => acc.record_disk(pid, bytes),
-            EtwMetricEvent::NetIo { pid, bytes } => acc.record_net(pid, bytes),
-        }
+        acc.record(ev);
     }
 }
 
@@ -187,7 +329,10 @@ fn build_trace_properties(name: &[u16]) -> Vec<u8> {
         MaximumBuffers: 16,
         LogFileMode: EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE,
         FlushTimer: 1,
-        EnableFlags: EVENT_TRACE_FLAG_DISK_IO | EVENT_TRACE_FLAG_NETWORK_TCPIP,
+        EnableFlags: EVENT_TRACE_FLAG_DISK_IO
+            | EVENT_TRACE_FLAG_DISK_IO_INIT
+            | EVENT_TRACE_FLAG_THREAD
+            | EVENT_TRACE_FLAG_NETWORK_TCPIP,
         LoggerNameOffset: props_size as u32,
         ..Default::default()
     };
@@ -210,7 +355,7 @@ pub(crate) struct EtwCollector {
     thread: Option<JoinHandle<()>>,
 }
 
-// SAFETY: trace handles are stopped/closed only on Drop after joining the consumer thread.
+// SAFETY: Windows synchronizes trace handles; the callback's Arc context lives through consumer join.
 unsafe impl Send for EtwCollector {}
 
 impl EtwCollector {
@@ -219,20 +364,6 @@ impl EtwCollector {
         // SAFETY: Current PID is valid; session_id is a writable DWORD.
         unsafe { ProcessIdToSessionId(std::process::id(), &mut session_id) }.ok()?;
         let mut name = session_name(session_id);
-        let mut stop_buf = build_trace_properties(&name);
-        // SAFETY: stop_buf holds a valid EVENT_TRACE_PROPERTIES header with trailing name space.
-        let stop_err = unsafe {
-            ControlTraceW(
-                CONTROLTRACE_HANDLE::default(),
-                PCWSTR(name.as_ptr()),
-                stop_buf.as_mut_ptr().cast(),
-                EVENT_TRACE_CONTROL_STOP,
-            )
-        };
-        if stop_err != ERROR_SUCCESS && stop_err != ERROR_WMI_INSTANCE_NOT_FOUND {
-            return None;
-        }
-
         let mut start_buf = build_trace_properties(&name);
         let mut trace_handle = CONTROLTRACE_HANDLE::default();
         // SAFETY: start_buf holds valid EVENT_TRACE_PROPERTIES; trace_handle is writable.
@@ -315,7 +446,7 @@ impl EtwCollector {
         self.accumulator.active.load(Ordering::Acquire)
     }
 
-    pub fn take_rates(&self, elapsed_secs: f64) -> HashMap<u32, (u64, u64)> {
+    pub fn take_rates(&self, elapsed_secs: f64) -> EtwRates {
         self.accumulator.take_rates(elapsed_secs)
     }
 }
@@ -353,10 +484,11 @@ mod tests {
         let b = session_name(2);
         assert_ne!(a, b);
         assert_eq!(a.last(), Some(&0));
-        assert_eq!(
-            String::from_utf16_lossy(&a[..a.len() - 1]),
-            "VeltKernelTelemetry-1"
+        assert!(
+            String::from_utf16_lossy(&a[..a.len() - 1])
+                .starts_with(&format!("VeltKernelTelemetry-1-{}-", std::process::id()))
         );
+        assert_ne!(a, session_name(1));
         let properties = build_trace_properties(&a);
         assert_eq!(
             properties.len(),
@@ -365,33 +497,216 @@ mod tests {
     }
 
     #[test]
-    fn parses_disk_io_read_and_write_payloads() {
-        let mut payload = [0u8; 16];
-        payload[8..12].copy_from_slice(&65536u32.to_le_bytes());
+    fn disk_completion_uses_issuing_thread_not_completion_pid() {
+        for (version, is_32_bit, offset, length) in [(2, true, 40, 44), (3, false, 48, 52)] {
+            let mut payload = vec![0; length];
+            payload[8..12].copy_from_slice(&65536_u32.to_le_bytes());
+            payload[offset..offset + 4].copy_from_slice(&77_u32.to_le_bytes());
+            for opcode in [10, 11] {
+                let event = parse_event_payload(
+                    &DISK_IO_GUID,
+                    opcode,
+                    version,
+                    is_32_bit,
+                    u32::MAX,
+                    u32::MAX,
+                    &payload,
+                )
+                .unwrap();
+                assert_eq!(
+                    event,
+                    EtwMetricEvent::DiskIo {
+                        tid: Some(77),
+                        irp: 0,
+                        bytes: 65536
+                    }
+                );
+                let acc = EtwAccumulator::default();
+                acc.record(EtwMetricEvent::Thread {
+                    tid: 77,
+                    pid: 4242,
+                    ended: false,
+                });
+                acc.record(event);
+                let rates = acc.take_rates(2.0);
+                assert!(rates.disk_valid);
+                assert_eq!(rates.disk_rate(4242, 999), 32768);
+                assert_eq!(rates.disk_rate(4, 999), 0);
+            }
+            for len in 0..(if is_32_bit { 32 } else { 40 }) {
+                assert!(
+                    parse_event_payload(
+                        &DISK_IO_GUID,
+                        10,
+                        version,
+                        is_32_bit,
+                        123,
+                        u32::MAX,
+                        &payload[..len]
+                    )
+                    .is_none()
+                );
+            }
+        }
+    }
 
-        assert_eq!(
-            parse_event_payload(&DISK_IO_GUID, 10, 4242, &payload),
-            Some(EtwMetricEvent::DiskIo {
-                pid: 4242,
-                bytes: 65536
-            })
+    #[test]
+    fn disk_init_correlates_older_completion_and_outlives_thread_exit() {
+        let acc = EtwAccumulator::default();
+        let init = parse_event_payload(&DISK_IO_GUID, 12, 2, false, 42, 77, &123_u64.to_le_bytes())
+            .unwrap();
+        acc.record(init);
+        acc.record(EtwMetricEvent::Thread {
+            tid: 77,
+            pid: 42,
+            ended: true,
+        });
+        let mut payload = [0; 48];
+        payload[8..12].copy_from_slice(&1024_u32.to_le_bytes());
+        payload[32..40].copy_from_slice(&123_u64.to_le_bytes());
+        acc.record(
+            parse_event_payload(&DISK_IO_GUID, 11, 2, false, u32::MAX, u32::MAX, &payload).unwrap(),
         );
-        assert_eq!(
-            parse_event_payload(&DISK_IO_GUID, 11, 4, &payload),
-            Some(EtwMetricEvent::DiskIo {
-                pid: 4,
-                bytes: 65536
-            })
-        );
-        assert_eq!(
-            parse_event_payload(&DISK_IO_GUID, 10, u32::MAX, &payload),
-            None
-        );
-        assert_eq!(parse_event_payload(&DISK_IO_GUID, 12, 4242, &payload), None);
-        assert_eq!(
-            parse_event_payload(&DISK_IO_GUID, 10, 4242, &payload[..8]),
-            None
-        );
+        assert_eq!(acc.take_rates(1.0).disk_rate(42, 999), 1024);
+    }
+
+    #[test]
+    fn disk_init_resolves_unknown_pid_from_versioned_thread_id() {
+        for (version, is_32_bit, header_tid) in
+            [(2, false, 77), (3, false, u32::MAX), (3, true, u32::MAX)]
+        {
+            let acc = EtwAccumulator::default();
+            acc.record(EtwMetricEvent::Thread {
+                tid: 77,
+                pid: 42,
+                ended: false,
+            });
+            let mut payload = [0; 12];
+            payload[..4].copy_from_slice(&123_u32.to_le_bytes());
+            let tid_offset = if is_32_bit { 4 } else { 8 };
+            payload[tid_offset..tid_offset + 4].copy_from_slice(&77_u32.to_le_bytes());
+            let init = parse_event_payload(
+                &DISK_IO_GUID,
+                13,
+                version,
+                is_32_bit,
+                u32::MAX,
+                header_tid,
+                &payload,
+            )
+            .unwrap();
+            acc.record(init);
+            acc.record(EtwMetricEvent::Thread {
+                tid: 77,
+                pid: 42,
+                ended: true,
+            });
+            acc.record(EtwMetricEvent::DiskIo {
+                tid: None,
+                irp: 123,
+                bytes: 4096,
+            });
+            assert_eq!(acc.take_rates(1.0).disk_rate(42, 0), 4096);
+        }
+    }
+
+    #[test]
+    fn unknown_init_does_not_reuse_an_old_irp_owner() {
+        let acc = EtwAccumulator::default();
+        acc.record(EtwMetricEvent::DiskInit {
+            irp: 123,
+            pid: 42,
+            tid: None,
+        });
+        acc.record(EtwMetricEvent::DiskInit {
+            irp: 123,
+            pid: u32::MAX,
+            tid: None,
+        });
+        acc.record(EtwMetricEvent::DiskIo {
+            tid: None,
+            irp: 123,
+            bytes: 4096,
+        });
+        let rates = acc.take_rates(1.0);
+        assert!(!rates.disk_valid);
+        assert!(rates.by_pid.is_empty());
+    }
+
+    #[test]
+    fn disk_validity_is_independent_of_session_and_network_activity() {
+        let acc = EtwAccumulator::default();
+        acc.active.store(true, Ordering::Release);
+        acc.record(EtwMetricEvent::NetIo {
+            pid: 42,
+            bytes: 1000,
+        });
+        assert_eq!(acc.take_rates(1.0).disk_rate(42, 123), 123);
+        acc.record_disk(42, 1000);
+        assert!(acc.take_rates(1.0).disk_valid);
+        assert!(!acc.take_rates(1.0).disk_valid);
+        acc.record_disk(42, 1000);
+        acc.record(EtwMetricEvent::DiskIo {
+            tid: Some(999),
+            irp: 0,
+            bytes: 100,
+        });
+        assert_eq!(acc.take_rates(1.0).disk_rate(42, 123), 123);
+        acc.record_disk(42, 1000);
+        assert!(!acc.take_rates(f64::NAN).disk_valid);
+    }
+
+    #[test]
+    fn thread_lifecycle_handles_versions_and_tid_reuse() {
+        let acc = EtwAccumulator::default();
+        for version in [0, 1, 2, 3] {
+            let values = if version == 0 { [77_u32, 42] } else { [42, 77] };
+            let payload: Vec<_> = values.into_iter().flat_map(u32::to_le_bytes).collect();
+            let event = parse_event_payload(
+                &THREAD_GUID,
+                3,
+                version,
+                false,
+                u32::MAX,
+                u32::MAX,
+                &payload,
+            )
+            .unwrap();
+            acc.record(event);
+            acc.record(EtwMetricEvent::DiskIo {
+                tid: Some(77),
+                irp: 0,
+                bytes: 100,
+            });
+            assert_eq!(acc.take_rates(1.0).disk_rate(42, 0), 100);
+            acc.record(EtwMetricEvent::Thread {
+                tid: 77,
+                pid: 88,
+                ended: false,
+            });
+            acc.record(EtwMetricEvent::Thread {
+                tid: 77,
+                pid: 42,
+                ended: true,
+            });
+            acc.record(EtwMetricEvent::DiskIo {
+                tid: Some(77),
+                irp: 0,
+                bytes: 200,
+            });
+            assert_eq!(acc.take_rates(1.0).disk_rate(88, 0), 200);
+            acc.record(EtwMetricEvent::Thread {
+                tid: 77,
+                pid: 88,
+                ended: true,
+            });
+            acc.record(EtwMetricEvent::DiskIo {
+                tid: Some(77),
+                irp: 0,
+                bytes: 200,
+            });
+            assert!(!acc.take_rates(1.0).disk_valid);
+        }
     }
 
     #[test]
@@ -403,21 +718,27 @@ mod tests {
         for guid in [&TCPIP_GUID, &UDP_IP_GUID] {
             for opcode in [10u8, 11, 26, 27] {
                 assert_eq!(
-                    parse_event_payload(guid, opcode, u32::MAX, &payload),
+                    parse_event_payload(guid, opcode, 2, false, u32::MAX, u32::MAX, &payload),
                     Some(EtwMetricEvent::NetIo {
                         pid: 1337,
                         bytes: 1460
                     })
                 );
             }
-            assert_eq!(parse_event_payload(guid, 12, 1337, &payload), None);
-            assert_eq!(parse_event_payload(guid, 10, 1337, &payload[..7]), None);
+            assert_eq!(
+                parse_event_payload(guid, 12, 2, false, 1337, u32::MAX, &payload),
+                None
+            );
+            assert_eq!(
+                parse_event_payload(guid, 10, 2, false, 1337, u32::MAX, &payload[..7]),
+                None
+            );
         }
 
         let mut invalid_pid = payload;
         invalid_pid[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
-            parse_event_payload(&TCPIP_GUID, 10, 100, &invalid_pid),
+            parse_event_payload(&TCPIP_GUID, 10, 2, false, 100, u32::MAX, &invalid_pid),
             None
         );
     }

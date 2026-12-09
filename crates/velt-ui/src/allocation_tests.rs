@@ -250,7 +250,7 @@ fn pill_styles_and_constrained_dpi_viewports_have_zero_allocation_steady_frames(
             for (vertical, constrained) in
                 [(false, false), (false, true), (true, false), (true, true)]
             {
-                let cfg = PillDisplayConfig {
+                let mut cfg = PillDisplayConfig {
                     style,
                     dock_to_taskbar: constrained || vertical,
                     vertical,
@@ -277,7 +277,10 @@ fn pill_styles_and_constrained_dpi_viewports_have_zero_allocation_steady_frames(
                     };
                     for theme in [Theme::light(), Theme::dark()] {
                         view.theme = theme;
-                        assert_warmed_no_alloc(|| view.paint(hwnd, &cfg, metrics));
+                        for unit in [ByteUnit::Legacy, ByteUnit::BinaryIec, ByteUnit::DecimalSi] {
+                            cfg.byte_unit = unit;
+                            assert_warmed_no_alloc(|| view.paint(hwnd, &cfg, metrics));
+                        }
                     }
                     assert!((view.width - width as f32 / scale).abs() < 0.01);
                     assert!((view.height - height as f32 / scale).abs() < 0.01);
@@ -596,6 +599,136 @@ fn per_nic_updates_and_warmed_network_frames_do_not_allocate()
         DestroyWindow(hwnd)?;
     }
     result
+}
+
+#[test]
+fn telemetry_units_permissions_and_disk_availability_preserve_allocation_free_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1240, 780, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.show_col_disk = true;
+        ui.show_col_net = true;
+        let mut state = AppState::new();
+        let mut process = watch_process();
+        process.disk_bytes_per_sec = 4096;
+        process.net_bps = 0;
+        let mut snap = velt_core::SystemSnapshot {
+            timestamp_ms: 1000,
+            summary: velt_core::SystemSummary {
+                disk_total_bytes_per_sec: 4096,
+                memory_used_bytes: 1_048_576,
+                memory_total_bytes: 2_097_152,
+                net_rx_bytes_per_sec: 4096,
+                process_net_access_denied: true,
+                ..Default::default()
+            },
+            processes: vec![process],
+            ports: Vec::new(),
+        };
+        for unit in [ByteUnit::Legacy, ByteUnit::BinaryIec, ByteUnit::DecimalSi] {
+            ui.byte_unit = unit;
+            for available in [false, true] {
+                snap.summary.disk_throughput_available = available;
+                snap.summary.disk_active_available = available;
+                state.apply_snapshot(Arc::new(snap.clone()));
+                assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                assert_eq!(
+                    ui.kpi_text[2].1,
+                    if available {
+                        format_rate_unit(4096, unit)
+                    } else {
+                        "—".into()
+                    }
+                );
+                assert_eq!(ui.kpi_text[0].0, "0.0%");
+                assert!(ui.kpi_text[3].1.contains("管理员权限"));
+                assert_eq!(ui.kpi_text[1].0, format_mem_unit(1_048_576, unit));
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn disk_performance_distinguishes_unavailable_idle_and_disconnected_samples()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1240, 780, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.set_active_tab(ActiveTab::Performance);
+        ui.active_metric = PerfMetric::Disk;
+        let mut state = AppState::new();
+        let mut snap = velt_core::SystemSnapshot {
+            timestamp_ms: 1000,
+            summary: velt_core::SystemSummary {
+                disks: vec![velt_core::DiskSample {
+                    instance: "1 D:".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            processes: Vec::new(),
+            ports: Vec::new(),
+        };
+        for available in [false, true] {
+            for rate in [0, 4096] {
+                snap.summary.disk_active_available = available;
+                snap.summary.disk_throughput_available = available;
+                snap.summary.disk_total_bytes_per_sec = rate;
+                snap.summary.disks[0].active_available = available;
+                snap.summary.disks[0].throughput_available = available;
+                snap.summary.disks[0].read_bytes_per_sec = rate;
+                state.apply_snapshot(Arc::new(snap.clone()));
+                for selected in [None, Some("1 D:".to_owned())] {
+                    state.select_disk(selected);
+                    assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                    let (_, big, _, stats) = ui.perf_text.as_ref().unwrap();
+                    let expected = if available {
+                        format_rate_unit(rate, ui.byte_unit)
+                    } else {
+                        "—".into()
+                    };
+                    assert_eq!(big, &expected);
+                    assert_eq!(stats[1].1, expected);
+                    assert_eq!(stats[0].1, if available { "0.0%" } else { "—" });
+                }
+            }
+        }
+        snap.summary.disks.clear();
+        snap.summary.disk_throughput_available = false;
+        snap.summary.disk_active_available = false;
+        state.apply_snapshot(Arc::new(snap));
+        assert!(state.selected_disk_instance.is_none());
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        let (title, big, _, stats) = ui.perf_text.as_ref().unwrap();
+        assert!(!title.contains("1 D:"));
+        assert_eq!(big, "—");
+        assert!(stats.iter().all(|(_, value)| value == "—"));
+        Ok(())
+    })
+}
+
+#[test]
+fn small_disk_rates_keep_nonzero_values_without_allocating() {
+    let mut buf = String::with_capacity(64);
+    for (unit, expected) in [
+        (ByteUnit::Legacy, "4 KB/s"),
+        (ByteUnit::BinaryIec, "4 KiB/s"),
+        (ByteUnit::DecimalSi, "4 kB/s"),
+    ] {
+        assert_eq!(format_rate_unit_into(&mut buf, 4096, unit), expected);
+        COUNT.with(|count| count.set(Some(0)));
+        for bytes in [0, 1, 512, 1023, 1024, 4096, 51_199, 1_048_576] {
+            let text = format_rate_unit_into(&mut buf, bytes, unit);
+            assert!(!text.is_empty());
+            if bytes > 0 {
+                assert!(!text.starts_with("0 "));
+            }
+        }
+        let allocations = COUNT.with(|count| count.replace(None)).unwrap_or(0);
+        assert_eq!(allocations, 0);
+    }
 }
 
 #[test]

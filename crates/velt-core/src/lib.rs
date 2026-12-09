@@ -117,7 +117,7 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND};
 use windows::Win32::System::SystemInformation::{
-    GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+    GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +276,16 @@ pub struct GpuAdapterSample {
     pub power_watts: Option<f32>,
 }
 
+/// A process's utilization of one physical GPU engine, before busiest-engine reduction.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GpuProcessEngine {
+    pub pid: u32,
+    pub luid: u64,
+    pub physical: u32,
+    pub engine: u32,
+    pub utilization_percent: f32,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NpuAdapterSample {
     pub luid: u64,
@@ -287,6 +297,8 @@ pub struct NpuAdapterSample {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DiskSample {
     pub instance: String,
+    pub active_available: bool,
+    pub throughput_available: bool,
     pub active_percent: f32,
     pub read_bytes_per_sec: u64,
     pub write_bytes_per_sec: u64,
@@ -313,6 +325,8 @@ pub struct SystemSummary {
     pub memory_committed_bytes: u64,
     pub memory_commit_limit_bytes: u64,
     pub memory_compressed_bytes: u64,
+    pub disk_active_available: bool,
+    pub disk_throughput_available: bool,
     pub disk_active_percent: f32,
     pub disk_total_bytes_per_sec: u64,
     pub disks: Vec<DiskSample>,
@@ -324,6 +338,7 @@ pub struct SystemSummary {
     pub net_adapters: Vec<NetworkAdapterSample>,
     pub active_net_adapter_luid: Option<u64>,
     pub net_link_speed_bps: u64,
+    pub process_net_access_denied: bool,
     pub process_count: u32,
     pub thread_count: u32,
     pub handle_count: u32,
@@ -335,6 +350,7 @@ pub struct SystemSummary {
     pub gpu_shared_vram_used_bytes: u64,
     pub gpu_utilization_percent: f32,
     pub gpus: Vec<GpuAdapterSample>,
+    pub gpu_process_engines: Vec<GpuProcessEngine>,
     pub npus: Vec<NpuAdapterSample>,
     pub self_private_bytes: u64,
     pub uptime_secs: u64,
@@ -441,6 +457,7 @@ pub struct SystemCollector {
     cpu_mhz: u32,
     previous_cores: Vec<nt::CorePerfCounters>,
     cpu: Option<cpu::CpuCollector>,
+    cpu_use_utility: bool,
     disk: Option<disk::DiskCollector>,
     gpu: Option<gpu::GpuCollector>,
     previous_net_adapters: HashMap<u64, net::NetworkCounters>,
@@ -458,9 +475,13 @@ impl SystemCollector {
     }
 
     pub fn new_fast() -> Result<Self, CoreError> {
-        let mut info = SYSTEM_INFO::default();
-        // SAFETY: info is writable storage for SYSTEM_INFO.
-        unsafe { GetSystemInfo(&mut info) };
+        // SAFETY: ALL_PROCESSOR_GROUPS requests the system-wide active processor count.
+        let logical_cpus = unsafe {
+            windows::Win32::System::Threading::GetActiveProcessorCount(
+                windows::Win32::System::Threading::ALL_PROCESSOR_GROUPS,
+            )
+        }
+        .max(1);
         let (cpu_name, cpu_mhz) = cpu::read_info();
         Ok(Self {
             buffer: vec![0; 64 * 1024],
@@ -476,11 +497,12 @@ impl SystemCollector {
             empty_str: Arc::from(""),
             extra_cols_mask: 0,
             last_sample: None,
-            logical_cpus: info.dwNumberOfProcessors,
+            logical_cpus,
             cpu_name,
             cpu_mhz,
             previous_cores: Vec::new(),
             cpu: None,
+            cpu_use_utility: false,
             disk: None,
             gpu: None,
             previous_net_adapters: HashMap::new(),
@@ -495,7 +517,9 @@ impl SystemCollector {
         if self.telemetry_ready {
             return;
         }
-        self.cpu = Some(cpu::CpuCollector::new());
+        let mut cpu = cpu::CpuCollector::new();
+        cpu.set_use_utility(self.cpu_use_utility);
+        self.cpu = Some(cpu);
         self.disk = Some(disk::DiskCollector::new());
         self.gpu = Some(gpu::GpuCollector::new());
         self.etw = etw::EtwCollector::try_start();
@@ -507,6 +531,7 @@ impl SystemCollector {
     }
 
     pub fn set_cpu_use_utility(&mut self, use_utility: bool) {
+        self.cpu_use_utility = use_utility;
         if let Some(cpu) = &mut self.cpu {
             cpu.set_use_utility(use_utility);
         }
@@ -537,13 +562,12 @@ impl SystemCollector {
         let records = nt::parse_processes(&self.buffer[..length])?;
         nt::shrink_process_buffer(&mut self.buffer, length);
 
+        let overview = memory::query_memory_overview();
         let mut summary = SystemSummary {
             memory_used_bytes: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
             memory_total_bytes: memory.ullTotalPhys,
-            memory_committed_bytes: memory
-                .ullTotalPageFile
-                .saturating_sub(memory.ullAvailPageFile),
-            memory_commit_limit_bytes: memory.ullTotalPageFile,
+            memory_committed_bytes: overview.commit_total_bytes,
+            memory_commit_limit_bytes: overview.commit_limit_bytes,
             process_count: records.len() as u32,
             logical_cpus: self.logical_cpus,
             cpu_name: self.cpu_name.clone(),
@@ -601,11 +625,11 @@ impl SystemCollector {
     }
 
     pub fn collect(&mut self) -> Result<SystemSnapshot, CoreError> {
-        self.collect_with_options(true, None)
+        self.collect_with_options(true, None, ports::collect)
     }
 
     pub fn collect_with_ports(&mut self, include_ports: bool) -> Result<SystemSnapshot, CoreError> {
-        self.collect_with_options(include_ports, None)
+        self.collect_with_options(include_ports, None, ports::collect)
     }
 
     pub fn collect_with_ports_batched(
@@ -613,13 +637,17 @@ impl SystemCollector {
         include_ports: bool,
         meta_batch_limit: Option<usize>,
     ) -> Result<SystemSnapshot, CoreError> {
-        self.collect_with_options(include_ports, meta_batch_limit)
+        self.collect_with_options(include_ports, meta_batch_limit, ports::collect)
     }
 
     fn collect_with_options(
         &mut self,
         include_ports: bool,
         meta_batch_limit: Option<usize>,
+        collect_ports: impl FnOnce(
+            &mut Vec<u8>,
+            &[ProcessSample],
+        ) -> Result<Vec<ListeningPort>, CoreError>,
     ) -> Result<SystemSnapshot, CoreError> {
         self.init_telemetry();
         if !include_ports {
@@ -665,11 +693,12 @@ impl SystemCollector {
             select_network_summary(&net_adapters, self.selected_net_adapter);
         let curr_cores = nt::query_core_counters(self.logical_cpus);
         let per_core_cpu = nt::compute_per_core_cpu(&self.previous_cores, &curr_cores);
+        let fallback_cpu = nt::compute_total_cpu(&self.previous_cores, &curr_cores);
         self.previous_cores = curr_cores;
-        let (total_cpu_percent, live_cpu_mhz) = self
-            .cpu
-            .as_mut()
-            .map_or((0.0, self.cpu_mhz), |c| c.sample(self.cpu_mhz));
+        let (total_cpu_percent, live_cpu_mhz) =
+            self.cpu.as_mut().map_or((fallback_cpu, self.cpu_mhz), |c| {
+                c.sample(self.cpu_mhz, fallback_cpu)
+            });
         let (disk_active_percent, disks) = self
             .disk
             .as_mut()
@@ -692,14 +721,18 @@ impl SystemCollector {
         } else {
             None
         };
+        let overview = memory::query_memory_overview();
+        let process_net_access_denied = net_per_pid.as_ref().is_some_and(|(_, denied)| *denied);
         let mut summary = SystemSummary {
             total_cpu_percent,
+            process_net_access_denied,
+            disk_active_available: !disks.is_empty() && disks.iter().all(|d| d.active_available),
+            disk_throughput_available: !disks.is_empty()
+                && disks.iter().all(|d| d.throughput_available),
             memory_used_bytes: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
             memory_total_bytes: memory.ullTotalPhys,
-            memory_committed_bytes: memory
-                .ullTotalPageFile
-                .saturating_sub(memory.ullAvailPageFile),
-            memory_commit_limit_bytes: memory.ullTotalPageFile,
+            memory_committed_bytes: overview.commit_total_bytes,
+            memory_commit_limit_bytes: overview.commit_limit_bytes,
             disk_active_percent,
             disk_total_bytes_per_sec,
             disks,
@@ -724,6 +757,7 @@ impl SystemCollector {
             gpu_shared_vram_used_bytes: gpu_sample.shared_vram_used_bytes,
             gpu_utilization_percent: gpu_sample.utilization_percent,
             gpus: gpu_sample.adapters,
+            gpu_process_engines: gpu_sample.process_engines,
             npus: gpu_sample.npus,
             uptime_secs: timestamp_ms / 1000,
             ..Default::default()
@@ -748,18 +782,20 @@ impl SystemCollector {
                 process.kernel_percent = kernel_pct;
                 process.user_percent = user_pct;
             }
-            let (etw_disk, etw_net) = etw_rates
+            let (_, etw_net) = etw_rates
                 .as_ref()
-                .and_then(|map| map.get(&process.pid))
+                .and_then(|rates| rates.by_pid.get(&process.pid))
                 .copied()
                 .unwrap_or((0, 0));
-            process.disk_bytes_per_sec = if etw_rates.is_some() { etw_disk } else { disk };
+            process.disk_bytes_per_sec = etw_rates
+                .as_ref()
+                .map_or(disk, |r| r.disk_rate(process.pid, disk));
             process.net_bps = if etw_rates.is_some() {
                 etw_net
             } else {
                 net_per_pid
                     .as_ref()
-                    .and_then(|m| m.get(&process.pid).copied())
+                    .and_then(|(m, _)| m.get(&process.pid).copied())
                     .unwrap_or(0)
             };
             process.gpu_percent = gpu_sample.per_pid.get(&process.pid).copied().unwrap_or(0.0);
@@ -886,7 +922,7 @@ impl SystemCollector {
         self.sid_cache.retain(|_, user| Arc::strong_count(user) > 1);
         self.user_cache.retain(|user| Arc::strong_count(user) > 1);
         let ports = if include_ports {
-            ports::collect(&mut self.port_buffer, &processes)?
+            collect_ports(&mut self.port_buffer, &processes).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -953,3 +989,6 @@ fn decode_utf16_nul(value: &[u16]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod telemetry_tests;

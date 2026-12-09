@@ -1022,8 +1022,19 @@ impl AppState {
             };
             self.cpu_history.push(summary.total_cpu_percent);
             self.mem_history.push(memory_percent);
-            self.disk_history
-                .push(summary.disk_total_bytes_per_sec as f32 / (1024.0 * 1024.0));
+            if summary.disk_throughput_available {
+                self.disk_history
+                    .push(summary.disk_total_bytes_per_sec as f32 / (1024.0 * 1024.0));
+            }
+            self.disk_histories
+                .retain(|instance, _| summary.disks.iter().any(|d| &d.instance == instance));
+            if self
+                .selected_disk_instance
+                .as_ref()
+                .is_some_and(|instance| !summary.disks.iter().any(|d| &d.instance == instance))
+            {
+                self.selected_disk_instance = None;
+            }
             self.net_history.push(
                 summary
                     .net_rx_bytes_per_sec
@@ -1062,6 +1073,9 @@ impl AppState {
                     .push(npu.utilization_percent);
             }
             for disk in &summary.disks {
+                if !disk.throughput_available {
+                    continue;
+                }
                 let mb_per_sec =
                     disk.read_bytes_per_sec
                         .saturating_add(disk.write_bytes_per_sec) as f32
@@ -1137,7 +1151,11 @@ impl AppState {
                 .or_insert(port.local_port);
         }
         let mut rows = match self.mode {
-            ViewMode::Normal => aggregate(&snapshot.processes, &primary_ports),
+            ViewMode::Normal => aggregate(
+                &snapshot.processes,
+                &primary_ports,
+                &snapshot.summary.gpu_process_engines,
+            ),
             ViewMode::Pro => snapshot
                 .processes
                 .iter()
@@ -1552,7 +1570,11 @@ fn tree_rows(rows: Vec<ProcessRow>) -> Vec<ProcessRow> {
     result
 }
 
-fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> Vec<ProcessRow> {
+fn aggregate(
+    processes: &[ProcessSample],
+    primary_ports: &HashMap<u32, u16>,
+    engines: &[velt_core::GpuProcessEngine],
+) -> Vec<ProcessRow> {
     let mut groups: HashMap<String, (ProcessRow, u64)> = HashMap::new();
     for process in processes {
         match groups.entry(process.name.to_lowercase()) {
@@ -1583,7 +1605,7 @@ fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> 
                 }
                 row.child_count += 1;
                 row.cpu_percent += process.cpu_percent;
-                row.gpu_percent = (row.gpu_percent + process.gpu_percent).min(100.0);
+                row.gpu_percent = row.gpu_percent.max(process.gpu_percent);
                 row.memory_bytes = row.memory_bytes.saturating_add(process.private_working_set);
                 row.disk_bytes_per_sec = row
                     .disk_bytes_per_sec
@@ -1635,6 +1657,23 @@ fn aggregate(processes: &[ProcessSample], primary_ports: &HashMap<u32, u16>) -> 
                     .chain(primary_ports.get(&process.pid).copied())
                     .min();
             }
+        }
+    }
+    let pid_groups: HashMap<_, _> = processes
+        .iter()
+        .map(|p| (p.pid, p.name.to_lowercase()))
+        .collect();
+    let mut engine_totals = HashMap::<(&str, u64, u32, u32), f32>::new();
+    for engine in engines {
+        if let Some(name) = pid_groups.get(&engine.pid) {
+            *engine_totals
+                .entry((name, engine.luid, engine.physical, engine.engine))
+                .or_default() += engine.utilization_percent;
+        }
+    }
+    for ((name, _, _, _), total) in engine_totals {
+        if let Some((row, _)) = groups.get_mut(name) {
+            row.gpu_percent = row.gpu_percent.max(total.min(100.0));
         }
     }
     groups.into_values().map(|(row, _)| row).collect()

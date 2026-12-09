@@ -101,6 +101,7 @@ pub(crate) fn to_win32_tray_style(style: velt_core::TrayIconStyle) -> TrayIconSt
 fn pill_cfg_from_settings(s: &VeltSettings) -> PillDisplayConfig {
     PillDisplayConfig {
         style: PillStyle::from_u8(s.floating_pill_style),
+        byte_unit: s.byte_unit,
         show_cpu: s.floating_pill_show_cpu,
         show_mem: s.floating_pill_show_mem,
         show_net: s.floating_pill_show_net,
@@ -108,6 +109,12 @@ fn pill_cfg_from_settings(s: &VeltSettings) -> PillDisplayConfig {
         show_bars: s.floating_pill_show_bars,
         dock_to_taskbar: s.dock_to_taskbar,
         vertical: false,
+    }
+}
+
+fn refresh_memory_overview(ui: &mut VeltUi, state: &AppState) {
+    if !state.paused && !state.ctrl_frozen {
+        ui.memory_overview = query_memory_overview();
     }
 }
 
@@ -1373,7 +1380,7 @@ impl VeltApp {
             ui.mem_session_freed_bytes = ui
                 .mem_session_freed_bytes
                 .saturating_add(report.freed_bytes);
-            ui.memory_overview = query_memory_overview();
+            refresh_memory_overview(ui, &self.state);
             if !report.elevated_needed {
                 ui.mem_clean_logs.insert(
                     0,
@@ -1565,13 +1572,13 @@ impl VeltApp {
                 }
             }
             ActiveTab::Performance => {
-                ui.memory_overview = query_memory_overview();
+                refresh_memory_overview(ui, &self.state);
                 if let Some(tx) = &self.maintenance {
                     let _ = tx.send(Maintenance::History(ui.page_generation));
                 }
             }
             ActiveTab::MemoryCleaner => {
-                ui.memory_overview = query_memory_overview();
+                refresh_memory_overview(ui, &self.state);
             }
             _ => {}
         }
@@ -2210,7 +2217,7 @@ impl WindowHandler for VeltApp {
     fn on_deferred_init(&mut self, hwnd: HWND) {
         let pill_cfg = self.pill_shared.borrow().settings.clone();
         if let Some(ui) = &mut self.ui {
-            ui.memory_overview = query_memory_overview();
+            refresh_memory_overview(ui, &self.state);
             ui.mem_clean_logs = load_clean_history();
             if let Some(latest) = ui.mem_clean_logs.first() {
                 ui.mem_last_freed_bytes = Some(latest.freed_bytes);
@@ -3549,7 +3556,7 @@ impl WindowHandler for VeltApp {
                     ActiveTab::MemoryCleaner | ActiveTab::Performance
                 )
             {
-                ui.memory_overview = query_memory_overview();
+                refresh_memory_overview(ui, &self.state);
             }
             {
                 let mut st = self.pill_shared.borrow_mut();
@@ -4049,6 +4056,29 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_overview_freezes_with_sampling_and_list_pause()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut ui = VeltUi::new(96)?;
+        let mut state = AppState::new();
+        let frozen = velt_core::MemoryOverview {
+            phys_total_bytes: 123,
+            ..Default::default()
+        };
+        ui.memory_overview = frozen;
+        state.paused = true;
+        refresh_memory_overview(&mut ui, &state);
+        assert_eq!(ui.memory_overview, frozen);
+        state.paused = false;
+        state.ctrl_frozen = true;
+        refresh_memory_overview(&mut ui, &state);
+        assert_eq!(ui.memory_overview, frozen);
+        state.ctrl_frozen = false;
+        refresh_memory_overview(&mut ui, &state);
+        assert!(ui.memory_overview.phys_total_bytes > 123);
+        Ok(())
+    }
 
     #[test]
     fn app_drop_flushes_watch_changes_inside_the_throttle_window() -> std::io::Result<()> {

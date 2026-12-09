@@ -1,3 +1,5 @@
+//! System memory accounting, cleanup operations, and cleanup history.
+
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{
@@ -107,6 +109,7 @@ pub struct MemoryOverview {
     pub phys_used_bytes: u64,
     pub commit_total_bytes: u64,
     pub commit_limit_bytes: u64,
+    /// System cache including the system working set; overlaps physical used/available memory.
     pub system_cache_bytes: u64,
     pub kernel_paged_bytes: u64,
     pub kernel_nonpaged_bytes: u64,
@@ -243,20 +246,7 @@ pub fn query_memory_overview() -> MemoryOverview {
     };
     // SAFETY: pi.cb is initialized to the exact struct size.
     if unsafe { GetPerformanceInfo(&mut pi, pi.cb) }.is_ok() {
-        let page = pi.PageSize as u64;
-        let phys_total = (pi.PhysicalTotal as u64).saturating_mul(page);
-        let phys_avail = (pi.PhysicalAvailable as u64).saturating_mul(page);
-        return MemoryOverview {
-            phys_total_bytes: phys_total,
-            phys_avail_bytes: phys_avail,
-            phys_used_bytes: phys_total.saturating_sub(phys_avail),
-            commit_total_bytes: (pi.CommitTotal as u64).saturating_mul(page),
-            commit_limit_bytes: (pi.CommitLimit as u64).saturating_mul(page),
-            system_cache_bytes: (pi.SystemCache as u64).saturating_mul(page),
-            kernel_paged_bytes: (pi.KernelPaged as u64).saturating_mul(page),
-            kernel_nonpaged_bytes: (pi.KernelNonpaged as u64).saturating_mul(page),
-            compressed_bytes: 0,
-        };
+        return overview_from_performance_info(&pi);
     }
     let (used, total) = query_memory_usage();
     MemoryOverview {
@@ -264,6 +254,23 @@ pub fn query_memory_overview() -> MemoryOverview {
         phys_avail_bytes: total.saturating_sub(used),
         phys_used_bytes: used,
         ..Default::default()
+    }
+}
+
+fn overview_from_performance_info(pi: &PERFORMANCE_INFORMATION) -> MemoryOverview {
+    let page = pi.PageSize as u64;
+    let phys_total = (pi.PhysicalTotal as u64).saturating_mul(page);
+    let phys_avail = (pi.PhysicalAvailable as u64).saturating_mul(page);
+    MemoryOverview {
+        phys_total_bytes: phys_total,
+        phys_avail_bytes: phys_avail,
+        phys_used_bytes: phys_total.saturating_sub(phys_avail),
+        commit_total_bytes: (pi.CommitTotal as u64).saturating_mul(page),
+        commit_limit_bytes: (pi.CommitLimit as u64).saturating_mul(page),
+        system_cache_bytes: (pi.SystemCache as u64).saturating_mul(page),
+        kernel_paged_bytes: (pi.KernelPaged as u64).saturating_mul(page),
+        kernel_nonpaged_bytes: (pi.KernelNonpaged as u64).saturating_mul(page),
+        compressed_bytes: 0,
     }
 }
 
@@ -566,6 +573,24 @@ pub fn clean_system_memory_with_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_commit_uses_performance_page_counts() {
+        let pi = super::PERFORMANCE_INFORMATION {
+            PageSize: 4096,
+            CommitTotal: 12345,
+            CommitLimit: 54321,
+            PhysicalTotal: 10000,
+            PhysicalAvailable: 4000,
+            SystemCache: 7000,
+            ..Default::default()
+        };
+        let overview = super::overview_from_performance_info(&pi);
+        assert_eq!(overview.commit_total_bytes, 12345 * 4096);
+        assert_eq!(overview.commit_limit_bytes, 54321 * 4096);
+        assert_eq!(overview.phys_used_bytes, 6000 * 4096);
+        assert_eq!(overview.system_cache_bytes, 7000 * 4096);
+    }
 
     #[test]
     fn compute_report_calculates_freed_bytes_and_percentages() {

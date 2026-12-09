@@ -40,6 +40,7 @@ impl PillStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PillDisplayConfig {
     pub style: PillStyle,
+    pub byte_unit: velt_core::ByteUnit,
     pub show_cpu: bool,
     pub show_mem: bool,
     pub show_net: bool,
@@ -53,6 +54,7 @@ impl Default for PillDisplayConfig {
     fn default() -> Self {
         Self {
             style: PillStyle::Compact,
+            byte_unit: velt_core::ByteUnit::Legacy,
             show_cpu: true,
             show_mem: true,
             show_net: true,
@@ -178,6 +180,7 @@ pub fn split_pill_configs(
     };
     let left = PillDisplayConfig {
         style,
+        byte_unit: cfg.byte_unit,
         show_cpu: cfg.show_cpu,
         show_mem: cfg.show_mem,
         show_net: false,
@@ -188,6 +191,7 @@ pub fn split_pill_configs(
     };
     let right = PillDisplayConfig {
         style,
+        byte_unit: cfg.byte_unit,
         show_cpu: false,
         show_mem: false,
         show_net: cfg.show_net,
@@ -403,14 +407,20 @@ impl FloatingPillView {
                     y += 6.0;
                 }
                 self.painter.draw_text(
-                    crate::format_text(&mut self.text_buf, format_args!("↓{}", PillRate(rx_bps))),
+                    crate::format_text(
+                        &mut self.text_buf,
+                        format_args!("↓{}", PillRate(rx_bps, cfg.byte_unit)),
+                    ),
                     Rect::new(2.0, y + 1.0, w - 4.0, 14.0),
                     FontStyle::SmallMono,
                     TextAlign::Center,
                     t.text_2,
                 );
                 self.painter.draw_text(
-                    crate::format_text(&mut self.text_buf, format_args!("↑{}", PillRate(tx_bps))),
+                    crate::format_text(
+                        &mut self.text_buf,
+                        format_args!("↑{}", PillRate(tx_bps, cfg.byte_unit)),
+                    ),
                     Rect::new(2.0, y + 15.0, w - 4.0, 14.0),
                     FontStyle::SmallMono,
                     TextAlign::Center,
@@ -504,7 +514,11 @@ impl FloatingPillView {
                     }
                     let net = crate::format_text(
                         &mut self.text_buf,
-                        format_args!("↓{} ↑{}", PillRate(rx_bps), PillRate(tx_bps)),
+                        format_args!(
+                            "↓{} ↑{}",
+                            PillRate(rx_bps, cfg.byte_unit),
+                            PillRate(tx_bps, cfg.byte_unit)
+                        ),
                     );
                     self.painter.draw_text(
                         net,
@@ -674,7 +688,11 @@ impl FloatingPillView {
                 if cfg.show_net {
                     let net = crate::format_text(
                         &mut self.text_buf,
-                        format_args!("↓{}  ↑{}", PillRate(rx_bps), PillRate(tx_bps)),
+                        format_args!(
+                            "↓{}  ↑{}",
+                            PillRate(rx_bps, cfg.byte_unit),
+                            PillRate(tx_bps, cfg.byte_unit)
+                        ),
                     );
                     self.painter.draw_text(
                         net,
@@ -743,7 +761,11 @@ impl FloatingPillView {
                     }
                     let net = crate::format_text(
                         &mut self.text_buf,
-                        format_args!("↓{} ↑{}", PillRate(rx_bps), PillRate(tx_bps)),
+                        format_args!(
+                            "↓{} ↑{}",
+                            PillRate(rx_bps, cfg.byte_unit),
+                            PillRate(tx_bps, cfg.byte_unit)
+                        ),
                     );
                     self.painter.draw_text(
                         net,
@@ -831,8 +853,8 @@ impl FloatingPillView {
                     &mut self.text_buf,
                     format_args!(
                         "↓{} ↑{}",
-                        PillRate(metrics.rx_bps),
-                        PillRate(metrics.tx_bps)
+                        PillRate(metrics.rx_bps, cfg.byte_unit),
+                        PillRate(metrics.tx_bps, cfg.byte_unit)
                     ),
                 ),
                 _ => crate::format_text(
@@ -870,17 +892,22 @@ impl FloatingPillView {
     }
 }
 
-struct PillRate(u64);
+struct PillRate(u64, velt_core::ByteUnit);
 
 impl fmt::Display for PillRate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const MB: f64 = 1024.0 * 1024.0;
-        const KB: f64 = 1024.0;
+        let kb = self.1.base();
+        let mb = kb * kb;
+        let (k, m) = if self.1 == velt_core::ByteUnit::BinaryIec {
+            ("Ki", "Mi")
+        } else {
+            ("K", "M")
+        };
         let b = self.0 as f64;
-        if b >= MB {
-            write!(f, "{:.1}M", b / MB)
-        } else if b >= KB {
-            write!(f, "{:.0}K", b / KB)
+        if b >= mb {
+            write!(f, "{:.1}{m}", b / mb)
+        } else if b >= kb {
+            write!(f, "{:.0}{k}", b / kb)
         } else {
             write!(f, "{}B", self.0)
         }
@@ -888,12 +915,33 @@ impl fmt::Display for PillRate {
 }
 
 pub fn format_pill_rate(bps: u64) -> String {
-    PillRate(bps).to_string()
+    PillRate(bps, velt_core::ByteUnit::Legacy).to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pill_rates_and_split_configs_follow_byte_unit_setting() {
+        use velt_core::ByteUnit;
+        assert_eq!(
+            PillRate(1_048_576, ByteUnit::BinaryIec).to_string(),
+            "1.0Mi"
+        );
+        assert_eq!(PillRate(1_000_000, ByteUnit::DecimalSi).to_string(), "1.0M");
+        assert_eq!(PillRate(1024, ByteUnit::BinaryIec).to_string(), "1Ki");
+        assert_eq!(PillRate(1000, ByteUnit::DecimalSi).to_string(), "1K");
+        assert_eq!(PillRate(512, ByteUnit::Legacy).to_string(), "512B");
+        let cfg = PillDisplayConfig {
+            byte_unit: ByteUnit::DecimalSi,
+            dock_to_taskbar: true,
+            ..Default::default()
+        };
+        let (left, right) = split_pill_configs(&cfg, true).unwrap();
+        assert_eq!(left.byte_unit, cfg.byte_unit);
+        assert_eq!(right.byte_unit, cfg.byte_unit);
+    }
 
     #[test]
     fn pill_dimensions_vary_across_styles_and_gpu() {

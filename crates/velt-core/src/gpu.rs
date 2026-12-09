@@ -1,3 +1,5 @@
+//! GPU and NPU adapter, engine, memory, and vendor sensor telemetry.
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 
@@ -10,7 +12,7 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::core::{GUID, HRESULT, PCWSTR, s, w};
 
-use crate::{GpuAdapterSample, NpuAdapterSample, decode_utf16_nul};
+use crate::{GpuAdapterSample, GpuProcessEngine, NpuAdapterSample, decode_utf16_nul};
 
 const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
@@ -57,8 +59,45 @@ pub(crate) struct GpuSample {
     pub adapters: Vec<GpuAdapterSample>,
     pub npus: Vec<NpuAdapterSample>,
     pub per_pid: HashMap<u32, f32>,
+    pub process_engines: Vec<GpuProcessEngine>,
     pub per_pid_dedicated: HashMap<u32, u64>,
     pub per_pid_shared: HashMap<u32, u64>,
+}
+
+type ProcessEngineTotals = HashMap<(u32, u64, u32, u32), f64>;
+
+fn accumulate_process_engine(
+    totals: &mut ProcessEngineTotals,
+    gpus: &[GpuAdapterInfo],
+    instance: &GpuEngineInstance<'_>,
+    value: f64,
+) {
+    let luid = (u64::from(instance.luid_high) << 32) | u64::from(instance.luid_low);
+    if value.is_finite() && value > 0.0 && gpus.iter().any(|g| g.luid_u64() == luid) {
+        *totals
+            .entry((instance.pid, luid, instance.phys, instance.eng))
+            .or_default() += value;
+    }
+}
+
+fn finish_process_engines(
+    totals: ProcessEngineTotals,
+) -> (HashMap<u32, f32>, Vec<GpuProcessEngine>) {
+    let mut per_pid = HashMap::<u32, f32>::new();
+    let mut engines = Vec::with_capacity(totals.len());
+    for ((pid, luid, physical, engine), value) in totals {
+        let utilization_percent = value.clamp(0.0, 100.0) as f32;
+        let pct = per_pid.entry(pid).or_default();
+        *pct = pct.max(utilization_percent);
+        engines.push(GpuProcessEngine {
+            pid,
+            luid,
+            physical,
+            engine,
+            utilization_percent,
+        });
+    }
+    (per_pid, engines)
 }
 
 /// Returns `true` if the adapter description identifies a Neural Processing Unit (NPU).
@@ -871,7 +910,7 @@ impl GpuCollector {
         }
 
         let mut engine_totals: HashMap<((u32, u32), u32, u32, EngineBucket), f64> = HashMap::new();
-        let mut per_pid: HashMap<u32, f32> = HashMap::new();
+        let mut process_totals = HashMap::new();
 
         let engine_len = self.read_counter_array(self.engine_counter);
         if engine_len > 0 {
@@ -894,11 +933,7 @@ impl GpuCollector {
                     continue;
                 }
                 if let Some(inst) = parse_gpu_engine_instance(&self.name_buf) {
-                    let pct = (val as f32).clamp(0.0, 100.0);
-                    if pct > 0.05 {
-                        let entry = per_pid.entry(inst.pid).or_insert(0.0);
-                        *entry = (*entry).max(pct);
-                    }
+                    accumulate_process_engine(&mut process_totals, &self.adapters, &inst, val);
                     if val > 0.0 {
                         let bucket = classify_engine_bucket(inst.engtype);
                         let key = ((inst.luid_high, inst.luid_low), inst.phys, inst.eng, bucket);
@@ -908,6 +943,7 @@ impl GpuCollector {
             }
         }
 
+        let (per_pid, process_engines) = finish_process_engines(process_totals);
         let mut npu_engine_totals: HashMap<((u32, u32), u32, u32), f64> = HashMap::new();
         let npu_len = self.read_counter_array(self.npu_engine_counter);
         if npu_len > 0 {
@@ -1040,6 +1076,7 @@ impl GpuCollector {
             adapters,
             npus,
             per_pid,
+            process_engines,
             per_pid_dedicated,
             per_pid_shared,
         }
@@ -1241,6 +1278,40 @@ pub(crate) fn aggregate_vram_samples(samples: &[(&str, u32, f64)], target_luid: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_gpu_sums_contexts_per_engine_and_rejects_npu_luids() {
+        let gpu = GpuAdapterInfo {
+            name: "GPU".into(),
+            vendor_id: 0,
+            dedicated_vram_bytes: 0,
+            luid_high: 1,
+            luid_low: 2,
+        };
+        let mut totals = ProcessEngineTotals::new();
+        let mut inst = GpuEngineInstance {
+            pid: 42,
+            luid_high: 1,
+            luid_low: 2,
+            phys: 0,
+            eng: 0,
+            engtype: "3D",
+        };
+        let gpus = [gpu];
+        accumulate_process_engine(&mut totals, &gpus, &inst, 20.0);
+        accumulate_process_engine(&mut totals, &gpus, &inst, 30.0);
+        inst.eng = 1;
+        accumulate_process_engine(&mut totals, &gpus, &inst, 40.0);
+        inst.luid_low = 3;
+        accumulate_process_engine(&mut totals, &gpus, &inst, 99.0);
+        inst.pid = 43;
+        accumulate_process_engine(&mut totals, &gpus, &inst, 100.0);
+        let (per_pid, engines) = finish_process_engines(totals);
+        assert_eq!(per_pid.get(&42), Some(&50.0));
+        assert!(!per_pid.contains_key(&43));
+        assert_eq!(engines.len(), 2);
+        assert!(engines.iter().all(|e| e.luid == (1_u64 << 32) | 2));
+    }
 
     #[test]
     fn npu_registration_and_sampling_survive_missing_gpu_counter() {

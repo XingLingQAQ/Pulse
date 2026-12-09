@@ -1,7 +1,9 @@
 //! Adapter counters, default egress lookup, and per-process TCP telemetry.
 
 use std::collections::HashMap;
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ENOUGH_MEMORY};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ENOUGH_MEMORY,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetBestInterfaceEx, GetExtendedTcpTable, GetIfTable2, GetPerTcp6ConnectionEStats,
     GetPerTcpConnectionEStats, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2,
@@ -190,10 +192,15 @@ pub(super) struct ProcessNetTracker {
     prev_conns: HashMap<TcpConnKey, u64>,
     curr_conns: HashMap<TcpConnKey, u64>,
     rates_by_pid: HashMap<u32, u64>,
+    access_denied: bool,
+}
+
+fn note_estats_status(access_denied: &mut bool, status: u32) {
+    *access_denied |= status == ERROR_ACCESS_DENIED.0;
 }
 
 impl ProcessNetTracker {
-    pub(super) fn sample(&mut self, elapsed_secs: f64) -> &HashMap<u32, u64> {
+    pub(super) fn sample(&mut self, elapsed_secs: f64) -> (&HashMap<u32, u64>, bool) {
         self.curr_conns.clear();
         self.rates_by_pid.clear();
         let valid_elapsed = elapsed_secs > 0.0;
@@ -212,6 +219,7 @@ impl ProcessNetTracker {
                         &mut self.curr_conns,
                         &mut self.rates_by_pid,
                         valid_elapsed,
+                        &mut self.access_denied,
                     );
                 } else {
                     Self::collect_v6(
@@ -221,6 +229,7 @@ impl ProcessNetTracker {
                         &mut self.curr_conns,
                         &mut self.rates_by_pid,
                         valid_elapsed,
+                        &mut self.access_denied,
                     );
                 }
             }
@@ -234,7 +243,7 @@ impl ProcessNetTracker {
             self.rates_by_pid.clear();
         }
         std::mem::swap(&mut self.prev_conns, &mut self.curr_conns);
-        &self.rates_by_pid
+        (&self.rates_by_pid, self.access_denied)
     }
 
     fn collect_v4(
@@ -244,6 +253,7 @@ impl ProcessNetTracker {
         curr_conns: &mut HashMap<TcpConnKey, u64>,
         bytes_by_pid: &mut HashMap<u32, u64>,
         accumulate: bool,
+        access_denied: &mut bool,
     ) {
         if data.len() < size_of::<u32>() {
             return;
@@ -299,12 +309,13 @@ impl ProcessNetTracker {
                     0,
                 )
             };
+            note_estats_status(access_denied, status);
             if status != 0 {
                 continue;
             }
             if !rw.EnableCollection {
-                // SAFETY: enables per-connection EStats data collection; ignores access denied gracefully.
-                let _ = unsafe {
+                // SAFETY: tcp_row and rw_enable have the exact EStats layouts and remain live during the call.
+                let status = unsafe {
                     SetPerTcpConnectionEStats(
                         &tcp_row,
                         TcpConnectionEstatsData,
@@ -316,6 +327,7 @@ impl ProcessNetTracker {
                         0,
                     )
                 };
+                note_estats_status(access_denied, status);
                 continue;
             }
 
@@ -349,6 +361,7 @@ impl ProcessNetTracker {
         curr_conns: &mut HashMap<TcpConnKey, u64>,
         bytes_by_pid: &mut HashMap<u32, u64>,
         accumulate: bool,
+        access_denied: &mut bool,
     ) {
         if data.len() < size_of::<u32>() {
             return;
@@ -410,12 +423,13 @@ impl ProcessNetTracker {
                     0,
                 )
             };
+            note_estats_status(access_denied, status);
             if status != 0 {
                 continue;
             }
             if !rw.EnableCollection {
-                // SAFETY: enables per-connection EStats data collection; ignores access denied gracefully.
-                let _ = unsafe {
+                // SAFETY: tcp_row and rw_enable have the exact EStats layouts and remain live during the call.
+                let status = unsafe {
                     SetPerTcp6ConnectionEStats(
                         &tcp_row,
                         TcpConnectionEstatsData,
@@ -427,6 +441,7 @@ impl ProcessNetTracker {
                         0,
                     )
                 };
+                note_estats_status(access_denied, status);
                 continue;
             }
 

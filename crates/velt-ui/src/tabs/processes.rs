@@ -266,34 +266,36 @@ impl VeltUi {
         self.painter
             .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, t.border);
 
-        if self.kpi_key != Some(state.view_rev) {
+        if self.kpi_key != Some((state.view_rev, self.byte_unit)) {
             let (cpu_v, cpu_s, mem_v, mem_s, dsk_v, dsk_s, net_v) =
                 if let Some(snap) = &state.latest {
                     let s = &snap.summary;
-                    let mem_used_gb = s.memory_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                    let mem_tot_gb = s.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                    let dsk_mb = s.disk_total_bytes_per_sec as f64 / (1024.0 * 1024.0);
-                    let net_mb = (s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f64
-                        / (1024.0 * 1024.0);
                     (
                         format!("{:.1}%", s.total_cpu_percent),
                         format!("{:.2} GHz", s.cpu_mhz as f64 / 1000.0),
-                        format!("{mem_used_gb:.1} GB"),
-                        format!("/ {mem_tot_gb:.1} GB"),
-                        if s.telemetry_pending {
-                            "待采样".to_owned()
-                        } else {
+                        format_mem_unit(s.memory_used_bytes, self.byte_unit),
+                        format!(
+                            "/ {}",
+                            format_mem_unit(s.memory_total_bytes, self.byte_unit)
+                        ),
+                        if s.disk_active_available {
                             format!("{:.1}%", s.disk_active_percent)
+                        } else {
+                            "—".to_owned()
+                        },
+                        if s.disk_throughput_available {
+                            format_rate_unit(s.disk_total_bytes_per_sec, self.byte_unit)
+                        } else {
+                            "—".to_owned()
                         },
                         if s.telemetry_pending {
                             "—".to_owned()
                         } else {
-                            format!("{dsk_mb:.1} MB/s")
-                        },
-                        if s.telemetry_pending {
-                            "—".to_owned()
-                        } else {
-                            format!("{net_mb:.1} MB/s")
+                            format_rate_unit(
+                                s.net_rx_bytes_per_sec
+                                    .saturating_add(s.net_tx_bytes_per_sec),
+                                self.byte_unit,
+                            )
                         },
                     )
                 } else {
@@ -312,10 +314,22 @@ impl VeltUi {
                 (cpu_v, cpu_s),
                 (mem_v, mem_s),
                 (dsk_v, dsk_s),
-                (net_v, "实时".to_owned()),
+                (
+                    net_v,
+                    if state
+                        .latest
+                        .as_ref()
+                        .is_some_and(|s| s.summary.process_net_access_denied)
+                    {
+                        "进程网速需管理员权限"
+                    } else {
+                        "实时"
+                    }
+                    .to_owned(),
+                ),
             ];
 
-            self.kpi_key = Some(state.view_rev);
+            self.kpi_key = Some((state.view_rev, self.byte_unit));
         }
         let (cpu_pct, mem_pct, dsk_pct, net_pct) = if let Some(snap) = &state.latest {
             let s = &snap.summary;
@@ -324,15 +338,18 @@ impl VeltUi {
             } else {
                 0.0
             };
-            let dp = if s.telemetry_pending {
+            let dp = if !s.disk_active_available {
                 0.0
             } else {
                 s.disk_active_percent.clamp(0.0, 100.0)
             };
-            let np = ((s.net_rx_bytes_per_sec + s.net_tx_bytes_per_sec) as f32
-                / (20.0 * 1024.0 * 1024.0)
-                * 100.0)
-                .clamp(0.0, 100.0);
+            let np = if s.net_link_speed_bps > 0 {
+                (s.net_rx_bytes_per_sec.max(s.net_tx_bytes_per_sec) as f64 * 800.0
+                    / s.net_link_speed_bps as f64)
+                    .clamp(0.0, 100.0) as f32
+            } else {
+                0.0
+            };
             (s.total_cpu_percent.clamp(0.0, 100.0), mp, dp, np)
         } else {
             (0.0, 0.0, 0.0, 0.0)
@@ -428,7 +445,9 @@ impl VeltUi {
             let anim_pct = self.anim_kpi_pct[i].clamp(0.0, 100.0);
             let fill_w = (inner_w * (anim_pct / 100.0)).max(if anim_pct > 0.5 { 2.0 } else { 0.0 });
             if fill_w > 0.0 {
-                let bar_c = if anim_pct > 90.0 {
+                let bar_c = if i == 3 {
+                    mcol
+                } else if anim_pct > 90.0 {
                     t.danger
                 } else if anim_pct > 75.0 {
                     t.amber
@@ -1494,11 +1513,10 @@ impl VeltUi {
             );
             vx += mem_w;
             if self.show_col_disk {
-                let dsk_txt = format_rate_mbps_into(
+                let dsk_txt = format_rate_unit_into(
                     &mut self.fmt_buf,
-                    row.disk_bytes_per_sec as f64 / (1024.0 * 1024.0),
+                    row.disk_bytes_per_sec,
                     self.byte_unit,
-                    1,
                 );
                 self.painter.draw_text(
                     dsk_txt,
@@ -1512,6 +1530,12 @@ impl VeltUi {
             if self.show_col_net {
                 let net_txt = if row.net_bps > 0 {
                     format_rate_unit_into(&mut self.fmt_buf, row.net_bps, self.byte_unit)
+                } else if state
+                    .latest
+                    .as_ref()
+                    .is_some_and(|s| s.summary.process_net_access_denied)
+                {
+                    "需管理员"
                 } else {
                     "—"
                 };
@@ -2254,9 +2278,9 @@ impl VeltUi {
 
         let c2_w = cw * 0.5;
         label_buf.clear();
-        write_mem(&mut label_buf, row.memory_bytes);
+        write_mem_unit(&mut label_buf, row.memory_bytes, self.byte_unit);
         label_buf.push_str(" / ");
-        write_mem(&mut label_buf, row.commit_bytes);
+        write_mem_unit(&mut label_buf, row.commit_bytes, self.byte_unit);
         self.draw_kv(
             Rect::new(r.x, y, c2_w, 34.0),
             "私有工作集 / 提交",
@@ -2273,17 +2297,14 @@ impl VeltUi {
             true,
         );
         y += 44.0;
+        label_buf.clear();
+        write_mem_unit(&mut label_buf, row.read_total_bytes, self.byte_unit);
+        label_buf.push_str(" / ");
+        write_mem_unit(&mut label_buf, row.write_total_bytes, self.byte_unit);
         self.draw_kv(
             Rect::new(r.x, y, c2_w, 34.0),
-            "累计磁盘读 / 写",
-            format_text(
-                &mut buf,
-                format_args!(
-                    "{:.0} / {:.0} MB",
-                    row.read_total_bytes as f64 / (1024.0 * 1024.0),
-                    row.write_total_bytes as f64 / (1024.0 * 1024.0)
-                ),
-            ),
+            "累计 I/O 读 / 写",
+            &label_buf,
             true,
         );
         self.draw_kv(

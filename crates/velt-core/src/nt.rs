@@ -1,3 +1,5 @@
+//! Checked NT process, thread, handle, and per-processor queries.
+
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,6 +39,14 @@ unsafe extern "system" {
     ) -> i32;
     fn NtSuspendProcess(process: HANDLE) -> i32;
     fn NtResumeProcess(process: HANDLE) -> i32;
+    fn NtQuerySystemInformationEx(
+        information_class: u32,
+        input: *const c_void,
+        input_length: u32,
+        information: *mut c_void,
+        information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
     fn NtQuerySystemInformation(
         information_class: u32,
         information: *mut c_void,
@@ -805,19 +815,54 @@ pub(super) struct CorePerfCounters {
 }
 
 pub(super) fn query_core_counters(logical_cpus: u32) -> Vec<CorePerfCounters> {
-    let count = logical_cpus.max(1) as usize;
-    let mut buf = vec![CorePerfCounters::default(); count];
-    let len = (buf.len() * size_of::<CorePerfCounters>()) as u32;
-    let mut returned = 0u32;
-    // SAFETY: querying SystemProcessorPerformanceInformation (8) into writable buf.
-    let status =
-        unsafe { NtQuerySystemInformation(8, buf.as_mut_ptr().cast(), len, &mut returned) };
-    if status < 0 {
-        return Vec::new();
+    use windows::Win32::System::Threading::{
+        GetActiveProcessorCount, GetActiveProcessorGroupCount,
+    };
+    let mut counters = Vec::with_capacity(logical_cpus as usize);
+    // SAFETY: processor group queries have no pointer arguments.
+    let groups = unsafe { GetActiveProcessorGroupCount() };
+    for group in 0..groups {
+        // SAFETY: group is an active processor group index.
+        let count = unsafe { GetActiveProcessorCount(group) } as usize;
+        let start = counters.len();
+        counters.resize(start + count, CorePerfCounters::default());
+        let len = (count * size_of::<CorePerfCounters>()) as u32;
+        let mut returned = 0;
+        // SAFETY: group is a USHORT input; the output slice holds count initialized counter records.
+        let status = unsafe {
+            NtQuerySystemInformationEx(
+                8,
+                (&group as *const u16).cast(),
+                size_of::<u16>() as u32,
+                counters[start..].as_mut_ptr().cast(),
+                len,
+                &mut returned,
+            )
+        };
+        if status < 0 || returned != len {
+            return Vec::new();
+        }
     }
-    let got = (returned as usize / size_of::<CorePerfCounters>()).min(buf.len());
-    buf.truncate(got);
-    buf
+    counters
+}
+
+pub(super) fn compute_total_cpu(prev: &[CorePerfCounters], curr: &[CorePerfCounters]) -> f32 {
+    if prev.len() != curr.len() || curr.is_empty() {
+        return 0.0;
+    }
+    let mut delta = (0_u64, 0_u64, 0_u64);
+    for (p, c) in prev.iter().zip(curr) {
+        delta.0 = delta
+            .0
+            .saturating_add(c.idle_time.saturating_sub(p.idle_time).max(0) as u64);
+        delta.1 = delta
+            .1
+            .saturating_add(c.kernel_time.saturating_sub(p.kernel_time).max(0) as u64);
+        delta.2 = delta
+            .2
+            .saturating_add(c.user_time.saturating_sub(p.user_time).max(0) as u64);
+    }
+    crate::cpu::cpu_percent_from_system_times((0, 0, 0), delta)
 }
 
 pub(super) fn compute_per_core_cpu(

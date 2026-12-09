@@ -1,11 +1,12 @@
+//! CPU usage and estimated frequency across all processor groups.
+
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{FILETIME, FreeLibrary, HMODULE};
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
-use windows::Win32::System::Threading::GetSystemTimes;
 use windows::core::{PCWSTR, s, w};
 
 use crate::decode_utf16_nul;
@@ -39,7 +40,7 @@ type PdhCloseQueryFn = unsafe extern "system" fn(query: *mut c_void) -> u32;
 
 /// Queries CPU utilization (`% Processor Time` by default, or `% Processor Utility` when
 /// `use_utility` is enabled) and live frequency (`% Processor Performance * base MHz`), with
-/// `GetSystemTimes` fallback.
+/// all-processor-group NT counter fallback.
 pub(crate) struct CpuCollector {
     pdh_lib: HMODULE,
     query: *mut c_void,
@@ -51,7 +52,6 @@ pub(crate) struct CpuCollector {
     get_val_fn: Option<PdhGetFormattedCounterValueFn>,
     close_fn: Option<PdhCloseQueryFn>,
     primed: bool,
-    prev_sys_times: Option<(u64, u64, u64)>,
 }
 
 // SAFETY: PDH query handles are only accessed by the single SystemCollector owner thread.
@@ -70,7 +70,6 @@ impl CpuCollector {
             get_val_fn: None,
             close_fn: None,
             primed: false,
-            prev_sys_times: read_system_times(),
         };
         collector.init_pdh();
         collector
@@ -154,19 +153,7 @@ impl CpuCollector {
         }
     }
 
-    pub fn sample(&mut self, base_mhz: u32) -> (f32, u32) {
-        let fallback_pct = match (self.prev_sys_times, read_system_times()) {
-            (Some(prev), Some(curr)) => {
-                self.prev_sys_times = Some(curr);
-                cpu_percent_from_system_times(prev, curr)
-            }
-            (None, Some(curr)) => {
-                self.prev_sys_times = Some(curr);
-                0.0
-            }
-            _ => 0.0,
-        };
-
+    pub fn sample(&mut self, base_mhz: u32, fallback_pct: f32) -> (f32, u32) {
         let (Some(collect), Some(get_val)) = (self.collect_fn, self.get_val_fn) else {
             return (fallback_pct, base_mhz);
         };
@@ -183,6 +170,7 @@ impl CpuCollector {
         }
 
         const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+        const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
         let read_counter = |counter: *mut c_void| -> Option<f32> {
             if counter.is_null() {
                 return None;
@@ -209,7 +197,7 @@ impl CpuCollector {
             let perf_ok = unsafe {
                 get_val(
                     self.perf_counter,
-                    PDH_FMT_DOUBLE,
+                    PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
                     std::ptr::null_mut(),
                     &mut perf_val,
                 )
@@ -289,23 +277,6 @@ pub(crate) fn cpu_percent_from_system_times(prev: (u64, u64, u64), curr: (u64, u
     ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
 }
 
-fn filetime_to_u64(ft: FILETIME) -> u64 {
-    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
-}
-
-fn read_system_times() -> Option<(u64, u64, u64)> {
-    let mut idle = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    // SAFETY: idle, kernel, and user are valid writable FILETIME structs.
-    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
-    Some((
-        filetime_to_u64(idle),
-        filetime_to_u64(kernel),
-        filetime_to_u64(user),
-    ))
-}
-
 pub(super) fn read_info() -> (String, u32) {
     read_from_registry(w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"))
 }
@@ -367,6 +338,52 @@ fn read_name(subkey: PCWSTR) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utility_setting_survives_deferred_initialization() -> Result<(), crate::CoreError> {
+        let mut collector = crate::SystemCollector::new_fast()?;
+        collector.set_cpu_use_utility(true);
+        assert!(collector.cpu.is_none());
+        collector.init_telemetry();
+        assert!(collector.cpu.as_ref().is_some_and(|c| c.use_utility));
+        collector.set_cpu_use_utility(false);
+        assert!(collector.cpu.as_ref().is_some_and(|c| !c.use_utility));
+        Ok(())
+    }
+
+    #[test]
+    fn live_frequency_reads_uncapped_performance() {
+        unsafe extern "system" fn collect(_: *mut c_void) -> u32 {
+            0
+        }
+        unsafe extern "system" fn read(
+            _: *mut c_void,
+            flags: u32,
+            _: *mut u32,
+            value: *mut PdhFmtCounterValue,
+        ) -> u32 {
+            // SAFETY: sample passes a writable PdhFmtCounterValue for this synchronous call.
+            unsafe {
+                (*value).status = 0;
+                (*value).double_value = if flags & 0x8000 != 0 { 150.0 } else { 100.0 };
+            }
+            0
+        }
+        let handle = std::ptr::dangling_mut::<c_void>();
+        let mut cpu = CpuCollector {
+            pdh_lib: HMODULE::default(),
+            query: handle,
+            time_counter: handle,
+            utility_counter: handle,
+            perf_counter: handle,
+            use_utility: false,
+            collect_fn: Some(collect),
+            get_val_fn: Some(read),
+            close_fn: None,
+            primed: true,
+        };
+        assert_eq!(cpu.sample(3000, 12.0), (100.0, 4500));
+    }
 
     #[test]
     fn missing_registry_key_uses_cpu_defaults() {

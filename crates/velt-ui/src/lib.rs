@@ -738,7 +738,7 @@ pub struct VeltUi {
     pub(crate) process_time_text: String,
     pub(crate) palette_cache: PaletteCache,
     pub(crate) perf_text: Option<MetricText>,
-    pub(crate) kpi_key: Option<u64>,
+    pub(crate) kpi_key: Option<(u64, ByteUnit)>,
     pub(crate) kpi_text: [(String, String); 4],
     pub theme: Theme,
     pub active_tab: ActiveTab,
@@ -6394,6 +6394,12 @@ pub(crate) fn format_mem_unit(bytes: u64, unit: ByteUnit) -> String {
 pub(crate) fn format_rate_unit_into(buf: &mut String, bps: u64, unit: ByteUnit) -> &str {
     buf.clear();
     write_rate_unit(buf, bps, unit);
+    buf
+}
+
+pub(crate) fn format_rate_unit(bps: u64, unit: ByteUnit) -> String {
+    let mut buf = String::new();
+    write_rate_unit(&mut buf, bps, unit);
     buf
 }
 

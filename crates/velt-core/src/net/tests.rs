@@ -6,6 +6,19 @@ use windows::Win32::NetworkManagement::Ndis::{
 use super::*;
 
 #[test]
+fn estats_denial_is_retained_after_success_or_connection_exit() {
+    let mut denied = false;
+    note_estats_status(&mut denied, 0);
+    note_estats_status(&mut denied, 87);
+    assert!(!denied);
+    note_estats_status(&mut denied, ERROR_ACCESS_DENIED.0);
+    assert!(denied);
+    note_estats_status(&mut denied, 0);
+    note_estats_status(&mut denied, 1168);
+    assert!(denied);
+}
+
+#[test]
 fn default_egress_queries_ipv4_first_without_network_traffic() {
     let mut calls = 0;
     let index = default_egress_index_with(|destination, index| {

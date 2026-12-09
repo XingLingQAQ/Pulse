@@ -37,12 +37,12 @@ pub(crate) fn compute_memory_composition(
     let compressed = compressed_bytes.min(used);
     let active_used = used.saturating_sub(compressed);
     let avail = total_bytes.saturating_sub(used);
-    let cache = cache_bytes.min(avail);
+    // SystemCache overlaps used and available pages; it is informational, not a segment.
+    let cache = cache_bytes.min(total_bytes);
     let total_f = total_bytes as f32;
     let active_used_ratio = (active_used as f32 / total_f).clamp(0.0, 1.0);
     let compressed_ratio = (compressed as f32 / total_f).clamp(0.0, 1.0 - active_used_ratio);
-    let cache_ratio =
-        (cache as f32 / total_f).clamp(0.0, (1.0 - active_used_ratio - compressed_ratio).max(0.0));
+    let cache_ratio = 0.0;
     MemoryCompositionLayout {
         active_used_bytes: active_used,
         compressed_bytes: compressed,
@@ -139,11 +139,11 @@ impl VeltUi {
                             format_mem_unit(s.memory_used_bytes, self.byte_unit),
                             format_mem_unit(s.memory_total_bytes, self.byte_unit),
                         ),
-                        format_rate_mbps(
-                            s.disk_total_bytes_per_sec as f64 / (1024.0 * 1024.0),
-                            self.byte_unit,
-                            1,
-                        ),
+                        if s.disk_throughput_available {
+                            format_rate_unit(s.disk_total_bytes_per_sec, self.byte_unit)
+                        } else {
+                            "—".to_owned()
+                        },
                         format_rate_mbps(
                             state
                                 .active_net_history()
@@ -204,7 +204,7 @@ impl VeltUi {
                     [
                         (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
                         (PerfMetric::Memory, "内存", mem_v, mem_sub),
-                        (PerfMetric::Disk, "磁盘", dsk_v, "进程总 I/O".to_owned()),
+                        (PerfMetric::Disk, "磁盘", dsk_v, "物理磁盘总吞吐".to_owned()),
                         (PerfMetric::Network, "网络", net_v, net_sub),
                         (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
                         (PerfMetric::Npu, "NPU", npu_v, npu_sub),
@@ -217,7 +217,7 @@ impl VeltUi {
                     [
                         (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
                         (PerfMetric::Memory, "内存", mem_v, mem_sub),
-                        (PerfMetric::Disk, "磁盘", dsk_v, "进程总 I/O".to_owned()),
+                        (PerfMetric::Disk, "磁盘", dsk_v, "物理磁盘总吞吐".to_owned()),
                         (PerfMetric::Network, "网络", net_v, net_sub),
                         (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
                         hist_card.clone(),
@@ -422,7 +422,10 @@ impl VeltUi {
                         .unwrap_or_else(|| "—".to_owned());
                     let stats = if let Some(x) = s {
                         [
-                            ("基准频率", format!("{:.2} GHz", x.cpu_mhz as f64 / 1000.0)),
+                            (
+                                "当前估算频率",
+                                format!("{:.2} GHz", x.cpu_mhz as f64 / 1000.0),
+                            ),
                             (
                                 "进程 / 线程",
                                 format!("{} / {}", x.process_count, x.thread_count),
@@ -432,7 +435,7 @@ impl VeltUi {
                         ]
                     } else {
                         [
-                            ("基准频率", "—".into()),
+                            ("当前估算频率", "—".into()),
                             ("进程 / 线程", "—".into()),
                             ("句柄总数", "—".into()),
                             ("运行时间", "—".into()),
@@ -490,11 +493,20 @@ impl VeltUi {
                     let peak = vals.iter().copied().fold(1.0_f32, f32::max);
                     let s = state.latest.as_ref().map(|x| &x.summary);
                     let active_disk = s.and_then(|x| state.active_disk(x));
-                    let big = format_rate_mbps(
-                        state.active_disk_history().latest() as f64,
-                        self.byte_unit,
-                        1,
-                    );
+                    let big = if let Some(d) = active_disk {
+                        if d.throughput_available {
+                            format_rate_unit(
+                                d.read_bytes_per_sec.saturating_add(d.write_bytes_per_sec),
+                                self.byte_unit,
+                            )
+                        } else {
+                            "—".to_owned()
+                        }
+                    } else if let Some(s) = s.filter(|s| s.disk_throughput_available) {
+                        format_rate_unit(s.disk_total_bytes_per_sec, self.byte_unit)
+                    } else {
+                        "—".to_owned()
+                    };
                     let title = if let Some(d) = active_disk {
                         format!("磁盘 · {}", d.instance)
                     } else if let Some(x) = s
@@ -502,19 +514,35 @@ impl VeltUi {
                     {
                         format!("磁盘 · {}", x.disks[0].instance)
                     } else {
-                        "磁盘 · 系统总吞吐".to_owned()
+                        "物理磁盘 · 总吞吐".to_owned()
                     };
                     let stats = if let Some(d) = active_disk {
-                        let read_mb = d.read_bytes_per_sec as f64 / (1024.0 * 1024.0);
-                        let write_mb = d.write_bytes_per_sec as f64 / (1024.0 * 1024.0);
                         [
-                            ("活动时间", format!("{:.1}%", d.active_percent)),
-                            ("读取", format_rate_mbps(read_mb, self.byte_unit, 1)),
-                            ("写入", format_rate_mbps(write_mb, self.byte_unit, 1)),
                             (
-                                "总吞吐",
-                                format_rate_mbps(read_mb + write_mb, self.byte_unit, 1),
+                                "活动时间",
+                                if d.active_available {
+                                    format!("{:.1}%", d.active_percent)
+                                } else {
+                                    "—".to_owned()
+                                },
                             ),
+                            (
+                                "读取",
+                                if d.throughput_available {
+                                    format_rate_unit(d.read_bytes_per_sec, self.byte_unit)
+                                } else {
+                                    "—".to_owned()
+                                },
+                            ),
+                            (
+                                "写入",
+                                if d.throughput_available {
+                                    format_rate_unit(d.write_bytes_per_sec, self.byte_unit)
+                                } else {
+                                    "—".to_owned()
+                                },
+                            ),
+                            ("总吞吐", big.clone()),
                         ]
                     } else if let Some(x) = s {
                         let (read_sum, write_sum) = x.disks.iter().fold((0u64, 0u64), |acc, d| {
@@ -523,25 +551,21 @@ impl VeltUi {
                                 acc.1.saturating_add(d.write_bytes_per_sec),
                             )
                         });
-                        let read_str = if x.disks.is_empty() {
+                        let read_str = if !x.disk_throughput_available {
                             "—".to_owned()
                         } else {
-                            format_rate_mbps(read_sum as f64 / (1024.0 * 1024.0), self.byte_unit, 1)
+                            format_rate_unit(read_sum, self.byte_unit)
                         };
-                        let write_str = if x.disks.is_empty() {
+                        let write_str = if !x.disk_throughput_available {
                             "—".to_owned()
                         } else {
-                            format_rate_mbps(
-                                write_sum as f64 / (1024.0 * 1024.0),
-                                self.byte_unit,
-                                1,
-                            )
+                            format_rate_unit(write_sum, self.byte_unit)
                         };
                         [
                             (
                                 "活动时间",
-                                if x.telemetry_pending {
-                                    "待采样".to_owned()
+                                if !x.disk_active_available {
+                                    "—".to_owned()
                                 } else {
                                     format!("{:.1}%", x.disk_active_percent)
                                 },
@@ -1280,7 +1304,7 @@ impl VeltUi {
                     t.text_2,
                 );
                 self.painter.draw_text(
-                    "统计口径：物理内存 = 使用中(含已压缩) + 可用；缓存含备用与已修改页",
+                    "物理内存 = 使用中（含已压缩）+ 可用；系统缓存与两者重叠，不单独占一段",
                     Rect::new(tip_r.x + 12.0, tip_r.y + 52.0, tip_r.w - 24.0, 20.0),
                     FontStyle::Small,
                     TextAlign::Left,
@@ -2095,7 +2119,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_composition_splits_active_compressed_cache_and_available() {
+    fn memory_composition_does_not_draw_overlapping_system_cache() {
         let gib = 1024_u64 * 1024 * 1024;
         let layout = compute_memory_composition(16 * gib, 10 * gib, 2 * gib, 4 * gib);
         assert_eq!(layout.active_used_bytes, 8 * gib);
@@ -2104,13 +2128,17 @@ mod tests {
         assert_eq!(layout.avail_bytes, 6 * gib);
         assert!((layout.active_used_ratio - 0.5).abs() < 1e-5);
         assert!((layout.compressed_ratio - 0.125).abs() < 1e-5);
-        assert!((layout.cache_ratio - 0.25).abs() < 1e-5);
+        assert_eq!(layout.cache_ratio, 0.0);
+        assert_eq!(
+            layout.active_used_bytes + layout.compressed_bytes + layout.avail_bytes,
+            16 * gib
+        );
 
         let clamped = compute_memory_composition(8 * gib, 3 * gib, 5 * gib, 10 * gib);
         assert_eq!(clamped.active_used_bytes, 0);
         assert_eq!(clamped.compressed_bytes, 3 * gib);
         assert_eq!(clamped.avail_bytes, 5 * gib);
-        assert_eq!(clamped.cache_bytes, 5 * gib);
+        assert_eq!(clamped.cache_bytes, 8 * gib);
 
         let zero = compute_memory_composition(0, 100, 50, 20);
         assert_eq!(zero.active_used_ratio, 0.0);

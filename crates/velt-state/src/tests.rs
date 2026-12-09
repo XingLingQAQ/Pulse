@@ -78,7 +78,7 @@ fn aggregate_representative_keeps_its_identity_and_metadata() {
     b.user = Arc::from("Other");
     b.session_id = 7;
     b.arch = "x86".into();
-    let rows = aggregate(&[a, b.clone()], &HashMap::new());
+    let rows = aggregate(&[a, b.clone()], &HashMap::new(), &[]);
     let row = &rows[0];
     assert_eq!((row.pid, row.create_time), (b.pid, b.create_time));
     assert_eq!(
@@ -502,6 +502,8 @@ fn snapshot(processes: Vec<ProcessSample>) -> SystemSnapshot {
             memory_used_bytes: 256,
             memory_total_bytes: 1024,
             disk_total_bytes_per_sec: 1_572_864,
+            disk_active_available: true,
+            disk_throughput_available: true,
             net_rx_bytes_per_sec: 262_144,
             net_tx_bytes_per_sec: 524_288,
             ..Default::default()
@@ -895,7 +897,10 @@ fn disk_and_network_histories_start_empty_and_record_zero_rates() {
     assert!(state.disk_history.is_empty());
     assert!(state.net_history.is_empty());
     let mut next = snapshot(vec![]);
-    next.summary = SystemSummary::default();
+    next.summary = SystemSummary {
+        disk_throughput_available: true,
+        ..Default::default()
+    };
     state.apply_snapshot(Arc::new(next));
     assert_eq!(state.disk_history.to_vec(), vec![0.0]);
     assert_eq!(state.net_history.to_vec(), vec![0.0]);
@@ -1436,6 +1441,84 @@ fn pro_tree_sorts_roots_and_siblings_in_both_directions() {
 }
 
 #[test]
+fn unplugged_disk_clears_selection_and_does_not_reuse_old_history() {
+    let mut app = AppState::new();
+    let mut snap = snapshot(vec![]);
+    snap.summary.disks = vec![velt_core::DiskSample {
+        instance: "1 D:".into(),
+        active_available: true,
+        throughput_available: true,
+        read_bytes_per_sec: 10 * 1024 * 1024,
+        ..Default::default()
+    }];
+    app.apply_snapshot(Arc::new(snap.clone()));
+    app.select_disk(Some("1 D:".into()));
+    assert_eq!(app.active_disk_history().latest(), 10.0);
+    snap.summary.disks.clear();
+    snap.summary.disk_total_bytes_per_sec = 2 * 1024 * 1024;
+    app.apply_snapshot(Arc::new(snap.clone()));
+    assert!(app.selected_disk_instance.is_none());
+    assert!(!app.disk_histories.contains_key("1 D:"));
+    assert_eq!(app.active_disk_history().latest(), 2.0);
+    snap.summary.disks.push(velt_core::DiskSample {
+        instance: "1 D:".into(),
+        throughput_available: true,
+        ..Default::default()
+    });
+    app.apply_snapshot(Arc::new(snap));
+    app.select_disk(Some("1 D:".into()));
+    assert_eq!(app.active_disk_history().to_vec(), vec![0.0]);
+}
+
+#[test]
+fn unavailable_disk_sample_does_not_add_zero_history() {
+    let mut app = AppState::new();
+    let mut snap = snapshot(vec![]);
+    snap.summary.disk_throughput_available = false;
+    app.apply_snapshot(Arc::new(snap.clone()));
+    assert!(app.disk_history.is_empty());
+    snap.summary.disk_throughput_available = true;
+    snap.summary.disk_total_bytes_per_sec = 0;
+    app.apply_snapshot(Arc::new(snap));
+    assert_eq!(app.disk_history.to_vec(), vec![0.0]);
+}
+
+#[test]
+fn grouped_gpu_uses_busiest_summed_device_engine_not_sum_of_pid_maxima() {
+    use velt_core::GpuProcessEngine;
+    let mut a = process(10, "app.exe", 100, 0.0);
+    let mut b = process(20, "APP.exe", 100, 0.0);
+    a.gpu_percent = 40.0;
+    b.gpu_percent = 50.0;
+    let processes = [a, b];
+    let sample = |pid, luid, physical, engine, pct| GpuProcessEngine {
+        pid,
+        luid,
+        physical,
+        engine,
+        utilization_percent: pct,
+    };
+    let mut engines = vec![
+        sample(10, 1, 0, 0, 40.0),
+        sample(10, 1, 0, 1, 10.0),
+        sample(20, 1, 0, 0, 30.0),
+        sample(20, 1, 0, 1, 50.0),
+        sample(20, 2, 0, 0, 60.0),
+        sample(10, 1, 1, 0, 65.0),
+        sample(999, 1, 0, 0, 100.0),
+    ];
+    assert_eq!(
+        aggregate(&processes, &HashMap::new(), &engines)[0].gpu_percent,
+        70.0
+    );
+    engines.push(sample(20, 1, 0, 0, 50.0));
+    assert_eq!(
+        aggregate(&processes, &HashMap::new(), &engines)[0].gpu_percent,
+        100.0
+    );
+}
+
+#[test]
 fn multi_gpu_and_multi_disk_selection_keep_independent_histories() {
     let mut app = AppState::new();
     let mut snap = snapshot(vec![process(10, "a.exe", 100, 1.0)]);
@@ -1456,17 +1539,22 @@ fn multi_gpu_and_multi_disk_selection_keep_independent_histories() {
     snap.summary.disks = vec![
         velt_core::DiskSample {
             instance: "0 C:".to_owned(),
+            active_available: true,
+            throughput_available: true,
             active_percent: 15.0,
             read_bytes_per_sec: 10 * 1024 * 1024,
             write_bytes_per_sec: 5 * 1024 * 1024,
         },
         velt_core::DiskSample {
             instance: "1 D:".to_owned(),
+            active_available: true,
+            throughput_available: true,
             active_percent: 65.0,
             read_bytes_per_sec: 40 * 1024 * 1024,
             write_bytes_per_sec: 20 * 1024 * 1024,
         },
     ];
+    snap.summary.disk_throughput_available = true;
     snap.summary.disk_total_bytes_per_sec = 75 * 1024 * 1024;
     app.apply_snapshot(Arc::new(snap));
 
@@ -1630,6 +1718,7 @@ fn telemetry_pending_snapshot_does_not_push_fake_history_samples() {
     assert_eq!(app.gpu_history.len(), 0);
 
     pending_summary.telemetry_pending = false;
+    pending_summary.disk_throughput_available = true;
     pending_summary.total_cpu_percent = 12.5;
     app.apply_snapshot(Arc::new(SystemSnapshot {
         timestamp_ms: 2000,

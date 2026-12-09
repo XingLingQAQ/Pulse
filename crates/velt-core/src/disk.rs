@@ -1,3 +1,5 @@
+//! Physical disk activity and throughput counters with per-sample validity.
+
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 
@@ -231,6 +233,7 @@ impl DiskCollector {
         }
         // SAFETY: query and counter are open PDH handles.
         if unsafe { collect(self.query) } != 0 {
+            self.primed = false;
             return (0.0, Vec::new());
         }
         if !self.primed {
@@ -255,6 +258,9 @@ pub(crate) fn merge_disk_samples(
 
     for (name, idle_pct) in idle_vals {
         if name.eq_ignore_ascii_case("_Total") {
+            continue;
+        }
+        if !idle_pct.is_finite() {
             continue;
         }
         let active = active_percent_from_idle(*idle_pct);
@@ -302,6 +308,16 @@ pub(crate) fn merge_disk_samples(
             .write_bytes_per_sec = val;
     }
 
+    for disk in by_instance.values_mut() {
+        disk.active_available = idle_vals
+            .iter()
+            .any(|(n, v)| n == &disk.instance && v.is_finite());
+        disk.throughput_available = [read_vals, write_vals].iter().all(|values| {
+            values
+                .iter()
+                .any(|(n, v)| n == &disk.instance && v.is_finite() && *v >= 0.0)
+        });
+    }
     (max_active, by_instance.into_values().collect())
 }
 
@@ -383,4 +399,39 @@ pub(crate) fn active_percent_from_idle(idle_percent: f64) -> f32 {
         return 0.0;
     }
     (100.0 - idle_percent).clamp(0.0, 100.0) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_collection_requires_a_new_warmup_sample() {
+        unsafe extern "system" fn fail(_: *mut c_void) -> u32 {
+            1
+        }
+        unsafe extern "system" fn succeed(_: *mut c_void) -> u32 {
+            0
+        }
+        let handle = std::ptr::dangling_mut::<c_void>();
+        let mut disk = DiskCollector {
+            pdh_lib: HMODULE::default(),
+            query: handle,
+            idle_counter: handle,
+            read_counter: handle,
+            write_counter: handle,
+            collect_fn: Some(fail),
+            get_array_fn: None,
+            close_fn: None,
+            array_buf: Vec::new(),
+            primed: true,
+        };
+        assert!(disk.sample_disks().1.is_empty());
+        assert!(!disk.primed);
+        disk.collect_fn = Some(succeed);
+        assert!(disk.sample_disks().1.is_empty());
+        assert!(disk.primed);
+        disk.collect_fn = None;
+        assert!(disk.sample_disks().1.is_empty());
+    }
 }
