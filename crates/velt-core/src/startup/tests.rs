@@ -71,7 +71,7 @@ fn startup_name_from_path_strips_extension_and_handles_edge_cases() {
 }
 
 #[test]
-fn remove_startup_item_rejects_non_hkcu_sources() {
+fn startup_deletion_propagates_failure_without_touching_real_run_keys() {
     let hklm = StartupItem {
         id: "hklm".to_owned(),
         name: "Sys".to_owned(),
@@ -79,7 +79,24 @@ fn remove_startup_item_rejects_non_hkcu_sources() {
         source: StartupSource::RegistryLocalMachine,
         enabled: true,
     };
-    assert!(remove_startup_item(&hklm).is_err());
+    let mut called = false;
+    let result = remove_startup_item_with(&hklm, |item| {
+        called = true;
+        assert_eq!(item.source, StartupSource::RegistryLocalMachine);
+        Err(CoreError::AccessDenied)
+    });
+    assert!(called);
+    assert!(matches!(result, Err(CoreError::AccessDenied)));
+}
+
+#[test]
+fn recycle_cancellation_and_failures_are_not_success() {
+    assert!(matches!(
+        recycle_result(0, true),
+        Err(CoreError::Win32(1223))
+    ));
+    assert!(matches!(recycle_result(5, false), Err(CoreError::Win32(5))));
+    assert!(recycle_result(0, false).is_ok());
 }
 
 #[test]
@@ -218,7 +235,7 @@ fn protected_startup_entries_are_detected() {
     };
     assert!(is_protected_startup_item(&packaged));
     assert!(matches!(
-        remove_startup_item(&packaged),
+        remove_startup_item_with(&packaged, |_| panic!("protected entry reached deletion")),
         Err(CoreError::AccessDenied)
     ));
 }

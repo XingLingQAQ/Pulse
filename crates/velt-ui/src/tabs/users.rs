@@ -204,7 +204,7 @@ impl VeltUi {
             });
             self.hit_regions.push(HitRegion {
                 rect: logoff_r,
-                action: UiAction::LogoffSession(u.session_id),
+                action: UiAction::RequestLogoffSession(u.session_id),
             });
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{} · S{}", u.username, u.session_id);

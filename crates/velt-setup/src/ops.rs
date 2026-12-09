@@ -4,10 +4,10 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HWND, LPARAM, MAX_PATH, WPARAM,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, FILETIME, HANDLE, HWND, LPARAM,
+    MAX_PATH, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -22,9 +22,9 @@ use windows::Win32::System::Registry::{
     RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, GetProcessTimes, OpenProcess, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
@@ -42,6 +42,9 @@ use crate::config::{
     normalize_install_dir,
 };
 use crate::payload;
+
+#[path = "../../velt-core/src/file_ops.rs"]
+mod file_ops;
 
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
@@ -344,7 +347,17 @@ unsafe extern "system" fn enum_close_pid_windows(hwnd: HWND, lparam: LPARAM) -> 
     BOOL(1)
 }
 
-fn find_velt_pids_in_dir(install_dir: &str) -> Vec<u32> {
+fn process_created(handle: HANDLE) -> Option<i64> {
+    let mut created = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: handle has query rights; all time outputs are writable.
+    unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) }.ok()?;
+    Some(((created.dwHighDateTime as i64) << 32) | created.dwLowDateTime as i64)
+}
+
+fn find_velt_pids_in_dir(install_dir: &str) -> Vec<(u32, i64)> {
     let target_exe = PathBuf::from(normalize_install_dir(install_dir)).join("velt.exe");
     let target_lower = target_exe.to_string_lossy().to_lowercase();
     let current_pid = std::process::id();
@@ -380,8 +393,10 @@ fn find_velt_pids_in_dir(install_dir: &str) -> Vec<u32> {
                     .is_ok()
                     {
                         let path = String::from_utf16_lossy(&buf[..len as usize]);
-                        if path.to_lowercase() == target_lower {
-                            pids.push(entry.th32ProcessID);
+                        if path.to_lowercase() == target_lower
+                            && let Some(created) = process_created(proc_handle)
+                        {
+                            pids.push((entry.th32ProcessID, created));
                         }
                     }
                     let _ = CloseHandle(proc_handle);
@@ -401,23 +416,33 @@ pub fn terminate_velt_in_dir(install_dir: &str) {
     if pids.is_empty() {
         return;
     }
-    for &pid in &pids {
-        // SAFETY: Sends WM_CLOSE to windows owned by the target PID.
-        unsafe {
-            let _ = EnumWindows(Some(enum_close_pid_windows), LPARAM(pid as isize));
+    for (pid, created) in pids {
+        // SAFETY: OpenProcess validates the PID and requested rights.
+        let Ok(handle) = (unsafe {
+            OpenProcess(
+                PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        }) else {
+            continue;
+        };
+        // SAFETY: OpenProcess transferred a unique live handle to this guard.
+        let _guard = unsafe {
+            <std::os::windows::io::OwnedHandle as std::os::windows::io::FromRawHandle>::from_raw_handle(handle.0)
+        };
+        if process_created(handle) != Some(created) {
+            continue;
         }
-    }
-    std::thread::sleep(Duration::from_millis(600));
-    for pid in pids {
-        // SAFETY: Attempts graceful wait then TerminateProcess if still alive.
+        // SAFETY: the retained process handle pins the checked identity through close/wait/termination.
         unsafe {
-            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
-                let wait = WaitForSingleObject(handle, 400);
-                if wait.0 != 0 {
-                    let _ = TerminateProcess(handle, 0);
-                    let _ = WaitForSingleObject(handle, 1000);
-                }
-                let _ = CloseHandle(handle);
+            if WaitForSingleObject(handle, 0) != WAIT_TIMEOUT {
+                continue;
+            }
+            let _ = EnumWindows(Some(enum_close_pid_windows), LPARAM(pid as isize));
+            if WaitForSingleObject(handle, 1000) == WAIT_TIMEOUT {
+                let _ = TerminateProcess(handle, 0);
+                let _ = WaitForSingleObject(handle, 1000);
             }
         }
     }
@@ -515,7 +540,8 @@ where
 
         on_progress(0.35, "正在创建安装目录并写入程序文件...");
         fs::create_dir_all(dir_path).map_err(|e| format!("创建安装目录失败: {e}"))?;
-        fs::write(&velt_exe, &raw_bytes).map_err(|e| format!("写入 velt.exe 失败: {e}"))?;
+        file_ops::atomic_write(&velt_exe, &raw_bytes)
+            .map_err(|e| format!("写入 velt.exe 失败: {e}"))?;
 
         let current_exe =
             std::env::current_exe().map_err(|e| format!("获取安装程序路径失败: {e}"))?;
@@ -523,7 +549,8 @@ where
             .to_string_lossy()
             .eq_ignore_ascii_case(&uninstall_exe.to_string_lossy())
         {
-            fs::copy(&current_exe, &uninstall_exe)
+            let bytes = fs::read(&current_exe).map_err(|e| format!("读取安装程序失败: {e}"))?;
+            file_ops::atomic_write(&uninstall_exe, &bytes)
                 .map_err(|e| format!("写入 uninstall.exe 失败: {e}"))?;
         }
 
@@ -621,11 +648,12 @@ pub fn schedule_self_delete(install_dir: &str) {
         return;
     };
     let dir = normalize_install_dir(install_dir);
-    let current_str = current_exe.to_string_lossy().to_string();
     let script =
-        format!("ping 127.0.0.1 -n 2 > nul & del /f /q \"{current_str}\" & rmdir \"{dir}\"");
+        r#"ping 127.0.0.1 -n 2 > nul & del /f /q "%VELT_SELF_DELETE%" & rmdir "%VELT_REMOVE_DIR%""#;
     let _ = Command::new("cmd.exe")
-        .args(["/C", &script])
+        .env("VELT_SELF_DELETE", current_exe)
+        .env("VELT_REMOVE_DIR", dir)
+        .args(["/D", "/V:OFF", "/C", script])
         .creation_flags(CREATE_NO_WINDOW.0)
         .spawn();
 }

@@ -215,6 +215,85 @@ fn controls_refuse_system_and_current_processes_and_zero_affinity() {
 }
 
 #[test]
+fn critical_process_names_are_case_insensitive_and_path_aware() {
+    for name in [
+        "LSASS.EXE",
+        r"C:\Windows\System32\csrss.exe",
+        "services.exe",
+        "smss.exe",
+        "svchost.exe",
+    ] {
+        assert!(is_core_process_name(name));
+    }
+    assert!(!is_core_process_name("example.exe"));
+}
+
+#[test]
+fn suspend_thread_refuses_other_threads_in_our_process() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        // SAFETY: GetCurrentThreadId takes no arguments and has no preconditions.
+        tx.send(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() })
+            .unwrap();
+        done_rx.recv().unwrap();
+    });
+    let result = suspend_thread(rx.recv().unwrap());
+    done_tx.send(()).unwrap();
+    worker.join().unwrap();
+    assert!(matches!(result, Err(CoreError::AccessDenied)));
+}
+
+#[test]
+fn destructive_actions_reject_a_reused_pid_on_the_target_handle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut child = TestChild::spawn()?;
+    let handle = open_process(child.pid(), PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let created = process_create_time_from_handle(HANDLE(handle.as_raw_handle()))?;
+    for result in [
+        terminate_process_for_instance(child.pid(), Some(created + 1)),
+        suspend_process_for_instance(child.pid(), Some(created + 1)),
+        resume_process_for_instance(child.pid(), Some(created + 1)),
+    ] {
+        assert!(matches!(result, Err(CoreError::NotFound)));
+    }
+    let mut sample = process(child.pid(), 0);
+    sample.create_time = created + 1;
+    assert!(matches!(
+        terminate_process_tree(child.pid(), &[sample]),
+        Err(CoreError::NotFound)
+    ));
+    assert!(child.0.try_wait()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn explorer_validation_rejects_a_non_shell_child_without_terminating_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut child = TestChild::spawn()?;
+    assert!(matches!(
+        restart_explorer(&[child.pid()]),
+        Err(CoreError::NotFound)
+    ));
+    assert!(child.0.try_wait()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn aedebug_expands_environment_without_consuming_placeholders() {
+    let template = r#""%SystemRoot%\System32\debugger.exe" -p %p -e %ld"#;
+    let expanded = expand_debugger_environment(template).unwrap();
+    assert!(!expanded.contains("%SystemRoot%"));
+    let (exe, args) = format_aedebug_command(&expanded, 42).unwrap();
+    assert!(exe.ends_with(r"\System32\debugger.exe"));
+    assert_eq!(args, "-p 42 -e 0");
+    assert_eq!(
+        format_aedebug_command("debugger.exe -p %p", 42).unwrap().1,
+        "-p 42"
+    );
+}
+
+#[test]
 fn controls_report_missing_processes() {
     for result in [
         suspend_process(u32::MAX),
@@ -403,13 +482,21 @@ fn terminates_only_supplied_descendants_and_ignores_missing_children()
     let mut child = TestChild::spawn()?;
     let mut grandchild = TestChild::spawn()?;
     let mut unrelated = TestChild::spawn()?;
-    let processes = [
+    let mut processes = [
         process(root.pid(), 0),
         process(child.pid(), root.pid()),
         process(grandchild.pid(), child.pid()),
         process(u32::MAX, root.pid()),
         process(unrelated.pid(), 0),
     ];
+    for sample in &mut processes {
+        sample.create_time = if sample.pid == u32::MAX {
+            i64::MAX
+        } else {
+            let handle = open_process(sample.pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+            process_create_time_from_handle(HANDLE(handle.as_raw_handle()))?
+        };
+    }
     assert_eq!(terminate_process_tree(root.pid(), &processes)?, 3);
     for process in [&mut root, &mut child, &mut grandchild] {
         assert_eq!(process.wait_for_exit()?.code(), Some(1));

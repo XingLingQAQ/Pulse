@@ -46,5 +46,4 @@ fn is_velt_debugger_value_handles_quoted_unquoted_moved_and_legacy_paths() {
 fn elevation_and_ifeo_queries_are_read_only() {
     let _ = is_elevated();
     let _ = is_taskmgr_replaced();
-    let _ = is_taskmgr_replaced_by_any_velt();
 }

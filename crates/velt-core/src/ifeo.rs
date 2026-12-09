@@ -70,10 +70,6 @@ pub fn is_velt_debugger_value(debugger: &str) -> bool {
         .is_some_and(|n| n.eq_ignore_ascii_case("velt.exe") || n.eq_ignore_ascii_case("pulse.exe"))
 }
 
-pub fn is_taskmgr_replaced_by_any_velt() -> bool {
-    query_ifeo_debugger().is_some_and(|debugger| is_velt_debugger_value(&debugger))
-}
-
 fn debugger_matches(debugger: &str, exe: &str) -> bool {
     let debugger = debugger.trim();
     let debugger = debugger

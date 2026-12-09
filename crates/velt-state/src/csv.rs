@@ -20,10 +20,17 @@ pub struct ProcessCsvColumns {
     pub show_threads: bool,
 }
 
-/// Appends a single RFC 4180 escaped CSV field.
+/// Escapes a CSV field and neutralizes spreadsheet formulas.
 pub fn write_csv_field(out: &mut String, field: &str) {
-    if field.contains([',', '"', '\n', '\r']) {
+    let formula = field
+        .trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}')
+        .starts_with(['=', '+', '-', '@'])
+        || field.starts_with(['\t', '\r', '\n']);
+    if formula || field.contains([',', '"', '\n', '\r']) {
         out.push('"');
+        if formula {
+            out.push('\'');
+        }
         for ch in field.chars() {
             if ch == '"' {
                 out.push_str("\"\"");
@@ -282,4 +289,32 @@ pub fn export_ports_csv(ports: &[&ListeningPort]) -> String {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod formula_tests {
+    use super::*;
+
+    #[test]
+    fn formulas_and_leading_controls_are_neutralized_without_losing_csv_escaping() {
+        for field in [
+            "=1+1",
+            "+cmd",
+            "-1",
+            "@SUM(A1)",
+            "  =1",
+            "\t=1",
+            "\r=1",
+            "\n=1",
+            "\u{feff}=1",
+        ] {
+            let mut out = String::new();
+            write_csv_field(&mut out, field);
+            assert!(out.starts_with("\"'"));
+            assert!(out.ends_with('"'));
+        }
+        let mut out = String::new();
+        write_csv_field(&mut out, "=HYPERLINK(\"x\",\"y\")");
+        assert_eq!(out, "\"'=HYPERLINK(\"\"x\"\",\"\"y\"\")\"");
+    }
 }

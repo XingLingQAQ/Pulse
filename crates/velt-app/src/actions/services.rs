@@ -40,7 +40,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     }
                     Err(CoreError::AccessDenied) => {
                         if relaunch_elevated_with_args(&takeover_args) {
-                            "系统启动项需管理员权限，已请求 UAC".to_string()
+                            "已请求管理员授权，请授权后重试".to_string()
                         } else {
                             "需要管理员权限才能修改此启动项".to_string()
                         }
@@ -65,7 +65,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 });
             }
         }
-        UiAction::RequestDeleteStartup(id) => {
+        UiAction::RequestDeleteStartup(id) | UiAction::DeleteStartupItem(id) => {
             let found = app
                 .ui
                 .as_ref()
@@ -88,9 +88,13 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.show_toast("未找到目标启动项（列表已更新）");
             }
         }
-        UiAction::ConfirmDeleteStartup(id) | UiAction::DeleteStartupItem(id) => {
-            if let Some(ui) = &mut app.ui {
-                ui.cancel_delete_confirm();
+        UiAction::ConfirmDeleteStartup(id) => {
+            if !app
+                .ui
+                .as_mut()
+                .is_some_and(|ui| ui.take_delete_confirmation(action))
+            {
+                return Some(DispatchFlow::Continue);
             }
             let item = app
                 .ui
@@ -125,11 +129,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         }
                         Err(CoreError::AccessDenied) => {
                             if relaunch_elevated_with_args(&takeover_args) {
-                                "系统启动项需管理员权限，已请求 UAC".to_string()
+                                "已请求管理员授权，请授权后重试".to_string()
                             } else {
                                 "需要管理员权限才能删除此启动项".to_string()
                             }
                         }
+                        Err(CoreError::Win32(1223)) => "已取消删除启动项".to_string(),
                         Err(e) => format!("删除启动项失败: {e}"),
                     });
                 }
@@ -151,8 +156,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::ConfirmDeleteService(name) => {
-            if let Some(ui) = &mut app.ui {
-                ui.cancel_delete_confirm();
+            if !app
+                .ui
+                .as_mut()
+                .is_some_and(|ui| ui.take_delete_confirmation(action))
+            {
+                return Some(DispatchFlow::Continue);
             }
             let svc = app
                 .ui
@@ -176,9 +185,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         }
                         format!("已删除服务 {}", svc.name)
                     }
+                    Err(CoreError::AccessDenied) if velt_core::is_elevated() => {
+                        "此服务受保护，或当前账户没有删除权限".to_string()
+                    }
                     Err(CoreError::AccessDenied) => {
                         if relaunch_elevated_with_args(&takeover_args) {
-                            "删除服务需管理员权限，已请求 UAC".to_string()
+                            "已请求管理员授权，请授权后重试".to_string()
                         } else {
                             "需要管理员权限才能删除服务".to_string()
                         }
@@ -257,7 +269,22 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
             });
         }
-        UiAction::LogoffSession(sid) => {
+        UiAction::RequestLogoffSession(sid) => {
+            if let Some(ui) = &mut app.ui
+                && let Some(session) = ui.sessions.iter().find(|s| s.session_id == *sid)
+            {
+                let name = std::sync::Arc::from(session.username.as_str());
+                ui.open_logoff_confirm(*sid, name);
+            }
+        }
+        UiAction::ConfirmLogoffSession(sid) => {
+            if !app
+                .ui
+                .as_mut()
+                .is_some_and(|ui| ui.take_delete_confirmation(action))
+            {
+                return Some(DispatchFlow::Continue);
+            }
             let sid = *sid;
             let slot = app.pending_services.clone();
             app.run_task(move || {

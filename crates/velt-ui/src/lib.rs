@@ -298,7 +298,8 @@ pub enum UiAction {
     CopyStartupName(Arc<str>),
     CopyStartupRow(Arc<str>),
     DisconnectSession(u32),
-    LogoffSession(u32),
+    RequestLogoffSession(u32),
+    ConfirmLogoffSession(u32),
     ToggleService(Arc<str>),
     RestartService(Arc<str>),
     CopyServiceName(Arc<str>),
@@ -425,6 +426,10 @@ pub enum DoubleClickAction {
 
 #[derive(Debug, Clone)]
 pub(crate) enum DeleteConfirmTarget {
+    Logoff {
+        session_id: u32,
+        name: Arc<str>,
+    },
     Service {
         name: Arc<str>,
     },
@@ -433,6 +438,24 @@ pub(crate) enum DeleteConfirmTarget {
         name: Arc<str>,
         is_folder: bool,
     },
+}
+
+fn confirmation_matches(target: Option<&DeleteConfirmTarget>, action: &UiAction) -> bool {
+    match (target, action) {
+        (
+            Some(DeleteConfirmTarget::Service { name }),
+            UiAction::ConfirmDeleteService(confirmed),
+        ) => name == confirmed,
+        (
+            Some(DeleteConfirmTarget::Startup { id, .. }),
+            UiAction::ConfirmDeleteStartup(confirmed),
+        ) => id == confirmed,
+        (
+            Some(DeleteConfirmTarget::Logoff { session_id, .. }),
+            UiAction::ConfirmLogoffSession(confirmed),
+        ) => session_id == confirmed,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2245,6 +2268,21 @@ impl VeltUi {
         });
     }
 
+    pub fn open_logoff_confirm(&mut self, session_id: u32, name: Arc<str>) {
+        self.context_menu.open = false;
+        self.col_menu_open = false;
+        self.clear_text_focus();
+        self.delete_confirm = Some(DeleteConfirmTarget::Logoff { session_id, name });
+    }
+
+    pub fn take_delete_confirmation(&mut self, action: &UiAction) -> bool {
+        let matches = confirmation_matches(self.delete_confirm.as_ref(), action);
+        if matches {
+            self.delete_confirm = None;
+        }
+        matches
+    }
+
     pub fn cancel_delete_confirm(&mut self) {
         self.delete_confirm = None;
     }
@@ -3718,7 +3756,7 @@ impl VeltUi {
                     true,
                     true,
                     false,
-                    UiAction::LogoffSession(session_id),
+                    UiAction::RequestLogoffSession(session_id),
                 ),
             ],
             ContextTarget::HunterPort { key, is_tcp } => {
@@ -5299,6 +5337,12 @@ impl VeltUi {
         });
 
         let (title, body_txt, confirm_lbl, confirm_action) = match target {
+            DeleteConfirmTarget::Logoff { session_id, name } => (
+                "确认注销用户",
+                format!("注销「{name}」将关闭该用户的所有应用，未保存的内容会丢失。"),
+                "注销用户",
+                UiAction::ConfirmLogoffSession(session_id),
+            ),
             DeleteConfirmTarget::Service { name } => (
                 "确认删除服务",
                 format!("将尝试停止并从系统中永久删除服务「{name}」，此操作不可撤销。"),
@@ -6330,6 +6374,46 @@ pub fn extract_exe_from_cmd(cmd: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn destructive_confirmation_requires_the_matching_pending_target() {
+        use super::*;
+        let pairs = [
+            (
+                DeleteConfirmTarget::Service {
+                    name: "Example".into(),
+                },
+                UiAction::ConfirmDeleteService("Example".into()),
+            ),
+            (
+                DeleteConfirmTarget::Startup {
+                    id: "startup".into(),
+                    name: "Example".into(),
+                    is_folder: false,
+                },
+                UiAction::ConfirmDeleteStartup("startup".into()),
+            ),
+            (
+                DeleteConfirmTarget::Logoff {
+                    session_id: 7,
+                    name: "Example".into(),
+                },
+                UiAction::ConfirmLogoffSession(7),
+            ),
+        ];
+        for (target, action) in pairs {
+            assert!(confirmation_matches(Some(&target), &action));
+            assert!(!confirmation_matches(None, &action));
+            assert!(!confirmation_matches(
+                Some(&target),
+                &UiAction::CancelDeleteConfirm
+            ));
+            assert!(!confirmation_matches(
+                Some(&target),
+                &UiAction::ConfirmLogoffSession(8)
+            ));
+        }
+    }
+
     use super::*;
 
     #[test]

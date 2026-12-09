@@ -6,6 +6,7 @@
 mod cpu;
 mod disk;
 mod etw;
+mod file_ops;
 mod gpu;
 mod history;
 mod icon;
@@ -59,9 +60,11 @@ pub use process::{
     inspect_process_for_instance, inspect_process_handles, inspect_process_handles_for_instance,
     inspect_process_modules, inspect_process_modules_for_instance, inspect_process_threads,
     inspect_process_threads_for_instance, query_aedebug_command, restart_explorer, resume_process,
-    resume_thread, run_new_task, set_efficiency_mode, set_process_affinity,
-    set_process_io_priority, set_process_memory_priority, set_process_priority, suspend_process,
-    suspend_thread, terminate_process_tree, trim_current_working_set, write_minidump,
+    resume_process_for_instance, resume_thread, run_new_task, set_efficiency_mode,
+    set_process_affinity, set_process_io_priority, set_process_memory_priority,
+    set_process_priority, suspend_process, suspend_process_for_instance, suspend_thread,
+    terminate_process, terminate_process_for_instance, terminate_process_tree,
+    trim_current_working_set, write_minidump,
 };
 pub use rules::{
     PaletteCommand, RuleAction, RuleAlert, RuleEvaluator, ServiceOp, WatchdogRule, load_rules,
@@ -97,7 +100,7 @@ pub use trust::{
 };
 pub use updater::{
     ReleaseInfo, SemVer, check_latest_release, download_and_apply_update, is_newer_version,
-    parse_semver,
+    parse_semver, run_update_helper, signal_update_ready,
 };
 pub use wait_chain::{
     WaitChainNode, WaitChainReport, analyze_process_wait_chain, analyze_wait_chain,
@@ -111,13 +114,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND,
-};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND};
 use windows::Win32::System::SystemInformation::{
     GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
 };
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessGroup {
@@ -948,19 +948,6 @@ fn decode_utf16_nul(value: &[u16]) -> String {
         .position(|&unit| unit == 0)
         .unwrap_or(value.len());
     String::from_utf16_lossy(&value[..end])
-}
-
-pub fn terminate_process(pid: u32) -> Result<(), CoreError> {
-    if pid == 0 || pid == 4 || pid == std::process::id() {
-        return Err(CoreError::AccessDenied);
-    }
-    // SAFETY: OpenProcess validates the PID and requests only termination rights.
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }.map_err(win32_error)?;
-    // SAFETY: handle is an open process handle with PROCESS_TERMINATE access.
-    let result = unsafe { TerminateProcess(handle, 1) }.map_err(win32_error);
-    // SAFETY: this function owns handle and closes it exactly once.
-    let _ = unsafe { CloseHandle(handle) };
-    result
 }
 
 #[cfg(test)]

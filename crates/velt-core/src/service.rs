@@ -1,19 +1,22 @@
+//! Service enumeration and guarded SCM control.
+
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_TIMEOUT};
 use windows::Win32::Storage::FileSystem::DELETE;
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, DeleteService, ENUM_SERVICE_STATUS_PROCESSW,
     EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
     QueryServiceConfig2W, QueryServiceConfigW, QueryServiceStatus, SC_ENUM_PROCESS_INFO, SC_HANDLE,
     SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_AUTO_START, SERVICE_BOOT_START,
-    SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_STOP,
-    SERVICE_DELAYED_AUTO_START_INFO, SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_DISABLED,
-    SERVICE_PAUSED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
-    SERVICE_START_PENDING, SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
-    SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_SYSTEM_START, SERVICE_WIN32,
-    StartServiceW,
+    SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_CONFIG_LAUNCH_PROTECTED, SERVICE_CONTROL_STOP, SERVICE_DELAYED_AUTO_START_INFO,
+    SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_DISABLED, SERVICE_FILE_SYSTEM_DRIVER,
+    SERVICE_KERNEL_DRIVER, SERVICE_LAUNCH_PROTECTED_INFO, SERVICE_PAUSED, SERVICE_QUERY_CONFIG,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATE_ALL,
+    SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOP, SERVICE_STOP_PENDING,
+    SERVICE_STOPPED, SERVICE_SYSTEM_START, SERVICE_WIN32, StartServiceW,
 };
 use windows::core::PCWSTR;
 
@@ -380,9 +383,69 @@ pub fn restart_service(name: &str) -> Result<(), CoreError> {
     unsafe { StartServiceW(svc.0, None) }.map_err(win32_error)
 }
 
-/// Stops the service if active, then marks it for deletion from SCM.
+fn check_service_deletion(
+    name: &str,
+    service_type: u32,
+    start_type: u32,
+    protection: u32,
+) -> Result<(), CoreError> {
+    const CRITICAL: &[&str] = &[
+        "RpcSs",
+        "RpcEptMapper",
+        "DcomLaunch",
+        "PlugPlay",
+        "Power",
+        "EventLog",
+        "SamSs",
+        "LSM",
+        "ProfSvc",
+        "UserManager",
+        "BrokerInfrastructure",
+        "SystemEventsBroker",
+        "Schedule",
+        "Winmgmt",
+        "BFE",
+        "MpsSvc",
+        "WinDefend",
+        "WdNisSvc",
+        "SecurityHealthService",
+        "wscsvc",
+        "CryptSvc",
+        "KeyIso",
+        "gpsvc",
+        "nsi",
+        "Dhcp",
+        "Dnscache",
+        "Appinfo",
+        "TrustedInstaller",
+        "Wininit",
+        "Winlogon",
+    ];
+    if CRITICAL
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(name))
+        || service_type & (SERVICE_KERNEL_DRIVER.0 | SERVICE_FILE_SYSTEM_DRIVER.0) != 0
+        || start_type == SERVICE_BOOT_START.0
+        || start_type == SERVICE_SYSTEM_START.0
+        || protection != 0
+    {
+        return Err(CoreError::AccessDenied);
+    }
+    Ok(())
+}
+
+fn delete_after_stop(
+    stop: impl FnOnce() -> Result<(), CoreError>,
+    delete: impl FnOnce() -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    stop()?;
+    delete()
+}
+
+/// Refuses critical/protected services and drivers before stopping or deleting.
 pub fn delete_service(name: &str) -> Result<(), CoreError> {
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    check_service_deletion(name, 0, SERVICE_DEMAND_START.0, 0)?;
+    let wide = crate::registry::wide_name(name)?;
     // SAFETY: OpenSCManagerW opens local SCM for connecting to services.
     let scm = ScHandle(
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
@@ -394,36 +457,134 @@ pub fn delete_service(name: &str) -> Result<(), CoreError> {
             OpenServiceW(
                 scm.0,
                 PCWSTR(wide.as_ptr()),
-                SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE.0,
+                SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | DELETE.0,
             )
         }
         .map_err(win32_error)?,
     );
-    let mut status = SERVICE_STATUS::default();
-    // SAFETY: svc has SERVICE_QUERY_STATUS; status is writable.
-    if unsafe { QueryServiceStatus(svc.0, &mut status) }.is_ok()
-        && status.dwCurrentState != SERVICE_STOPPED
-    {
-        // SAFETY: svc has SERVICE_STOP; best-effort stop before deletion.
-        let _ = unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            // SAFETY: svc has SERVICE_QUERY_STATUS; status is writable.
-            if unsafe { QueryServiceStatus(svc.0, &mut status) }.is_err()
-                || status.dwCurrentState == SERVICE_STOPPED
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
+    let mut buffer = vec![0u8; 4096];
+    let config = query_service_buffer(&mut buffer, |buffer, needed| {
+        // SAFETY: svc has query rights; the buffer is writable for the supplied byte count.
+        unsafe {
+            QueryServiceConfigW(
+                svc.0,
+                Some(buffer.as_mut_ptr().cast()),
+                buffer.len() as u32,
+                needed,
+            )
         }
+    })
+    .map_err(win32_error)?;
+    let header = config
+        .get(..size_of::<QUERY_SERVICE_CONFIGW>())
+        .ok_or(CoreError::Win32(13))?;
+    // SAFETY: a successful query returned a full header; reading it unaligned is permitted.
+    let config = unsafe {
+        header
+            .as_ptr()
+            .cast::<QUERY_SERVICE_CONFIGW>()
+            .read_unaligned()
+    };
+    let mut protection = SERVICE_LAUNCH_PROTECTED_INFO::default();
+    let mut needed = 0;
+    // SAFETY: protection is writable for its exact size and svc has SERVICE_QUERY_CONFIG.
+    unsafe {
+        QueryServiceConfig2W(
+            svc.0,
+            SERVICE_CONFIG_LAUNCH_PROTECTED,
+            Some(std::slice::from_raw_parts_mut(
+                (&raw mut protection).cast(),
+                size_of::<SERVICE_LAUNCH_PROTECTED_INFO>(),
+            )),
+            &mut needed,
+        )
     }
-    // SAFETY: svc is open with DELETE access right.
-    unsafe { DeleteService(svc.0) }.map_err(win32_error)
+    .map_err(win32_error)?;
+    check_service_deletion(
+        name,
+        config.dwServiceType.0,
+        config.dwStartType.0,
+        protection.dwLaunchProtected,
+    )?;
+
+    delete_after_stop(
+        || {
+            let mut status = SERVICE_STATUS::default();
+            // SAFETY: svc has query rights and status is writable.
+            unsafe { QueryServiceStatus(svc.0, &mut status) }.map_err(win32_error)?;
+            if status.dwCurrentState == SERVICE_STOPPED {
+                return Ok(());
+            }
+            if status.dwCurrentState != SERVICE_STOP_PENDING {
+                // SAFETY: svc has stop rights and status is writable.
+                unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) }
+                    .map_err(win32_error)?;
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                // SAFETY: svc has query rights and status is writable.
+                unsafe { QueryServiceStatus(svc.0, &mut status) }.map_err(win32_error)?;
+                if status.dwCurrentState == SERVICE_STOPPED {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(CoreError::Win32(ERROR_TIMEOUT.0));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        },
+        || {
+            // SAFETY: the same validated service handle has DELETE access.
+            unsafe { DeleteService(svc.0) }.map_err(win32_error)
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_blocks_critical_services_drivers_and_protected_services() {
+        for (name, kind, start, protection) in [
+            ("rPcSs", SERVICE_WIN32.0, SERVICE_AUTO_START.0, 0),
+            ("driver", SERVICE_KERNEL_DRIVER.0, SERVICE_DEMAND_START.0, 0),
+            (
+                "filter",
+                SERVICE_FILE_SYSTEM_DRIVER.0,
+                SERVICE_DEMAND_START.0,
+                0,
+            ),
+            ("boot", SERVICE_WIN32.0, SERVICE_BOOT_START.0, 0),
+            ("system", SERVICE_WIN32.0, SERVICE_SYSTEM_START.0, 0),
+            ("protected", SERVICE_WIN32.0, SERVICE_DEMAND_START.0, 3),
+        ] {
+            assert!(matches!(
+                check_service_deletion(name, kind, start, protection),
+                Err(CoreError::AccessDenied)
+            ));
+        }
+        assert!(
+            check_service_deletion("Example", SERVICE_WIN32.0, SERVICE_DEMAND_START.0, 0).is_ok()
+        );
+    }
+
+    #[test]
+    fn deletion_does_not_continue_after_stop_failure_or_cancellation() {
+        for error in [
+            CoreError::AccessDenied,
+            CoreError::Win32(1223),
+            CoreError::Win32(ERROR_TIMEOUT.0),
+        ] {
+            assert!(
+                delete_after_stop(|| Err(error), || panic!("delete after failed stop")).is_err()
+            );
+        }
+        assert!(matches!(
+            delete_after_stop(|| Ok(()), || Err(CoreError::AccessDenied)),
+            Err(CoreError::AccessDenied)
+        ));
+    }
 
     #[test]
     fn failed_queries_never_expose_reused_or_reallocated_buffers() {

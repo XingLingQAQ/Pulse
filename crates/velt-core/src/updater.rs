@@ -1,9 +1,18 @@
+//! Update downloads, exclusive staging and readiness-checked native replacement.
+
+use crate::file_ops::{
+    StagingDir, atomic_write, move_file, random_name, reject_reparse_path, write_new,
+};
 use std::ffi::c_void;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
+};
 
 use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -445,93 +454,146 @@ pub fn download_and_apply_update(download_url: &str) -> Result<PathBuf, String> 
     if bytes.len() < 64 || &bytes[..2] != b"MZ" {
         return Err("下载文件校验失败：非有效 Windows 可执行文件".to_owned());
     }
-
-    let update_dir = std::env::temp_dir().join("VeltUpdate");
-    fs::create_dir_all(&update_dir).map_err(|e| e.to_string())?;
-    let new_exe = update_dir.join("velt-new.exe");
-    {
-        let mut f = File::create(&new_exe).map_err(|e| e.to_string())?;
-        f.write_all(&bytes).map_err(|e| e.to_string())?;
-        f.flush().map_err(|e| e.to_string())?;
-    }
-
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    schedule_self_replace(&current_exe, &new_exe, &update_dir)?;
-    Ok(new_exe)
-}
-
-const TASKMGR_IFEO_REG_PATH: &str =
-    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
-
-fn build_self_replace_script(
-    current_exe: &Path,
-    new_exe: &Path,
-    sync_ifeo: bool,
-    old_pid: u32,
-) -> String {
-    let cur = current_exe.display();
-    let new = new_exe.display();
-    let bak = format!("{cur}.bak");
-    let ifeo_sync_cmd = if sync_ifeo {
-        format!(
-            "reg add \"{TASKMGR_IFEO_REG_PATH}\" /v Debugger /t REG_SZ /d \"\\\"{cur}\\\"\" /f >nul 2>&1\r\n"
-        )
-    } else {
-        String::new()
-    };
-    let ifeo_recover_cmd = if sync_ifeo {
-        format!(
-            "if not exist \"{cur}\" reg delete \"{TASKMGR_IFEO_REG_PATH}\" /v Debugger /f >nul 2>&1\r\n"
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         for /L %%i in (1,1,20) do (\r\n\
-           if exist \"{cur}\" (\r\n\
-             move /Y \"{cur}\" \"{bak}\" >nul 2>&1\r\n\
-             if not errorlevel 1 goto replace\r\n\
-           ) else (\r\n\
-             goto replace\r\n\
-           )\r\n\
-           ping -n 2 127.0.0.1 >nul\r\n\
-         )\r\n\
-         exit /b 1\r\n\
-         :replace\r\n\
-         move /Y \"{new}\" \"{cur}\" >nul 2>&1\r\n\
-         if errorlevel 1 goto rollback\r\n\
-         {ifeo_sync_cmd}\
-         start \"\" \"{cur}\" --takeover-pid {old_pid}\r\n\
-         ping -n 2 127.0.0.1 >nul\r\n\
-         del /F /Q \"{bak}\" >nul 2>&1\r\n\
-         del \"%~f0\" >nul 2>&1\r\n\
-         exit /b 0\r\n\
-         :rollback\r\n\
-         if exist \"{bak}\" move /Y \"{bak}\" \"{cur}\" >nul 2>&1\r\n\
-         {ifeo_recover_cmd}\
-         del \"%~f0\" >nul 2>&1\r\n\
-         exit /b 1\r\n"
-    )
-}
-
-fn schedule_self_replace(
-    current_exe: &Path,
-    new_exe: &Path,
-    update_dir: &Path,
-) -> Result<(), String> {
-    let script_path = update_dir.join("apply-update.cmd");
-    let sync_ifeo = crate::ifeo::is_taskmgr_replaced_by_any_velt();
-    let script = build_self_replace_script(current_exe, new_exe, sync_ifeo, std::process::id());
-    fs::write(&script_path, script).map_err(|e| e.to_string())?;
-
-    Command::new("cmd.exe")
-        .args(["/C", &script_path.to_string_lossy()])
+    let dir = StagingDir::create(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    protect_update_directory(&dir.path)?;
+    let new_exe = dir.path.join("velt-new.exe");
+    write_new(&new_exe, &bytes).map_err(|e| e.to_string())?;
+    let helper = dir.path.join("apply-update.exe");
+    write_new(&helper, &fs::read(&current_exe).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Command::new(&helper)
+        .arg("--apply-update")
+        .arg(&current_exe)
+        .arg(std::process::id().to_string())
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(new_exe)
+}
+
+fn protect_update_directory(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        SetFileSecurityW,
+    };
+    let sddl = if crate::is_elevated() {
+        w!("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)")
+    } else {
+        w!("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)")
+    };
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: sddl is terminated; descriptor receives a LocalAlloc-owned security descriptor.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl,
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: the staging directory is pinned against replacement and descriptor is valid.
+    let result = unsafe {
+        SetFileSecurityW(
+            PCWSTR(wide.as_ptr()),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+    }
+    .ok();
+    // SAFETY: conversion allocated descriptor with LocalAlloc; the synchronous call is complete.
+    let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
+    result.map_err(|e| e.to_string())
+}
+
+const UPDATE_READY_ENV: &str = "VELT_UPDATE_READY_EVENT";
+
+/// Called only after the new application's first paint and instance takeover.
+pub fn signal_update_ready() {
+    let Ok(name) = std::env::var(UPDATE_READY_ENV) else {
+        return;
+    };
+    if !name.starts_with("Local\\VeltUpdate-") {
+        return;
+    }
+    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: name is terminated; only signaling rights are requested on an existing event.
+    let Ok(event) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr())) })
+    else {
+        return;
+    };
+    // SAFETY: OpenEventW transferred a unique event handle.
+    let _event = unsafe { OwnedHandle::from_raw_handle(event.0) };
+    // SAFETY: event is live with EVENT_MODIFY_STATE access.
+    let _ = unsafe { SetEvent(event) };
+}
+
+fn replace_and_start(
+    current: &Path,
+    bytes: &[u8],
+    backup: &Path,
+    start: impl FnOnce() -> Result<bool, String>,
+) -> Result<(), String> {
+    reject_reparse_path(current).map_err(|e| e.to_string())?;
+    // A running image can be renamed, but cannot be replaced in place.
+    move_file(current, backup, false).map_err(|e| e.to_string())?;
+    if let Err(error) = atomic_write(current, bytes) {
+        move_file(backup, current, false).map_err(|e| e.to_string())?;
+        return Err(error.to_string());
+    }
+    match start() {
+        Ok(true) => fs::remove_file(backup).map_err(|e| e.to_string()),
+        Ok(false) => Err(format!("新版尚未就绪，旧版本已保留在 {}", backup.display())),
+        Err(error) => {
+            let original = fs::read(backup).map_err(|e| e.to_string())?;
+            atomic_write(current, &original).map_err(|e| e.to_string())?;
+            Err(error)
+        }
+    }
+}
+
+/// Runs in the staged copy of Velt; paths never pass through a command interpreter.
+pub fn run_update_helper(current: &Path, old_pid: u32) -> Result<(), String> {
+    let helper = std::env::current_exe().map_err(|e| e.to_string())?;
+    let parent = helper.parent().ok_or("无法确定更新目录")?;
+    let _dir = StagingDir::open(parent).map_err(|e| e.to_string())?;
+    let new_exe = parent.join("velt-new.exe");
+    reject_reparse_path(&new_exe).map_err(|e| e.to_string())?;
+    let bytes = fs::read(&new_exe).map_err(|e| e.to_string())?;
+    let backup =
+        current.with_extension(format!("{}.bak", random_name().map_err(|e| e.to_string())?));
+    let name = format!(
+        "Local\\VeltUpdate-{}",
+        random_name().map_err(|e| e.to_string())?
+    );
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: wide is terminated; the returned manual-reset event is owned below.
+    let event = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) }
+        .map_err(|e| e.to_string())?;
+    // SAFETY: CreateEventW returned a live, owned handle.
+    let event = unsafe { OwnedHandle::from_raw_handle(event.0) };
+    replace_and_start(current, &bytes, &backup, || {
+        let mut child = Command::new(current)
+            .arg("--takeover-pid")
+            .arg(old_pid.to_string())
+            .env(UPDATE_READY_ENV, &name)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        // SAFETY: the event handle remains live throughout this bounded wait.
+        let ready =
+            unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), 30_000) } == WAIT_OBJECT_0;
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Err("新版本启动失败，已尝试恢复旧版本".to_owned());
+        }
+        Ok(ready)
+    })
 }
 
 #[cfg(test)]
@@ -610,48 +672,77 @@ mod tests {
     }
 
     #[test]
-    fn self_replace_script_backs_up_and_rolls_back_on_failure() {
-        let script = build_self_replace_script(
-            Path::new(r"C:\Program Files\Velt\velt.exe"),
-            Path::new(r"C:\Temp\velt-new.exe"),
-            false,
-            4242,
-        );
-        assert!(script.contains(
-            r#"move /Y "C:\Program Files\Velt\velt.exe" "C:\Program Files\Velt\velt.exe.bak""#
-        ));
+    fn replacement_keeps_backup_until_ready_and_rolls_back_spawn_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = StagingDir::create(&std::env::temp_dir())?;
+        protect_update_directory(&dir.path)?;
+        let current = dir.path.join("Velt %PATH% & ! 测试.exe");
+        let backup = dir.path.join("old.bak");
+        write_new(&current, b"old")?;
+        write_new(&backup, b"existing backup")?;
         assert!(
-            script.contains(r#"move /Y "C:\Temp\velt-new.exe" "C:\Program Files\Velt\velt.exe""#)
+            replace_and_start(&current, b"new", &backup, || panic!("overwrote backup")).is_err()
         );
+        assert_eq!(fs::read(&current)?, b"old");
+        assert_eq!(fs::read(&backup)?, b"existing backup");
+        fs::remove_file(&backup)?;
+        assert!(replace_and_start(&current, b"new", &backup, || Ok(false)).is_err());
+        assert_eq!(fs::read(&backup)?, b"old");
+        fs::remove_file(&backup)?;
         assert!(
-            script.contains(r#"start "" "C:\Program Files\Velt\velt.exe" --takeover-pid 4242"#)
+            replace_and_start(&current, b"next", &backup, || Err("launch failed".into())).is_err()
         );
-        assert!(script.contains("if errorlevel 1 goto rollback"));
-        assert!(script.contains(
-            r#"if exist "C:\Program Files\Velt\velt.exe.bak" move /Y "C:\Program Files\Velt\velt.exe.bak" "C:\Program Files\Velt\velt.exe""#
-        ));
-        assert!(script.contains(r#"del /F /Q "C:\Program Files\Velt\velt.exe.bak""#));
-        assert!(!script.contains("reg add"));
-        assert!(!script.contains("reg delete"));
+        assert_eq!(fs::read(&current)?, b"new");
+        assert_eq!(fs::read(&backup)?, b"new");
+        fs::remove_file(&backup)?;
+        replace_and_start(&current, b"ready", &backup, || Ok(true))?;
+        assert_eq!(fs::read(&current)?, b"ready");
+        assert!(!backup.exists());
+        let path = dir.path.clone();
+        drop(dir);
+        fs::remove_dir_all(path)?;
+        Ok(())
     }
 
     #[test]
-    fn self_replace_script_syncs_and_recovers_ifeo_when_enabled() {
-        let script = build_self_replace_script(
-            Path::new(r"C:\Program Files\Velt\velt.exe"),
-            Path::new(r"C:\Temp\velt-new.exe"),
-            true,
-            9001,
-        );
-        assert!(script.contains(
-            r#"reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe" /v Debugger /t REG_SZ /d "\"C:\Program Files\Velt\velt.exe\"" /f >nul 2>&1"#
-        ));
-        assert!(
-            script.contains(r#"start "" "C:\Program Files\Velt\velt.exe" --takeover-pid 9001"#)
-        );
-        assert!(script.contains(
-            r#"if not exist "C:\Program Files\Velt\velt.exe" reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe" /v Debugger /f >nul 2>&1"#
-        ));
+    fn replacement_renames_only_our_running_test_image() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        let dir = StagingDir::create(&std::env::temp_dir())?;
+        let current = dir.path.join("update-child-test.exe");
+        let backup = dir.path.join("test.bak");
+        let original = fs::read(std::env::current_exe()?)?;
+        write_new(&current, &original)?;
+        let mut child = Command::new(&current)
+            .args(["--exact", "process::tests::controlled_child", "--nocapture"])
+            .env("VELT_CORE_TEST_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        let mut reader = BufReader::new(child.stdout.take().ok_or("missing child output")?);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Err("test child exited before readiness".into());
+            }
+            if line.trim_end().ends_with("READY") {
+                break;
+            }
+        }
+        let result = replace_and_start(&current, b"replacement", &backup, || Ok(false));
+        drop(child.stdin.take());
+        let status = child.wait()?;
+        assert!(status.success());
+        assert!(result.is_err());
+        assert_eq!(fs::read(&current)?, b"replacement");
+        assert_eq!(fs::read(&backup)?, original);
+        let path = dir.path.clone();
+        drop(dir);
+        fs::remove_dir_all(path)?;
+        Ok(())
     }
 
     #[test]

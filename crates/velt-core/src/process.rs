@@ -1,3 +1,5 @@
+//! Process inspection and guarded process, thread and desktop-shell control.
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -34,17 +36,17 @@ use windows::Win32::System::SystemInformation::{
     IMAGE_FILE_MACHINE_UNKNOWN,
 };
 use windows::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
-    GetCurrentThreadId, GetPriorityClass, GetProcessAffinityMask, GetProcessInformation,
-    GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IsWow64Process2,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass,
+    GetProcessAffinityMask, GetProcessIdOfThread, GetProcessInformation, GetProcessTimes,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IsProcessCritical, IsWow64Process2,
     NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken, OpenThread, PROCESS_ACCESS_RIGHTS,
     PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-    PROCESS_SET_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_VM_READ,
-    ProcessPowerThrottling, QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, ResumeThread,
-    SetPriorityClass, SetProcessAffinityMask, SetProcessInformation, SuspendThread,
-    THREAD_SUSPEND_RESUME,
+    PROCESS_SET_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
+    PROCESS_VM_READ, ProcessPowerThrottling, QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS,
+    ResumeThread, SetPriorityClass, SetProcessAffinityMask, SetProcessInformation, SuspendThread,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, TerminateProcess,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -55,9 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, PWSTR, s, w};
 
 use crate::registry::{RegistryKey, decode_string};
-use crate::{
-    CoreError, ListeningPort, ProcessSample, decode_utf16_nul, nt, terminate_process, win32_error,
-};
+use crate::{CoreError, ListeningPort, ProcessSample, decode_utf16_nul, nt, win32_error};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PriorityClass {
@@ -150,6 +150,81 @@ fn check_control_pid(pid: u32) -> Result<(), CoreError> {
     }
 }
 
+fn is_core_process_name(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    [
+        "System",
+        "Registry",
+        "Secure System",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "services.exe",
+        "lsass.exe",
+        "lsaiso.exe",
+        "winlogon.exe",
+        "svchost.exe",
+        "fontdrvhost.exe",
+        "dwm.exe",
+        "Memory Compression",
+    ]
+    .iter()
+    .any(|core| core.eq_ignore_ascii_case(name))
+}
+
+fn process_image_path(handle: HANDLE) -> Result<String, CoreError> {
+    let mut path = vec![0u16; 32768];
+    let mut length = path.len() as u32;
+    // SAFETY: handle has query rights; path and length describe a writable UTF-16 buffer.
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .map_err(win32_error)?;
+    let path = path
+        .get(..length as usize)
+        .ok_or(CoreError::Win32(ERROR_INVALID_DATA.0))?;
+    Ok(String::from_utf16_lossy(path))
+}
+
+fn check_control_handle(handle: HANDLE) -> Result<(), CoreError> {
+    let mut critical = BOOL(0);
+    // SAFETY: handle has query rights and critical is a writable BOOL.
+    unsafe { IsProcessCritical(handle, &mut critical) }.map_err(win32_error)?;
+    if critical.as_bool() || is_core_process_name(&process_image_path(handle)?) {
+        return Err(CoreError::AccessDenied);
+    }
+    Ok(())
+}
+
+fn open_control_process(
+    pid: u32,
+    rights: PROCESS_ACCESS_RIGHTS,
+    expected_create_time: Option<i64>,
+) -> Result<OwnedHandle, CoreError> {
+    check_control_pid(pid)?;
+    let process = open_process(pid, rights | PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let handle = HANDLE(process.as_raw_handle());
+    verify_process_create_time(handle, expected_create_time)?;
+    check_control_handle(handle)?;
+    Ok(process)
+}
+
+pub fn terminate_process(pid: u32) -> Result<(), CoreError> {
+    terminate_process_for_instance(pid, None)
+}
+
+/// Checks the snapshot identity on the handle used for termination.
+pub fn terminate_process_for_instance(pid: u32, created: Option<i64>) -> Result<(), CoreError> {
+    let process = open_control_process(pid, PROCESS_TERMINATE, created)?;
+    // SAFETY: this is the validated handle opened with termination rights.
+    unsafe { TerminateProcess(HANDLE(process.as_raw_handle()), 1) }.map_err(win32_error)
+}
+
 pub(crate) fn process_create_time_from_handle(handle: HANDLE) -> Result<i64, CoreError> {
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
@@ -234,7 +309,7 @@ pub fn get_process_io_priority(pid: u32) -> Result<IoPriority, CoreError> {
 
 pub fn set_process_io_priority(pid: u32, priority: IoPriority) -> Result<(), CoreError> {
     check_control_pid(pid)?;
-    let process = open_process(pid, PROCESS_SET_INFORMATION)?;
+    let process = open_control_process(pid, PROCESS_SET_INFORMATION, None)?;
     nt::set_process_u32_info(
         HANDLE(process.as_raw_handle()),
         nt::PROCESS_IO_PRIORITY,
@@ -258,7 +333,7 @@ pub fn set_process_memory_priority(pid: u32, priority: u32) -> Result<(), CoreEr
     if !(1..=5).contains(&priority) {
         return Err(CoreError::Win32(ERROR_INVALID_PARAMETER.0));
     }
-    let process = open_process(pid, PROCESS_SET_INFORMATION)?;
+    let process = open_control_process(pid, PROCESS_SET_INFORMATION, None)?;
     nt::set_process_u32_info(
         HANDLE(process.as_raw_handle()),
         nt::PROCESS_PAGE_PRIORITY,
@@ -278,8 +353,59 @@ pub fn query_aedebug_command() -> Option<String> {
         return None;
     }
     let decoded = decode_string(&data);
+    let decoded = if ty == REG_EXPAND_SZ {
+        expand_debugger_environment(&decoded)?
+    } else {
+        decoded
+    };
     let trimmed = decoded.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn expand_debugger_environment(template: &str) -> Option<String> {
+    // Expand only paired environment names, not AeDebug's printf placeholders.
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest[1..].find('%').map(|end| end + 1);
+        if let Some(end) = end
+            && rest[1..end]
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_')
+        {
+            let wide: Vec<u16> = rest[..=end].encode_utf16().chain(Some(0)).collect();
+            // SAFETY: wide is terminated; None requests the required UTF-16 capacity.
+            let size = unsafe {
+                windows::Win32::System::Environment::ExpandEnvironmentStringsW(
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                )
+            };
+            if size == 0 {
+                return None;
+            }
+            let mut buffer = vec![0; size as usize];
+            // SAFETY: buffer is writable for the queried capacity and wide remains live.
+            let written = unsafe {
+                windows::Win32::System::Environment::ExpandEnvironmentStringsW(
+                    PCWSTR(wide.as_ptr()),
+                    Some(&mut buffer),
+                )
+            };
+            if written == 0 || written > size {
+                return None;
+            }
+            out.push_str(&decode_utf16_nul(&buffer));
+            rest = &rest[end + 1..];
+        } else {
+            out.push('%');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 pub fn format_aedebug_command(template: &str, pid: u32) -> Option<(String, String)> {
@@ -292,7 +418,7 @@ pub fn format_aedebug_command(template: &str, pid: u32) -> Option<(String, Strin
         let after = &rest[pos + 1..];
         let spec_len = if after.starts_with("ld") || after.starts_with("lu") {
             2
-        } else if after.starts_with('d') || after.starts_with('u') {
+        } else if after.starts_with('d') || after.starts_with('u') || after.starts_with('p') {
             1
         } else {
             0
@@ -321,7 +447,7 @@ pub fn format_aedebug_command(template: &str, pid: u32) -> Option<(String, Strin
 }
 
 pub fn attach_debugger(pid: u32) -> Result<(), CoreError> {
-    check_control_pid(pid)?;
+    let _process = open_control_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, None)?;
     let template = query_aedebug_command().ok_or(CoreError::NotFound)?;
     let (exe, args) =
         format_aedebug_command(&template, pid).ok_or(CoreError::Win32(ERROR_INVALID_DATA.0))?;
@@ -335,14 +461,22 @@ pub fn attach_debugger(pid: u32) -> Result<(), CoreError> {
 }
 
 pub fn suspend_process(pid: u32) -> Result<(), CoreError> {
-    check_control_pid(pid)?;
-    let process = open_process(pid, PROCESS_SUSPEND_RESUME)?;
+    suspend_process_for_instance(pid, None)
+}
+
+/// Checks the snapshot identity on the handle used for suspension.
+pub fn suspend_process_for_instance(pid: u32, created: Option<i64>) -> Result<(), CoreError> {
+    let process = open_control_process(pid, PROCESS_SUSPEND_RESUME, created)?;
     nt::suspend(HANDLE(process.as_raw_handle()))
 }
 
 pub fn resume_process(pid: u32) -> Result<(), CoreError> {
-    check_control_pid(pid)?;
-    let process = open_process(pid, PROCESS_SUSPEND_RESUME)?;
+    resume_process_for_instance(pid, None)
+}
+
+/// Checks the snapshot identity on the handle used to resume the process.
+pub fn resume_process_for_instance(pid: u32, created: Option<i64>) -> Result<(), CoreError> {
+    let process = open_control_process(pid, PROCESS_SUSPEND_RESUME, created)?;
     nt::resume(HANDLE(process.as_raw_handle()))
 }
 
@@ -356,7 +490,7 @@ fn setting_error(error: windows::core::Error) -> CoreError {
 
 pub fn set_process_priority(pid: u32, class: PriorityClass) -> Result<(), CoreError> {
     check_control_pid(pid)?;
-    let process = open_process(pid, PROCESS_SET_INFORMATION)?;
+    let process = open_control_process(pid, PROCESS_SET_INFORMATION, None)?;
     // SAFETY: process is live with set-information rights; class is a supported constant.
     unsafe { SetPriorityClass(HANDLE(process.as_raw_handle()), class.windows_value()) }
         .map_err(setting_error)
@@ -367,14 +501,14 @@ pub fn set_process_affinity(pid: u32, mask: usize) -> Result<(), CoreError> {
         return Err(CoreError::Win32(ERROR_INVALID_PARAMETER.0));
     }
     check_control_pid(pid)?;
-    let process = open_process(pid, PROCESS_SET_INFORMATION)?;
+    let process = open_control_process(pid, PROCESS_SET_INFORMATION, None)?;
     // SAFETY: process has set-information rights; Windows validates the affinity mask.
     unsafe { SetProcessAffinityMask(HANDLE(process.as_raw_handle()), mask) }.map_err(setting_error)
 }
 
 pub fn set_efficiency_mode(pid: u32, enabled: bool) -> Result<(), CoreError> {
     check_control_pid(pid)?;
-    let process = open_process(pid, PROCESS_SET_LIMITED_INFORMATION)?;
+    let process = open_control_process(pid, PROCESS_SET_LIMITED_INFORMATION, None)?;
     let state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -524,13 +658,36 @@ fn termination_order(pid: u32, processes: &[ProcessSample]) -> Result<Vec<u32>, 
 
 pub fn terminate_process_tree(pid: u32, processes: &[ProcessSample]) -> Result<u32, CoreError> {
     let order = termination_order(pid, processes)?;
-    let mut terminated = 0;
-    for target in order {
-        match terminate_process(target) {
-            Ok(()) => terminated += 1,
-            Err(CoreError::NotFound) if target != pid => {}
+    let root = processes
+        .iter()
+        .find(|p| p.pid == pid)
+        .ok_or(CoreError::NotFound)?;
+    let root_handle = open_control_process(pid, PROCESS_TERMINATE, Some(root.create_time))?;
+    let mut targets = Vec::with_capacity(order.len());
+    for target in order.into_iter().filter(|&target| target != pid) {
+        let sample = processes
+            .iter()
+            .find(|p| p.pid == target)
+            .ok_or(CoreError::NotFound)?;
+        if processes
+            .iter()
+            .find(|p| p.pid == sample.ppid)
+            .is_none_or(|parent| sample.create_time < parent.create_time)
+        {
+            return Err(CoreError::NotFound);
+        }
+        match open_control_process(target, PROCESS_TERMINATE, Some(sample.create_time)) {
+            Ok(handle) => targets.push(handle),
+            Err(CoreError::NotFound) => {}
             Err(error) => return Err(error),
         }
+    }
+    targets.push(root_handle);
+    let mut terminated = 0;
+    for target in targets {
+        // SAFETY: all target handles passed identity and critical-process checks before any termination.
+        unsafe { TerminateProcess(HANDLE(target.as_raw_handle()), 1) }.map_err(win32_error)?;
+        terminated += 1;
     }
     Ok(terminated)
 }
@@ -587,14 +744,23 @@ pub fn inspect_process_threads_for_instance(
 }
 
 pub fn suspend_thread(tid: u32) -> Result<(), CoreError> {
-    // SAFETY: GetCurrentThreadId has no pointer arguments or preconditions.
-    if tid == 0 || tid == unsafe { GetCurrentThreadId() } {
+    if tid == 0 {
         return Err(CoreError::AccessDenied);
     }
-    // SAFETY: OpenThread requests only THREAD_SUSPEND_RESUME on the target TID.
-    let raw = unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, tid) }.map_err(win32_error)?;
+    // SAFETY: OpenThread validates the TID and requested query/suspend rights.
+    let raw = unsafe {
+        OpenThread(
+            THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+            false,
+            tid,
+        )
+    }
+    .map_err(win32_error)?;
     // SAFETY: raw is a newly opened thread handle owned by this function.
     let owned = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+    // SAFETY: raw is live with thread query rights.
+    let pid = unsafe { GetProcessIdOfThread(raw) };
+    let _process = open_control_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, None)?;
     // SAFETY: owned holds a valid thread handle with THREAD_SUSPEND_RESUME.
     let prev = unsafe { SuspendThread(HANDLE(owned.as_raw_handle())) };
     if prev == u32::MAX {
@@ -737,8 +903,14 @@ pub(crate) fn split_command_and_args(input: &str) -> Option<(String, String)> {
 }
 
 pub fn run_new_task(command: &str, as_admin: bool) -> Result<(), CoreError> {
+    if command.contains('\0') {
+        return Err(CoreError::Win32(ERROR_INVALID_PARAMETER.0));
+    }
     let (file, args) =
         split_command_and_args(command).ok_or(CoreError::Win32(ERROR_INVALID_PARAMETER.0))?;
+    if !as_admin && current_token_elevated()? {
+        return shell_execute_unelevated(&file, &args);
+    }
     let file_w: Vec<u16> = file.encode_utf16().chain(std::iter::once(0)).collect();
     let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
     let verb = if as_admin { w!("runas") } else { w!("open") };
@@ -778,16 +950,298 @@ pub fn explorer_pids(processes: &[ProcessSample]) -> Vec<u32> {
 }
 
 pub fn restart_explorer(pids: &[u32]) -> Result<(), CoreError> {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    let path = windows_explorer_path()?;
+    let mut targets = Vec::new();
     for &pid in pids {
-        match terminate_process(pid) {
-            Ok(()) | Err(CoreError::NotFound) => {}
+        let process = match open_control_process(pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, None)
+        {
+            Ok(process) => process,
+            Err(CoreError::NotFound | CoreError::AccessDenied) => continue,
             Err(err) => return Err(err),
+        };
+        let token = match trusted_explorer_token(HANDLE(process.as_raw_handle()), &path) {
+            Ok(token) => token,
+            Err(CoreError::AccessDenied) => continue,
+            Err(error) => return Err(error),
+        };
+        targets.push((process, token));
+    }
+    let Some((_, token)) = targets.first() else {
+        return Err(CoreError::NotFound);
+    };
+    // Retain the unelevated desktop token across termination.
+    let token = if current_token_elevated()? {
+        Some(duplicate_primary_token(HANDLE(token.as_raw_handle()))?)
+    } else {
+        None
+    };
+    for (process, _) in targets {
+        // SAFETY: the same live handle was checked for path, user, session and critical status.
+        unsafe { TerminateProcess(HANDLE(process.as_raw_handle()), 1) }.map_err(win32_error)?;
+        // SAFETY: the retained handle has SYNCHRONIZE access and refers to the terminated shell.
+        match unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 5000) } {
+            WAIT_OBJECT_0 => {}
+            WAIT_TIMEOUT => {
+                return Err(CoreError::Win32(
+                    windows::Win32::Foundation::ERROR_TIMEOUT.0,
+                ));
+            }
+            _ => return Err(win32_error(windows::core::Error::from_thread())),
         }
     }
-    if !pids.is_empty() {
-        std::thread::sleep(std::time::Duration::from_millis(250));
+    if let Some(token) = token {
+        start_explorer_with_token(HANDLE(token.as_raw_handle()), &path)
+    } else {
+        std::process::Command::new(&path)
+            .spawn()
+            .map(|_| ())
+            .map_err(crate::registry::io_error)
     }
-    run_new_task("explorer.exe", false)
+}
+
+fn windows_explorer_path() -> Result<String, CoreError> {
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: buffer is a writable UTF-16 slice.
+    let len = unsafe {
+        windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(Some(&mut buffer))
+    } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(CoreError::Win32(ERROR_INVALID_DATA.0));
+    }
+    Ok(format!(
+        "{}\\explorer.exe",
+        String::from_utf16_lossy(&buffer[..len])
+    ))
+}
+
+fn process_token(
+    handle: HANDLE,
+    rights: windows::Win32::Security::TOKEN_ACCESS_MASK,
+) -> Result<OwnedHandle, CoreError> {
+    let mut token = HANDLE::default();
+    // SAFETY: handle is live; token receives an owned token handle.
+    unsafe { OpenProcessToken(handle, rights, &mut token) }.map_err(win32_error)?;
+    // SAFETY: OpenProcessToken transferred ownership on success.
+    Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
+}
+
+fn token_data(
+    token: HANDLE,
+    class: windows::Win32::Security::TOKEN_INFORMATION_CLASS,
+) -> Result<Vec<usize>, CoreError> {
+    let mut needed = 0;
+    // SAFETY: token is live; None queries the required byte count.
+    let _ = unsafe { GetTokenInformation(token, class, None, 0, &mut needed) };
+    if needed == 0 {
+        return Err(win32_error(windows::core::Error::from_thread()));
+    }
+    let mut data = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: data is pointer-aligned and covers needed writable bytes.
+    unsafe {
+        GetTokenInformation(
+            token,
+            class,
+            Some(data.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+    }
+    .map_err(win32_error)?;
+    Ok(data)
+}
+
+fn token_user_sid(token: HANDLE) -> Result<Vec<u8>, CoreError> {
+    let data = token_data(token, TokenUser)?;
+    if std::mem::size_of_val(data.as_slice()) < size_of::<TOKEN_USER>() {
+        return Err(CoreError::Win32(ERROR_INVALID_DATA.0));
+    }
+    // SAFETY: data contains a full, aligned TOKEN_USER from a successful query.
+    let user = unsafe { &*data.as_ptr().cast::<TOKEN_USER>() };
+    let start = user.User.Sid.0 as usize;
+    let base = data.as_ptr() as usize;
+    let end = base + std::mem::size_of_val(data.as_slice());
+    if start < base || start.checked_add(8).is_none_or(|limit| limit > end) {
+        return Err(CoreError::Win32(ERROR_INVALID_DATA.0));
+    }
+    // SAFETY: the SID header is inside data; use its subauthority count to bound the full SID.
+    let count = unsafe { *((start as *const u8).add(1)) } as usize;
+    let len = 8 + count * 4;
+    if start.checked_add(len).is_none_or(|limit| limit > end) {
+        return Err(CoreError::Win32(ERROR_INVALID_DATA.0));
+    }
+    // SAFETY: the entire SID lies within the live query buffer.
+    Ok(unsafe { std::slice::from_raw_parts(start as *const u8, len) }.to_vec())
+}
+
+fn token_u32(
+    token: HANDLE,
+    class: windows::Win32::Security::TOKEN_INFORMATION_CLASS,
+) -> Result<u32, CoreError> {
+    let data = token_data(token, class)?;
+    data.first()
+        .map(|value| *value as u32)
+        .ok_or(CoreError::Win32(ERROR_INVALID_DATA.0))
+}
+
+fn current_token_elevated() -> Result<bool, CoreError> {
+    // SAFETY: GetCurrentProcess returns the caller's borrowed pseudo-handle.
+    let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    Ok(token_u32(
+        HANDLE(token.as_raw_handle()),
+        windows::Win32::Security::TokenElevation,
+    )? != 0)
+}
+
+fn trusted_explorer_token(handle: HANDLE, path: &str) -> Result<OwnedHandle, CoreError> {
+    use windows::Win32::Security::{TOKEN_DUPLICATE, TokenElevation, TokenSessionId};
+    if !process_image_path(handle)?.eq_ignore_ascii_case(path) {
+        return Err(CoreError::AccessDenied);
+    }
+    let token = process_token(handle, TOKEN_QUERY | TOKEN_DUPLICATE)?;
+    // SAFETY: GetCurrentProcess returns the caller's borrowed pseudo-handle.
+    let current = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    let target = HANDLE(token.as_raw_handle());
+    let current = HANDLE(current.as_raw_handle());
+    if token_u32(target, TokenElevation)? != 0
+        || token_u32(target, TokenSessionId)? != token_u32(current, TokenSessionId)?
+        || token_user_sid(target)? != token_user_sid(current)?
+    {
+        return Err(CoreError::AccessDenied);
+    }
+    Ok(token)
+}
+
+fn duplicate_primary_token(token: HANDLE) -> Result<OwnedHandle, CoreError> {
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TokenPrimary,
+    };
+    let mut primary = HANDLE::default();
+    // SAFETY: token has duplicate rights; primary receives an owned primary token.
+    unsafe {
+        DuplicateTokenEx(
+            token,
+            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary,
+        )
+    }
+    .map_err(win32_error)?;
+    // SAFETY: successful duplication transferred the new token handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(primary.0) })
+}
+
+fn start_explorer_with_token(token: HANDLE, path: &str) -> Result<(), CoreError> {
+    use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+    use windows::Win32::System::Threading::{
+        CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+    let mut command: Vec<u16> = format!("\"{path}\"")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut env = std::ptr::null_mut();
+    // SAFETY: token is live; env receives a block freed below.
+    unsafe { CreateEnvironmentBlock(&mut env, Some(token), false) }.map_err(win32_error)?;
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: strings and environment outlive the call; outputs and command buffer are writable.
+    let result = unsafe {
+        CreateProcessWithTokenW(
+            token,
+            CREATE_PROCESS_LOGON_FLAGS(0),
+            PCWSTR(wide.as_ptr()),
+            Some(PWSTR(command.as_mut_ptr())),
+            CREATE_UNICODE_ENVIRONMENT,
+            Some(env),
+            PCWSTR::null(),
+            &startup,
+            &mut info,
+        )
+    };
+    // SAFETY: env was allocated by CreateEnvironmentBlock and is no longer in use.
+    let _ = unsafe { DestroyEnvironmentBlock(env) };
+    result.map_err(win32_error)?;
+    // SAFETY: successful creation transfers both handles, each closed once by its guard.
+    let (_process, _thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(info.hProcess.0),
+            OwnedHandle::from_raw_handle(info.hThread.0),
+        )
+    };
+    Ok(())
+}
+
+fn shell_execute_unelevated(file: &str, args: &str) -> Result<(), CoreError> {
+    use windows::Win32::System::Com::{
+        CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, IServiceProvider,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows, SID_STopLevelBrowser,
+        SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+    };
+    use windows::core::{BSTR, Interface};
+    // SAFETY: COM is initialized for this thread and balanced after all interfaces are dropped.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .map_err(win32_error)?;
+    let result = (|| -> Result<(), CoreError> {
+        // SAFETY: COM is initialized; all interfaces and variants remain live through synchronous calls.
+        let (shell, hwnd) = unsafe {
+            let windows: IShellWindows =
+                CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).map_err(win32_error)?;
+            let empty = VARIANT::default();
+            let mut hwnd = 0;
+            let desktop = windows
+                .FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)
+                .map_err(win32_error)?;
+            let provider: IServiceProvider = desktop.cast().map_err(win32_error)?;
+            let browser: IShellBrowser = provider
+                .QueryService(&SID_STopLevelBrowser)
+                .map_err(win32_error)?;
+            let view = browser.QueryActiveShellView().map_err(win32_error)?;
+            let dispatch: windows::Win32::System::Com::IDispatch =
+                view.GetItemObject(SVGIO_BACKGROUND).map_err(win32_error)?;
+            let folder: IShellFolderViewDual = dispatch.cast().map_err(win32_error)?;
+            let shell: IShellDispatch2 = folder
+                .Application()
+                .map_err(win32_error)?
+                .cast()
+                .map_err(win32_error)?;
+            (shell, HWND(hwnd as isize as *mut _))
+        };
+        let mut pid = 0;
+        // SAFETY: hwnd is the desktop returned by ShellWindows; pid is writable.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let _token =
+            trusted_explorer_token(HANDLE(process.as_raw_handle()), &windows_explorer_path()?)?;
+        // SAFETY: shell is the validated desktop automation interface; variants own their values.
+        unsafe {
+            shell.ShellExecute(
+                &BSTR::from(file),
+                &VARIANT::from(args),
+                &VARIANT::default(),
+                &VARIANT::from("open"),
+                &VARIANT::from(SW_SHOWNORMAL.0),
+            )
+        }
+        .map_err(win32_error)
+    })();
+    // SAFETY: initialization succeeded and all local COM interfaces have been dropped.
+    unsafe { CoUninitialize() };
+    result
 }
 
 #[derive(Debug, Clone, Default)]

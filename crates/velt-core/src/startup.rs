@@ -1,7 +1,10 @@
+//! Registry and startup-folder entries with protected-entry deletion checks.
+
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
-    ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
+    ERROR_CANCELLED, ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
+    ERROR_NO_MORE_ITEMS,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY,
@@ -259,9 +262,30 @@ pub fn is_protected_startup_item(item: &StartupItem) -> bool {
 /// Removes a startup entry: deletes the Run registry value (HKCU/HKLM) or moves a Startup
 /// folder file to the Recycle Bin via `SHFileOperationW`.
 pub fn remove_startup_item(item: &StartupItem) -> Result<(), CoreError> {
+    remove_startup_item_with(item, remove_startup_item_unchecked)
+}
+
+fn remove_startup_item_with(
+    item: &StartupItem,
+    remove: impl FnOnce(&StartupItem) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
     if is_protected_startup_item(item) {
         return Err(CoreError::AccessDenied);
     }
+    remove(item)
+}
+
+fn recycle_result(code: i32, aborted: bool) -> Result<(), CoreError> {
+    if aborted {
+        Err(CoreError::Win32(ERROR_CANCELLED.0))
+    } else if code != 0 {
+        Err(CoreError::Win32(code.unsigned_abs()))
+    } else {
+        Ok(())
+    }
+}
+
+fn remove_startup_item_unchecked(item: &StartupItem) -> Result<(), CoreError> {
     let wide = registry::wide_name(&item.name)?;
     match item.source {
         StartupSource::RegistryCurrentUser | StartupSource::RegistryLocalMachine => {
@@ -296,9 +320,7 @@ pub fn remove_startup_item(item: &StartupItem) -> Result<(), CoreError> {
             };
             // SAFETY: from is double-NUL-terminated UTF-16 and outlives SHFileOperationW.
             let ret = unsafe { SHFileOperationW(&mut op) };
-            if ret != 0 || op.fAnyOperationsAborted.as_bool() {
-                return Err(CoreError::Win32(ret.unsigned_abs()));
-            }
+            recycle_result(ret, op.fAnyOperationsAborted.as_bool())?;
             if let Some(approved) =
                 RegistryKey::open(HKEY_CURRENT_USER, APPROVED_FOLDER, KEY_SET_VALUE)?
             {

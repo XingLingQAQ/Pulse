@@ -26,10 +26,11 @@ use velt_core::{
     list_startup_items, list_user_sessions, load_clean_history, load_rules, load_settings,
     normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
     parse_physical_drive_index, query_disk_smart_health, query_memory_overview, restart_service,
-    resume_process, save_clean_history, save_rules, save_settings, set_efficiency_mode,
-    set_taskmgr_replacement, start_service, stop_service, suspend_process,
-    sync_taskmgr_replacement_if_needed, terminate_process, top5_from_processes,
-    trim_current_working_set, verify_process_trust,
+    resume_process_for_instance, save_clean_history, save_rules, save_settings,
+    set_efficiency_mode, set_taskmgr_replacement, start_service, stop_service,
+    suspend_process_for_instance, sync_taskmgr_replacement_if_needed,
+    terminate_process_for_instance, top5_from_processes, trim_current_working_set,
+    verify_process_trust,
 };
 use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, ViewMode};
 use velt_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
@@ -1669,24 +1670,38 @@ impl VeltApp {
     }
 
     fn terminate_pid_with_toast(&mut self, pid: u32) {
-        self.run_task(move || match terminate_process(pid) {
-            Ok(()) => format!("已结束进程 PID {pid}"),
-            Err(e) => format!("结束失败: {e}"),
+        let created = self
+            .state
+            .latest
+            .as_ref()
+            .and_then(|snapshot| snapshot.processes.iter().find(|p| p.pid == pid))
+            .map(|p| p.create_time);
+        self.run_task(move || {
+            match created
+                .ok_or(CoreError::NotFound)
+                .and_then(|created| terminate_process_for_instance(pid, Some(created)))
+            {
+                Ok(()) => format!("已结束进程 PID {pid}"),
+                Err(e) => format!("结束失败: {e}"),
+            }
         });
     }
 
     fn toggle_suspend_pid(&mut self, pid: u32) {
-        let suspended = self
+        let Some((suspended, created)) = self
             .state
             .latest
             .as_ref()
             .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
-            .is_some_and(|p| p.is_suspended);
+            .map(|p| (p.is_suspended, p.create_time))
+        else {
+            return;
+        };
         self.run_task(move || {
             let res = if suspended {
-                resume_process(pid)
+                resume_process_for_instance(pid, Some(created))
             } else {
-                suspend_process(pid)
+                suspend_process_for_instance(pid, Some(created))
             };
 
             match res {
@@ -1783,7 +1798,16 @@ impl VeltApp {
                     );
                     match ports {
                         Ok(ports) => match ports.iter().find(|p| p.local_port == port) {
-                            Some(p) => match terminate_process(p.pid) {
+                            Some(p) => match snapshot
+                                .as_ref()
+                                .and_then(|s| s.processes.iter().find(|sample| sample.pid == p.pid))
+                                .ok_or(CoreError::NotFound)
+                                .and_then(|sample| {
+                                    terminate_process_for_instance(
+                                        sample.pid,
+                                        Some(sample.create_time),
+                                    )
+                                }) {
                                 Ok(()) => format!("已结束进程 PID {}", p.pid),
                                 Err(e) => format!("结束失败: {e}"),
                             },
@@ -2150,6 +2174,9 @@ impl WindowHandler for VeltApp {
             self.instance_guard = Some(guard);
         }
         if self.post_first_paint_pending {
+            if self.instance_guard.is_some() {
+                velt_core::signal_update_ready();
+            }
             self.post_first_paint_pending = false;
             post_deferred_init(hwnd.0 as isize);
         }
@@ -3907,6 +3934,16 @@ fn format_takeover_args(old_pid: u32, bounds: Option<WindowBounds>, tab: u8) -> 
 }
 
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--apply-update") {
+        if let (Some(path), Some(pid)) = (args.next(), args.next())
+            && let Some(pid) = pid.to_str().and_then(|pid| pid.parse::<u32>().ok())
+            && let Err(error) = velt_core::run_update_helper(std::path::Path::new(&path), pid)
+        {
+            show_message_box("更新未完成", &error, true);
+        }
+        return;
+    }
     init_dpi_awareness();
     let launch = parse_launch_args(std::env::args().skip(1));
     if launch.recover_taskmgr {
