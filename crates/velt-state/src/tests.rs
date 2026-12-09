@@ -1152,6 +1152,7 @@ fn user_session_aggregation_and_service_filtering_work() {
             domain: "HOST".to_owned(),
             session_name: "Console".to_owned(),
             state: SessionState::Active,
+            logon_time: 100,
         },
         UserSession {
             session_id: 2,
@@ -1159,6 +1160,7 @@ fn user_session_aggregation_and_service_filtering_work() {
             domain: "HOST".to_owned(),
             session_name: "RDP-Tcp#1".to_owned(),
             state: SessionState::Disconnected,
+            logon_time: 200,
         },
     ];
     let agg = app.aggregate_user_sessions(&sessions);

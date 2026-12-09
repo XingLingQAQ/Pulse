@@ -5,8 +5,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::System::Time::{
+    DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, SystemTimeToFileTime,
+    SystemTimeToTzSpecificLocalTimeEx,
+};
 
 use crate::ProcessSample;
 
@@ -104,6 +107,10 @@ pub fn local_utc_offset_secs(unix_secs: u64) -> i64 {
 }
 
 fn local_unix_secs(unix_secs: u64) -> i64 {
+    local_unix_secs_in_zone(unix_secs, None)
+}
+
+fn local_unix_secs_in_zone(unix_secs: u64, zone: Option<&DYNAMIC_TIME_ZONE_INFORMATION>) -> i64 {
     const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
     let ft_ticks = unix_secs
         .saturating_add(EPOCH_DIFF_SECS)
@@ -112,10 +119,16 @@ fn local_unix_secs(unix_secs: u64) -> i64 {
         dwLowDateTime: ft_ticks as u32,
         dwHighDateTime: (ft_ticks >> 32) as u32,
     };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
     let mut local_ft = FILETIME::default();
-    // SAFETY: utc_ft and local_ft are valid stack-allocated FILETIME structs.
+    // SAFETY: All buffers and the optional zone are live; None selects the current dynamic zone.
     let local_ticks = unsafe {
-        if FileTimeToLocalFileTime(&utc_ft, &mut local_ft).is_ok() {
+        if FileTimeToSystemTime(&utc_ft, &mut utc).is_ok()
+            && SystemTimeToTzSpecificLocalTimeEx(zone.map(std::ptr::from_ref), &utc, &mut local)
+                .is_ok()
+            && SystemTimeToFileTime(&local, &mut local_ft).is_ok()
+        {
             ((local_ft.dwHighDateTime as u64) << 32) | (local_ft.dwLowDateTime as u64)
         } else {
             ft_ticks
@@ -235,14 +248,24 @@ impl HistoryStore {
             top.cpu_percent = round_history_percent(top.cpu_percent);
         }
         let cutoff = point.timestamp_secs.saturating_sub(HISTORY_RETENTION_SECS);
-        while let Some(front) = self.entries.front() {
-            if front.timestamp_secs < cutoff || self.entries.len() >= MAX_HISTORY_ENTRIES {
-                self.entries.pop_front();
-            } else {
-                break;
-            }
+        let cutoff = self.entries.back().map_or(cutoff, |last| {
+            cutoff.max(last.timestamp_secs.saturating_sub(HISTORY_RETENTION_SECS))
+        });
+        if point.timestamp_secs < cutoff {
+            return;
         }
-        self.entries.push_back(point);
+        let index = self
+            .entries
+            .partition_point(|p| p.timestamp_secs <= point.timestamp_secs);
+        self.entries.insert(index, point);
+        while self
+            .entries
+            .front()
+            .is_some_and(|p| p.timestamp_secs < cutoff)
+            || self.entries.len() > MAX_HISTORY_ENTRIES
+        {
+            self.entries.pop_front();
+        }
     }
 
     pub fn query_window(&self, now_secs: u64, window_secs: u64) -> Vec<&HistoryPoint> {
@@ -366,13 +389,7 @@ impl HistoryStore {
         };
         let bytes = self.encode();
         std::thread::spawn(move || {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp = path.with_extension("bin.tmp");
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            let _ = crate::atomic_write_file(&path, &bytes);
         });
     }
 
@@ -380,13 +397,7 @@ impl HistoryStore {
         let Some(path) = history_file_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("bin.tmp");
-        if std::fs::write(&tmp, self.encode()).is_ok() {
-            let _ = std::fs::rename(tmp, path);
-        }
+        let _ = crate::atomic_write_file(&path, &self.encode());
     }
 }
 
@@ -416,6 +427,75 @@ mod tests {
                 TopProcessStat::default(),
                 TopProcessStat::default(),
             ],
+        }
+    }
+
+    #[test]
+    fn rollback_and_old_unsorted_files_keep_history_ordered() {
+        let mut store = HistoryStore::new();
+        for ts in [300, 100, 200, 200, 60] {
+            store.push(sample_point(ts, 20.0, 30.0));
+        }
+        let times: Vec<_> = store.entries().iter().map(|p| p.timestamp_secs).collect();
+        assert_eq!(times, [60, 100, 200, 200, 300]);
+        let mut old = store.encode();
+        old[8..]
+            .chunks_exact_mut(RECORD_BYTES_V2)
+            .zip([300_u64, 100, 200, 200, 60])
+            .for_each(|(record, ts)| record[..8].copy_from_slice(&ts.to_le_bytes()));
+        assert_eq!(HistoryStore::decode(&old).entries(), store.entries());
+        store.push(sample_point(HISTORY_RETENTION_SECS + 500, 20.0, 30.0));
+        store.push(sample_point(100, 20.0, 30.0));
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn timestamp_conversion_observes_daylight_saving_rules() {
+        let mut zone = DYNAMIC_TIME_ZONE_INFORMATION {
+            Bias: 300,
+            StandardBias: 0,
+            DaylightBias: -60,
+            StandardDate: SYSTEMTIME {
+                wMonth: 11,
+                wDay: 1,
+                wDayOfWeek: 0,
+                wHour: 2,
+                ..Default::default()
+            },
+            DaylightDate: SYSTEMTIME {
+                wMonth: 3,
+                wDay: 2,
+                wDayOfWeek: 0,
+                wHour: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (target, unit) in zone
+            .TimeZoneKeyName
+            .iter_mut()
+            .zip("Eastern Standard Time".encode_utf16())
+        {
+            *target = unit;
+        }
+        for (month, expected_offset) in [(1, -5 * 3600), (7, -4 * 3600)] {
+            let utc = SYSTEMTIME {
+                wYear: 2026,
+                wMonth: month,
+                wDay: 15,
+                wHour: 12,
+                ..Default::default()
+            };
+            let mut ft = FILETIME::default();
+            // SAFETY: utc is a valid date and ft is a writable FILETIME.
+            unsafe { SystemTimeToFileTime(&utc, &mut ft) }.unwrap();
+            let timestamp = ((u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime))
+                / 10_000_000
+                - 11_644_473_600;
+            assert_eq!(
+                local_unix_secs_in_zone(timestamp, Some(&zone)) - timestamp as i64,
+                expected_offset
+            );
         }
     }
 

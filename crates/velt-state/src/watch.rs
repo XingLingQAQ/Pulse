@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use velt_core::{HistoryPoint, ProcessSample, app_data_dir};
 
 const WATCH_MAGIC: &[u8; 4] = b"VLWT";
-const WATCH_VERSION: u32 = 1;
+const WATCH_VERSION: u32 = 2;
 const MAX_WATCH_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub const WATCH_RETENTION_SECS: u64 = 7 * 24 * 3600;
@@ -140,7 +140,7 @@ pub struct WatchedProgram {
     pub exe_path: String,
     pub watching: bool,
     pub next_run_id: u64,
-    pub runs: VecDeque<ProcessWatchRun>,
+    pub runs: VecDeque<Arc<ProcessWatchRun>>,
 }
 
 impl WatchedProgram {
@@ -164,9 +164,14 @@ impl WatchedProgram {
     fn prune(&mut self, cutoff_secs: u64) -> bool {
         let mut changed = false;
         for run in &mut self.runs {
-            let before = run.samples.len();
-            run.samples.retain(|s| s.timestamp_secs >= cutoff_secs);
-            changed |= before != run.samples.len();
+            if run.last_seen_secs >= cutoff_secs
+                && run.samples.iter().any(|s| s.timestamp_secs < cutoff_secs)
+            {
+                Arc::make_mut(run)
+                    .samples
+                    .retain(|s| s.timestamp_secs >= cutoff_secs);
+                changed = true;
+            }
         }
         let before = self.runs.len();
         self.runs.retain(|r| r.last_seen_secs >= cutoff_secs);
@@ -229,8 +234,8 @@ impl ProcessWatchStore {
             {
                 Self::record_program_sample(prog, &[proc_item], now_secs);
             } else if !prog.watching {
-                for run in &mut prog.runs {
-                    run.ended = true;
+                for run in prog.runs.iter_mut().filter(|r| !r.ended) {
+                    Arc::make_mut(run).ended = true;
                 }
             }
             self.dirty = true;
@@ -263,18 +268,22 @@ impl ProcessWatchStore {
             return false;
         };
         prog.watching = false;
-        for run in &mut prog.runs {
-            run.ended = true;
+        for run in prog.runs.iter_mut().filter(|r| !r.ended) {
+            Arc::make_mut(run).ended = true;
         }
         self.dirty = true;
+        self.sample_revision = self.sample_revision.wrapping_add(1);
         true
     }
 
     pub fn remove_program_by_key(&mut self, key: &str) -> bool {
         let before = self.programs.len();
-        self.programs.retain(|p| p.key != key);
+        self.programs.retain(|p| p.key != key || p.watching);
         let changed = self.programs.len() != before;
         self.dirty |= changed;
+        if changed {
+            self.sample_revision = self.sample_revision.wrapping_add(1);
+        }
         changed
     }
 
@@ -291,7 +300,7 @@ impl ProcessWatchStore {
                     .iter()
                     .any(|p| p.pid == run.pid && p.create_time == run.create_time)
             {
-                run.ended = true;
+                Arc::make_mut(run).ended = true;
                 changed = true;
             }
         }
@@ -311,7 +320,7 @@ impl ProcessWatchStore {
                 }
                 let run_id = prog.next_run_id.max(1);
                 prog.next_run_id = run_id.saturating_add(1);
-                prog.runs.push_back(ProcessWatchRun {
+                prog.runs.push_back(Arc::new(ProcessWatchRun {
                     run_id,
                     pid: p.pid,
                     create_time: p.create_time,
@@ -319,11 +328,11 @@ impl ProcessWatchStore {
                     last_seen_secs: now_secs,
                     ended: false,
                     samples: VecDeque::new(),
-                });
+                }));
                 prog.runs.len() - 1
             };
             if let Some(run) = prog.runs.get_mut(index) {
-                run.push_sample(
+                Arc::make_mut(run).push_sample(
                     ProcessWatchSample {
                         timestamp_secs: now_secs,
                         cpu_percent: p.cpu_percent.clamp(0.0, 100.0),
@@ -345,11 +354,8 @@ impl ProcessWatchStore {
         let mut changed = false;
         let mut matched = Vec::new();
         for prog in &mut self.programs {
-            changed |= prog.prune(now_secs.saturating_sub(WATCH_RETENTION_SECS));
-            if !prog.watching {
-                continue;
-            }
-            if prog.exe_path.is_empty()
+            if prog.watching
+                && prog.exe_path.is_empty()
                 && let Some(p) = processes.iter().find(|p| {
                     !p.exe_path.is_empty()
                         && prog
@@ -362,6 +368,13 @@ impl ProcessWatchStore {
                 prog.key = Self::normalize_key(&prog.exe_path, &prog.name);
                 changed = true;
             }
+        }
+        changed |= self.merge_duplicate_programs();
+        for prog in &mut self.programs {
+            changed |= prog.prune(now_secs.saturating_sub(WATCH_RETENTION_SECS));
+            if !prog.watching {
+                continue;
+            }
             matched.clear();
             matched.extend(
                 processes
@@ -373,6 +386,39 @@ impl ProcessWatchStore {
         self.dirty |= changed;
         if changed {
             self.sample_revision = self.sample_revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    fn merge_duplicate_programs(&mut self) -> bool {
+        let mut changed = false;
+        let mut index = 0;
+        while index < self.programs.len() {
+            let duplicate = self.programs[..index]
+                .iter()
+                .position(|p| p.key == self.programs[index].key);
+            let Some(target) = duplicate else {
+                index += 1;
+                continue;
+            };
+            let other = self.programs.remove(index);
+            let program = &mut self.programs[target];
+            program.watching |= other.watching;
+            for mut run in other.runs {
+                Arc::make_mut(&mut run).run_id = program.next_run_id;
+                program.next_run_id = program.next_run_id.saturating_add(1);
+                program.runs.push_back(run);
+            }
+            while program.runs.len() > MAX_RUNS_PER_PROGRAM {
+                let oldest = program
+                    .runs
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, r)| (!r.ended, r.last_seen_secs))
+                    .map_or(0, |(i, _)| i);
+                program.runs.remove(oldest);
+            }
+            changed = true;
         }
         changed
     }
@@ -411,12 +457,7 @@ impl ProcessWatchStore {
     }
 
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("bin.tmp");
-        std::fs::write(&tmp, self.encode())?;
-        std::fs::rename(tmp, path)
+        velt_core::atomic_write_file(path, &self.encode())
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -462,7 +503,7 @@ impl ProcessWatchStore {
                 return None;
             }
             let ver = r.read_u32()?;
-            if ver != WATCH_VERSION {
+            if !matches!(ver, 1 | WATCH_VERSION) {
                 return None;
             }
             let prog_count = r.read_u32()?;
@@ -510,15 +551,16 @@ impl ProcessWatchStore {
                             handles,
                         });
                     }
-                    runs.push_back(ProcessWatchRun {
+                    runs.push_back(Arc::new(ProcessWatchRun {
                         run_id,
                         pid,
                         create_time,
                         started_at_secs,
                         last_seen_secs,
-                        ended,
+                        // Version 1 could aggregate several processes into one run.
+                        ended: ended || ver == 1,
                         samples,
-                    });
+                    }));
                 }
                 store.programs.push(WatchedProgram {
                     key,
@@ -529,6 +571,7 @@ impl ProcessWatchStore {
                     runs,
                 });
             }
+            store.dirty = store.merge_duplicate_programs() || ver == 1;
             (r.pos == bytes.len()).then_some(store)
         })();
         decoded
@@ -596,11 +639,15 @@ impl ProcessWatchWriter {
 
     /// Encoding and file I/O run only on the writer thread.
     pub fn save_async(&self, store: &mut ProcessWatchStore) {
+        let snapshot = store.clone();
         let (lock, ready) = &*self.pending;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        state.latest = Some(store.clone());
+        let replaced = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.latest.replace(snapshot)
+        };
         store.dirty = false;
         ready.notify_one();
+        drop(replaced);
     }
 
     pub fn take_error(&self) -> Option<io::Error> {
@@ -706,6 +753,7 @@ pub struct HeatmapCell {
     pub avg_mem: f32,
     pub peak_mem: f32,
     pub bucket_start_secs: u64,
+    pub bucket_end_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -719,13 +767,18 @@ pub struct HourlyHeatmap30d {
 pub fn build_30d_heatmap(
     points: &[HistoryPoint],
     now_secs: u64,
-    tz_offset_secs: i64,
+    offset_at: impl Fn(u64) -> i64,
 ) -> HourlyHeatmap30d {
+    let tz_offset_secs = offset_at(now_secs);
     let local_now = (now_secs as i64).saturating_add(tz_offset_secs);
     let today_day = local_now.div_euclid(DAY_SECS as i64);
     let first_day = today_day - (HEATMAP_DAYS as i64 - 1);
     let window_start_local = first_day * DAY_SECS as i64;
-    let window_start_secs = window_start_local.saturating_sub(tz_offset_secs).max(0) as u64;
+    let utc_from_local = |local: i64| {
+        let estimate = local.saturating_sub(tz_offset_secs).max(0) as u64;
+        local.saturating_sub(offset_at(estimate)).max(0) as u64
+    };
+    let window_start_secs = utc_from_local(window_start_local);
 
     let mut cells = Vec::with_capacity(HEATMAP_DAYS * HOURS_PER_DAY);
     let mut sum_cpu = vec![0.0_f64; HEATMAP_DAYS * HOURS_PER_DAY];
@@ -734,7 +787,7 @@ pub fn build_30d_heatmap(
     for d in 0..HEATMAP_DAYS {
         for h in 0..HOURS_PER_DAY {
             let bucket_local = (first_day + d as i64) * DAY_SECS as i64 + (h as i64) * 3600;
-            let bucket_utc = bucket_local.saturating_sub(tz_offset_secs).max(0) as u64;
+            let bucket_utc = utc_from_local(bucket_local);
             cells.push(HeatmapCell {
                 day_offset: d as u8,
                 hour: h as u8,
@@ -744,12 +797,13 @@ pub fn build_30d_heatmap(
                 avg_mem: 0.0,
                 peak_mem: 0.0,
                 bucket_start_secs: bucket_utc,
+                bucket_end_secs: bucket_utc.saturating_add(3600),
             });
         }
     }
 
     for p in points {
-        let local_ts = (p.timestamp_secs as i64).saturating_add(tz_offset_secs);
+        let local_ts = (p.timestamp_secs as i64).saturating_add(offset_at(p.timestamp_secs));
         let day = local_ts.div_euclid(DAY_SECS as i64);
         if day < first_day || day > today_day {
             continue;
@@ -758,6 +812,17 @@ pub fn build_30d_heatmap(
         let h_idx = (local_ts.rem_euclid(DAY_SECS as i64) / 3600) as usize;
         let idx = d_idx * HOURS_PER_DAY + h_idx;
         let cell = &mut cells[idx];
+        let bucket_start = p
+            .timestamp_secs
+            .saturating_sub(local_ts.rem_euclid(3600) as u64);
+        let bucket_end = bucket_start.saturating_add(3600);
+        if cell.sample_count == 0 {
+            cell.bucket_start_secs = bucket_start;
+            cell.bucket_end_secs = bucket_end;
+        } else {
+            cell.bucket_start_secs = cell.bucket_start_secs.min(bucket_start);
+            cell.bucket_end_secs = cell.bucket_end_secs.max(bucket_end);
+        }
         cell.sample_count = cell.sample_count.saturating_add(1);
         let cpu = velt_core::round_history_percent(p.cpu_percent);
         let mem = velt_core::round_history_percent(p.memory_percent);
@@ -888,6 +953,127 @@ fn collect_threshold_runs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_aggregate_runs_are_sealed_before_instance_sampling() {
+        let mut store = ProcessWatchStore::new();
+        let process = make_proc(10, 100, "worker.exe", "", 10.0, 100);
+        store
+            .toggle_watch("", &process.name, Some(&process), 1000)
+            .unwrap();
+        let mut bytes = store.encode();
+        bytes[4..8].copy_from_slice(&1_u32.to_le_bytes());
+        let mut migrated = ProcessWatchStore::decode(&bytes).unwrap();
+        assert!(migrated.dirty);
+        assert!(migrated.programs[0].runs[0].ended);
+        migrated.record_snapshot(&[process], 1060);
+        assert_eq!(migrated.programs[0].runs.len(), 2);
+        assert_eq!(migrated.programs[0].runs[0].samples.len(), 1);
+        assert!(!migrated.programs[0].runs[1].ended);
+        assert_eq!(&migrated.encode()[4..8], &WATCH_VERSION.to_le_bytes());
+    }
+
+    #[test]
+    fn path_upgrade_merges_disabled_history_and_keeps_run_ids_unique() {
+        let mut store = ProcessWatchStore::new();
+        let old = make_proc(9, 90, "worker.exe", r"C:\Apps\worker.exe", 10.0, 100);
+        store
+            .toggle_watch(&old.exe_path, &old.name, Some(&old), 900)
+            .unwrap();
+        store.stop_watch_by_key(&ProcessWatchStore::normalize_key(&old.exe_path, &old.name));
+        let mut process = make_proc(10, 100, "worker.exe", "", 10.0, 100);
+        store
+            .toggle_watch("", &process.name, Some(&process), 1000)
+            .unwrap();
+        process.exe_path = old.exe_path.clone();
+        store.record_snapshot(&[process], 1060);
+        assert_eq!(store.programs.len(), 1);
+        let program = &store.programs[0];
+        assert!(program.watching);
+        assert_eq!(program.runs.len(), 2);
+        assert_ne!(program.runs[0].run_id, program.runs[1].run_id);
+        assert!(program.runs[0].ended);
+        assert_eq!(program.runs[1].samples.len(), 2);
+        assert_eq!(
+            ProcessWatchStore::decode(&store.encode()).unwrap().programs,
+            store.programs
+        );
+    }
+
+    #[test]
+    fn removing_only_stopped_programs_frees_a_watch_slot() {
+        let mut store = ProcessWatchStore::new();
+        for i in 0..MAX_WATCHED_PROGRAMS {
+            store
+                .toggle_watch("", &format!("p{i}"), None, 1000)
+                .unwrap();
+        }
+        assert!(!store.remove_program_by_key("name:p0"));
+        store.stop_watch_by_key("name:p0");
+        let revision = store.sample_revision();
+        assert!(store.remove_program_by_key("name:p0"));
+        assert!(store.sample_revision() > revision);
+        assert_eq!(store.toggle_watch("", "extra", None, 1000), Ok(true));
+        assert_eq!(store.programs.len(), MAX_WATCHED_PROGRAMS);
+    }
+
+    #[test]
+    fn save_snapshot_shares_sealed_runs_and_isolates_live_samples() {
+        let mut store = ProcessWatchStore::new();
+        let old = make_proc(9, 90, "worker.exe", "", 10.0, 100);
+        store.toggle_watch("", &old.name, Some(&old), 900).unwrap();
+        let live = make_proc(10, 100, "worker.exe", "", 10.0, 100);
+        store.record_snapshot(std::slice::from_ref(&live), 1000);
+        let saved = store.clone();
+        assert!(Arc::ptr_eq(
+            &store.programs[0].runs[0],
+            &saved.programs[0].runs[0]
+        ));
+        store.record_snapshot(&[live], 1060);
+        assert!(Arc::ptr_eq(
+            &store.programs[0].runs[0],
+            &saved.programs[0].runs[0]
+        ));
+        assert_eq!(saved.programs[0].runs[1].samples.len(), 1);
+        assert_eq!(store.programs[0].runs[1].samples.len(), 2);
+    }
+
+    #[test]
+    fn heatmap_uses_each_samples_offset_across_both_dst_transitions() {
+        let transition = 40 * DAY_SECS + 7 * 3600;
+        let spring = [
+            make_history(transition - 1800, 20.0, 30.0),
+            make_history(transition + 1800, 40.0, 50.0),
+        ];
+        let heatmap = build_30d_heatmap(&spring, transition + DAY_SECS, |ts| {
+            if ts < transition {
+                -5 * 3600
+            } else {
+                -4 * 3600
+            }
+        });
+        assert_eq!(heatmap.cells[28 * 24 + 1].sample_count, 1);
+        assert_eq!(heatmap.cells[28 * 24 + 2].sample_count, 0);
+        assert_eq!(heatmap.cells[28 * 24 + 3].sample_count, 1);
+
+        let fall_transition = 40 * DAY_SECS + 6 * 3600;
+        let fall = [
+            make_history(fall_transition - 1800, 20.0, 30.0),
+            make_history(fall_transition + 1800, 40.0, 50.0),
+        ];
+        let heatmap = build_30d_heatmap(&fall, fall_transition + DAY_SECS, |ts| {
+            if ts < fall_transition {
+                -4 * 3600
+            } else {
+                -5 * 3600
+            }
+        });
+        let repeated = &heatmap.cells[28 * 24 + 1];
+        assert_eq!(repeated.sample_count, 2);
+        assert_eq!(repeated.bucket_start_secs, fall_transition - 3600);
+        assert_eq!(repeated.bucket_end_secs, fall_transition + 3600);
+    }
+
     use velt_core::{ProcessCategory, ProcessGroup, TopProcessStat};
 
     #[test]
@@ -1091,7 +1277,7 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].peak_value, 85.0);
         assert_eq!(events[1].peak_value, 88.0);
-        let heatmap = build_30d_heatmap(&points, 1060, 0);
+        let heatmap = build_30d_heatmap(&points, 1060, |_| 0);
         let cell = heatmap.cells.iter().find(|c| c.sample_count != 0).unwrap();
         assert_eq!(cell.peak_cpu, 85.0);
         assert_eq!(cell.peak_mem, 88.0);
@@ -1102,7 +1288,7 @@ mod tests {
         let now = 40 * DAY_SECS;
         for offset in [8 * 3600, -5 * 3600, 5 * 3600 + 1800] {
             let points = [make_history(now, 20.0, 30.0)];
-            let hm = build_30d_heatmap(&points, now, offset);
+            let hm = build_30d_heatmap(&points, now, |_| offset);
             let cell = hm.cells.iter().find(|c| c.sample_count == 1).unwrap();
             let local = now as i64 + offset;
             assert_eq!(
@@ -1244,7 +1430,7 @@ mod tests {
             make_history(30 * DAY_SECS + 10 * 3600 + 120, 60.0, 50.0),
             make_history(29 * DAY_SECS + 8 * 3600, 90.0, 70.0),
         ];
-        let hm = build_30d_heatmap(&pts, now, 0);
+        let hm = build_30d_heatmap(&pts, now, |_| 0);
         assert_eq!(hm.cells.len(), 30 * 24);
         assert_eq!(hm.active_days, 2);
         assert_eq!(hm.active_hours, 2);

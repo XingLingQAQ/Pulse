@@ -18,6 +18,18 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         return Some(DispatchFlow::Continue);
     }
+    if let UiAction::RemoveWatchProgram(key) = action {
+        if app.state.process_watch.remove_program_by_key(key) {
+            app.save_process_watch();
+            if let Some(ui) = &mut app.ui {
+                ui.watch_selected_prog = 0;
+                ui.watch_selected_run = 0;
+                ui.watch_compare_run = None;
+                ui.show_toast("已移除观察记录");
+            }
+        }
+        return Some(DispatchFlow::Continue);
+    }
     match *action {
         UiAction::ToggleMemTarget(idx) => {
             if let Some(ui) = &mut app.ui {

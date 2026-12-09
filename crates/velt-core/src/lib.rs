@@ -17,6 +17,7 @@ mod memory;
 mod net;
 mod nt;
 mod peb;
+mod persistence;
 mod ports;
 mod process;
 mod registry;
@@ -54,6 +55,7 @@ pub use memory::{
 };
 pub use net::flush_dns_cache;
 pub use peb::{ProcessEnvInfo, inspect_process_env};
+pub use persistence::atomic_write_file;
 pub use ports::{ListeningPort, PortProtocol, disconnect_tcp_port_connections};
 pub use process::{
     IoPriority, ModuleInfo, PriorityClass, ProcessDetail, ProcessHandleItem, ThreadInfo,
@@ -82,6 +84,7 @@ pub use service::{
 };
 pub use session::{
     SessionState, UserSession, disconnect_session, list_user_sessions, logoff_session,
+    logoff_session_for_instance,
 };
 pub use settings::{
     ByteUnit, CloseBehavior, EXTRA_COL_ALL_MASK, EXTRA_COL_ARCH, EXTRA_COL_COMMAND_LINE,

@@ -827,14 +827,15 @@ impl GpuCollector {
                 // SAFETY: query is live and path is a static UTF-16 counter name; added is writable.
                 if unsafe { add(self.query, path, 0, &mut added) } == 0 {
                     *counter = added;
+                    self.proc_vram_mask |= bit;
                 }
             } else if !counter.is_null() {
                 // SAFETY: counter belongs to this query and is removed only once.
                 let _ = unsafe { remove(*counter) };
                 *counter = std::ptr::null_mut();
+                self.proc_vram_mask &= !bit;
             }
         }
-        self.proc_vram_mask = mask;
     }
 
     fn read_counter_array(&mut self, counter: *mut c_void) -> usize {
@@ -1345,6 +1346,51 @@ mod tests {
         collector.collect_fn = Some(collect);
         collector.sample();
         assert_eq!(collector.sample().npus.len(), 1);
+    }
+
+    #[test]
+    fn process_memory_registration_failures_retry_without_readding_successes() {
+        thread_local! {
+            static ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        unsafe extern "system" fn add(
+            _: *mut c_void,
+            path: PCWSTR,
+            _: usize,
+            counter: *mut *mut c_void,
+        ) -> u32 {
+            // SAFETY: The caller supplies a static terminated path and writable counter slot.
+            let dedicated = unsafe { path.to_string() }.unwrap().contains("Dedicated");
+            if dedicated {
+                let attempt = ATTEMPTS.with(|a| {
+                    a.set(a.get() + 1);
+                    a.get()
+                });
+                if attempt == 1 {
+                    return 1;
+                }
+            }
+            // SAFETY: The output is writable; these mock handles are never dereferenced.
+            unsafe {
+                *counter = if dedicated { 1usize } else { 2usize } as *mut c_void;
+            }
+            0
+        }
+        unsafe extern "system" fn remove(_: *mut c_void) -> u32 {
+            0
+        }
+        let mut collector = GpuCollector::from_adapters(Vec::new(), Vec::new());
+        collector.query = std::ptr::dangling_mut::<c_void>();
+        collector.add_counter_fn = Some(add);
+        collector.remove_counter_fn = Some(remove);
+        collector.set_pid_vram_columns(true, true);
+        assert_eq!(collector.proc_vram_mask, 2);
+        collector.set_pid_vram_columns(true, true);
+        assert_eq!(collector.proc_vram_mask, 3);
+        collector.set_pid_vram_columns(true, true);
+        ATTEMPTS.with(|a| assert_eq!(a.get(), 2));
+        collector.set_pid_vram_columns(false, false);
+        assert_eq!(collector.proc_vram_mask, 0);
     }
 
     #[test]

@@ -348,6 +348,7 @@ pub enum UiAction {
     JumpToHistoryRange(u64, u64),
     ToggleWatchProcessPid(u32),
     StopWatchProgram(Arc<str>),
+    RemoveWatchProgram(Arc<str>),
     SelectWatchProgram(usize),
     SelectWatchRun(usize),
     SelectWatchCompareRun(Option<usize>),
@@ -429,8 +430,7 @@ pub enum DoubleClickAction {
 #[derive(Debug, Clone)]
 pub(crate) enum DeleteConfirmTarget {
     Logoff {
-        session_id: u32,
-        name: Arc<str>,
+        session: UserSession,
     },
     Service {
         name: Arc<str>,
@@ -453,9 +453,9 @@ fn confirmation_matches(target: Option<&DeleteConfirmTarget>, action: &UiAction)
             UiAction::ConfirmDeleteStartup(confirmed),
         ) => id == confirmed,
         (
-            Some(DeleteConfirmTarget::Logoff { session_id, .. }),
+            Some(DeleteConfirmTarget::Logoff { session }),
             UiAction::ConfirmLogoffSession(confirmed),
-        ) => session_id == confirmed,
+        ) => session.session_id == *confirmed,
         _ => false,
     }
 }
@@ -981,6 +981,7 @@ pub struct VeltUi {
     pub(crate) menu_progress: f32,
     pub(crate) toast_alpha: f32,
     pub(crate) toast_hold_ticks: u16,
+    toast_is_alert: bool,
     pub(crate) nav_indicator_y: Option<f32>,
     pub(crate) dtab_indicator_x: f32,
     pub(crate) hunter_seg_x: f32,
@@ -1388,6 +1389,7 @@ impl VeltUi {
             menu_progress: 0.0,
             toast_alpha: 0.0,
             toast_hold_ticks: 0,
+            toast_is_alert: false,
             nav_indicator_y: None,
             dtab_indicator_x: 0.0,
             hunter_seg_x: 0.0,
@@ -1604,6 +1606,11 @@ impl VeltUi {
     }
 
     pub fn set_sessions(&mut self, sessions: Vec<UserSession>) {
+        if let Some(DeleteConfirmTarget::Logoff { session }) = &self.delete_confirm
+            && !sessions.iter().any(|current| session.same_login(current))
+        {
+            self.delete_confirm = None;
+        }
         self.sessions = sessions;
         self.user_cache_key = None;
     }
@@ -1787,6 +1794,12 @@ impl VeltUi {
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>) {
+        if self.toast_is_alert
+            && let Some(alert) = self.status_toast.take()
+        {
+            self.pending_alerts.push_front(alert);
+        }
+        self.toast_is_alert = false;
         self.status_toast = Some(msg.into());
         self.toast_alpha = 1.0;
         self.toast_hold_ticks = 110;
@@ -1794,14 +1807,16 @@ impl VeltUi {
 
     /// Keeps simultaneous rule alerts visible one at a time.
     pub fn queue_alert(&mut self, message: String) {
-        if self.status_toast.is_none() {
+        if self.status_toast.is_none() && self.pending_alerts.is_empty() {
             self.show_toast(message);
+            self.toast_is_alert = true;
         } else {
             self.pending_alerts.push_back(message);
         }
     }
 
     pub fn clear_toast(&mut self) {
+        self.toast_is_alert = false;
         self.status_toast = None;
         self.toast_alpha = 0.0;
         self.toast_hold_ticks = 0;
@@ -2356,15 +2371,40 @@ impl VeltUi {
         });
     }
 
-    pub fn open_logoff_confirm(&mut self, session_id: u32, name: Arc<str>) {
+    pub fn open_logoff_confirm(&mut self, session: UserSession) {
         self.context_menu.open = false;
         self.col_menu_open = false;
         self.clear_text_focus();
-        self.delete_confirm = Some(DeleteConfirmTarget::Logoff { session_id, name });
+        if session.logon_time <= 0 {
+            self.show_toast("无法确认用户登录信息，请刷新后重试");
+            return;
+        }
+        self.delete_confirm = Some(DeleteConfirmTarget::Logoff { session });
+    }
+
+    pub fn take_logoff_confirmation(&mut self, session_id: u32) -> Option<UserSession> {
+        let Some(DeleteConfirmTarget::Logoff { session }) = &self.delete_confirm else {
+            return None;
+        };
+        if session.session_id != session_id
+            || !self
+                .sessions
+                .iter()
+                .any(|current| session.same_login(current))
+        {
+            return None;
+        }
+        let confirmed = session.clone();
+        self.delete_confirm = None;
+        Some(confirmed)
     }
 
     pub fn take_delete_confirmation(&mut self, action: &UiAction) -> bool {
-        let matches = confirmation_matches(self.delete_confirm.as_ref(), action);
+        let matches = confirmation_matches(self.delete_confirm.as_ref(), action)
+            && !matches!(
+                self.delete_confirm,
+                Some(DeleteConfirmTarget::Logoff { .. })
+            );
         if matches {
             self.delete_confirm = None;
         }
@@ -3280,6 +3320,7 @@ impl VeltUi {
                 active = true;
             } else {
                 self.status_toast = None;
+                self.toast_is_alert = false;
                 self.toast_alpha = 0.0;
             }
         }
@@ -3288,6 +3329,7 @@ impl VeltUi {
             && let Some(message) = self.pending_alerts.pop_front()
         {
             self.show_toast(message);
+            self.toast_is_alert = true;
             active = true;
         }
 
@@ -5504,11 +5546,14 @@ impl VeltUi {
         });
 
         let (title, body_txt, confirm_lbl, confirm_action) = match target {
-            DeleteConfirmTarget::Logoff { session_id, name } => (
+            DeleteConfirmTarget::Logoff { session } => (
                 "确认注销用户",
-                format!("注销「{name}」将关闭该用户的所有应用，未保存的内容会丢失。"),
+                format!(
+                    "注销「{}」将关闭该用户的所有应用，未保存的内容会丢失。",
+                    session.username
+                ),
                 "注销用户",
-                UiAction::ConfirmLogoffSession(session_id),
+                UiAction::ConfirmLogoffSession(session.session_id),
             ),
             DeleteConfirmTarget::Service { name } => (
                 "确认删除服务",
@@ -6571,8 +6616,14 @@ mod tests {
             ),
             (
                 DeleteConfirmTarget::Logoff {
-                    session_id: 7,
-                    name: "Example".into(),
+                    session: UserSession {
+                        session_id: 7,
+                        username: "Example".into(),
+                        domain: String::new(),
+                        session_name: "Console".into(),
+                        state: velt_core::SessionState::Active,
+                        logon_time: 100,
+                    },
                 },
                 UiAction::ConfirmLogoffSession(7),
             ),
@@ -6704,6 +6755,68 @@ mod tests {
             ui.history_top_row_y,
             ui.history_stats_bottom_y
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_toasts_do_not_discard_the_first_queued_alert() -> windows_core::Result<()> {
+        let mut ui = VeltUi::new(96)?;
+        let state = AppState::new();
+        ui.queue_alert("First".into());
+        ui.queue_alert("Second".into());
+        ui.show_toast("Saved");
+        ui.show_toast("Refreshed");
+        ui.queue_alert("Third".into());
+        for expected in ["First", "Second", "Third"] {
+            ui.toast_hold_ticks = 0;
+            ui.toast_alpha = 0.0;
+            ui.tick_animations(&state);
+            assert_eq!(ui.status_toast.as_deref(), Some(expected));
+        }
+        assert!(ui.pending_alerts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn logoff_confirmation_expires_when_the_login_changes() -> windows_core::Result<()> {
+        let mut ui = VeltUi::new(96)?;
+        let original = UserSession {
+            session_id: 7,
+            username: "Example".into(),
+            domain: "HOST".into(),
+            session_name: "Console".into(),
+            state: velt_core::SessionState::Active,
+            logon_time: 100,
+        };
+        ui.set_sessions(vec![original.clone()]);
+        ui.open_logoff_confirm(original.clone());
+        ui.set_sessions(vec![original.clone()]);
+        assert!(ui.take_logoff_confirmation(8).is_none());
+        assert!(ui.take_logoff_confirmation(7).is_some());
+        assert!(ui.take_logoff_confirmation(7).is_none());
+        for changed in [
+            UserSession {
+                username: "Other".into(),
+                ..original.clone()
+            },
+            UserSession {
+                logon_time: 200,
+                ..original.clone()
+            },
+            UserSession {
+                domain: "Other".into(),
+                ..original.clone()
+            },
+        ] {
+            ui.set_sessions(vec![original.clone()]);
+            ui.open_logoff_confirm(original.clone());
+            ui.set_sessions(vec![changed]);
+            assert!(ui.delete_confirm.is_none());
+            assert!(ui.take_logoff_confirmation(7).is_none());
+        }
+        ui.open_logoff_confirm(original);
+        ui.set_sessions(Vec::new());
+        assert!(ui.delete_confirm.is_none());
         Ok(())
     }
 
@@ -6842,6 +6955,48 @@ mod tests {
                 .iter()
                 .any(|h| matches!(h.action, UiAction::SelectWatchProgram(0)))
         );
+        assert!(
+            !ui.hit_regions
+                .iter()
+                .any(|h| matches!(h.action, UiAction::RemoveWatchProgram(_)))
+        );
+        state.process_watch.stop_watch_by_key(r"c:\apps\demo.exe");
+        ui.hit_regions.clear();
+        ui.draw_history_panel(rect, 426.0, 748.0, &state);
+        assert!(ui.hit_regions.iter().any(|h| matches!(&h.action, UiAction::RemoveWatchProgram(key) if key.as_ref() == r"c:\apps\demo.exe")));
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_watch_programs_are_reachable_in_all_32_slots() -> windows_core::Result<()> {
+        let mut ui = VeltUi::new(96)?;
+        let mut state = AppState::new();
+        for i in 0..velt_state::MAX_WATCHED_PROGRAMS {
+            let name = format!("p{i}.exe");
+            state
+                .process_watch
+                .toggle_watch("", &name, None, 1000)
+                .unwrap();
+            state
+                .process_watch
+                .stop_watch_by_key(&format!("name:{name}"));
+        }
+        ui.history_view_mode = HistoryViewMode::ProcessWatch;
+        let rect = Rect::new(400.0, 44.0, 800.0, 700.0);
+        for i in 0..velt_state::MAX_WATCHED_PROGRAMS {
+            ui.watch_selected_prog = i;
+            ui.hit_regions.clear();
+            ui.draw_history_panel(rect, 426.0, 748.0, &state);
+            assert!(ui.hit_regions.iter().any(|h| matches!(&h.action,
+                UiAction::RemoveWatchProgram(key) if key.as_ref() == format!("name:p{i}.exe"))));
+            if i + 1 < velt_state::MAX_WATCHED_PROGRAMS {
+                assert!(
+                    ui.hit_regions
+                        .iter()
+                        .any(|h| h.action == UiAction::SelectWatchProgram(i + 1))
+                );
+            }
+        }
         Ok(())
     }
 
@@ -6999,6 +7154,7 @@ mod tests {
                 domain: String::new(),
                 session_name: "Console".to_owned(),
                 state: SessionState::Active,
+                logon_time: 100,
             };
             ui.set_sessions(vec![session("Alice")]);
             ui.paint(hwnd, &state);

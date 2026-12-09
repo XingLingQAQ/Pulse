@@ -395,11 +395,11 @@ impl EtwCollector {
         let open_handle = unsafe { OpenTraceW(&mut logfile) };
         if open_handle.Value == INVALID_PROCESSTRACE_HANDLE {
             let mut cleanup_buf = build_trace_properties(&name);
-            // SAFETY: trace_handle was opened by StartTraceW and is stopped on OpenTraceW failure.
+            // SAFETY: StartTraceW returned this owned handle; a null name stops only that session.
             let _ = unsafe {
                 ControlTraceW(
                     trace_handle,
-                    PCWSTR(name.as_ptr()),
+                    PCWSTR::null(),
                     cleanup_buf.as_mut_ptr().cast(),
                     EVENT_TRACE_CONTROL_STOP,
                 )
@@ -419,13 +419,13 @@ impl EtwCollector {
             .ok();
 
         let Some(thread) = thread else {
-            // SAFETY: open_handle and trace_handle are valid and cleaned up on spawn failure.
+            // SAFETY: Both handles are owned; the null name restricts STOP to trace_handle.
             unsafe {
                 let _ = CloseTrace(open_handle);
                 let mut cleanup_buf = build_trace_properties(&name);
                 let _ = ControlTraceW(
                     trace_handle,
-                    PCWSTR(name.as_ptr()),
+                    PCWSTR::null(),
                     cleanup_buf.as_mut_ptr().cast(),
                     EVENT_TRACE_CONTROL_STOP,
                 );
@@ -455,11 +455,11 @@ impl Drop for EtwCollector {
     fn drop(&mut self) {
         self.accumulator.active.store(false, Ordering::Release);
         let mut stop_buf = build_trace_properties(&self.name);
-        // SAFETY: trace_handle was started by StartTraceW; stopping unblocks ProcessTrace.
+        // SAFETY: The handle is owned; a null name prevents stopping another named session.
         let _ = unsafe {
             ControlTraceW(
                 self.trace_handle,
-                PCWSTR(self.name.as_ptr()),
+                PCWSTR::null(),
                 stop_buf.as_mut_ptr().cast(),
                 EVENT_TRACE_CONTROL_STOP,
             )
@@ -477,6 +477,15 @@ impl Drop for EtwCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collectors_in_the_same_session_get_distinct_names_concurrently() {
+        let names: std::collections::HashSet<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(|| session_name(1))).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(names.len(), 8);
+    }
 
     #[test]
     fn trace_names_and_property_buffers_are_session_scoped() {

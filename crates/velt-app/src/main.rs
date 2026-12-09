@@ -3,8 +3,10 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod maintenance;
 mod worker;
 
+use maintenance::{MaintenanceQueue, acknowledge_rules, flush_rules};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -136,7 +138,7 @@ impl Drop for CleanInFlightGuard {
 }
 
 struct PillShared {
-    maintenance: Option<mpsc::Sender<Maintenance>>,
+    maintenance: Option<Arc<MaintenanceQueue>>,
     settings: VeltSettings,
     theme: Theme,
     cpu_pct: f32,
@@ -772,11 +774,12 @@ struct DetailData {
 enum Maintenance {
     Snapshot(Arc<velt_core::SystemSnapshot>, Arc<[WatchdogRule]>),
     History(u64),
-    Rules(Vec<WatchdogRule>),
+    Rules(Arc<[WatchdogRule]>),
     Shutdown,
 }
 
 enum MaintenanceResult {
+    RulesSaved(Arc<[WatchdogRule]>, Result<(), CoreError>),
     History(u64, Arc<[HistoryPoint]>),
     Alert(String),
 }
@@ -815,7 +818,8 @@ struct VeltApp {
     copy_path_worker: Option<QueryWorker<u32, String>>,
     detail_request: Option<(u32, i64, DrawerTab, u64)>,
     detail_in_flight: bool,
-    maintenance: Option<mpsc::Sender<Maintenance>>,
+    maintenance: Option<Arc<MaintenanceQueue>>,
+    unsaved_rules: Option<Arc<[WatchdogRule]>>,
     maintenance_thread: Option<std::thread::JoinHandle<()>>,
     maintenance_ready: mpsc::Receiver<MaintenanceResult>,
     maintenance_output: Option<mpsc::Sender<MaintenanceResult>>,
@@ -846,6 +850,7 @@ struct VeltApp {
     post_first_paint_pending: bool,
     window_spy_active: bool,
     takeover_pid: Option<u32>,
+    data_dir: Option<std::path::PathBuf>,
     initial_tab: Option<u8>,
     instance_guard: Option<SingleInstanceGuard>,
     update_tx: mpsc::Sender<UpdateWorkerMsg>,
@@ -871,21 +876,51 @@ impl Drop for VeltApp {
             if let Err(error) = writer.finish() {
                 eprintln!("Could not save process watch: {error}");
             }
-        } else if self.state.process_watch.dirty
+        } else if self.instance_guard.is_some()
+            && self.state.process_watch.dirty
             && let Some(path) = velt_state::ProcessWatchStore::default_file_path()
         {
             let _ = self.state.process_watch.save_to_path(&path);
         }
         if let Some(tx) = self.maintenance.take() {
-            let _ = tx.send(Maintenance::Shutdown);
+            tx.send(Maintenance::Shutdown);
         }
         if let Some(handle) = self.maintenance_thread.take() {
             let _ = handle.join();
+        }
+        while let Ok(result) = self.maintenance_ready.try_recv() {
+            if let MaintenanceResult::RulesSaved(rules, result) = result {
+                acknowledge_rules(&mut self.unsaved_rules, &rules, &result);
+            }
+        }
+        if let Err(error) = flush_rules(&mut self.unsaved_rules, save_rules) {
+            eprintln!("Could not save rules: {error}");
         }
     }
 }
 
 impl VeltApp {
+    fn prepare_instance(
+        &mut self,
+        takeover: impl FnOnce(u32) -> Option<SingleInstanceGuard>,
+    ) -> bool {
+        if self.instance_guard.is_none() {
+            self.instance_guard = self.takeover_pid.take().and_then(takeover);
+        }
+        if self.instance_guard.is_none() {
+            return false;
+        }
+        self.state.process_watch = self
+            .data_dir
+            .as_ref()
+            .map(|dir| {
+                velt_state::ProcessWatchStore::load_from_path(&dir.join("process_watch.bin"))
+            })
+            .unwrap_or_default();
+        self.rules = load_rules().into();
+        true
+    }
+
     fn save_process_watch(&mut self) {
         if let Some(writer) = &self.watch_writer {
             writer.save_async(&mut self.state.process_watch);
@@ -894,6 +929,9 @@ impl VeltApp {
     }
 
     fn start_workers(&mut self, raw_hwnd: isize) {
+        if self.instance_guard.is_none() {
+            return;
+        }
         if let Some(path) = velt_state::ProcessWatchStore::default_file_path() {
             self.watch_writer = velt_state::ProcessWatchWriter::new(path).ok();
         }
@@ -1073,7 +1111,8 @@ impl VeltApp {
             move || post_snapshot_ready(raw_hwnd),
         )
         .ok();
-        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(MaintenanceQueue::default());
+        let rx = tx.clone();
         let Some(output) = self.maintenance_output.take() else {
             return;
         };
@@ -1086,15 +1125,17 @@ impl VeltApp {
                 let mut evaluator = RuleEvaluator::new();
                 let mut last_history_sample = None;
                 let mut history_page = None;
-                while let Ok(command) = rx.recv() {
-                    match command {
+                loop {
+                    match rx.recv() {
                         Maintenance::Shutdown => {
                             history.save();
                             break;
                         }
                         Maintenance::Rules(rules) => {
                             evaluator.update_rules(&rules);
-                            let _ = save_rules(&rules);
+                            let result = save_rules(&rules);
+                            let _ = output.send(MaintenanceResult::RulesSaved(rules, result));
+                            post_snapshot_ready(raw_hwnd);
                         }
                         Maintenance::History(page) => {
                             history_page = Some(page);
@@ -1187,14 +1228,8 @@ impl VeltApp {
         let (update_tx, update_rx) = mpsc::channel();
         let pending_clean = Arc::new(Mutex::new(Vec::new()));
         let clean_in_flight = Arc::new(AtomicBool::new(false));
-        let mut state = AppState::new();
-        state.process_watch = data_dir
-            .map(|dir| {
-                velt_state::ProcessWatchStore::load_from_path(&dir.join("process_watch.bin"))
-            })
-            .unwrap_or_default();
         Self {
-            state,
+            state: AppState::new(),
             shared: SharedSnapshot::new(),
             tab_worker: None,
             detail_worker: None,
@@ -1204,6 +1239,7 @@ impl VeltApp {
             detail_request: None,
             detail_in_flight: false,
             maintenance: None,
+            unsaved_rules: None,
             maintenance_ready,
             maintenance_thread: None,
             maintenance_output: Some(maintenance_output),
@@ -1253,6 +1289,7 @@ impl VeltApp {
             post_first_paint_pending: true,
             window_spy_active: false,
             takeover_pid,
+            data_dir: data_dir.map(std::path::Path::to_owned),
             initial_tab,
             instance_guard,
             update_tx,
@@ -1596,7 +1633,7 @@ impl VeltApp {
             ActiveTab::Performance => {
                 refresh_memory_overview(ui, &self.state);
                 if let Some(tx) = &self.maintenance {
-                    let _ = tx.send(Maintenance::History(ui.page_generation));
+                    tx.send(Maintenance::History(ui.page_generation));
                 }
             }
             ActiveTab::MemoryCleaner => {
@@ -2066,6 +2103,11 @@ impl WindowHandler for VeltApp {
     fn on_create(&mut self, hwnd: HWND, dpi: u32) {
         self.hwnd = Some(hwnd);
         self.dpi = dpi;
+        if !self.prepare_instance(close_and_wait_takeover) {
+            show_message_box("Velt", "暂时无法接管，请稍后重试。", true);
+            force_close_window(hwnd);
+            return;
+        }
         self.pill_shared.borrow_mut().main_hwnd = Some(hwnd);
         let settings_copy = {
             let mut st = self.pill_shared.borrow_mut();
@@ -2228,11 +2270,6 @@ impl WindowHandler for VeltApp {
                 }
             }
         }
-        if let Some(old_pid) = self.takeover_pid.take()
-            && let Some(guard) = close_and_wait_takeover(old_pid)
-        {
-            self.instance_guard = Some(guard);
-        }
         if self.post_first_paint_pending {
             if self.instance_guard.is_some() {
                 velt_core::signal_update_ready();
@@ -2243,6 +2280,9 @@ impl WindowHandler for VeltApp {
     }
 
     fn on_deferred_init(&mut self, hwnd: HWND) {
+        if self.instance_guard.is_none() {
+            return;
+        }
         let pill_cfg = self.pill_shared.borrow().settings.clone();
         if let Some(ui) = &mut self.ui {
             refresh_memory_overview(ui, &self.state);
@@ -2250,8 +2290,7 @@ impl WindowHandler for VeltApp {
             if let Some(latest) = ui.mem_clean_logs.first() {
                 ui.mem_last_freed_bytes = Some(latest.freed_bytes);
             }
-            ui.rules = load_rules();
-            self.rules = ui.rules.clone().into();
+            ui.rules = self.rules.to_vec();
         }
         if pill_cfg.floating_pill_enabled
             && let Some(ph) = self.ensure_pill_created()
@@ -2264,7 +2303,7 @@ impl WindowHandler for VeltApp {
             && !self.rules.is_empty()
             && let Some(tx) = self.pill_shared.borrow().maintenance.as_ref()
         {
-            let _ = tx.send(Maintenance::Snapshot(snap.clone(), self.rules.clone()));
+            tx.send(Maintenance::Snapshot(snap.clone(), self.rules.clone()));
         }
         invalidate(hwnd);
     }
@@ -3464,8 +3503,15 @@ impl WindowHandler for VeltApp {
             }
         }
         while let Ok(result) = self.maintenance_ready.try_recv() {
+            if let MaintenanceResult::RulesSaved(rules, result) = &result {
+                acknowledge_rules(&mut self.unsaved_rules, rules, result);
+            }
             if let Some(ui) = &mut self.ui {
                 match result {
+                    MaintenanceResult::RulesSaved(_, Err(_)) => {
+                        dirty = true;
+                        ui.show_toast("规则未能保存，退出时将重试");
+                    }
                     MaintenanceResult::History(page, points)
                         if ui.active_tab == ActiveTab::Performance
                             && page == ui.page_generation =>
@@ -3546,7 +3592,7 @@ impl WindowHandler for VeltApp {
                 &cpu_spark,
             );
             if let Some(tx) = &self.maintenance {
-                let _ = tx.send(Maintenance::Snapshot(snap.clone(), self.rules.clone()));
+                tx.send(Maintenance::Snapshot(snap.clone(), self.rules.clone()));
             }
             let (auto_thresh, auto_interval, mem_targets) = {
                 let st = self.pill_shared.borrow();
@@ -4090,6 +4136,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn takeover_timeout_never_loads_watch_data_or_starts_workers() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("velt-takeover-{}", std::process::id()));
+        let mut previous = velt_state::ProcessWatchStore::new();
+        previous.toggle_watch("", "before.exe", None, 1000).unwrap();
+        previous.save_to_path(&dir.join("process_watch.bin"))?;
+        let mut app = VeltApp::new_with_data_dir(Some(42), None, None, Some(&dir));
+        assert!(app.state.process_watch.programs.is_empty());
+        assert!(!app.prepare_instance(|pid| {
+            assert_eq!(pid, 42);
+            previous
+                .toggle_watch("", "last-save.exe", None, 1001)
+                .unwrap();
+            previous
+                .save_to_path(&dir.join("process_watch.bin"))
+                .unwrap();
+            None
+        }));
+        assert!(app.state.process_watch.programs.is_empty());
+        assert!(app.rules.is_empty());
+        app.start_workers(0);
+        assert!(app.watch_writer.is_none());
+        assert!(app.maintenance_thread.is_none());
+        drop(app);
+        assert_eq!(
+            velt_state::ProcessWatchStore::load_from_path(&dir.join("process_watch.bin"))
+                .programs
+                .len(),
+            2
+        );
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn memory_overview_freezes_with_sampling_and_list_pause()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut ui = VeltUi::new(96)?;
@@ -4340,14 +4419,15 @@ mod tests {
     #[test]
     fn app_drop_drains_queued_rules_and_joins_maintenance() {
         let mut app = VeltApp::new_with_data_dir(None, None, None, None);
-        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(MaintenanceQueue::default());
+        let rx = tx.clone();
         let (done, completed) = mpsc::channel();
         app.pill_shared.borrow_mut().maintenance = Some(tx.clone());
         app.maintenance = Some(tx.clone());
         app.maintenance_thread = Some(std::thread::spawn(move || {
             let mut writes = 0;
-            while let Ok(command) = rx.recv() {
-                match command {
+            loop {
+                match rx.recv() {
                     Maintenance::Rules(_) => writes += 1,
                     Maintenance::Shutdown => break,
                     _ => {}
@@ -4355,10 +4435,9 @@ mod tests {
             }
             done.send(writes).unwrap();
         }));
-        tx.send(Maintenance::Rules(Vec::new())).unwrap();
-        tx.send(Maintenance::Rules(Vec::new())).unwrap();
+        tx.send(Maintenance::Rules(Arc::from([])));
         drop(app);
-        assert_eq!(completed.try_recv().unwrap(), 2);
+        assert_eq!(completed.try_recv().unwrap(), 1);
     }
 
     #[test]

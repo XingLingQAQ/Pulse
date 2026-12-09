@@ -587,7 +587,7 @@ impl VeltUi {
         let offset = local_utc_offset_secs(now);
         let cache_key = (self.history_points.len(), now / 60, offset);
         if self.heatmap_cache_key != Some(cache_key) {
-            self.heatmap_data = build_30d_heatmap(&self.history_points, now, offset);
+            self.heatmap_data = build_30d_heatmap(&self.history_points, now, local_utc_offset_secs);
             self.heatmap_anomalies = detect_anomalies(&self.history_points);
             self.heatmap_cache_key = Some(cache_key);
         }
@@ -675,7 +675,7 @@ impl VeltUi {
                     rect: cr,
                     action: UiAction::JumpToHistoryRange(
                         cell.bucket_start_secs,
-                        cell.bucket_start_secs + 3600,
+                        cell.bucket_end_secs,
                     ),
                 });
             }
@@ -858,9 +858,10 @@ impl VeltUi {
         // Program selector strip
         let mut cx = px;
         let py = right_r.y + 54.0;
-        for (i, p) in programs.iter().enumerate() {
+        let navigation_width = if programs.len() > 1 { 132.0 } else { 0.0 };
+        for (i, p) in programs.iter().enumerate().skip(prog_idx) {
             let pill_w = (p.name.len() as f32 * 7.5 + 36.0).clamp(88.0, 180.0);
-            if cx + pill_w > px + pw - 86.0 {
+            if cx + pill_w > px + pw - 86.0 - navigation_width {
                 break;
             }
             let pr = Rect::new(cx, py, pill_w, 26.0);
@@ -893,16 +894,35 @@ impl VeltUi {
             cx += pill_w + 6.0;
         }
 
-        if prog.watching {
-            let stop_r = Rect::new(px + pw - 82.0, py, 82.0, 26.0);
+        if programs.len() > 1 {
             self.draw_outline_btn(
-                stop_r,
-                "停止观察",
+                Rect::new(px + pw - 214.0, py, 60.0, 26.0),
+                "上一个",
                 false,
-                true,
-                UiAction::StopWatchProgram(self.watch_program_key.clone()),
+                prog_idx > 0,
+                UiAction::SelectWatchProgram(prog_idx.saturating_sub(1)),
+            );
+            self.draw_outline_btn(
+                Rect::new(px + pw - 148.0, py, 60.0, 26.0),
+                "下一个",
+                false,
+                prog_idx + 1 < programs.len(),
+                UiAction::SelectWatchProgram((prog_idx + 1).min(programs.len() - 1)),
             );
         }
+        let action_r = Rect::new(px + pw - 82.0, py, 82.0, 26.0);
+        let (label, action) = if prog.watching {
+            (
+                "停止观察",
+                UiAction::StopWatchProgram(self.watch_program_key.clone()),
+            )
+        } else {
+            (
+                "移除记录",
+                UiAction::RemoveWatchProgram(self.watch_program_key.clone()),
+            )
+        };
+        self.draw_outline_btn(action_r, label, false, true, action);
 
         let runs = &prog.runs;
         if runs.is_empty() {
@@ -911,7 +931,11 @@ impl VeltUi {
             self.painter
                 .stroke_rounded_rect(empty_r, 12.0, 1.0, t.border);
             self.painter.draw_text(
-                "已开启观察，等待进程启动或下一次采样周期记录实例数据",
+                if prog.watching {
+                    "等待进程启动后记录"
+                } else {
+                    "暂无观察记录，可移除此程序"
+                },
                 empty_r,
                 FontStyle::Small,
                 TextAlign::Center,

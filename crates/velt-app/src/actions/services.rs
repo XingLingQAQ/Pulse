@@ -1,6 +1,6 @@
 use velt_core::{
     CoreError, StartupSource, add_startup_item, delete_service, disconnect_session,
-    is_protected_startup_item, logoff_session, remove_startup_item, restart_service,
+    is_protected_startup_item, logoff_session_for_instance, remove_startup_item, restart_service,
     set_startup_enabled, start_service, stop_service,
 };
 use velt_ui::{UiAction, extract_exe_from_cmd};
@@ -273,22 +273,21 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui
                 && let Some(session) = ui.sessions.iter().find(|s| s.session_id == *sid)
             {
-                let name = std::sync::Arc::from(session.username.as_str());
-                ui.open_logoff_confirm(*sid, name);
+                ui.open_logoff_confirm(session.clone());
             }
         }
         UiAction::ConfirmLogoffSession(sid) => {
-            if !app
+            let Some(session) = app
                 .ui
                 .as_mut()
-                .is_some_and(|ui| ui.take_delete_confirmation(action))
-            {
+                .and_then(|ui| ui.take_logoff_confirmation(*sid))
+            else {
                 return Some(DispatchFlow::Continue);
-            }
+            };
             let sid = *sid;
             let slot = app.pending_services.clone();
             app.run_task(move || {
-                let result = logoff_session(sid);
+                let result = logoff_session_for_instance(&session);
                 if let Ok(mut slot) = slot.lock() {
                     *slot = Some(());
                 }

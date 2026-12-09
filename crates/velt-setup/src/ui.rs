@@ -102,6 +102,13 @@ impl SetupUi {
         }
     }
 
+    pub fn can_close(&self) -> bool {
+        !matches!(
+            self.screen,
+            Screen::InstallProgress | Screen::UninstallProgress
+        )
+    }
+
     pub fn is_uninstall_title(&self) -> bool {
         matches!(
             self.screen,
@@ -863,6 +870,28 @@ fn rect_footer_primary() -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_is_blocked_until_install_or_uninstall_completes() {
+        let mut ui = SetupUi::new(false, Some(r"C:\Velt".into()));
+        for screen in [
+            Screen::InstallConfig,
+            Screen::UninstallConfirm,
+            Screen::InstallDone,
+            Screen::UninstallDone,
+        ] {
+            ui.screen = screen;
+            assert!(ui.can_close());
+        }
+        for screen in [Screen::InstallProgress, Screen::UninstallProgress] {
+            ui.screen = screen;
+            assert!(!ui.can_close());
+            ui.shared_progress.lock().unwrap().error = Some("test failure".into());
+            ui.finish_work();
+            assert!(ui.can_close());
+            assert!(ui.error_text.is_some());
+        }
+    }
 
     #[test]
     fn browse_click_requests_a_dialog_without_entering_a_modal_loop() {

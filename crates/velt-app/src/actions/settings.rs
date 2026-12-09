@@ -708,8 +708,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     });
                     ui.rule_input.clear();
                     app.rules = ui.rules.clone().into();
+                    app.unsaved_rules = Some(app.rules.clone());
                     if let Some(tx) = &app.maintenance {
-                        let _ = tx.send(Maintenance::Rules(ui.rules.clone()));
+                        tx.send(Maintenance::Rules(app.rules.clone()));
                     }
                     ui.show_toast(format!("已添加规则: {pat}"));
                 }
@@ -721,8 +722,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 rule.enabled = !rule.enabled;
                 app.rules = ui.rules.clone().into();
+                app.unsaved_rules = Some(app.rules.clone());
                 if let Some(tx) = &app.maintenance {
-                    let _ = tx.send(Maintenance::Rules(ui.rules.clone()));
+                    tx.send(Maintenance::Rules(app.rules.clone()));
                 }
             }
         }
@@ -732,8 +734,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             {
                 let removed = ui.rules.remove(idx);
                 app.rules = ui.rules.clone().into();
+                app.unsaved_rules = Some(app.rules.clone());
                 if let Some(tx) = &app.maintenance {
-                    let _ = tx.send(Maintenance::Rules(ui.rules.clone()));
+                    tx.send(Maintenance::Rules(app.rules.clone()));
                 }
                 ui.show_toast(format!("已删除规则: {}", removed.process_pattern));
             }

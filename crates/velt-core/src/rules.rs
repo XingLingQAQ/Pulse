@@ -2,9 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     CoreError, PriorityClass, ProcessSample, set_efficiency_mode_for_instance,
@@ -157,6 +156,7 @@ fn extract_json_token<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 pub(crate) fn parse_rules(content: &str) -> Vec<WatchdogRule> {
     let mut rules = Vec::new();
+    let mut ids = HashSet::new();
     for line in content.lines() {
         let trimmed = line.trim();
         if let Some(id) = extract_json_token(trimmed, "last_id").and_then(|s| s.parse::<u64>().ok())
@@ -177,6 +177,9 @@ pub(crate) fn parse_rules(content: &str) -> Vec<WatchdogRule> {
         else {
             continue;
         };
+        if !ids.insert(id) {
+            continue;
+        }
         let enabled = extract_json_token(trimmed, "enabled").is_none_or(|s| s == "true");
         rules.push(WatchdogRule {
             id,
@@ -206,23 +209,7 @@ pub fn save_rules(rules: &[WatchdogRule]) -> Result<(), CoreError> {
 }
 
 fn save_rules_to(path: &Path, rules: &[WatchdogRule]) -> std::io::Result<()> {
-    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
-    let mut file = std::fs::File::create_new(&temp)?;
-    let result = (|| {
-        file.write_all(serialize_rules(rules).as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    crate::atomic_write_file(path, serialize_rules(rules).as_bytes())
 }
 
 #[derive(Default)]
@@ -410,6 +397,26 @@ pub fn parse_palette_command(input: &str) -> PaletteCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_rule_ids_keep_only_the_first_valid_rule() {
+        let rules = [
+            WatchdogRule {
+                id: 77,
+                process_pattern: "one.exe".into(),
+                action: RuleAction::MemoryAlertMb(100),
+                enabled: true,
+            },
+            WatchdogRule {
+                id: 77,
+                process_pattern: "two.exe".into(),
+                action: RuleAction::MemoryAlertMb(200),
+                enabled: false,
+            },
+        ];
+        let decoded = parse_rules(&serialize_rules(&rules));
+        assert_eq!(decoded, rules[..1]);
+    }
     use crate::ProcessGroup;
 
     #[test]

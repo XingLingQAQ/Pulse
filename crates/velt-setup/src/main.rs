@@ -214,13 +214,18 @@ unsafe extern "system" fn wnd_proc(
     // SAFETY: ptr is live on the UI thread; RefCell guards reentrant state access.
     let state_cell = unsafe { &*ptr };
     if msg == WM_CLOSE {
-        if state_cell.try_borrow_mut().is_err() {
-            // SAFETY: Defer destruction until the current UI borrow returns to the message loop.
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        let can_close = match state_cell.try_borrow() {
+            Ok(state) => state.ui.can_close(),
+            Err(_) => {
+                // SAFETY: Defer until the current UI borrow returns to the message loop.
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
             }
-        } else {
-            // SAFETY: No UI borrow survives destruction of the owned window.
+        };
+        if can_close {
+            // SAFETY: No UI borrow survives destruction of the owned, idle window.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }

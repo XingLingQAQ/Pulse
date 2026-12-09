@@ -1,9 +1,11 @@
+//! WTS session enumeration and login-bound actions.
+
 use std::ffi::c_void;
 
 use windows::Win32::System::RemoteDesktop::{
     WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSConnected,
-    WTSDisconnectSession, WTSDisconnected, WTSDomainName, WTSEnumerateSessionsW, WTSFreeMemory,
-    WTSIdle, WTSListen, WTSLogoffSession, WTSQuerySessionInformationW, WTSUserName,
+    WTSDisconnectSession, WTSDisconnected, WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOW, WTSIdle,
+    WTSListen, WTSLogoffSession, WTSQuerySessionInformationW, WTSSessionInfo,
 };
 use windows::core::PWSTR;
 
@@ -44,6 +46,18 @@ pub struct UserSession {
     pub domain: String,
     pub session_name: String,
     pub state: SessionState,
+    pub logon_time: i64,
+}
+
+impl UserSession {
+    /// Unknown logon times cannot authorize a destructive action.
+    pub fn same_login(&self, other: &Self) -> bool {
+        self.logon_time > 0
+            && self.session_id == other.session_id
+            && self.logon_time == other.logon_time
+            && self.username == other.username
+            && self.domain == other.domain
+    }
 }
 
 struct WtsMemory(*mut c_void);
@@ -58,47 +72,34 @@ impl Drop for WtsMemory {
     }
 }
 
-fn read_wide_ptr(ptr: *const u16) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    let mut len = 0usize;
-    // SAFETY: WTS strings are NUL-terminated UTF-16 buffers.
-    unsafe {
-        while *ptr.add(len) != 0 && len < 1024 {
-            len += 1;
-        }
-        decode_utf16_nul(std::slice::from_raw_parts(ptr, len))
-    }
-}
-
-fn query_session_string(
-    session_id: u32,
-    class: windows::Win32::System::RemoteDesktop::WTS_INFO_CLASS,
-) -> String {
+fn query_login(session_id: u32) -> Result<UserSession, CoreError> {
     let mut ptr = PWSTR::null();
     let mut bytes = 0u32;
-    // SAFETY: WTSQuerySessionInformationW allocates a NUL-terminated UTF-16 buffer returned in ptr.
-    let ok = unsafe {
+    // SAFETY: WTS allocates the requested info buffer and writes its size to bytes.
+    unsafe {
         WTSQuerySessionInformationW(
             Some(WTS_CURRENT_SERVER_HANDLE),
             session_id,
-            class,
+            WTSSessionInfo,
             &mut ptr,
             &mut bytes,
         )
-    };
-    if ok.is_err() || ptr.is_null() {
-        return String::new();
     }
+    .map_err(win32_error)?;
     let _guard = WtsMemory(ptr.0.cast::<c_void>());
-    let units = (bytes as usize) / 2;
-    if units == 0 {
-        return String::new();
+    if ptr.is_null() || (bytes as usize) < size_of::<WTSINFOW>() {
+        return Err(CoreError::NotFound);
     }
-    // SAFETY: ptr is valid for `units` u16 elements per WTSQuerySessionInformationW.
-    let slice = unsafe { std::slice::from_raw_parts(ptr.0, units) };
-    decode_utf16_nul(slice)
+    // SAFETY: The WTS-owned buffer contains at least one WTSINFOW and remains live under _guard.
+    let info = unsafe { ptr.0.cast::<WTSINFOW>().read_unaligned() };
+    Ok(UserSession {
+        session_id: info.SessionId,
+        username: decode_utf16_nul(&info.UserName),
+        domain: decode_utf16_nul(&info.Domain),
+        session_name: decode_utf16_nul(&info.WinStationName),
+        state: SessionState::from_raw(info.State),
+        logon_time: info.LogonTime,
+    })
 }
 
 pub fn list_user_sessions() -> Result<Vec<UserSession>, CoreError> {
@@ -115,19 +116,11 @@ pub fn list_user_sessions() -> Result<Vec<UserSession>, CoreError> {
     let infos = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
     let mut sessions = Vec::new();
     for info in infos {
-        let username = query_session_string(info.SessionId, WTSUserName);
-        if username.is_empty() {
-            continue;
+        if let Ok(session) = query_login(info.SessionId)
+            && !session.username.is_empty()
+        {
+            sessions.push(session);
         }
-        let domain = query_session_string(info.SessionId, WTSDomainName);
-        let session_name = read_wide_ptr(info.pWinStationName.0);
-        sessions.push(UserSession {
-            session_id: info.SessionId,
-            username,
-            domain,
-            session_name,
-            state: SessionState::from_raw(info.State),
-        });
     }
     Ok(sessions)
 }
@@ -136,6 +129,15 @@ pub fn disconnect_session(session_id: u32) -> Result<(), CoreError> {
     // SAFETY: WTSDisconnectSession disconnects the specified local WTS session.
     unsafe { WTSDisconnectSession(Some(WTS_CURRENT_SERVER_HANDLE), session_id, false) }
         .map_err(win32_error)
+}
+
+/// Rechecks the confirmed login immediately before requesting logoff.
+pub fn logoff_session_for_instance(expected: &UserSession) -> Result<(), CoreError> {
+    let current = query_login(expected.session_id)?;
+    if !expected.same_login(&current) {
+        return Err(CoreError::NotFound);
+    }
+    logoff_session(expected.session_id)
 }
 
 pub fn logoff_session(session_id: u32) -> Result<(), CoreError> {
@@ -147,6 +149,43 @@ pub fn logoff_session(session_id: u32) -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_identity_rejects_reused_ids_and_unknown_logons() {
+        let original = UserSession {
+            session_id: 7,
+            username: "Example".into(),
+            domain: "HOST".into(),
+            session_name: "Console".into(),
+            state: SessionState::Active,
+            logon_time: 100,
+        };
+        assert!(original.same_login(&original));
+        for changed in [
+            UserSession {
+                username: "Other".into(),
+                ..original.clone()
+            },
+            UserSession {
+                domain: "Other".into(),
+                ..original.clone()
+            },
+            UserSession {
+                logon_time: 200,
+                ..original.clone()
+            },
+            UserSession {
+                logon_time: 0,
+                ..original.clone()
+            },
+            UserSession {
+                session_id: 8,
+                ..original.clone()
+            },
+        ] {
+            assert!(!original.same_login(&changed));
+        }
+    }
 
     #[test]
     fn session_state_maps_correctly() {
