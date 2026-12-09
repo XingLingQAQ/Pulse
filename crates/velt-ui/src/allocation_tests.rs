@@ -298,9 +298,17 @@ fn elevated_autostart_settings_have_zero_allocation_steady_frames()
         let state = AppState::new();
         for elevated in [false, true] {
             ui.is_elevated = elevated;
-            for enabled in [false, true] {
-                ui.elevated_autostart = enabled;
-                ui.launch_at_startup = !enabled;
+            for status in [
+                AutostartState::Enabled,
+                AutostartState::Disabled,
+                AutostartState::Unknown(
+                    "读取启动项失败（0x80070005），请以管理员身份重启后重试".into(),
+                ),
+                AutostartState::Foreign,
+                AutostartState::InvalidConfiguration,
+            ] {
+                ui.elevated_autostart = status.clone();
+                ui.launch_at_startup = status.clone();
                 for (category, action) in [
                     (4, UiAction::ToggleElevatedAutostart),
                     (0, UiAction::ToggleLaunchAtStartup),
@@ -309,13 +317,28 @@ fn elevated_autostart_settings_have_zero_allocation_steady_frames()
                     ui.paint(hwnd, &state);
                     ui.scroll_to_edge(true, 0);
                     assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
-                    let region = ui
+                    let repair = ui
                         .hit_regions
                         .iter()
-                        .find(|r| r.action == action)
-                        .expect("startup switch");
-                    let r = region.rect;
-                    assert_eq!(ui.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5), action);
+                        .find(|r| r.action == UiAction::RepairElevatedAutostartAccess);
+                    assert_eq!(
+                        repair.is_some(),
+                        category == 4 && elevated && status != AutostartState::Foreign,
+                    );
+                    if let Some(repair) = repair {
+                        let r = repair.rect;
+                        assert_eq!(
+                            ui.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5),
+                            UiAction::RepairElevatedAutostartAccess,
+                        );
+                    }
+                    let region = ui.hit_regions.iter().find(|r| r.action == action);
+                    if matches!(status, AutostartState::Unknown(_) | AutostartState::Foreign) {
+                        assert!(region.is_none());
+                    } else {
+                        let r = region.expect("startup switch or repair").rect;
+                        assert_eq!(ui.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5), action);
+                    }
                 }
             }
         }

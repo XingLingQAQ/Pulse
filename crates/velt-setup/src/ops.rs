@@ -492,7 +492,17 @@ fn remove_owned_autostart(exe_path: &Path, name: &str) -> Result<(), String> {
 }
 
 fn set_autostart(enable: bool, exe_path: &Path) -> Result<(), String> {
-    if enable && !crate::autostart_task::is_enabled(exe_path).map_err(|e| e.to_string())? {
+    use crate::autostart_task::TaskStatus;
+    let status = crate::autostart_task::repair_security(exe_path).map_err(|e| e.to_string())?;
+    if enable
+        && matches!(
+            status,
+            TaskStatus::Foreign | TaskStatus::InvalidConfiguration
+        )
+    {
+        return Err("高权限自启存在冲突，请在原安装位置修复或关闭后重试".into());
+    }
+    if enable && status != TaskStatus::Enabled {
         let key = create_reg_key(HKEY_CURRENT_USER, RUN_REG_SUBKEY)?;
         if query_reg_sz_from_key(&key, APP_NAME)?
             .is_some_and(|value| !startup_value_matches(&value, exe_path))
@@ -676,8 +686,14 @@ where
     let velt_exe = dir_path.join("velt.exe");
 
     on_progress(0.15, "正在恢复默认任务管理器与启动项...");
-    crate::autostart_task::remove(&velt_exe)
-        .map_err(|e| format!("无法移除高权限自启动，请以管理员身份重试: {e}"))?;
+    match crate::autostart_task::remove(&velt_exe)
+        .map_err(|e| format!("无法移除高权限自启动，请以管理员身份重试: {e}"))?
+    {
+        crate::autostart_task::RemoveOutcome::Removed
+        | crate::autostart_task::RemoveOutcome::Missing => {}
+        // Preserve another installation's task.
+        crate::autostart_task::RemoveOutcome::Foreign => {}
+    }
     let existing_debugger = query_reg_sz(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger");
     if should_cleanup_ifeo_on_uninstall(existing_debugger.as_deref(), &install_dir) {
         set_ifeo(false, &velt_exe)?;

@@ -163,6 +163,16 @@ pub enum AffinityPreset {
     ECores,
 }
 
+/// Cached startup state; diagnostics are built on refresh, never during painting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutostartState {
+    Enabled,
+    Disabled,
+    Unknown(String),
+    Foreign,
+    InvalidConfiguration,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateStatus {
     #[default]
@@ -355,6 +365,7 @@ pub enum UiAction {
     SetWatchMetric(WatchMetric),
     ToggleLaunchAtStartup,
     ToggleElevatedAutostart,
+    RepairElevatedAutostartAccess,
     ToggleAlwaysOnTop,
     ToggleTrimOnTrayHide,
     ToggleHardwareAcceleration,
@@ -801,8 +812,8 @@ pub struct VeltUi {
     pub dock_to_taskbar: bool,
     pub pill_taskbar_side: u8,
     pub pill_click_through: bool,
-    pub launch_at_startup: bool,
-    pub elevated_autostart: bool,
+    pub launch_at_startup: AutostartState,
+    pub elevated_autostart: AutostartState,
     pub always_on_top: bool,
     pub trim_on_tray_hide: bool,
     pub default_tab: u8,
@@ -1221,8 +1232,8 @@ impl VeltUi {
             dock_to_taskbar: false,
             pill_taskbar_side: 0,
             pill_click_through: false,
-            launch_at_startup: false,
-            elevated_autostart: false,
+            launch_at_startup: AutostartState::Unknown(String::new()),
+            elevated_autostart: AutostartState::Unknown(String::new()),
             always_on_top: false,
             trim_on_tray_hide: true,
             default_tab: 0,

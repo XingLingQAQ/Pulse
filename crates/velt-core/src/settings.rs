@@ -329,21 +329,20 @@ fn startup_command_matches(command: &str, exe: &std::path::Path) -> bool {
     .any(|expected| command.eq_ignore_ascii_case(expected))
 }
 
-pub fn is_run_at_startup() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let Ok(Some(key)) = RegistryKey::open(HKEY_CURRENT_USER, RUN_KEY, KEY_QUERY_VALUE) else {
-        return false;
+/// Missing entries are off; registry and executable-path failures remain errors.
+pub fn is_run_at_startup() -> Result<bool, CoreError> {
+    let exe = std::env::current_exe().map_err(io_error)?;
+    let Some(key) = RegistryKey::open(HKEY_CURRENT_USER, RUN_KEY, KEY_QUERY_VALUE)? else {
+        return Ok(false);
     };
     for value_name in ["Velt", "Pulse"] {
-        if let Ok(Some((REG_SZ, data))) = key.value(value_name)
+        if let Some((REG_SZ, data)) = key.value(value_name)?
             && startup_command_matches(&decode_string(&data), &exe)
         {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 pub fn set_run_at_startup(enable: bool) -> Result<(), CoreError> {

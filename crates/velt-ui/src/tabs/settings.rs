@@ -128,6 +128,92 @@ impl VeltUi {
         self.draw_setting_row_switch(row, title, desc, on, action);
     }
 
+    fn draw_autostart_setting(&mut self, page: &mut Rect, elevated: bool) {
+        let (title, desc, state, action) = if elevated {
+            (
+                "以管理员身份开机自启",
+                "替代普通自启；登录后不再询问管理员权限",
+                &self.elevated_autostart,
+                UiAction::ToggleElevatedAutostart,
+            )
+        } else {
+            (
+                "开机自启动",
+                "登录 Windows 后以普通权限启动",
+                &self.launch_at_startup,
+                UiAction::ToggleLaunchAtStartup,
+            )
+        };
+        let (status, desc) = match state {
+            AutostartState::Enabled => ("已开启", desc),
+            AutostartState::Disabled => ("已关闭", desc),
+            AutostartState::Unknown(detail) => (
+                "状态未知",
+                if detail.is_empty() {
+                    "请重新打开设置后重试"
+                } else {
+                    detail.as_str()
+                },
+            ),
+            AutostartState::Foreign => ("冲突", "另一位置或账户正在使用此启动项，请先在那里关闭"),
+            AutostartState::InvalidConfiguration => (
+                "修复",
+                if self.is_elevated {
+                    "启动设置异常，点击修复后重新开启"
+                } else {
+                    "启动设置异常，请以管理员身份重启后修复"
+                },
+            ),
+        };
+        let known = matches!(state, AutostartState::Enabled | AutostartState::Disabled);
+        let enabled = matches!(state, AutostartState::Enabled);
+        let repairable = matches!(state, AutostartState::InvalidConfiguration);
+        let row = self.settings_card(page, 58.0);
+        self.painter.draw_text(
+            title,
+            Rect::new(row.x + 16.0, row.y + 10.0, row.w - 156.0, 18.0),
+            FontStyle::BodyMedium,
+            TextAlign::Left,
+            self.theme.text_1,
+        );
+        self.painter.draw_text(
+            desc,
+            Rect::new(row.x + 16.0, row.y + 30.0, row.w - 32.0, 18.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            self.theme.text_2,
+        );
+        let label = Rect::new(
+            row.x + row.w - if known { 126.0 } else { 96.0 },
+            row.y + 8.0,
+            80.0,
+            22.0,
+        );
+        self.painter.draw_text(
+            status,
+            label,
+            FontStyle::Small,
+            TextAlign::Right,
+            if repairable {
+                self.theme.accent
+            } else {
+                self.theme.text_2
+            },
+        );
+        if known {
+            self.draw_pill_switch(
+                Rect::new(row.x + row.w - 48.0, row.y + 10.0, 32.0, 18.0),
+                enabled,
+                action,
+            );
+        } else if repairable {
+            self.hit_regions.push(HitRegion {
+                rect: label,
+                action,
+            });
+        }
+    }
+
     fn settings_segment(
         &mut self,
         page: &mut Rect,
@@ -231,13 +317,7 @@ impl VeltUi {
         );
         page.y += GROUP_GAP;
         self.settings_heading(page, "登录后启动");
-        self.settings_switch(
-            page,
-            "开机自启动",
-            "登录 Windows 后以普通权限启动",
-            self.launch_at_startup,
-            UiAction::ToggleLaunchAtStartup,
-        );
+        self.draw_autostart_setting(page, false);
     }
 
     fn draw_appearance_settings(&mut self, page: &mut Rect) {
@@ -713,13 +793,16 @@ impl VeltUi {
         self.label_buf = label;
         page.y += GROUP_GAP;
         self.settings_heading(page, "系统集成");
-        self.settings_switch(
-            page,
-            "以管理员身份开机自启",
-            "替代普通自启；登录后不再询问管理员权限",
-            self.elevated_autostart,
-            UiAction::ToggleElevatedAutostart,
-        );
+        self.draw_autostart_setting(page, true);
+        if self.is_elevated && self.elevated_autostart != AutostartState::Foreign {
+            self.settings_button(
+                page,
+                "自启访问权限",
+                "修复后，无需管理员权限也能查看自启状态",
+                "修复权限",
+                UiAction::RepairElevatedAutostartAccess,
+            );
+        }
         self.settings_switch(
             page,
             "设为默认任务管理器",

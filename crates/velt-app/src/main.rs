@@ -23,15 +23,14 @@ use velt_core::{
     clean_system_memory_with_targets, download_and_apply_update, extract_exe_icon,
     find_lockers_for_paths, flush_dns_cache, inspect_process, inspect_process_for_instance,
     inspect_process_handles_for_instance, inspect_process_modules_for_instance,
-    inspect_process_threads_for_instance, is_elevated, is_run_at_startup, is_taskmgr_replaced,
-    list_listening_ports, list_services, list_startup_items, list_user_sessions,
-    load_clean_history, load_rules, normalize_lock_path, now_unix_secs, parse_lock_paths,
-    parse_palette_command, parse_physical_drive_index, query_disk_smart_health,
-    query_memory_overview, restart_service, resume_process_for_instance, save_clean_history,
-    save_rules, save_settings, set_taskmgr_replacement, start_service, stop_service,
-    suspend_process_for_instance, sync_taskmgr_replacement_if_needed,
-    terminate_process_for_instance, top5_from_processes, trim_current_working_set,
-    verify_process_trust,
+    inspect_process_threads_for_instance, is_elevated, is_taskmgr_replaced, list_listening_ports,
+    list_services, list_startup_items, list_user_sessions, load_clean_history, load_rules,
+    normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
+    parse_physical_drive_index, query_disk_smart_health, query_memory_overview, restart_service,
+    resume_process_for_instance, save_clean_history, save_rules, save_settings,
+    set_taskmgr_replacement, start_service, stop_service, suspend_process_for_instance,
+    sync_taskmgr_replacement_if_needed, terminate_process_for_instance, top5_from_processes,
+    trim_current_working_set, verify_process_trust,
 };
 use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, ViewMode};
 use velt_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
@@ -1587,6 +1586,8 @@ impl VeltApp {
     }
 
     fn select_tab(&mut self, tab: ActiveTab) {
+        let entering_settings =
+            tab == ActiveTab::Settings && self.ui.as_ref().is_some_and(|ui| ui.active_tab != tab);
         if let Some(ui) = &mut self.ui {
             if ui.active_tab != tab {
                 ui.trigger_tab_fade();
@@ -1610,6 +1611,9 @@ impl VeltApp {
         }
         if tab != ActiveTab::Processes {
             self.state.set_ctrl_frozen(false);
+        }
+        if entering_settings {
+            self.refresh_autostart_settings();
         }
         self.refresh_tab_data();
         self.sync_port_collection();
@@ -2125,12 +2129,6 @@ impl WindowHandler for VeltApp {
             st.theme = Theme::with_custom_accent(mode, accent, st.settings.custom_accent_hex);
             st.settings.clone()
         };
-        let startup_on = is_run_at_startup();
-        let elevated_autostart = std::env::current_exe()
-            .ok()
-            .and_then(|exe| velt_core::autostart_task::is_enabled(&exe).ok())
-            .unwrap_or(false);
-        self.pill_shared.borrow_mut().settings.launch_at_startup = startup_on;
         if settings_copy.always_on_top {
             set_window_topmost(hwnd, true);
         }
@@ -2179,8 +2177,6 @@ impl WindowHandler for VeltApp {
                 ui.default_tab = settings_copy.default_tab;
                 ui.tray_icon_style = settings_copy.tray_icon_style;
                 ui.is_maximized = is_window_maximized(hwnd);
-                ui.launch_at_startup = startup_on;
-                ui.elevated_autostart = elevated_autostart;
                 ui.floating_pill_enabled = settings_copy.floating_pill_enabled;
                 ui.floating_pill_style = settings_copy.floating_pill_style;
                 ui.floating_pill_opacity = settings_copy.floating_pill_opacity;
@@ -2211,6 +2207,7 @@ impl WindowHandler for VeltApp {
                     self.last_interval_clean = Some(std::time::Instant::now());
                 }
                 self.ui = Some(ui);
+                self.refresh_autostart_settings();
             }
             Err(_) => {
                 if is_taskmgr_replaced() {

@@ -1,9 +1,10 @@
+use velt_core::autostart_task::{RemoveOutcome, TaskStatus};
 use velt_core::{
     CloseBehavior, CoreError, TaskbarDockSide, WatchdogRule, is_run_at_startup,
     is_taskmgr_replaced, save_settings, set_run_at_startup, set_taskmgr_replacement,
 };
 use velt_ui::theme::{AccentColor, Theme, ThemeMode};
-use velt_ui::{UiAction, UpdateStatus};
+use velt_ui::{AutostartState, UiAction, UpdateStatus};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
 
@@ -32,62 +33,135 @@ fn apply_autostart_toggle<E>(
     Ok(())
 }
 
-fn change_autostart(app: &mut VeltApp, elevated: bool) {
-    let message = (|| -> Result<&'static str, &'static str> {
-        let exe = std::env::current_exe().map_err(|_| "无法获取程序位置，请重新启动后重试")?;
+fn normal_startup_error(action: &str, error: CoreError) -> String {
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND, WIN32_ERROR,
+    };
+    let code = match error {
+        CoreError::Win32(code) => WIN32_ERROR(code).to_hresult(),
+        CoreError::AccessDenied => ERROR_ACCESS_DENIED.to_hresult(),
+        CoreError::NotFound => ERROR_NOT_FOUND.to_hresult(),
+        CoreError::NtStatus(code) => windows::core::HRESULT(code),
+    };
+    let hint = if code == ERROR_ALREADY_EXISTS.to_hresult() {
+        "另一位置的 Velt 正在使用此设置，请先在那里关闭"
+    } else if code == ERROR_ACCESS_DENIED.to_hresult() {
+        "请检查账户权限后重试"
+    } else {
+        "请重新打开设置后重试"
+    };
+    format!("{action}失败（0x{:08X}），{hint}", code.0 as u32)
+}
+
+fn elevated_startup_error(error: velt_core::autostart_task::TaskQueryError) -> String {
+    let hint = if error.code == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult() {
+        "另一位置或账户正在使用此启动项，请先在那里关闭"
+    } else if error.code == windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult() {
+        "请以管理员身份重启后重试"
+    } else {
+        "请重新打开设置后重试"
+    };
+    format!("{error}，{hint}")
+}
+
+fn query_elevated_startup() -> Result<TaskStatus, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("无法获取程序位置，请重新启动后重试（{e}）"))?;
+    velt_core::autostart_task::query(&exe).map_err(elevated_startup_error)
+}
+
+impl VeltApp {
+    pub(crate) fn refresh_autostart_settings(&mut self) {
         let normal = is_run_at_startup();
-        let high = velt_core::autostart_task::is_enabled(&exe)
-            .map_err(|_| "无法读取高权限自启设置，请稍后重试")?;
-        let enable = if elevated { !high } else { !normal };
-        if (elevated || enable && high) && !velt_core::is_elevated() {
-            return Err("请先点击“以管理员身份重启”，再更改高权限自启");
+        let high = query_elevated_startup();
+        if let Ok(enabled) = &normal {
+            self.pill_shared.borrow_mut().settings.launch_at_startup = *enabled;
+        }
+        if let Some(ui) = &mut self.ui {
+            ui.launch_at_startup = match normal {
+                Ok(true) => AutostartState::Enabled,
+                Ok(false) => AutostartState::Disabled,
+                Err(error) => AutostartState::Unknown(normal_startup_error("读取普通自启", error)),
+            };
+            ui.elevated_autostart = match high {
+                Ok(TaskStatus::Enabled) => AutostartState::Enabled,
+                Ok(TaskStatus::Missing | TaskStatus::Disabled) => AutostartState::Disabled,
+                Ok(TaskStatus::Foreign) => AutostartState::Foreign,
+                Ok(TaskStatus::InvalidConfiguration) => AutostartState::InvalidConfiguration,
+                Err(error) => AutostartState::Unknown(error),
+            };
+        }
+    }
+}
+
+fn autostart_toggle_plan(
+    elevated: bool,
+    normal: impl FnOnce() -> Result<bool, String>,
+    high: impl FnOnce() -> Result<TaskStatus, String>,
+) -> Result<(bool, bool), String> {
+    if !elevated {
+        if normal()? {
+            return Ok((false, false));
+        }
+        return match high()? {
+            TaskStatus::Enabled => Ok((true, true)),
+            TaskStatus::Missing | TaskStatus::Disabled => Ok((true, false)),
+            TaskStatus::Foreign => Err("另一位置或账户正在使用高权限自启，请先在那里关闭".into()),
+            TaskStatus::InvalidConfiguration => {
+                Err("高权限自启设置异常，请先修复或关闭后再试".into())
+            }
+        };
+    }
+    match high()? {
+        TaskStatus::Enabled => Ok((false, false)),
+        TaskStatus::Foreign => Err("另一位置或账户正在使用高权限自启，请先在那里关闭".into()),
+        TaskStatus::Missing | TaskStatus::Disabled | TaskStatus::InvalidConfiguration => {
+            Ok((true, normal()?))
+        }
+    }
+}
+
+fn change_autostart(app: &mut VeltApp, elevated: bool) {
+    let message = (|| -> Result<String, String> {
+        let (enable, other_enabled) = autostart_toggle_plan(
+            elevated,
+            || is_run_at_startup().map_err(|e| normal_startup_error("读取普通自启", e)),
+            query_elevated_startup,
+        )?;
+        if (elevated || enable && other_enabled) && !velt_core::is_elevated() {
+            return Err("请先点击“以管理员身份重启”，再更改高权限自启".into());
         }
         let set_normal = |enabled| {
-            set_run_at_startup(enabled)
-                .map_err(|_| "无法更改普通自启动，请检查是否有其他位置的 Velt 正在使用此设置")
+            set_run_at_startup(enabled).map_err(|e| normal_startup_error("更改普通自启", e))
         };
         let set_high = |enabled| {
-            let result = if enabled {
-                velt_core::autostart_task::enable(&exe)
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("无法获取程序位置，请重新启动后重试（{e}）"))?;
+            if enabled {
+                velt_core::autostart_task::enable(&exe).map_err(elevated_startup_error)
             } else {
-                velt_core::autostart_task::remove(&exe)
-            };
-            result.map_err(|e| {
-                if e.code() == windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult() {
-                    "请以管理员身份重启后，再更改高权限自启"
-                } else if e.code() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult()
-                {
-                    "另一位置的 Velt 已启用高权限自启，请先在那里关闭"
-                } else {
-                    "无法更改高权限自启，请检查 Windows 任务计划程序是否可用"
+                match velt_core::autostart_task::remove(&exe).map_err(elevated_startup_error)? {
+                    RemoveOutcome::Removed | RemoveOutcome::Missing => Ok(()),
+                    RemoveOutcome::Foreign => {
+                        Err("启动项已属于另一位置或账户，未作更改，请重新打开设置".into())
+                    }
                 }
-            })
-        };
-        let result = if elevated {
-            apply_autostart_toggle(enable, normal, set_high, set_normal)
-        } else {
-            apply_autostart_toggle(enable, high, set_normal, set_high)
-        };
-        let normal = is_run_at_startup();
-        {
-            let mut shared = app.pill_shared.borrow_mut();
-            shared.settings.launch_at_startup = normal;
-            let _ = save_settings(&shared.settings);
-        }
-        if let Some(ui) = &mut app.ui {
-            ui.launch_at_startup = normal;
-            if let Ok(high) = velt_core::autostart_task::is_enabled(&exe) {
-                ui.elevated_autostart = high;
             }
+        };
+        if elevated {
+            apply_autostart_toggle(enable, other_enabled, set_high, set_normal)?;
+        } else {
+            apply_autostart_toggle(enable, other_enabled, set_normal, set_high)?;
         }
-        result?;
         Ok(match (elevated, enable) {
             (true, true) => "已开启高权限自启，普通自启已关闭",
             (true, false) => "已关闭高权限自启",
             (false, true) => "已开启普通自启动",
             (false, false) => "已关闭普通自启动",
-        })
+        }
+        .into())
     })();
+    app.refresh_autostart_settings();
     if let Some(ui) = &mut app.ui {
         ui.show_toast(message.unwrap_or_else(|message| message));
     }
@@ -613,6 +687,27 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::ToggleLaunchAtStartup | UiAction::ToggleElevatedAutostart => {
             change_autostart(app, matches!(action, UiAction::ToggleElevatedAutostart));
         }
+        UiAction::RepairElevatedAutostartAccess => {
+            let result = (|| -> Result<&'static str, String> {
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("无法获取程序位置，请重新启动后重试（{e}）"))?;
+                match velt_core::autostart_task::repair_security(&exe)
+                    .map_err(elevated_startup_error)?
+                {
+                    TaskStatus::Enabled | TaskStatus::Disabled => Ok("已修复自启访问权限"),
+                    TaskStatus::Missing => Ok("尚未开启高权限自启，无需修复"),
+                    TaskStatus::Foreign => Err("另一位置或账户正在使用此启动项，未作更改".into()),
+                    TaskStatus::InvalidConfiguration => Ok("访问权限已修复，启动设置仍需修复"),
+                }
+            })();
+            app.refresh_autostart_settings();
+            if let Some(ui) = &mut app.ui {
+                match result {
+                    Ok(message) => ui.show_toast(message),
+                    Err(error) => ui.show_toast(error),
+                }
+            }
+        }
         UiAction::ToggleCpuUseUtility => {
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
@@ -884,8 +979,77 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::apply_autostart_toggle;
+    use super::{apply_autostart_toggle, autostart_toggle_plan, normal_startup_error};
     use std::cell::RefCell;
+    use velt_core::{CoreError, autostart_task::TaskStatus};
+
+    #[test]
+    fn disabling_normal_startup_never_queries_elevated_startup() {
+        assert_eq!(
+            autostart_toggle_plan(false, || Ok(true), || panic!("must not query scheduler")),
+            Ok((false, false)),
+        );
+    }
+
+    #[test]
+    fn enabling_normal_startup_requires_a_known_nonconflicting_elevated_state() {
+        assert_eq!(
+            autostart_toggle_plan(
+                false,
+                || Ok(false),
+                || Err("query failed 0x80070005".into())
+            ),
+            Err("query failed 0x80070005".into()),
+        );
+        for status in [TaskStatus::Foreign, TaskStatus::InvalidConfiguration] {
+            assert!(autostart_toggle_plan(false, || Ok(false), || Ok(status)).is_err());
+        }
+        for status in [TaskStatus::Missing, TaskStatus::Disabled] {
+            assert_eq!(
+                autostart_toggle_plan(false, || Ok(false), || Ok(status)),
+                Ok((true, false))
+            );
+        }
+        assert_eq!(
+            autostart_toggle_plan(false, || Ok(false), || Ok(TaskStatus::Enabled)),
+            Ok((true, true)),
+        );
+    }
+
+    #[test]
+    fn elevated_toggle_reads_normal_state_only_before_enabling_or_repairing() {
+        assert_eq!(
+            autostart_toggle_plan(
+                true,
+                || panic!("must not query registry"),
+                || Ok(TaskStatus::Enabled)
+            ),
+            Ok((false, false)),
+        );
+        for status in [
+            TaskStatus::Missing,
+            TaskStatus::Disabled,
+            TaskStatus::InvalidConfiguration,
+        ] {
+            assert_eq!(
+                autostart_toggle_plan(true, || Ok(true), || Ok(status)),
+                Ok((true, true))
+            );
+            assert_eq!(
+                autostart_toggle_plan(true, || Err("registry denied".into()), || Ok(status)),
+                Err("registry denied".into()),
+            );
+        }
+        assert!(autostart_toggle_plan(true, || Ok(false), || Ok(TaskStatus::Foreign)).is_err());
+    }
+
+    #[test]
+    fn startup_diagnostics_retain_registry_error_codes() {
+        assert!(
+            normal_startup_error("读取普通自启", CoreError::AccessDenied).contains("0x80070005")
+        );
+        assert!(normal_startup_error("读取普通自启", CoreError::Win32(87)).contains("0x80070057"));
+    }
 
     #[test]
     fn autostart_switch_disables_other_before_enabling_target() {
