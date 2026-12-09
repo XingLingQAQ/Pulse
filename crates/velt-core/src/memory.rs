@@ -428,18 +428,26 @@ fn mode_label(mode: MemoryCleanMode) -> &'static str {
 }
 
 pub fn format_freed_bytes(bytes: u64) -> String {
+    let mut out = String::new();
+    write_freed_bytes(&mut out, bytes);
+    out
+}
+
+/// Appends a memory size without allocating an intermediate string.
+pub fn write_freed_bytes(out: &mut String, bytes: u64) {
+    use std::fmt::Write;
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     const KB: f64 = 1024.0;
     let b = bytes as f64;
     if b >= GB {
-        format!("{:.2} GB", b / GB)
+        let _ = write!(out, "{:.2} GB", b / GB);
     } else if b >= MB {
-        format!("{:.0} MB", b / MB)
+        let _ = write!(out, "{:.0} MB", b / MB);
     } else if b >= KB {
-        format!("{:.0} KB", b / KB)
+        let _ = write!(out, "{:.0} KB", b / KB);
     } else {
-        format!("{bytes} B")
+        let _ = write!(out, "{bytes} B");
     }
 }
 

@@ -236,6 +236,7 @@ pub struct FloatingPillView {
     anim_init: bool,
     pulse_phase: f32,
     text_buf: String,
+    dpi: u32,
 }
 
 impl FloatingPillView {
@@ -252,10 +253,16 @@ impl FloatingPillView {
             anim_init: false,
             pulse_phase: 0.0,
             text_buf: String::with_capacity(96),
+            dpi: dpi.max(96),
         })
     }
 
     pub fn set_dpi(&mut self, dpi: u32) {
+        let dpi = dpi.max(96);
+        if self.dpi == dpi {
+            return;
+        }
+        self.dpi = dpi;
         self.painter.set_dpi(dpi);
     }
 

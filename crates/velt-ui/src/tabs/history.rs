@@ -3,7 +3,10 @@
 use crate::painter::{ChartColors, FontStyle, Rect, TextAlign};
 use crate::theme::{MetricKind, ThemeMode};
 use crate::*;
-use velt_core::{format_unix_local, local_utc_offset_secs, now_unix_secs, summarize_history};
+use velt_core::{
+    format_unix_local, format_unix_local_into, local_utc_offset_secs, now_unix_secs,
+    summarize_history,
+};
 use velt_state::{
     AnomalyKind, AppState, HEATMAP_DAYS, HOURS_PER_DAY, build_30d_heatmap, detect_anomalies,
 };
@@ -97,7 +100,13 @@ impl VeltUi {
         let t = self.theme;
         let overlay_open = self.any_overlay_open();
 
-        // Top header: title on left, view-mode switcher on right
+        let panel_clip = right_r;
+        let hit_start = self.hit_regions.len();
+        let dbl_start = self.dbl_regions.len();
+        let rclick_start = self.rclick_regions.len();
+        let _clip = self.painter.push_clip(right_r);
+        let stacked_header = pw < 360.0;
+        // Keep the view switch below the title on narrow panels.
         let view_items = [
             ("系统历史", HistoryViewMode::System),
             ("30 天热力图", HistoryViewMode::Heatmap30d),
@@ -105,11 +114,11 @@ impl VeltUi {
         ];
         let v_pad = 3.0;
         let v_gap = 2.0;
-        let v_w = 78.0;
+        let v_w = ((pw - 10.0) / 3.0).min(78.0);
         let view_track_w = v_w * 3.0 + v_gap * 2.0 + v_pad * 2.0;
         let view_track_r = Rect::new(
             (px + pw - view_track_w).round(),
-            (right_r.y + 18.0).round(),
+            (right_r.y + if stacked_header { 48.0 } else { 18.0 }).round(),
             view_track_w,
             28.0,
         );
@@ -155,6 +164,21 @@ impl VeltUi {
             });
         }
 
+        let right_r = if stacked_header {
+            Rect::new(right_r.x, right_r.y + 32.0, right_r.w, right_r.h - 32.0)
+        } else {
+            right_r
+        };
+        let body_clip = Rect::new(
+            right_r.x,
+            right_r.y + 50.0,
+            right_r.w,
+            (right_r.h - 50.0).max(0.0),
+        );
+        let body_hits = self.hit_regions.len();
+        let body_dbl = self.dbl_regions.len();
+        let body_rclick = self.rclick_regions.len();
+        let _body_clip = self.painter.push_clip(body_clip);
         match self.history_view_mode {
             HistoryViewMode::System => self.draw_history_system(right_r, px, pw, overlay_open),
             HistoryViewMode::Heatmap30d => self.draw_history_heatmap(right_r, px, pw, overlay_open),
@@ -162,6 +186,9 @@ impl VeltUi {
                 self.draw_history_watch(right_r, px, pw, overlay_open, state);
             }
         }
+        drop(_body_clip);
+        self.clip_regions_since(body_hits, body_dbl, body_rclick, body_clip);
+        self.clip_regions_since(hit_start, dbl_start, rclick_start, panel_clip);
     }
 
     fn draw_history_system(&mut self, right_r: Rect, px: f32, pw: f32, overlay_open: bool) {
@@ -169,8 +196,44 @@ impl VeltUi {
         let seg1_w = 64.0;
         let seg2_w = 56.0;
         let track_w = seg1_w + seg2_w + 8.0;
-        let seg_y = (right_r.y + 52.0).round();
-        let track_r = Rect::new((px + pw - track_w).round(), seg_y, track_w, 28.0);
+        let narrow = pw < 570.0;
+        let controls_h = if pw < 354.0 {
+            112.0
+        } else if narrow {
+            80.0
+        } else {
+            48.0
+        };
+        let top_cols = ((pw + 8.0) / 98.0).floor().clamp(1.0, 5.0) as usize;
+        let top_rows = 5usize.div_ceil(top_cols);
+        let required_h =
+            52.0 + controls_h + 120.0 + 14.0 + 58.0 + 14.0 + 20.0 + top_rows as f32 * 50.0 + 12.0;
+        let viewport = Rect::new(
+            right_r.x,
+            right_r.y + 50.0,
+            right_r.w,
+            (right_r.h - 50.0).max(1.0),
+        );
+        self.list_scroll.viewport = viewport;
+        self.list_scroll.content_h = (required_h - 50.0).max(viewport.h);
+        self.clamp_list_scroll(viewport.h, self.list_scroll.content_h);
+        let right_r = Rect::new(
+            right_r.x,
+            right_r.y - self.list_scroll.offset,
+            right_r.w,
+            right_r.h.max(required_h),
+        );
+        let seg_y = (right_r.y + 52.0 + if narrow { 32.0 } else { 0.0 }).round();
+        let track_r = Rect::new(
+            if pw < 354.0 {
+                px
+            } else {
+                (px + pw - track_w).round()
+            },
+            seg_y + if pw < 354.0 { 34.0 } else { 0.0 },
+            track_w,
+            28.0,
+        );
 
         let metric_items = [
             ("CPU", HistoryMetric::Cpu),
@@ -183,7 +246,11 @@ impl VeltUi {
         let m_seg_w = 48.0;
         let metric_track_w = m_seg_w * 4.0 + seg_gap * 3.0 + seg_pad * 2.0;
         let metric_track_r = Rect::new(
-            (track_r.x - metric_track_w - 10.0).round(),
+            if narrow {
+                px
+            } else {
+                (track_r.x - metric_track_w - 10.0).round()
+            },
             seg_y,
             metric_track_w,
             28.0,
@@ -192,8 +259,20 @@ impl VeltUi {
         let reset_w = 72.0;
         if self.history_zoom_range.is_some() {
             let reset_r = Rect::new(
-                (metric_track_r.x - reset_w - 10.0).round(),
-                seg_y,
+                if pw < 354.0 {
+                    px + track_w + 10.0
+                } else if narrow {
+                    px + pw - reset_w
+                } else {
+                    (metric_track_r.x - reset_w - 10.0).round()
+                },
+                if pw < 354.0 {
+                    track_r.y
+                } else if narrow {
+                    right_r.y + 52.0
+                } else {
+                    seg_y
+                },
                 reset_w,
                 28.0,
             );
@@ -255,14 +334,23 @@ impl VeltUi {
         }
 
         let pts_len = self.history_end.saturating_sub(self.history_start);
-        let sub_w = (metric_track_r.x
-            - px
-            - if self.history_zoom_range.is_some() {
-                reset_w + 22.0
+        let sub_w = if narrow {
+            (pw - if self.history_zoom_range.is_some() && pw >= 354.0 {
+                82.0
             } else {
-                12.0
+                0.0
             })
-        .max(80.0);
+            .max(1.0)
+        } else {
+            (metric_track_r.x
+                - px
+                - if self.history_zoom_range.is_some() {
+                    reset_w + 22.0
+                } else {
+                    12.0
+                })
+            .max(80.0)
+        };
         if history_changed {
             if let Some((zs, ze)) = self.history_zoom_range {
                 let s_str = format_unix_local(zs);
@@ -285,7 +373,16 @@ impl VeltUi {
         }
         self.painter.draw_text(
             &self.history_range_text,
-            Rect::new(px, seg_y + 6.0, sub_w, 16.0),
+            Rect::new(
+                px,
+                if narrow {
+                    right_r.y + 54.0
+                } else {
+                    seg_y + 6.0
+                },
+                sub_w,
+                16.0,
+            ),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
@@ -335,10 +432,10 @@ impl VeltUi {
             UiAction::SetHistoryWindow7d(true),
         );
 
-        let chart_y = right_r.y + 90.0;
-        let chart_h = (right_r.h - 90.0 - 160.0).clamp(140.0, 310.0);
+        let chart_y = right_r.y + 52.0 + controls_h;
+        let chart_h = (right_r.h - (chart_y - right_r.y) - 130.0 - top_rows as f32 * 50.0)
+            .clamp(120.0, 310.0);
         let chart_r = Rect::new(px, chart_y, pw, chart_h);
-        self.list_scroll.viewport = chart_r;
         self.painter.fill_rounded_rect(chart_r, 12.0, t.panel);
         self.painter
             .stroke_rounded_rect(chart_r, 12.0, 1.0, t.border);
@@ -357,7 +454,7 @@ impl VeltUi {
                 if self.history_zoom_range.is_some() {
                     "当前缩放时段内暂无记录，可滚轮缩小或点击「回到最新」"
                 } else {
-                    "每 60 秒自动记录一条资源快照（持久化至 %APPDATA%\\Velt\\history.bin）"
+                    "每分钟自动记录一次资源使用情况"
                 },
                 chart_r,
                 FontStyle::Small,
@@ -425,7 +522,10 @@ impl VeltUi {
             action: UiAction::TogglePinHistoryPoint,
         });
 
-        let hover_idx = if !overlay_open && plot_r.contains(self.hover_pos.0, self.hover_pos.1) {
+        let hover_idx = if !overlay_open
+            && viewport.contains(self.hover_pos.0, self.hover_pos.1)
+            && plot_r.contains(self.hover_pos.0, self.hover_pos.1)
+        {
             self.history_index_at(self.hover_pos.0)
         } else {
             None
@@ -559,9 +659,18 @@ impl VeltUi {
         );
 
         let pill_y = top_y + 20.0;
-        let card_w = ((pw - 32.0) / 5.0).max(70.0);
+        let card_w = (pw - (top_cols - 1) as f32 * 8.0) / top_cols as f32;
         for (i, (title, sub)) in self.history_top_text.iter().enumerate() {
-            let tr = Rect::new(px + i as f32 * (card_w + 8.0), pill_y, card_w, 42.0);
+            let tr = Rect::new(
+                px + (i % top_cols) as f32 * (card_w + 8.0),
+                pill_y + (i / top_cols) as f32 * 50.0,
+                card_w,
+                42.0,
+            );
+            #[cfg(test)]
+            {
+                self.history_top_rects[i] = tr;
+            }
             self.painter.fill_rounded_rect(tr, 8.0, t.panel);
             self.painter.stroke_rounded_rect(tr, 8.0, 1.0, t.border);
             self.painter.draw_text(
@@ -596,7 +705,7 @@ impl VeltUi {
         let summary_txt = format_text(
             &mut buf,
             format_args!(
-                "近 30 天按小时负载矩阵 · 活跃 {} 天 / {} 小时 · 识别 {} 条异常事件",
+                "近 30 天每小时资源使用情况 · 活跃 {} 天 / {} 小时 · {} 条异常事件",
                 self.heatmap_data.active_days,
                 self.heatmap_data.active_hours,
                 self.heatmap_anomalies.len()
@@ -624,7 +733,7 @@ impl VeltUi {
         let grid_h = 176.0;
         let cell_gap = 2.0;
         let cell_w =
-            ((grid_w - cell_gap * (HEATMAP_DAYS as f32 - 1.0)) / HEATMAP_DAYS as f32).max(4.0);
+            ((grid_w - cell_gap * (HEATMAP_DAYS as f32 - 1.0)) / HEATMAP_DAYS as f32).max(1.0);
         let cell_h =
             ((grid_h - cell_gap * (HOURS_PER_DAY as f32 - 1.0)) / HOURS_PER_DAY as f32).max(4.0);
 
@@ -643,12 +752,14 @@ impl VeltUi {
             self.label_buf = hbuf;
         }
 
+        self.heatmap_cells.clear();
         let mut hovered_cell = None;
         let base_accent = t.metric_color(MetricKind::Cpu);
         for cell in &self.heatmap_data.cells {
             let cx = grid_x + f32::from(cell.day_offset) * (cell_w + cell_gap);
             let cy = grid_y + f32::from(cell.hour) * (cell_h + cell_gap);
             let cr = Rect::new(cx, cy, cell_w, cell_h);
+            self.heatmap_cells.push(cr);
             let col = if cell.sample_count == 0 {
                 t.subtle
             } else if cell.peak_cpu >= 85.0 || cell.peak_mem >= 88.0 {
@@ -684,7 +795,7 @@ impl VeltUi {
         // Hover info or legend
         let info_y = card_r.y + card_r.h - 24.0;
         if let Some(cell) = hovered_cell {
-            let ts = format_unix_local(cell.bucket_start_secs);
+            let ts = format_unix_local_into(&mut self.fmt_buf, cell.bucket_start_secs);
             let mut ibuf = std::mem::take(&mut self.label_buf);
             let txt = if cell.sample_count == 0 {
                 format_text(&mut ibuf, format_args!("{ts} · 无记录"))
@@ -770,13 +881,11 @@ impl VeltUi {
             self.painter
                 .fill_circle(rr.x + 14.0, rr.y + row_h * 0.5, 4.0, badge_col);
 
-            let s_str = format_unix_local(ev.start_secs);
-            let e_str = format_unix_local(ev.end_secs);
             let mut ebuf = std::mem::take(&mut self.label_buf);
-            let title = format_text(
-                &mut ebuf,
-                format_args!("{} · {s_str} ~ {e_str}", ev.kind.label()),
-            );
+            let s_str = format_unix_local_into(&mut self.fmt_buf, ev.start_secs);
+            format_text(&mut ebuf, format_args!("{} · {s_str} ~ ", ev.kind.label()));
+            ebuf.push_str(format_unix_local_into(&mut self.fmt_buf, ev.end_secs));
+            let title = &ebuf;
             self.painter.draw_text(
                 title,
                 Rect::new(rr.x + 26.0, rr.y + 6.0, (rr.w - 180.0).max(80.0), 16.0),
@@ -850,19 +959,40 @@ impl VeltUi {
 
         let prog_idx = self.watch_selected_prog.min(programs.len() - 1);
         let prog = &programs[prog_idx];
-        if self.watch_program_key.as_ref() != prog.key {
+        let program_changed = self.watch_program_key.as_ref() != prog.key;
+        if program_changed {
             self.watch_program_key = Arc::from(prog.key.as_str());
             self.watch_cache_key = None;
         }
 
         // Program selector strip
-        let mut cx = px;
         let py = right_r.y + 54.0;
-        let navigation_width = if programs.len() > 1 { 132.0 } else { 0.0 };
-        for (i, p) in programs.iter().enumerate().skip(prog_idx) {
+        let strip = Rect::new(px, py, (pw - 90.0).max(40.0), 40.0);
+        self.watch_hscroll.viewport = strip;
+        self.watch_hscroll.content_w = programs
+            .iter()
+            .map(|p| (p.name.len() as f32 * 7.5 + 36.0).clamp(88.0, 180.0) + 6.0)
+            .sum::<f32>()
+            - 6.0;
+        if program_changed {
+            let selected_x: f32 = programs
+                .iter()
+                .take(prog_idx)
+                .map(|p| (p.name.len() as f32 * 7.5 + 36.0).clamp(88.0, 180.0) + 6.0)
+                .sum();
+            self.watch_hscroll.offset = selected_x;
+        }
+        self.watch_hscroll.offset = self
+            .watch_hscroll
+            .offset
+            .clamp(0.0, self.watch_hscroll.max_scroll());
+        let mut cx = px - self.watch_hscroll.offset;
+        let strip_clip = self.painter.push_clip(strip);
+        for (i, p) in programs.iter().enumerate() {
             let pill_w = (p.name.len() as f32 * 7.5 + 36.0).clamp(88.0, 180.0);
-            if cx + pill_w > px + pw - 86.0 - navigation_width {
-                break;
+            if cx + pill_w < strip.x || cx > strip.x + strip.w {
+                cx += pill_w + 6.0;
+                continue;
             }
             let pr = Rect::new(cx, py, pill_w, 26.0);
             let active = i == prog_idx;
@@ -887,29 +1017,18 @@ impl VeltUi {
                 TextAlign::Left,
                 if active { t.text_1 } else { t.text_2 },
             );
-            self.hit_regions.push(HitRegion {
-                rect: pr,
-                action: UiAction::SelectWatchProgram(i),
-            });
+            if let Some(rect) = pr.intersect(strip) {
+                self.hit_regions.push(HitRegion {
+                    rect,
+                    action: UiAction::SelectWatchProgram(i),
+                });
+            }
             cx += pill_w + 6.0;
         }
 
-        if programs.len() > 1 {
-            self.draw_outline_btn(
-                Rect::new(px + pw - 214.0, py, 60.0, 26.0),
-                "上一个",
-                false,
-                prog_idx > 0,
-                UiAction::SelectWatchProgram(prog_idx.saturating_sub(1)),
-            );
-            self.draw_outline_btn(
-                Rect::new(px + pw - 148.0, py, 60.0, 26.0),
-                "下一个",
-                false,
-                prog_idx + 1 < programs.len(),
-                UiAction::SelectWatchProgram((prog_idx + 1).min(programs.len() - 1)),
-            );
-        }
+        drop(strip_clip);
+        self.watch_hscroll.draw(&self.painter, t);
+
         let action_r = Rect::new(px + pw - 82.0, py, 82.0, 26.0);
         let (label, action) = if prog.watching {
             (
@@ -956,8 +1075,8 @@ impl VeltUi {
             ("线程", WatchMetric::Threads),
             ("句柄", WatchMetric::Handles),
         ];
-        let my = py + 34.0;
-        let mw = 46.0;
+        let my = py + 46.0;
+        let mw = ((pw - (m_items.len() - 1) as f32 * 4.0) / m_items.len() as f32).min(46.0);
         for (i, &(lbl, m)) in m_items.iter().enumerate() {
             let mr = Rect::new(px + i as f32 * (mw + 4.0), my, mw, 24.0);
             let active = self.watch_metric == m;

@@ -6,9 +6,9 @@ mod popup_menu;
 pub use pill::{
     PillHandler, TaskbarDockLayout, TaskbarDockSide, TaskbarEdge, apply_pill_region,
     compute_taskbar_dock_plan, compute_taskbar_dock_rect, create_pill_window, destroy_pill_window,
-    is_foreground_fullscreen, query_taskbar_edge, resize_pill_window, set_pill_click_through,
-    set_pill_opacity, set_pill_visible, sync_pill_dock_position, sync_pill_exact_rect,
-    toggle_main_window_visibility,
+    is_foreground_fullscreen, query_taskbar_dpi, query_taskbar_edge, resize_pill_window,
+    set_pill_click_through, set_pill_opacity, set_pill_visible, sync_pill_dock_position,
+    sync_pill_exact_rect, toggle_main_window_visibility,
 };
 pub use popup_menu::{PopupMenuHandler, show_popup_menu};
 
@@ -79,17 +79,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON,
     IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_SHARED,
     LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, MSGFLT_ALLOW,
-    MessageBoxW, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW, SC_MAXIMIZE,
-    SC_RESTORE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYUP,
-    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME, WindowFromPoint,
+    MessageBoxW, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW,
+    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -220,6 +220,7 @@ pub trait WindowHandler: 'static {
     }
     fn on_tray_menu_cmd(&mut self, _hwnd: HWND, _cmd: TrayMenuCmd) {}
     fn on_tray_right_click(&mut self, _hwnd: HWND) {}
+    fn on_tray_recreated(&mut self, _hwnd: HWND) {}
 }
 
 static ANIM_PERIOD_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -438,6 +439,7 @@ struct WindowState<H: WindowHandler> {
     pending_surrogate: Cell<Option<u16>>,
     icon_pending: Cell<bool>,
     size: Cell<(u32, u32, u32)>,
+    deferred_tray_recreated: Cell<bool>,
     deferred_snapshot: Cell<bool>,
     deferred_icon_ready: Cell<bool>,
     deferred_anim_timer: Cell<bool>,
@@ -484,6 +486,11 @@ impl<H: WindowHandler> WindowState<H> {
                     handler.on_hidden_to_tray();
                 }
             }
+        }
+        if self.deferred_tray_recreated.replace(false)
+            && let Ok(mut handler) = self.handler.try_borrow_mut()
+        {
+            handler.on_tray_recreated(hwnd);
         }
         if self.deferred_snapshot.replace(false)
             && let Ok(mut handler) = self.handler.try_borrow_mut()
@@ -902,6 +909,19 @@ pub fn is_shift_down() -> bool {
     unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 }
 }
 
+fn taskbar_created_message() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MESSAGE.get_or_init(|| {
+        // SAFETY: the registered message name is a static, terminated UTF-16 string.
+        unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
+    })
+}
+
+fn recover_tray_icon(hwnd: HWND) -> bool {
+    LAST_TRAY_ICON.with(|last| last.set(None));
+    add_tray_icon(hwnd)
+}
+
 fn add_tray_icon(hwnd: HWND) -> bool {
     // SAFETY: Registers a standard Win32 taskbar notification icon for this HWND.
     unsafe {
@@ -1130,6 +1150,21 @@ pub fn render_tray_icon_pixels(
     pixels
 }
 
+type TrayIconKey = (
+    isize,
+    TrayIconStyle,
+    usize,
+    u32,
+    u32,
+    u32,
+    u32,
+    bool,
+    [u8; TRAY_SPARK_SAMPLES],
+);
+thread_local! {
+    static LAST_TRAY_ICON: Cell<Option<TrayIconKey>> = const { Cell::new(None) };
+}
+
 pub fn update_tray_icon_metrics(
     hwnd: HWND,
     cpu_pct: f32,
@@ -1137,20 +1172,6 @@ pub fn update_tray_icon_metrics(
     style: TrayIconStyle,
     spark_history: &[f32],
 ) {
-    type TrayIconKey = (
-        isize,
-        TrayIconStyle,
-        usize,
-        u32,
-        u32,
-        u32,
-        u32,
-        bool,
-        [u8; TRAY_SPARK_SAMPLES],
-    );
-    thread_local! {
-        static LAST: Cell<Option<TrayIconKey>> = const { Cell::new(None) };
-    }
     // SAFETY: GetDpiForWindow reads DPI for the live main window handle.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let icon_size: usize = if dpi >= 144 { 32 } else { 16 };
@@ -1170,7 +1191,7 @@ pub fn update_tray_icon_metrics(
         cpu_pct >= 80.0,
         spark_heights,
     );
-    let previous = LAST.with(Cell::get);
+    let previous = LAST_TRAY_ICON.with(Cell::get);
     if previous == Some(key) {
         return;
     }
@@ -1204,7 +1225,7 @@ pub fn update_tray_icon_metrics(
             *out = unit;
         }
         if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
-            LAST.with(|last| last.set(Some(key)));
+            LAST_TRAY_ICON.with(|last| last.set(Some(key)));
         }
         if icon_changed && style != TrayIconStyle::AppIcon {
             let _ = DestroyIcon(hicon);
@@ -1458,6 +1479,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             dpi: Cell::new(96),
             tray_added: Cell::new(false),
             resources_released: Cell::new(true),
+            deferred_tray_recreated: Cell::new(false),
             pending_surrogate: Cell::new(None),
             icon_pending: Cell::new(false),
             size: Cell::new((0, 0, 0)),
@@ -1618,7 +1640,11 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 let dpi = GetDpiForWindow(hwnd);
                 let resolved_dpi = if dpi == 0 { 96 } else { dpi };
                 state.dpi.set(resolved_dpi);
-                state.tray_added.set(add_tray_icon(hwnd));
+                state.tray_added.set(recover_tray_icon(hwnd));
+                let message = taskbar_created_message();
+                if message != 0 {
+                    let _ = ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, None);
+                }
                 DragAcceptFiles(hwnd, true);
                 state.with_handler(hwnd, |handler| handler.on_create(hwnd, resolved_dpi));
             }
@@ -1634,6 +1660,13 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         // SAFETY: No WindowState attached yet or already destroyed; forward to DefWindowProcW.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
+
+    if msg != 0 && msg == taskbar_created_message() {
+        state.tray_added.set(recover_tray_icon(hwnd));
+        state.deferred_tray_recreated.set(true);
+        state.flush_deferred(hwnd);
+        return LRESULT(0);
+    }
 
     match msg {
         WM_NCCALCSIZE => {
@@ -2110,6 +2143,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_DESTROY => {
+            LAST_TRAY_ICON.with(|last| last.set(None));
             if ANIM_PERIOD_ACTIVE.swap(false, Ordering::Relaxed) {
                 // SAFETY: Balances the matching timeBeginPeriod(1) call when animation timer started.
                 unsafe {
@@ -2133,6 +2167,49 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_restart_clears_tray_render_cache() -> windows_core::Result<()> {
+        // SAFETY: STATIC is built in; this test owns the hidden window and its notification icon.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("Velt tray test"),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let key = (
+            0,
+            TrayIconStyle::AppIcon,
+            16,
+            20,
+            40,
+            3,
+            6,
+            false,
+            [0; TRAY_SPARK_SAMPLES],
+        );
+        LAST_TRAY_ICON.with(|last| last.set(Some(key)));
+        assert!(taskbar_created_message() >= 0xC000);
+        assert_eq!(taskbar_created_message(), taskbar_created_message());
+        recover_tray_icon(hwnd);
+        assert_eq!(LAST_TRAY_ICON.with(Cell::get), None);
+        remove_tray_icon(hwnd);
+        // SAFETY: the notification icon no longer refers to the owned test window.
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn window_class_reuse_rejects_a_different_procedure() -> windows_core::Result<()> {
@@ -2170,12 +2247,17 @@ mod tests {
     fn reentrant_updates_and_forced_close_defer_until_menu_handler_returns()
     -> windows_core::Result<()> {
         struct ReentrantHandler {
+            tray_recreated: usize,
             snapshots: usize,
             timers: usize,
             active_borrows: usize,
             max_concurrent_borrows: usize,
         }
         impl WindowHandler for ReentrantHandler {
+            fn on_tray_recreated(&mut self, _: HWND) {
+                assert_eq!(LAST_TRAY_ICON.with(Cell::get), None);
+                self.tray_recreated += 1;
+            }
             fn on_create(&mut self, _hwnd: HWND, _dpi: u32) {}
             fn on_resize(&mut self, _hwnd: HWND, _width: u32, _height: u32) {}
             fn on_dpi_changed(&mut self, _hwnd: HWND, _dpi: u32) {}
@@ -2234,12 +2316,14 @@ mod tests {
                 // Simulate nested modal message loop dispatching WM_APP_SNAPSHOT and WM_TIMER back to hwnd.
                 // SAFETY: hwnd is a valid test window with WindowState attached in GWLP_USERDATA.
                 unsafe {
+                    SendMessageW(hwnd, taskbar_created_message(), None, None);
                     let _ = SendMessageW(hwnd, WM_APP_SNAPSHOT, Some(WPARAM(0)), Some(LPARAM(0)));
                     let _ =
                         SendMessageW(hwnd, WM_TIMER, Some(WPARAM(ANIM_TIMER_ID)), Some(LPARAM(0)));
                 }
                 assert_eq!(self.snapshots, 0);
                 assert_eq!(self.timers, 0);
+                assert_eq!(self.tray_recreated, 2);
                 self.active_borrows -= 1;
             }
         }
@@ -2263,6 +2347,7 @@ mod tests {
         };
         let state = Box::new(WindowState {
             handler: RefCell::new(ReentrantHandler {
+                tray_recreated: 0,
                 snapshots: 0,
                 timers: 0,
                 active_borrows: 0,
@@ -2273,6 +2358,7 @@ mod tests {
             dpi: Cell::new(96),
             tray_added: Cell::new(false),
             resources_released: Cell::new(false),
+            deferred_tray_recreated: Cell::new(false),
             pending_surrogate: Cell::new(None),
             icon_pending: Cell::new(false),
             size: Cell::new((0, 0, 0)),
@@ -2294,6 +2380,25 @@ mod tests {
                 wnd_proc::<ReentrantHandler> as *const () as isize,
             );
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            let st = &*state_ptr;
+            for _ in 0..2 {
+                remove_tray_icon(hwnd);
+                LAST_TRAY_ICON.with(|last| {
+                    last.set(Some((
+                        hwnd.0 as isize,
+                        TrayIconStyle::AppIcon,
+                        16,
+                        0,
+                        0,
+                        0,
+                        0,
+                        false,
+                        [0; TRAY_SPARK_SAMPLES],
+                    )))
+                });
+                SendMessageW(hwnd, taskbar_created_message(), None, None);
+            }
+            assert_eq!(st.handler.borrow().tray_recreated, 2);
             let _ = SendMessageW(
                 hwnd,
                 WM_APP_TRAY,
@@ -2303,6 +2408,7 @@ mod tests {
             ANIM_PERIOD_ACTIVE.store(false, Ordering::Relaxed);
             let st = &*state_ptr;
             let h = st.handler.borrow();
+            assert_eq!(h.tray_recreated, 3);
             assert_eq!(h.max_concurrent_borrows, 1, "handler was never called");
             assert_eq!(h.snapshots, 1);
             assert_eq!(h.timers, 1);

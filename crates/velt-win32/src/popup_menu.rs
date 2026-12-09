@@ -11,22 +11,22 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, PAINTSTRUCT,
+    MonitorFromPoint, MonitorFromRect, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    IDC_ARROW, IDC_HAND, LoadCursorW, MSG, PostMessageW, PostQuitMessage, SW_SHOW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
-    WM_CANCELMODE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IDC_ARROW, IDC_HAND, LoadCursorW, MSG, PostMessageW, PostQuitMessage, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{PCWSTR, w};
 
@@ -101,6 +101,45 @@ impl MenuState {
     }
 }
 
+fn clamp_popup_rect(rect: RECT, work: RECT) -> RECT {
+    let w = (rect.right - rect.left).clamp(1, (work.right - work.left - 8).max(1));
+    let h = (rect.bottom - rect.top).clamp(1, (work.bottom - work.top - 8).max(1));
+    let x = rect
+        .left
+        .clamp(work.left + 4, (work.right - w - 4).max(work.left + 4));
+    let y = rect
+        .top
+        .clamp(work.top + 4, (work.bottom - h - 4).max(work.top + 4));
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+fn popup_rect(pt: POINT, w: f32, h: f32, dpi: u32, above: bool, work: Option<RECT>) -> RECT {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let w = (w * scale).round() as i32;
+    let h = (h * scale).round() as i32;
+    let mut y = if above { pt.y - h - 6 } else { pt.y + 4 };
+    if let Some(work) = work {
+        if above && y < work.top + 4 {
+            y = pt.y + 6;
+        }
+        if !above && y + h > work.bottom - 4 {
+            y = pt.y - h - 4;
+        }
+    }
+    let rect = RECT {
+        left: pt.x,
+        top: y,
+        right: pt.x + w,
+        bottom: y + h,
+    };
+    work.map_or(rect, |work| clamp_popup_rect(rect, work))
+}
+
 pub fn show_popup_menu<H: PopupMenuHandler>(
     owner: HWND,
     logical_w: f32,
@@ -125,37 +164,23 @@ pub fn show_popup_menu<H: PopupMenuHandler>(
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let owner_dpi = GetDpiForWindow(owner);
-        let dpi = if owner_dpi > 0 { owner_dpi } else { 96 };
-        let scale = dpi as f32 / 96.0;
-        let pw = (logical_w * scale).round() as i32;
-        let ph = (logical_h * scale).round() as i32;
-
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut dpi = GetDpiForWindow(owner).max(96);
+        let mut dpi_y = dpi;
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+        dpi = dpi.max(96);
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let (x, y) = if GetMonitorInfoW(mon, &mut mi).as_bool() {
-            let w = mi.rcWork;
-            let max_x = (w.right - pw - 4).max(w.left + 4);
-            let max_y = (w.bottom - ph - 4).max(w.top + 4);
-            let px = pt.x.clamp(w.left + 4, max_x);
-            let raw_y = if prefer_above {
-                let above = pt.y - ph - 6;
-                if above >= w.top + 4 { above } else { pt.y + 6 }
-            } else {
-                let below = pt.y + 4;
-                if below + ph <= w.bottom - 4 {
-                    below
-                } else {
-                    pt.y - ph - 4
-                }
-            };
-            (px, raw_y.clamp(w.top + 4, max_y))
-        } else {
-            (pt.x, if prefer_above { pt.y - ph } else { pt.y })
-        };
+        let work = GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcWork);
+        let rect = popup_rect(pt, logical_w, logical_h, dpi, prefer_above, work);
+        let (x, y, pw, ph) = (
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        );
 
         handler.on_menu_dpi_changed(owner, dpi);
         let state = Box::new(MenuState {
@@ -217,6 +242,16 @@ pub fn show_popup_menu<H: PopupMenuHandler>(
         if actual_dpi > 0 && actual_dpi != dpi {
             state.dpi.set(actual_dpi);
             state.with_handler(hwnd, |h| h.on_menu_dpi_changed(hwnd, actual_dpi));
+            let rect = popup_rect(pt, logical_w, logical_h, actual_dpi, prefer_above, work);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
         }
         let mut client = RECT::default();
         if GetClientRect(hwnd, &mut client).is_ok() {
@@ -314,6 +349,29 @@ unsafe extern "system" fn menu_wnd_proc(
             if dpi > 0 {
                 state.dpi.set(dpi);
                 state.with_handler(hwnd, |h| h.on_menu_dpi_changed(hwnd, dpi));
+            }
+            if lparam.0 != 0 {
+                // SAFETY: WM_DPICHANGED supplies a RECT valid for the duration of this callback.
+                unsafe {
+                    let mut rect = *(lparam.0 as *const RECT);
+                    let mon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        rect = clamp_popup_rect(rect, mi.rcWork);
+                    }
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
             }
             LRESULT(0)
         }
@@ -450,6 +508,116 @@ unsafe extern "system" fn menu_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_uses_destination_dpi_and_stays_inside_offset_work_area() {
+        let work = RECT {
+            left: -1920,
+            top: -200,
+            right: 0,
+            bottom: 880,
+        };
+        for dpi in [96, 120, 144, 192] {
+            for above in [false, true] {
+                let rect = popup_rect(
+                    POINT { x: -10, y: 870 },
+                    240.0,
+                    300.0,
+                    dpi,
+                    above,
+                    Some(work),
+                );
+                assert_eq!(rect.right - rect.left, 240 * dpi as i32 / 96);
+                assert_eq!(rect.bottom - rect.top, 300 * dpi as i32 / 96);
+                assert!(rect.left >= work.left && rect.top >= work.top);
+                assert!(rect.right <= work.right && rect.bottom <= work.bottom);
+            }
+        }
+        let rect = popup_rect(POINT { x: 0, y: 0 }, 4000.0, 4000.0, 192, false, Some(work));
+        assert_eq!(rect.right - rect.left, 1912);
+        assert_eq!(rect.bottom - rect.top, 1072);
+    }
+
+    #[test]
+    fn dpi_message_resizes_popup_and_updates_handler_geometry() -> windows_core::Result<()> {
+        struct GeometryHandler {
+            dpi: Rc<Cell<u32>>,
+            size: Rc<Cell<(u32, u32)>>,
+        }
+        impl PopupMenuHandler for GeometryHandler {
+            fn on_menu_paint(&mut self, _: HWND, _: Option<(f32, f32)>, _: bool) {}
+            fn on_menu_dpi_changed(&mut self, _: HWND, dpi: u32) {
+                self.dpi.set(dpi);
+            }
+            fn on_menu_size(&mut self, _: HWND, w: u32, h: u32) {
+                self.size.set((w, h));
+            }
+            fn hit_test_command(&self, _: f32, _: f32) -> Option<usize> {
+                None
+            }
+        }
+        let dpi = Rc::new(Cell::new(96));
+        let size = Rc::new(Cell::new((0, 0)));
+        let state = Box::new(MenuState {
+            handler: RefCell::new(Box::new(GeometryHandler {
+                dpi: dpi.clone(),
+                size: size.clone(),
+            })),
+            dpi: Cell::new(96),
+            hover: Cell::new(None),
+            pressed: Cell::new(false),
+            tracking_leave: Cell::new(false),
+            selected: Cell::new(None),
+            done: Cell::new(false),
+            destroyed: Cell::new(false),
+            deferred_repaint: Cell::new(false),
+        });
+        // SAFETY: the hidden window and its state remain owned throughout synchronous dispatch and destruction.
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GWLP_WNDPROC, GetWindowRect, SendMessageW,
+            };
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("Velt menu DPI test"),
+                WS_POPUP,
+                100,
+                100,
+                120,
+                80,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, menu_wnd_proc as *const () as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_ref(&*state) as isize);
+            let suggested = RECT {
+                left: 100,
+                top: 100,
+                right: 340,
+                bottom: 260,
+            };
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM(192 | (192 << 16))),
+                Some(LPARAM(std::ptr::from_ref(&suggested) as isize)),
+            );
+            let mut actual = RECT::default();
+            GetWindowRect(hwnd, &mut actual)?;
+            assert_eq!(dpi.get(), 192);
+            assert_eq!(size.get(), (240, 160));
+            assert_eq!(
+                (actual.right - actual.left, actual.bottom - actual.top),
+                (240, 160)
+            );
+            DestroyWindow(hwnd)?;
+        }
+        assert!(state.destroyed.get());
+        Ok(())
+    }
 
     struct ReentrantHandler(Rc<Cell<bool>>);
     impl Drop for ReentrantHandler {

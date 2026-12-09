@@ -920,7 +920,12 @@ impl VeltUi {
         is_pro: bool,
     ) {
         let t = self.theme;
-        let hdr_r = Rect::new(
+        let viewport = r;
+        let header_hits = self.hit_regions.len();
+        let header_dbl = self.dbl_regions.len();
+        let header_rclick = self.rclick_regions.len();
+        let _table_clip = self.painter.push_clip(viewport);
+        let mut hdr_r = Rect::new(
             r.x + 20.0,
             r.y + 4.0,
             (r.w - 40.0).max(40.0),
@@ -928,6 +933,34 @@ impl VeltUi {
         );
 
         let cols = self.compute_process_column_widths(hdr_r.w, is_pro);
+        let content_w = cols.name
+            + cols.pid
+            + cols.status
+            + cols.cpu
+            + cols.gpu
+            + cols.mem
+            + cols.disk
+            + cols.net
+            + cols.thr
+            + cols.port
+            + extra_cols_total_width(self.proc_extra_cols)
+            + 40.0;
+        self.process_hscroll.viewport = viewport;
+        self.process_hscroll.content_w = content_w;
+        self.process_hscroll.offset = self
+            .process_hscroll
+            .offset
+            .clamp(0.0, self.process_hscroll.max_scroll());
+        let scroll_x = self.process_hscroll.offset.round();
+        let bar_h = if content_w > viewport.w { 14.0 } else { 0.0 };
+        let r = Rect::new(
+            viewport.x - scroll_x,
+            viewport.y,
+            content_w,
+            viewport.h - bar_h,
+        );
+        hdr_r.x -= scroll_x;
+        hdr_r.w = content_w - 40.0;
         let (name_w, pid_w, status_w, cpu_w, gpu_w, mem_w, disk_w, net_w, thr_w, port_w) = (
             cols.name,
             cols.pid,
@@ -1158,9 +1191,13 @@ impl VeltUi {
             target: ContextTarget::ProcessHeader,
         });
 
+        self.clip_regions_since(header_hits, header_dbl, header_rclick, viewport);
+        self.col_dividers.retain(|d| {
+            d.table_id != 0 || (d.x >= viewport.x + 5.0 && d.x <= viewport.x + viewport.w - 5.0)
+        });
         let list_y = r.y + COLHDR_H;
         let list_h = (r.y + r.h - list_y).max(1.0);
-        self.list_scroll.viewport = Rect::new(r.x, list_y, r.w, list_h);
+        self.list_scroll.viewport = Rect::new(viewport.x, list_y, viewport.w, list_h);
         let stride = self.row_height() + 1.0;
         self.list_scroll.content_h = items.len() as f32 * stride + 8.0;
         self.clamp_list_scroll(list_h, self.list_scroll.content_h);
@@ -1622,6 +1659,7 @@ impl VeltUi {
             rclick_start,
             self.list_scroll.viewport,
         );
+        self.process_hscroll.draw(&self.painter, t);
     }
 
     fn draw_extra_proc_cells(&mut self, row: &ProcessRow, mut vx: f32, rr: Rect) {
@@ -2119,7 +2157,8 @@ impl VeltUi {
     pub(crate) fn draw_drawer_overview(&mut self, r: Rect, state: &AppState, row: &ProcessRow) {
         let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
-        let time_key = (row.create_time, now_unix_secs());
+        // Keep elapsed time frozen with the displayed snapshot, including paused sampling.
+        let time_key = (row.create_time, state.view_rev);
         if self.process_time_key != Some(time_key) {
             self.process_time_text = format!(
                 "{} · {}",

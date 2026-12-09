@@ -118,6 +118,386 @@ fn elevated_autostart_settings_have_zero_allocation_steady_frames()
     })
 }
 
+#[test]
+fn memory_cleaner_logs_and_delete_confirmations_have_zero_allocation_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1240, 780, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 780, 96);
+        let state = AppState::new();
+        ui.set_active_tab(ActiveTab::MemoryCleaner);
+        ui.memory_overview = MemoryOverview {
+            phys_total_bytes: 16 << 30,
+            phys_used_bytes: 10 << 30,
+            phys_avail_bytes: 6 << 30,
+            commit_total_bytes: 12 << 30,
+            commit_limit_bytes: 32 << 30,
+            system_cache_bytes: 3 << 30,
+            kernel_paged_bytes: 200 << 20,
+            kernel_nonpaged_bytes: 100 << 20,
+            ..Default::default()
+        };
+        ui.mem_last_freed_bytes = Some(1 << 30);
+        ui.mem_session_freed_bytes = 3 << 30;
+        ui.mem_clean_logs = (0..8)
+            .map(|i| MemoryCleanLogEntry {
+                timestamp_unix: now_unix_secs() - i * 60,
+                trigger: "手动",
+                before_pct: 80,
+                after_pct: 60,
+                freed_bytes: if i % 2 == 0 { 2 << 30 } else { 0 },
+            })
+            .collect();
+        for theme in [Theme::light(), Theme::dark()] {
+            ui.theme = theme;
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            ui.scroll_to_edge(true, 0);
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        }
+        ui.set_active_tab(ActiveTab::Settings);
+        for target in [
+            DeleteConfirmTarget::Logoff {
+                session: UserSession {
+                    session_id: 1000,
+                    username: "示例用户".into(),
+                    domain: "测试".into(),
+                    session_name: "Console".into(),
+                    state: velt_core::SessionState::Active,
+                    logon_time: 12345,
+                },
+            },
+            DeleteConfirmTarget::Service {
+                name: "Example".into(),
+            },
+            DeleteConfirmTarget::Startup {
+                id: "startup".into(),
+                name: "示例".into(),
+                is_folder: true,
+            },
+            DeleteConfirmTarget::Startup {
+                id: "startup".into(),
+                name: "示例".into(),
+                is_folder: false,
+            },
+        ] {
+            ui.delete_confirm = Some(target);
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn heatmap_empty_cell_hover_and_anomalies_repaint_without_allocating()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1240, 780, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 780, 96);
+        ui.set_active_tab(ActiveTab::Performance);
+        ui.active_metric = PerfMetric::History;
+        ui.history_view_mode = HistoryViewMode::Heatmap30d;
+        let now = now_unix_secs();
+        ui.set_history(
+            (0..10)
+                .map(|i| HistoryPoint {
+                    timestamp_secs: now - (10 - i) * 60,
+                    cpu_percent: 95.0,
+                    memory_percent: 96.0,
+                    disk_kbps: 0,
+                    net_kbps: 0,
+                    top_processes: Default::default(),
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let state = AppState::new();
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        assert!(!ui.heatmap_anomalies.is_empty());
+        let empty: Vec<_> = ui
+            .heatmap_data
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| cell.sample_count == 0)
+            .take(2)
+            .map(|(i, _)| i)
+            .collect();
+        for i in empty {
+            let r = ui.heatmap_cells[i];
+            assert!(ui.update_hover(r.x + r.w * 0.5, r.y + r.h * 0.5));
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            assert!(!ui.update_hover(r.x + r.w * 0.5, r.y + r.h * 0.5));
+        }
+        assert!(ui.update_hover(-1.0, -1.0));
+        ui.active_metric = PerfMetric::Memory;
+        ui.memory_overview.phys_total_bytes = 16 << 30;
+        ui.memory_overview.phys_used_bytes = 10 << 30;
+        ui.paint(hwnd, &state);
+        let r = ui.mem_comp_rect;
+        assert!(ui.update_hover(r.x + 5.0, r.y + 5.0));
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        assert!(ui.fmt_buf.contains("已压缩内存"));
+        assert!(!ui.update_hover(r.x + 6.0, r.y + 5.0));
+        assert!(ui.update_hover(-1.0, -1.0));
+        Ok(())
+    })
+}
+
+#[test]
+fn all_port_addresses_remain_cached_beyond_64_entries() -> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1240, 780, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 780, 96);
+        ui.set_active_tab(ActiveTab::Hunter);
+        ui.hunter_mode = HunterMode::Port;
+        let mut state = AppState::new();
+        state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+            timestamp_ms: 1000,
+            summary: Default::default(),
+            processes: vec![],
+            ports: (0..90)
+                .map(|i| velt_core::ListeningPort {
+                    protocol: PortProtocol::Tcp,
+                    local_addr: format!("10.0.0.{i}"),
+                    local_port: 8000 + i,
+                    pid: 2000,
+                    process_name: "sample.exe".into(),
+                    state: "LISTEN",
+                })
+                .collect(),
+        }));
+        ui.paint(hwnd, &state);
+        for fraction in 0..=12 {
+            ui.list_scroll.offset = ui.list_scroll.max_scroll() * fraction as f32 / 12.0;
+            ui.list_scroll.target = ui.list_scroll.offset;
+            ui.paint(hwnd, &state);
+        }
+        assert!(ui.port_addr_cache.len() > 64);
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        Ok(())
+    })
+}
+
+#[test]
+fn horizontal_process_columns_translate_and_clip_headers_rows_and_dividers()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(720, 480, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(720, 480, 96);
+        ui.proc_extra_cols = velt_core::EXTRA_COL_ALL_MASK;
+        let mut state = AppState::new();
+        state.mode = ViewMode::Pro;
+        state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+            timestamp_ms: 1000,
+            summary: Default::default(),
+            processes: vec![watch_process()],
+            ports: vec![],
+        }));
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        let view = ui.process_hscroll.viewport;
+        assert!(ui.process_hscroll.max_scroll() > 100.0);
+        let name_x = ui
+            .hit_regions
+            .iter()
+            .find(|r| r.action == UiAction::SortBy(SortColumn::Name))
+            .map(|r| r.rect.x);
+        assert!(name_x.is_some());
+        assert!(ui.scroll_at(view.x + 10.0, view.y + 8.0, -100.0, 1));
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        assert_eq!(ui.process_hscroll.offset, ui.process_hscroll.max_scroll());
+        assert!(
+            !ui.hit_regions
+                .iter()
+                .any(|r| r.action == UiAction::SortBy(SortColumn::Name))
+        );
+        for r in &ui.rclick_regions {
+            if matches!(
+                r.target,
+                ContextTarget::Process { .. } | ContextTarget::ProcessHeader
+            ) {
+                assert!(r.rect.x >= view.x && r.rect.x + r.rect.w <= view.x + view.w + 0.01);
+            }
+        }
+        assert!(
+            ui.col_dividers
+                .iter()
+                .filter(|d| d.table_id == 0)
+                .all(|d| d.x >= view.x && d.x <= view.x + view.w)
+        );
+        let thumb = ui.process_hscroll.thumb;
+        assert!(ui.start_scrollbar_drag(thumb.x + 1.0, thumb.y + 1.0));
+        assert!(ui.update_hover(view.x + 1.0, thumb.y + 1.0));
+        ui.stop_scrollbar_drag();
+        assert_eq!(ui.process_hscroll.offset, 0.0);
+        Ok(())
+    })
+}
+
+#[test]
+fn minimum_history_window_wraps_controls_and_top_five_and_clips_hits()
+-> Result<(), Box<dyn std::error::Error>> {
+    for dpi in [96, 144, 192] {
+        let scale = dpi as f32 / 96.0;
+        with_render_window((720.0 * scale) as i32, (480.0 * scale) as i32, |hwnd| {
+            let mut ui = VeltUi::new(dpi)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize((720.0 * scale) as u32, (480.0 * scale) as u32, dpi);
+            ui.set_active_tab(ActiveTab::Performance);
+            ui.active_metric = PerfMetric::History;
+            let now = now_unix_secs();
+            ui.set_history(
+                vec![HistoryPoint {
+                    timestamp_secs: now - 60,
+                    cpu_percent: 25.0,
+                    memory_percent: 40.0,
+                    disk_kbps: 0,
+                    net_kbps: 0,
+                    top_processes: Default::default(),
+                }]
+                .into(),
+            );
+            ui.set_history_zoom(Some((now - 600, now)));
+            let state = AppState::new();
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            let viewport = ui.list_scroll.viewport;
+            let controls: Vec<_> = ui
+                .hit_regions
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.action,
+                        UiAction::SetHistoryMetric(_)
+                            | UiAction::SetHistoryWindow7d(_)
+                            | UiAction::ResetHistoryZoom
+                    )
+                })
+                .map(|r| r.rect)
+                .collect();
+            assert_eq!(controls.len(), 7);
+            for (i, r) in controls.iter().enumerate() {
+                assert!(r.x >= viewport.x && r.x + r.w <= viewport.x + viewport.w + 0.01);
+                assert!(r.y >= viewport.y && r.y + r.h <= viewport.y + viewport.h + 0.01);
+                for other in &controls[i + 1..] {
+                    assert!(r.intersect(*other).is_none());
+                }
+            }
+            assert!(ui.history_top_rects[4].y > ui.history_top_rects[0].y);
+            for r in ui.history_top_rects {
+                assert!(r.x >= viewport.x && r.x + r.w <= viewport.x + viewport.w + 0.01);
+            }
+            assert!(ui.scroll_to_edge(true, 0));
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            for r in ui.history_top_rects {
+                assert!(r.y >= viewport.y && r.y + r.h <= viewport.y + viewport.h + 0.01);
+            }
+            for hit in &ui.hit_regions {
+                if matches!(
+                    hit.action,
+                    UiAction::SetHistoryMetric(_)
+                        | UiAction::SetHistoryWindow7d(_)
+                        | UiAction::ResetHistoryZoom
+                        | UiAction::TogglePinHistoryPoint
+                ) {
+                    assert!(
+                        hit.rect.y >= viewport.y
+                            && hit.rect.y + hit.rect.h <= viewport.y + viewport.h + 0.01
+                    );
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn watch_strip_scroll_exposes_every_program_at_minimum_width()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(720, 480, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(720, 480, 96);
+        ui.set_active_tab(ActiveTab::Performance);
+        ui.active_metric = PerfMetric::History;
+        ui.history_view_mode = HistoryViewMode::ProcessWatch;
+        let mut state = AppState::new();
+        for i in 0..velt_state::MAX_WATCHED_PROGRAMS {
+            state
+                .process_watch
+                .toggle_watch("", &format!("程序{i}.exe"), None, 1000)?;
+        }
+        ui.paint(hwnd, &state);
+        let mut seen = [false; velt_state::MAX_WATCHED_PROGRAMS];
+        loop {
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            let view = ui.watch_hscroll.viewport;
+            for hit in &ui.hit_regions {
+                if let UiAction::SelectWatchProgram(i) = hit.action {
+                    seen[i] = true;
+                    assert!(
+                        hit.rect.x >= view.x && hit.rect.x + hit.rect.w <= view.x + view.w + 0.01
+                    );
+                }
+            }
+            if !ui.scroll_at(view.x + 2.0, view.y + 2.0, -1.0, 0) {
+                break;
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
+        Ok(())
+    })
+}
+
+#[test]
+fn network_adapter_hits_stay_within_scrolled_list() -> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1240, 780, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 780, 96);
+        ui.set_active_tab(ActiveTab::Performance);
+        ui.active_metric = PerfMetric::Network;
+        let mut state = AppState::new();
+        state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+            timestamp_ms: 1000,
+            processes: vec![],
+            ports: vec![],
+            summary: velt_core::SystemSummary {
+                net_adapters: (0..20)
+                    .map(|luid| velt_core::NetworkAdapterSample {
+                        luid,
+                        name: format!("网卡{luid}"),
+                        description: String::new(),
+                        is_hardware: true,
+                        is_default_egress: false,
+                        rx_bytes_per_sec: 0,
+                        tx_bytes_per_sec: 0,
+                        link_speed_bps: 1_000_000_000,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        }));
+        ui.paint(hwnd, &state);
+        ui.list_scroll.offset = 15.0;
+        ui.list_scroll.target = 15.0;
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        let view = ui.list_scroll.viewport;
+        let mut count = 0;
+        for hit in &ui.hit_regions {
+            if let UiAction::SelectNetAdapter(Some(_)) = hit.action {
+                count += 1;
+                assert!(hit.rect.y >= view.y && hit.rect.y + hit.rect.h <= view.y + view.h + 0.01);
+            }
+        }
+        assert!(count > 0);
+        Ok(())
+    })
+}
+
 fn watch_process() -> velt_core::ProcessSample {
     velt_core::ProcessSample {
         pid: 2000,
@@ -541,6 +921,17 @@ fn memory_tooltips_and_smart_transfer_totals_reuse_format_buffers()
                 ui.hit_regions.clear();
                 ui.draw_performance_tab(panel, &state);
                 ui.painter.end();
+                assert!(ui.perf_text.is_some());
+                for action in [
+                    UiAction::RefreshDiskSmart,
+                    UiAction::SetDiskViewSmart(false),
+                    UiAction::SetDiskViewSmart(true),
+                ] {
+                    assert!(
+                        ui.hit_regions.iter().any(|r| r.action == action),
+                        "SMART controls must survive every frame"
+                    );
+                }
             });
         }
         Ok(())
@@ -870,6 +1261,9 @@ fn warmed_frames_do_not_allocate_rust_heap_storage() -> Result<(), Box<dyn std::
             state.drawer_tab = tab;
             ui.paint(hwnd, &state);
             ui.paint(hwnd, &state);
+            if tab == DrawerTab::Overview {
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            }
             COUNT.with(|count| count.set(Some(0)));
             ui.paint(hwnd, &state);
             let allocations = COUNT.with(|count| count.replace(None)).unwrap_or(0);

@@ -759,6 +759,8 @@ pub struct VeltUi {
     pub text_selected_all: bool,
     pub caret_visible: bool,
     pub list_scroll: ScrollState,
+    pub(crate) process_hscroll: components::scroll::HorizontalScroll,
+    pub(crate) watch_hscroll: components::scroll::HorizontalScroll,
     pub(crate) perf_nav_scroll: ScrollState,
     pub hover_pos: (f32, f32),
     pub mouse_down: bool,
@@ -844,6 +846,8 @@ pub struct VeltUi {
     pub(crate) history_stats_bottom_y: f32,
     #[cfg(test)]
     pub(crate) history_top_row_y: f32,
+    #[cfg(test)]
+    pub(crate) history_top_rects: [Rect; 5],
     pub(crate) history_point_key: Option<(u64, usize)>,
     pub(crate) history_top_text: [(String, String); 5],
     pub(crate) history_plot: Rect,
@@ -997,6 +1001,8 @@ pub struct VeltUi {
     pub(crate) kpi_pct_targets: [f32; 4],
     pub(crate) anim_mem_comp: [f32; 3],
     pub(crate) mem_comp_targets: [f32; 3],
+    pub(crate) mem_comp_rect: Rect,
+    pub(crate) heatmap_cells: Vec<Rect>,
     pub(crate) switch_anims: HashMap<u64, SwitchAnimState>,
     pub(crate) switch_anim_gen: u64,
     pub(crate) tab_fade: f32,
@@ -1171,6 +1177,8 @@ impl VeltUi {
             search_dragging: false,
             text_selected_all: false,
             list_scroll: ScrollState::default(),
+            process_hscroll: Default::default(),
+            watch_hscroll: Default::default(),
             perf_nav_scroll: ScrollState::default(),
             hover_pos: (-1.0, -1.0),
             mouse_down: false,
@@ -1256,6 +1264,8 @@ impl VeltUi {
             history_stats_bottom_y: 0.0,
             #[cfg(test)]
             history_top_row_y: 0.0,
+            #[cfg(test)]
+            history_top_rects: [Rect::default(); 5],
             history_point_key: None,
             history_top_text: std::array::from_fn(|_| (String::new(), String::new())),
             history_plot: Rect::default(),
@@ -1405,6 +1415,8 @@ impl VeltUi {
             kpi_pct_targets: [0.0; 4],
             anim_mem_comp: [0.0; 3],
             mem_comp_targets: [0.0; 3],
+            mem_comp_rect: Rect::default(),
+            heatmap_cells: Vec::new(),
             switch_anims: HashMap::with_capacity(64),
             switch_anim_gen: 0,
             tab_fade: 1.0,
@@ -2617,7 +2629,7 @@ impl VeltUi {
     pub fn update_hover(&mut self, x: f32, y: f32) -> bool {
         let old_pos = self.hover_pos;
         self.hover_pos = (x, y);
-        if self.drag_scrollbar(y) {
+        if self.process_hscroll.drag(x) || self.watch_hscroll.drag(x) || self.drag_scrollbar(y) {
             return true;
         }
         let mut submenu_changed = false;
@@ -2681,14 +2693,34 @@ impl VeltUi {
         };
         let history_idx = if self.active_tab == ActiveTab::Performance
             && self.active_metric == PerfMetric::History
+            && self.history_view_mode == HistoryViewMode::System
             && !self.any_overlay_open()
             && self.history_plot.contains(x, y)
+            && self.list_scroll.viewport.contains(x, y)
         {
             self.history_index_at(x)
         } else {
             None
         };
-        let changed = submenu_changed
+        let visual_hover = |pos: (f32, f32)| {
+            if self.any_overlay_open() || self.active_tab != ActiveTab::Performance {
+                return (false, None);
+            }
+            (
+                self.active_metric == PerfMetric::Memory
+                    && self.mem_comp_rect.contains(pos.0, pos.1),
+                (self.active_metric == PerfMetric::History
+                    && self.history_view_mode == HistoryViewMode::Heatmap30d)
+                    .then(|| {
+                        self.heatmap_cells
+                            .iter()
+                            .position(|r| r.contains(pos.0, pos.1))
+                    })
+                    .flatten(),
+            )
+        };
+        let changed = visual_hover(old_pos) != visual_hover((x, y))
+            || submenu_changed
             || action != self.last_hover_action
             || row_idx != self.last_hover_row
             || history_idx != self.history_hover_idx
@@ -2783,6 +2815,20 @@ impl VeltUi {
         if self.any_overlay_open() || self.col_menu_open {
             return false;
         }
+        if self.active_tab == ActiveTab::Processes
+            && self.process_hscroll.viewport.contains(x, y)
+            && (y < self.list_scroll.viewport.y
+                || y >= self.list_scroll.viewport.y + self.list_scroll.viewport.h)
+        {
+            return self.process_hscroll.scroll(wheel_steps);
+        }
+        if self.active_tab == ActiveTab::Performance
+            && self.active_metric == PerfMetric::History
+            && self.history_view_mode == HistoryViewMode::ProcessWatch
+            && self.watch_hscroll.viewport.contains(x, y)
+        {
+            return self.watch_hscroll.scroll(wheel_steps);
+        }
         if self.drawer_panel_rect.w > 0.0 && self.drawer_panel_rect.contains(x, y) {
             if self.drawer_scroll.viewport.w > 0.0 {
                 let max_scroll =
@@ -2802,6 +2848,7 @@ impl VeltUi {
             && self.history_view_mode == HistoryViewMode::System
             && self.history_plot.w > 0.0
             && self.history_plot.contains(x, y)
+            && self.list_scroll.viewport.contains(x, y)
         {
             return self.zoom_history_at(x, wheel_steps);
         }
@@ -3149,7 +3196,12 @@ impl VeltUi {
         if self.active_tab == ActiveTab::Performance && self.perf_nav_scroll.start_drag(x, y) {
             return true;
         }
-        self.list_scroll.start_drag(x, y)
+        (self.active_tab == ActiveTab::Processes && self.process_hscroll.start_drag(x, y))
+            || (self.active_tab == ActiveTab::Performance
+                && self.active_metric == PerfMetric::History
+                && self.history_view_mode == HistoryViewMode::ProcessWatch
+                && self.watch_hscroll.start_drag(x, y))
+            || self.list_scroll.start_drag(x, y)
     }
 
     pub fn drag_scrollbar(&mut self, y: f32) -> bool {
@@ -3157,6 +3209,8 @@ impl VeltUi {
     }
 
     pub fn stop_scrollbar_drag(&mut self) {
+        self.process_hscroll.stop_drag();
+        self.watch_hscroll.stop_drag();
         self.list_scroll.stop_drag();
         self.perf_nav_scroll.stop_drag();
     }
@@ -4114,6 +4168,8 @@ impl VeltUi {
         self.rclick_regions.clear();
         self.context_titles.clear();
         self.col_dividers.clear();
+        self.mem_comp_rect = Rect::default();
+        self.heatmap_cells.clear();
         self.col_menu_anchor = Rect::default();
         self.drawer_edge_x = None;
         self.drawer_panel_rect = Rect::default();
@@ -5516,7 +5572,7 @@ impl VeltUi {
     }
 
     fn draw_delete_confirm_modal(&mut self) {
-        let Some(target) = self.delete_confirm.clone() else {
+        let Some(target) = self.delete_confirm.as_ref() else {
             return;
         };
         let t = self.theme;
@@ -5548,18 +5604,24 @@ impl VeltUi {
         let (title, body_txt, confirm_lbl, confirm_action) = match target {
             DeleteConfirmTarget::Logoff { session } => (
                 "确认注销用户",
-                format!(
-                    "注销「{}」将关闭该用户的所有应用，未保存的内容会丢失。",
-                    session.username
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!(
+                        "注销「{}」将关闭该用户的所有应用，未保存的内容会丢失。",
+                        session.username
+                    ),
                 ),
                 "注销用户",
                 UiAction::ConfirmLogoffSession(session.session_id),
             ),
             DeleteConfirmTarget::Service { name } => (
                 "确认删除服务",
-                format!("将尝试停止并从系统中永久删除服务「{name}」，此操作不可撤销。"),
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!("将尝试停止并从系统中永久删除服务「{name}」，此操作不可撤销。"),
+                ),
                 "确认删除",
-                UiAction::ConfirmDeleteService(name),
+                UiAction::ConfirmDeleteService(name.clone()),
             ),
             DeleteConfirmTarget::Startup {
                 id,
@@ -5567,13 +5629,19 @@ impl VeltUi {
                 is_folder,
             } => (
                 "确认删除启动项",
-                if is_folder {
-                    format!("将把启动目录条目「{name}」移至回收站。")
+                if *is_folder {
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!("将把启动目录条目「{name}」移至回收站。"),
+                    )
                 } else {
-                    format!("将从注册表启动项中移除「{name}」的对应键值。")
+                    format_text(
+                        &mut self.fmt_buf,
+                        format_args!("将从注册表启动项中移除「{name}」的对应键值。"),
+                    )
                 },
                 "确认删除",
-                UiAction::ConfirmDeleteStartup(id),
+                UiAction::ConfirmDeleteStartup(id.clone()),
             ),
         };
 
@@ -5587,7 +5655,7 @@ impl VeltUi {
             t.text_1,
         );
         self.painter.draw_text(
-            &body_txt,
+            body_txt,
             Rect::new(px, card.y + 44.0, pw, 44.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -6665,6 +6733,7 @@ mod tests {
         ui.set_active_tab(ActiveTab::Performance);
         ui.active_metric = PerfMetric::History;
         ui.history_plot = Rect::new(400.0, 100.0, 600.0, 200.0);
+        ui.list_scroll.viewport = ui.history_plot;
         ui.history_points = (0..10)
             .map(|i| HistoryPoint {
                 timestamp_secs: i,

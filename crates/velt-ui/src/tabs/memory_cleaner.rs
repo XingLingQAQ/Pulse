@@ -2,12 +2,13 @@
 
 use crate::painter::{FontStyle, Rect, TextAlign};
 use crate::*;
-use velt_core::{MemoryCleanTargets, format_freed_bytes, format_unix_local};
+use velt_core::{MemoryCleanTargets, format_unix_local_into, write_freed_bytes};
 use velt_state::AppState;
 
 impl VeltUi {
     pub(crate) fn draw_memory_cleaner_tab(&mut self, r: Rect, _state: &AppState) {
         let t = self.theme;
+        let mut text = std::mem::take(&mut self.fmt_buf);
         let body = self.draw_page_header(
             r,
             "内存清理",
@@ -74,20 +75,22 @@ impl VeltUi {
             t.text_3,
         );
         self.painter.draw_text(
-            &format!("{:.1}%", phys_pct),
+            format_text(&mut text, format_args!("{phys_pct:.1}%")),
             Rect::new(c1.x, c1.y + 20.0, c1.w, 26.0),
             FontStyle::KpiValue,
             TextAlign::Left,
             t.text_1,
         );
         self.draw_clean_progress_bar(c1.x, c1.y + 52.0, c1.w, 5.0, phys_pct);
+        text.clear();
+        text.push_str("已用 ");
+        write_freed_bytes(&mut text, ov.phys_used_bytes);
+        text.push_str(" / ");
+        write_freed_bytes(&mut text, ov.phys_total_bytes);
+        text.push_str(" · 可用 ");
+        write_freed_bytes(&mut text, ov.phys_avail_bytes);
         self.painter.draw_text(
-            &format!(
-                "已用 {} / {} · 可用 {}",
-                format_freed_bytes(ov.phys_used_bytes),
-                format_freed_bytes(ov.phys_total_bytes),
-                format_freed_bytes(ov.phys_avail_bytes),
-            ),
+            &text,
             Rect::new(c1.x, c1.y + 64.0, c1.w, 16.0),
             FontStyle::SmallMono,
             TextAlign::Left,
@@ -112,19 +115,20 @@ impl VeltUi {
             t.text_3,
         );
         self.painter.draw_text(
-            &format!("{:.1}%", commit_pct),
+            format_text(&mut text, format_args!("{commit_pct:.1}%")),
             Rect::new(c2.x, c2.y + 20.0, c2.w, 26.0),
             FontStyle::KpiValue,
             TextAlign::Left,
             t.text_1,
         );
         self.draw_clean_progress_bar(c2.x, c2.y + 52.0, c2.w, 5.0, commit_pct);
+        text.clear();
+        text.push_str("已提交 ");
+        write_freed_bytes(&mut text, ov.commit_total_bytes);
+        text.push_str(" / ");
+        write_freed_bytes(&mut text, ov.commit_limit_bytes);
         self.painter.draw_text(
-            &format!(
-                "已提交 {} / {}",
-                format_freed_bytes(ov.commit_total_bytes),
-                format_freed_bytes(ov.commit_limit_bytes),
-            ),
+            &text,
             Rect::new(c2.x, c2.y + 64.0, c2.w, 16.0),
             FontStyle::SmallMono,
             TextAlign::Left,
@@ -148,22 +152,31 @@ impl VeltUi {
             TextAlign::Left,
             t.text_3,
         );
+        text.clear();
+        text.push_str("文件缓存 ");
+        write_freed_bytes(&mut text, ov.system_cache_bytes);
         self.painter.draw_text(
-            &format!("文件缓存 {}", format_freed_bytes(ov.system_cache_bytes)),
+            &text,
             Rect::new(c3.x, c3.y + 24.0, c3.w, 18.0),
             FontStyle::BodyMedium,
             TextAlign::Left,
             t.text_1,
         );
+        text.clear();
+        text.push_str("分页内核池 ");
+        write_freed_bytes(&mut text, ov.kernel_paged_bytes);
         self.painter.draw_text(
-            &format!("分页内核池 {}", format_freed_bytes(ov.kernel_paged_bytes)),
+            &text,
             Rect::new(c3.x, c3.y + 46.0, c3.w, 16.0),
             FontStyle::SmallMono,
             TextAlign::Left,
             t.text_2,
         );
+        text.clear();
+        text.push_str("非分页池 ");
+        write_freed_bytes(&mut text, ov.kernel_nonpaged_bytes);
         self.painter.draw_text(
-            &format!("非分页池 {}", format_freed_bytes(ov.kernel_nonpaged_bytes)),
+            &text,
             Rect::new(c3.x, c3.y + 64.0, c3.w, 16.0),
             FontStyle::SmallMono,
             TextAlign::Left,
@@ -192,13 +205,17 @@ impl VeltUi {
                 combine_pages: false,
             };
 
-        let last_txt = self
-            .mem_last_freed_bytes
-            .map(format_freed_bytes)
-            .unwrap_or_else(|| "—".to_owned());
-        let total_txt = format_freed_bytes(self.mem_session_freed_bytes);
+        text.clear();
+        text.push_str("上次释放 ");
+        if let Some(bytes) = self.mem_last_freed_bytes {
+            write_freed_bytes(&mut text, bytes);
+        } else {
+            text.push('—');
+        }
+        text.push_str(" · 会话累计 ");
+        write_freed_bytes(&mut text, self.mem_session_freed_bytes);
         self.painter.draw_text(
-            &format!("上次释放 {last_txt} · 会话累计 {total_txt}"),
+            &text,
             Rect::new(px + 140.0, btn_y, (pw - 156.0).max(80.0), 30.0),
             FontStyle::SmallMono,
             TextAlign::Right,
@@ -208,7 +225,7 @@ impl VeltUi {
 
         // 6-item Checkable Clean Region Matrix (2-column grid) + right-aligned presets
         self.painter.draw_text(
-            "清理区域矩阵（勾选状态自动持久化）",
+            "选择清理项目（自动保存）",
             Rect::new(px, y + 4.0, (pw - 240.0).max(120.0), 18.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -391,7 +408,7 @@ impl VeltUi {
             t.text_1,
         );
         self.painter.draw_text(
-            "达到设定物理内存百分比后自动执行清理（5 分钟冷却防抖）",
+            "达到设定占用后自动清理，至少间隔 5 分钟",
             Rect::new(px + 16.0, y + 30.0, pw - 310.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -493,8 +510,8 @@ impl VeltUi {
                         t.border,
                     );
                 }
-                let time_str = format_unix_local(entry.timestamp_unix);
-                let short_time = time_str.split_whitespace().last().unwrap_or(&time_str);
+                let time_str = format_unix_local_into(&mut text, entry.timestamp_unix);
+                let short_time = time_str.split_whitespace().last().unwrap_or(time_str);
                 self.painter.draw_text(
                     short_time,
                     Rect::new(px + 16.0, ry, 76.0, 40.0),
@@ -511,18 +528,18 @@ impl VeltUi {
                     TextAlign::Center,
                     t.text_1,
                 );
-                let summary = if entry.freed_bytes > 0 {
-                    format!(
-                        "{}% → {}% · 释放 {}",
-                        entry.before_pct,
-                        entry.after_pct,
-                        format_freed_bytes(entry.freed_bytes)
-                    )
+                format_text(
+                    &mut text,
+                    format_args!("{}% → {}% · ", entry.before_pct, entry.after_pct),
+                );
+                if entry.freed_bytes > 0 {
+                    text.push_str("释放 ");
+                    write_freed_bytes(&mut text, entry.freed_bytes);
                 } else {
-                    format!("{}% → {}% · 已整理", entry.before_pct, entry.after_pct)
-                };
+                    text.push_str("已整理");
+                }
                 self.painter.draw_text(
-                    &summary,
+                    &text,
                     Rect::new(px + 150.0, ry, pw - 166.0, 40.0),
                     FontStyle::SmallMono,
                     TextAlign::Right,
@@ -530,7 +547,7 @@ impl VeltUi {
                 );
             }
         }
-        let _ = log_card_h;
+        self.fmt_buf = text;
 
         drop(_clip);
         self.clip_regions_since(hit_start, dbl_start, rclick_start, body);

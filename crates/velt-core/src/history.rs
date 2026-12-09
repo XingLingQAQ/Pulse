@@ -138,6 +138,14 @@ fn local_unix_secs_in_zone(unix_secs: u64, zone: Option<&DYNAMIC_TIME_ZONE_INFOR
 }
 
 pub fn format_unix_local(unix_secs: u64) -> String {
+    let mut out = String::new();
+    format_unix_local_into(&mut out, unix_secs);
+    out
+}
+
+/// Formats local time using caller-owned storage.
+pub fn format_unix_local_into(out: &mut String, unix_secs: u64) -> &str {
+    use std::fmt::Write;
     let local_unix = local_unix_secs(unix_secs);
     let days = local_unix.div_euclid(86_400);
     let rem = local_unix.rem_euclid(86_400);
@@ -151,7 +159,9 @@ pub fn format_unix_local(unix_secs: u64) -> String {
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{month:02}-{day:02} {hour:02}:{min:02}")
+    out.clear();
+    let _ = write!(out, "{month:02}-{day:02} {hour:02}:{min:02}");
+    out
 }
 
 pub fn format_filetime_local(filetime_100ns: i64) -> String {

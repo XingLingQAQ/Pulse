@@ -21,16 +21,12 @@ use windows::Win32::System::Com::{
     CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, RRF_RT_REG_DWORD, RegCloseKey, RegGetValueW,
-    RegOpenKeyExW,
-};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
-    UIA_ControlTypePropertyId,
+    UIA_ControlTypePropertyId, UIA_ListItemControlTypeId,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
@@ -85,6 +81,8 @@ struct PillState {
     drag_start_win: Cell<POINT>,
     destroyed: Cell<bool>,
     deferred_repaint: Cell<bool>,
+    pending_dpi: Cell<Option<u32>>,
+    pending_size: Cell<Option<(u32, u32)>>,
 }
 
 impl PillState {
@@ -98,8 +96,22 @@ impl PillState {
         Some(f(handler.as_mut()))
     }
 
+    fn flush_updates(&self, hwnd: HWND) {
+        self.try_with_handler(|h| {
+            if let Some(dpi) = self.pending_dpi.take() {
+                h.on_pill_dpi_changed(hwnd, dpi);
+            }
+            if !self.destroyed.get()
+                && let Some((w, hgt)) = self.pending_size.take()
+            {
+                h.on_pill_size(hwnd, w, hgt);
+            }
+        });
+    }
+
     fn with_handler(&self, hwnd: HWND, f: impl FnOnce(&mut dyn PillHandler)) {
         self.try_with_handler(f);
+        self.flush_updates(hwnd);
         if !self.destroyed.get()
             && self.handler.try_borrow_mut().is_ok()
             && self.deferred_repaint.replace(false)
@@ -169,6 +181,8 @@ pub fn create_pill_window<P: PillHandler>(
             drag_start_win: Cell::new(POINT::default()),
             destroyed: Cell::new(false),
             deferred_repaint: Cell::new(false),
+            pending_dpi: Cell::new(None),
+            pending_size: Cell::new(None),
         });
         let state_ptr = Rc::as_ptr(&state);
 
@@ -431,14 +445,14 @@ pub fn compute_taskbar_dock_layout(
 ) -> Option<TaskbarDockLayout> {
     let tray_w = geom.tray_rect.right - geom.tray_rect.left;
     let tray_h = geom.tray_rect.bottom - geom.tray_rect.top;
-    if tray_w <= 0 || tray_h <= 0 {
+    if tray_w <= 8 || tray_h <= 8 || full_w <= 0 || full_h <= 0 {
         return None;
     }
     if tray_w >= tray_h {
         let margin = 8;
         let gap = 8;
         let bar_left = geom.tray_rect.left + margin;
-        let bar_right = (geom.notify_rect.left - margin).max(bar_left);
+        let bar_right = (geom.notify_rect.left.min(geom.tray_rect.right) - margin).max(bar_left);
         if bar_right <= bar_left {
             return None;
         }
@@ -456,7 +470,7 @@ pub fn compute_taskbar_dock_layout(
         };
         let left_avail = left_slot.1 - left_slot.0;
         let right_avail = right_slot.1 - right_slot.0;
-        let h = full_h.min((tray_h - 8).max(22)).max(22);
+        let h = full_h.min(tray_h - 8);
         let y = geom.tray_rect.top + (tray_h - h) / 2;
 
         let place_left = |w: i32| TaskbarDockLayout::Single {
@@ -488,11 +502,12 @@ pub fn compute_taskbar_dock_layout(
         if let Some(((lw, lh), (rw, rh))) = split_sizes
             && left_avail >= 48
             && right_avail >= 48
+            && left_slot.1 <= right_slot.0
         {
             let cw_l = lw.min(left_avail);
             let cw_r = rw.min(right_avail);
-            let ch_l = lh.min((tray_h - 8).max(22)).max(22);
-            let ch_r = rh.min((tray_h - 8).max(22)).max(22);
+            let ch_l = lh.min(tray_h - 8);
+            let ch_r = rh.min(tray_h - 8);
             let ly = geom.tray_rect.top + (tray_h - ch_l) / 2;
             let ry = geom.tray_rect.top + (tray_h - ch_r) / 2;
             let lx = left_slot.0;
@@ -562,42 +577,6 @@ pub fn compute_taskbar_dock_layout(
     }
 }
 
-fn read_taskbar_alignment_centered() -> bool {
-    let mut key = HKEY::default();
-    // SAFETY: HKCU and static subkey string are valid; key receives the opened registry handle.
-    let opened = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
-            Some(0),
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    };
-    if opened.is_err() {
-        return true;
-    }
-    let mut val: u32 = 1;
-    let mut size = size_of::<u32>() as u32;
-    // SAFETY: key is open; val and size are valid writable buffers.
-    let status = unsafe {
-        RegGetValueW(
-            key,
-            None,
-            w!("TaskbarAl"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&mut val as *mut u32).cast::<c_void>()),
-            Some(&mut size),
-        )
-    };
-    // SAFETY: key was opened by RegOpenKeyExW.
-    unsafe {
-        let _ = RegCloseKey(key);
-    }
-    if status.is_ok() { val != 0 } else { true }
-}
-
 fn union_rect(acc: &mut Option<RECT>, r: RECT) {
     if r.right <= r.left || r.bottom <= r.top {
         return;
@@ -625,7 +604,12 @@ impl Drop for ComGuard {
     }
 }
 
-fn query_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT, vertical: bool) -> Option<RECT> {
+fn query_taskbar_uia_bounds(
+    tray_hwnd: HWND,
+    tray_rect: RECT,
+    notify_rc: &mut RECT,
+    vertical: bool,
+) -> Option<RECT> {
     // SAFETY: Initializes COM on this thread if needed; balanced by ComGuard::drop.
     let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let _guard = ComGuard(com_hr.is_ok());
@@ -638,7 +622,18 @@ fn query_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT, vertical: boo
     let cond_val = VARIANT::from(UIA_ButtonControlTypeId.0);
     // SAFETY: UIA_ControlTypePropertyId and cond_val specify button control type.
     let cond = unsafe { uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &cond_val) }.ok()?;
-    // SAFETY: Queries button descendants of Shell_TrayWnd.
+    // SAFETY: both conditions are valid COM interfaces, combined for Win10 and Win11 providers.
+    let cond = unsafe {
+        let item = uia
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ListItemControlTypeId.0),
+            )
+            .ok()?;
+        uia.CreateOrCondition(&cond, &item)
+    }
+    .ok()?;
+    // SAFETY: Queries interactive descendants of Shell_TrayWnd.
     let arr = unsafe { root.FindAll(TreeScope_Descendants, &cond) }.ok()?;
     // SAFETY: arr is a valid IUIAutomationElementArray.
     let len = unsafe { arr.Length() }.ok()?;
@@ -653,7 +648,11 @@ fn query_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT, vertical: boo
         let Ok(rect) = (unsafe { el.CurrentBoundingRectangle() }) else {
             continue;
         };
-        if rect.right <= rect.left || rect.bottom <= rect.top {
+        let Some(rect) = intersect_rect(rect, tray_rect) else {
+            continue;
+        };
+        // SAFETY: el is a live automation element; offscreen items do not occupy taskbar space.
+        if unsafe { el.CurrentIsOffscreen() }.map_or(true, |v| v.as_bool()) {
             continue;
         }
         // SAFETY: el is a valid automation element.
@@ -667,23 +666,20 @@ fn query_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT, vertical: boo
 
         if cls.starts_with("SystemTray.") || aid == "SystemTrayIcon" || aid == "NotifyItemIcon" {
             if vertical {
-                if rect.top > notify_rc.top - 400 && rect.top < notify_rc.top {
-                    notify_rc.top = rect.top;
-                }
-            } else if rect.left > notify_rc.left - 400 && rect.left < notify_rc.left {
-                notify_rc.left = rect.left;
+                notify_rc.top = notify_rc.top.min(rect.top);
+            } else {
+                notify_rc.left = notify_rc.left.min(rect.left);
             }
             continue;
         }
 
-        if cls == "Taskbar.TaskListButtonAutomationPeer"
-            || aid == "StartButton"
-            || aid == "SearchButton"
-            || aid == "TaskViewButton"
-            || aid == "WidgetsButton"
-            || aid == "ChatButton"
-            || aid.starts_with("Appid:")
-        {
+        // Win10 task buttons lack Win11 class names and Appid automation IDs.
+        let before_notify = if vertical {
+            rect.bottom <= notify_rc.top
+        } else {
+            rect.right <= notify_rc.left
+        };
+        if before_notify {
             union_rect(&mut icons_bounds, rect);
         }
     }
@@ -744,7 +740,8 @@ fn cached_taskbar_uia_bounds(
             .spawn(move || {
                 let tray = HWND(tray_raw as *mut c_void);
                 let mut notify_copy = notify_seed;
-                let detected = query_taskbar_uia_bounds(tray, &mut notify_copy, vertical);
+                let detected =
+                    query_taskbar_uia_bounds(tray, tray_rect, &mut notify_copy, vertical);
                 let mut cache = TASKBAR_UIA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
                 if cache.tray_hwnd == tray_raw && cache.tray_rect == tray_rect {
                     cache.result = Some((detected, notify_copy));
@@ -802,66 +799,62 @@ pub fn query_taskbar_geometry() -> Option<TaskbarGeometry> {
                 notify_rc = rc;
             }
         }
-        let horizontal = tray_w >= tray_h;
-        let mut detected = cached_taskbar_uia_bounds(tray, tray_rc, &mut notify_rc);
-        if detected.is_none()
-            && let Ok(rebar) = FindWindowExW(Some(tray), None, w!("ReBarWindow32"), None)
-            && let Ok(task_sw) = FindWindowExW(Some(rebar), None, w!("MSTaskSwWClass"), None)
-            && let Ok(task_list) = FindWindowExW(Some(task_sw), None, w!("MSTaskListWClass"), None)
-        {
-            let mut rc = RECT::default();
-            if GetWindowRect(task_list, &mut rc).is_ok() && rc.right > rc.left && rc.bottom > rc.top
-            {
-                let valid = if horizontal {
-                    let bar_span = notify_rc.left - tray_rc.left;
-                    rc.left >= tray_rc.left
-                        && rc.right <= notify_rc.left
-                        && bar_span > 0
-                        && (rc.right - rc.left) < (bar_span * 85) / 100
-                } else {
-                    rc.top >= tray_rc.top && rc.bottom <= notify_rc.top
-                };
-                if valid {
-                    detected = Some(rc);
-                }
-            }
-        }
-        let icon_rect = if horizontal {
-            detected.or_else(|| {
-                let bar_span = (notify_rc.left - tray_rc.left).max(0);
-                if bar_span > 240 {
-                    if !read_taskbar_alignment_centered() {
-                        let right_edge =
-                            (tray_rc.left + ((bar_span * 45) / 100).max(280)).min(notify_rc.left);
-                        Some(RECT {
-                            left: tray_rc.left,
-                            top: tray_rc.top,
-                            right: right_edge,
-                            bottom: tray_rc.bottom,
-                        })
-                    } else {
-                        let center = tray_rc.left + bar_span / 2;
-                        let half = ((bar_span * 28) / 100).max(260).min(bar_span / 2);
-                        Some(RECT {
-                            left: center - half,
-                            top: tray_rc.top,
-                            right: center + half,
-                            bottom: tray_rc.bottom,
-                        })
-                    }
-                } else {
-                    None
-                }
-            })
-        } else {
-            // Wait for task-button bounds rather than covering unknown occupied space.
-            Some(detected?)
-        };
+        let detected = cached_taskbar_uia_bounds(tray, tray_rc, &mut notify_rc);
+        // Win10's task-list HWND spans free space too; use it only as a conservative fallback.
+        let legacy = FindWindowExW(Some(tray), None, w!("ReBarWindow32"), None)
+            .ok()
+            .and_then(|rebar| FindWindowExW(Some(rebar), None, w!("MSTaskSwWClass"), None).ok());
+        let mut task_rect = RECT::default();
+        let fallback =
+            legacy.and_then(|task| GetWindowRect(task, &mut task_rect).ok().map(|_| task_rect));
+        let icon_rect = occupied_taskbar_bounds(tray_rc, detected, fallback)?;
         Some(TaskbarGeometry {
             tray_rect: tray_rc,
             notify_rect: notify_rc,
-            icon_rect,
+            icon_rect: Some(icon_rect),
         })
+    }
+}
+
+fn occupied_taskbar_bounds(
+    tray: RECT,
+    detected: Option<RECT>,
+    legacy_task_list: Option<RECT>,
+) -> Option<RECT> {
+    let mut occupied = detected.or(legacy_task_list)?;
+    if legacy_task_list.is_some() {
+        // Start, Search, toolbars and Task View precede the Win10 task list.
+        if tray.right - tray.left >= tray.bottom - tray.top {
+            occupied.left = tray.left;
+        } else {
+            occupied.top = tray.top;
+        }
+    }
+    intersect_rect(occupied, tray)
+}
+
+fn intersect_rect(a: RECT, b: RECT) -> Option<RECT> {
+    let r = RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
+/// DPI of the primary taskbar's monitor, independent of the pill's previous monitor.
+pub fn query_taskbar_dpi() -> u32 {
+    // SAFETY: static class name and stack DPI outputs; shell and monitor handles are borrowed.
+    unsafe {
+        let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+            return 96;
+        };
+        let mon = MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST);
+        let mut dpi = GetDpiForWindow(tray).max(96);
+        let mut y = dpi;
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
+        dpi.max(96)
     }
 }
 
@@ -1094,7 +1087,8 @@ unsafe extern "system" fn pill_wnd_proc(
                 let w = (lparam.0 & 0xFFFF) as u32;
                 let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
                 if w > 0 && h > 0 {
-                    state.with_handler(hwnd, |handler| handler.on_pill_size(hwnd, w, h));
+                    state.pending_size.set(Some((w, h)));
+                    state.flush_updates(hwnd);
                 }
             }
             LRESULT(0)
@@ -1115,6 +1109,7 @@ unsafe extern "system" fn pill_wnd_proc(
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
+            state.with_handler(hwnd, |_| {});
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -1137,7 +1132,9 @@ unsafe extern "system" fn pill_wnd_proc(
             let actual_dpi = unsafe { GetDpiForWindow(hwnd) };
             let final_dpi = if actual_dpi > 0 { actual_dpi } else { dpi };
             state.dpi.set(final_dpi);
-            state.with_handler(hwnd, |handler| handler.on_pill_dpi_changed(hwnd, final_dpi));
+            state.pending_dpi.set(Some(final_dpi));
+            state.flush_updates(hwnd);
+            super::invalidate(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -1301,6 +1298,154 @@ unsafe extern "system" fn pill_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win10_taskbar_bounds_reserve_leading_controls_and_never_guess_empty_space() {
+        let tray = RECT {
+            left: -1920,
+            top: 1040,
+            right: 0,
+            bottom: 1080,
+        };
+        let task_list = RECT {
+            left: -1560,
+            top: 1040,
+            right: -250,
+            bottom: 1080,
+        };
+        let buttons = RECT {
+            left: -1560,
+            top: 1040,
+            right: -840,
+            bottom: 1080,
+        };
+        let occupied = occupied_taskbar_bounds(tray, Some(buttons), Some(task_list)).unwrap();
+        assert_eq!(occupied.left, tray.left);
+        assert_eq!(occupied.right, buttons.right);
+        assert_eq!(
+            occupied_taskbar_bounds(tray, None, Some(task_list))
+                .unwrap()
+                .right,
+            task_list.right
+        );
+        assert!(occupied_taskbar_bounds(tray, None, None).is_none());
+        for dpi in [96, 120, 144, 192, 288] {
+            let scale = |value: i32| value * dpi / 96;
+            let scale_rect = |r: RECT| RECT {
+                left: scale(r.left),
+                top: scale(r.top),
+                right: scale(r.right),
+                bottom: scale(r.bottom),
+            };
+            let geom = TaskbarGeometry {
+                tray_rect: scale_rect(tray),
+                notify_rect: scale_rect(RECT { left: -220, ..tray }),
+                icon_rect: Some(scale_rect(occupied)),
+            };
+            let Some(TaskbarDockLayout::Single { rect }) = compute_taskbar_dock_layout(
+                geom,
+                scale(320),
+                scale(38),
+                None,
+                TaskbarDockSide::Left,
+            ) else {
+                panic!("Win10 free slot must fit");
+            };
+            assert!(!rects_overlap_i32(rect, geom.icon_rect.unwrap()));
+            assert!(!rects_overlap_i32(rect, geom.notify_rect));
+            assert!(rect.1 >= geom.tray_rect.top && rect.1 + rect.3 <= geom.tray_rect.bottom);
+        }
+    }
+
+    #[test]
+    fn small_taskbars_and_unknown_icons_never_produce_overlapping_split_pills() {
+        let geom = TaskbarGeometry {
+            tray_rect: RECT {
+                left: 0,
+                top: 0,
+                right: 400,
+                bottom: 24,
+            },
+            notify_rect: RECT {
+                left: 300,
+                top: 0,
+                right: 400,
+                bottom: 24,
+            },
+            icon_rect: None,
+        };
+        let Some(TaskbarDockLayout::Single { rect }) = compute_taskbar_dock_layout(
+            geom,
+            500,
+            38,
+            Some(((180, 38), (180, 38))),
+            TaskbarDockSide::Left,
+        ) else {
+            panic!("one slot cannot become two overlapping pills");
+        };
+        assert!(rect.3 <= 16);
+        assert!(!rects_overlap_i32(rect, geom.notify_rect));
+    }
+
+    struct DpiHandler(Rc<RefCell<Vec<(u32, u32)>>>);
+    impl PillHandler for DpiHandler {
+        fn on_pill_paint(&mut self, _: HWND) {}
+        fn on_pill_dpi_changed(&mut self, _: HWND, dpi: u32) {
+            self.0.borrow_mut().push((dpi, 0));
+        }
+        fn on_pill_size(&mut self, _: HWND, w: u32, h: u32) {
+            self.0.borrow_mut().push((w, h));
+        }
+        fn on_pill_double_click(&mut self) {}
+        fn on_pill_moved(&mut self, _: i32, _: i32) {}
+        fn on_pill_right_click(&mut self, _: HWND) {}
+        fn is_pill_locked(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn nested_pill_dpi_and_size_updates_are_delivered_after_outer_borrow() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let hwnd = create_pill_window(160, 40, None, 100, DpiHandler(events.clone())).unwrap();
+        // SAFETY: the test owns a live pill whose GWLP_USERDATA retains its PillState.
+        let state = unsafe { &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PillState) };
+        events.borrow_mut().clear();
+        state.with_handler(hwnd, |_| {
+            for dpi in [144, 192] {
+                state.pending_dpi.set(Some(dpi));
+                state.pending_size.set(Some((dpi * 2, dpi / 2)));
+                state.flush_updates(hwnd);
+            }
+            assert!(events.borrow().is_empty());
+        });
+        assert_eq!(&*events.borrow(), &[(192, 0), (384, 96)]);
+        assert!(state.pending_dpi.get().is_none());
+        assert!(state.pending_size.get().is_none());
+        events.borrow_mut().clear();
+        let suggested = RECT {
+            left: 100,
+            top: 100,
+            right: 300,
+            bottom: 150,
+        };
+        state.with_handler(hwnd, |_| {
+            // SAFETY: the test owns hwnd; suggested remains live throughout synchronous nested dispatch.
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    hwnd,
+                    WM_DPICHANGED,
+                    Some(WPARAM(144 | (144 << 16))),
+                    Some(LPARAM(std::ptr::from_ref(&suggested) as isize)),
+                );
+            }
+            assert!(events.borrow().is_empty());
+        });
+        // SAFETY: hwnd remains live until the test explicitly destroys it below.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        assert_eq!(&*events.borrow(), &[(dpi, 0), (200, 50)]);
+        destroy_pill_window(hwnd);
+    }
 
     struct DestroyingHandler {
         dropped: Rc<Cell<bool>>,

@@ -4,6 +4,70 @@ use crate::painter::{Painter, Rect};
 use crate::theme::Theme;
 use crate::{DoubleClickRegion, HitRegion, RClickRegion};
 
+/// Horizontal viewport with wheel and thumb-drag input.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HorizontalScroll {
+    pub viewport: Rect,
+    pub content_w: f32,
+    pub offset: f32,
+    pub thumb: Rect,
+    drag_offset: Option<f32>,
+}
+
+impl HorizontalScroll {
+    pub fn max_scroll(&self) -> f32 {
+        (self.content_w - self.viewport.w).max(0.0)
+    }
+
+    pub fn scroll(&mut self, steps: f32) -> bool {
+        let old = self.offset;
+        self.offset = (old - steps * 72.0).clamp(0.0, self.max_scroll());
+        self.offset != old
+    }
+
+    pub fn draw(&mut self, painter: &Painter, theme: Theme) {
+        self.offset = self.offset.clamp(0.0, self.max_scroll());
+        self.thumb = Rect::default();
+        if self.max_scroll() == 0.0 {
+            return;
+        }
+        let r = self.viewport;
+        let w = (r.w * r.w / self.content_w).max(24.0).min(r.w);
+        let x = r.x + (r.w - w) * self.offset / self.max_scroll();
+        painter.fill_rounded_rect(Rect::new(r.x, r.y + r.h - 8.0, r.w, 4.0), 2.0, theme.track);
+        self.thumb = Rect::new(x, r.y + r.h - 12.0, w, 12.0);
+        painter.fill_rounded_rect(
+            Rect::new(x, r.y + r.h - 8.0, w, 4.0),
+            2.0,
+            theme.border_strong,
+        );
+    }
+
+    pub fn start_drag(&mut self, x: f32, y: f32) -> bool {
+        if self.thumb.w > 0.0 && self.thumb.contains(x, y) {
+            self.drag_offset = Some(x - self.thumb.x);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn drag(&mut self, x: f32) -> bool {
+        let Some(grab) = self.drag_offset else {
+            return false;
+        };
+        let old = self.offset;
+        self.offset = ((x - grab - self.viewport.x) / (self.viewport.w - self.thumb.w).max(1.0))
+            .clamp(0.0, 1.0)
+            * self.max_scroll();
+        old != self.offset
+    }
+
+    pub fn stop_drag(&mut self) {
+        self.drag_offset = None;
+    }
+}
+
 /// Alias emphasizing the unified scrollable viewport model.
 pub type ScrollView = ScrollState;
 

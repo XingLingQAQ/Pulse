@@ -1112,8 +1112,10 @@ impl VeltUi {
             }
         }
 
+        let mut memory_tooltip = None;
         let chart_y = if self.active_metric == PerfMetric::Memory {
             let comp_r = Rect::new(px, right_r.y + 74.0, pw, 40.0);
+            self.mem_comp_rect = comp_r;
             self.painter.fill_rounded_rect(comp_r, 9.0, t.panel);
             self.painter.stroke_rounded_rect(comp_r, 9.0, 1.0, t.border);
             let (total_b, used_b, cache_b) = if self.memory_overview.phys_total_bytes > 0 {
@@ -1259,57 +1261,7 @@ impl VeltUi {
                 && !self.any_overlay_open()
                 && comp_r.contains(self.hover_pos.0, self.hover_pos.1)
             {
-                let tip_w = (comp_r.w).min(360.0);
-                let tip_h = 84.0;
-                let tip_r = Rect::new(
-                    (comp_r.x + comp_r.w - tip_w).max(right_r.x + 12.0),
-                    comp_r.y + comp_r.h + 6.0,
-                    tip_w,
-                    tip_h,
-                );
-                self.painter.draw_shadow_rounded_rect(tip_r, 8.0, 0.9);
-                self.painter.fill_rounded_rect(tip_r, 8.0, t.surface);
-                self.painter
-                    .stroke_rounded_rect(tip_r, 8.0, 1.0, t.border_strong);
-                self.fmt_buf.clear();
-                self.fmt_buf.push_str(if compressed_b.is_some() {
-                    "使用中(未压缩): "
-                } else {
-                    "使用中: "
-                });
-                write_mem_unit(&mut self.fmt_buf, comp.active_used_bytes, self.byte_unit);
-                self.painter.draw_text(
-                    &self.fmt_buf,
-                    Rect::new(tip_r.x + 12.0, tip_r.y + 8.0, tip_r.w - 24.0, 16.0),
-                    FontStyle::SmallMono,
-                    TextAlign::Left,
-                    t.text_1,
-                );
-                self.fmt_buf.clear();
-                self.fmt_buf.push_str("已压缩内存: ");
-                if compressed_b.is_some() {
-                    write_mem_unit(&mut self.fmt_buf, comp.compressed_bytes, self.byte_unit);
-                } else {
-                    self.fmt_buf.push_str("待采样");
-                }
-                self.fmt_buf.push_str(" · 系统缓存: ");
-                write_mem_unit(&mut self.fmt_buf, comp.cache_bytes, self.byte_unit);
-                self.fmt_buf.push_str(" · 可用: ");
-                write_mem_unit(&mut self.fmt_buf, comp.avail_bytes, self.byte_unit);
-                self.painter.draw_text(
-                    &self.fmt_buf,
-                    Rect::new(tip_r.x + 12.0, tip_r.y + 28.0, tip_r.w - 24.0, 16.0),
-                    FontStyle::SmallMono,
-                    TextAlign::Left,
-                    t.text_2,
-                );
-                self.painter.draw_text(
-                    "物理内存 = 使用中（含已压缩）+ 可用；系统缓存与两者重叠，不单独占一段",
-                    Rect::new(tip_r.x + 12.0, tip_r.y + 52.0, tip_r.w - 24.0, 20.0),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    t.text_3,
-                );
+                memory_tooltip = Some((comp_r, comp, compressed_b));
             }
             right_r.y + 124.0
         } else if self.active_metric == PerfMetric::Disk {
@@ -1360,6 +1312,7 @@ impl VeltUi {
                 );
                 let panel_r = Rect::new(px, right_r.y + 112.0, pw, (right_r.h - 124.0).max(180.0));
                 self.draw_disk_smart_panel(panel_r);
+                self.perf_text = Some((title, big_val, max_val, stats));
                 return;
             }
             right_r.y + 112.0
@@ -1850,12 +1803,67 @@ impl VeltUi {
                         TextAlign::Right,
                         if selected { t.text_1 } else { t.text_2 },
                     );
-                    self.hit_regions.push(HitRegion {
-                        rect: rr,
-                        action: UiAction::SelectNetAdapter(Some(adapter.luid)),
-                    });
+                    if let Some(rect) = rr.intersect(list_r) {
+                        self.hit_regions.push(HitRegion {
+                            rect,
+                            action: UiAction::SelectNetAdapter(Some(adapter.luid)),
+                        });
+                    }
                 }
             }
+        }
+        if let Some((comp_r, comp, compressed_b)) = memory_tooltip {
+            let tip_w = (comp_r.w).min(360.0);
+            let tip_h = 84.0;
+            let tip_r = Rect::new(
+                (comp_r.x + comp_r.w - tip_w).max(right_r.x + 12.0),
+                comp_r.y + comp_r.h + 6.0,
+                tip_w,
+                tip_h,
+            );
+            self.painter.draw_shadow_rounded_rect(tip_r, 8.0, 0.9);
+            self.painter.fill_rounded_rect(tip_r, 8.0, t.surface);
+            self.painter
+                .stroke_rounded_rect(tip_r, 8.0, 1.0, t.border_strong);
+            self.fmt_buf.clear();
+            self.fmt_buf.push_str(if compressed_b.is_some() {
+                "使用中(未压缩): "
+            } else {
+                "使用中: "
+            });
+            write_mem_unit(&mut self.fmt_buf, comp.active_used_bytes, self.byte_unit);
+            self.painter.draw_text(
+                &self.fmt_buf,
+                Rect::new(tip_r.x + 12.0, tip_r.y + 8.0, tip_r.w - 24.0, 16.0),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                t.text_1,
+            );
+            self.fmt_buf.clear();
+            self.fmt_buf.push_str("已压缩内存: ");
+            if compressed_b.is_some() {
+                write_mem_unit(&mut self.fmt_buf, comp.compressed_bytes, self.byte_unit);
+            } else {
+                self.fmt_buf.push_str("待采样");
+            }
+            self.fmt_buf.push_str(" · 系统缓存: ");
+            write_mem_unit(&mut self.fmt_buf, comp.cache_bytes, self.byte_unit);
+            self.fmt_buf.push_str(" · 可用: ");
+            write_mem_unit(&mut self.fmt_buf, comp.avail_bytes, self.byte_unit);
+            self.painter.draw_text(
+                &self.fmt_buf,
+                Rect::new(tip_r.x + 12.0, tip_r.y + 28.0, tip_r.w - 24.0, 16.0),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                t.text_2,
+            );
+            self.painter.draw_text(
+                "物理内存 = 使用中（含已压缩）+ 可用；系统缓存与两者重叠，不单独占一段",
+                Rect::new(tip_r.x + 12.0, tip_r.y + 52.0, tip_r.w - 24.0, 20.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                t.text_3,
+            );
         }
         self.perf_text = Some((title, big_val, max_val, stats));
     }

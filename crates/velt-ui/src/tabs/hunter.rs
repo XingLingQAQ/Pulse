@@ -97,6 +97,13 @@ impl VeltUi {
                     self.port_proto_filter,
                     self.port_state_filter,
                 );
+                self.port_addr_cache.retain(|addr| {
+                    state.latest.as_ref().is_some_and(|snap| {
+                        snap.ports
+                            .iter()
+                            .any(|p| p.local_addr.as_str() == addr.as_ref())
+                    })
+                });
                 self.cached_ports = self.hunter_filtered_port_indices(state);
                 self.port_cache_key = Some(pkey);
             }
@@ -1081,9 +1088,7 @@ impl VeltUi {
                         Arc::clone(cached)
                     } else {
                         let addr: Arc<str> = Arc::from(p.local_addr.as_str());
-                        if self.port_addr_cache.len() < 64 {
-                            self.port_addr_cache.push(Arc::clone(&addr));
-                        }
+                        self.port_addr_cache.push(Arc::clone(&addr));
                         addr
                     };
                     self.rclick_regions.push(RClickRegion {

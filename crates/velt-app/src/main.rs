@@ -245,7 +245,11 @@ fn sync_pills_layout(shared: &Rc<RefCell<PillShared>>) {
         set_pill_click_through(sh, click_through && !dock);
     }
     let hide_fs = auto_hide && main_hwnd.is_some_and(|mh| is_foreground_fullscreen(mh, ph));
-    let scale = window_scale(ph);
+    let scale = if dock {
+        velt_win32::query_taskbar_dpi() as f32 / 96.0
+    } else {
+        window_scale(ph)
+    };
     let (fw_f, fh_f) = pill_dimensions(&cfg, has_gpu);
     let fw = (fw_f * scale).round() as i32;
     let fh = (fh_f * scale).round() as i32;
@@ -398,6 +402,7 @@ impl PillHandler for AppPillHandler {
             }
         }
         if let Some(view) = &mut self.view {
+            view.set_dpi((window_scale(hwnd) * 96.0).round() as u32);
             view.theme = theme;
             view.paint(
                 hwnd,
@@ -2322,6 +2327,17 @@ impl WindowHandler for VeltApp {
             ui.set_dpi(dpi);
         }
         invalidate(hwnd);
+    }
+
+    fn on_tray_recreated(&mut self, hwnd: HWND) {
+        let st = self.pill_shared.borrow();
+        update_tray_icon_metrics(
+            hwnd,
+            st.cpu_pct,
+            st.mem_pct,
+            to_win32_tray_style(st.settings.tray_icon_style),
+            &st.cpu_spark,
+        );
     }
 
     fn on_mouse_move(&mut self, hwnd: HWND, x: f32, y: f32) {

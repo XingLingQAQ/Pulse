@@ -36,8 +36,8 @@ mod window_ops;
 pub use history::{
     HISTORY_RETENTION_SECS, HISTORY_SAMPLE_SECS, HistoryPoint, HistoryStore, HistorySummary,
     ONE_DAY_SECS, SEVEN_DAYS_SECS, TopProcessStat, format_filetime_local, format_process_uptime,
-    format_unix_local, local_utc_offset_secs, now_unix_secs, round_history_percent,
-    summarize_history, top5_from_processes,
+    format_unix_local, format_unix_local_into, local_utc_offset_secs, now_unix_secs,
+    round_history_percent, summarize_history, top5_from_processes,
 };
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{
@@ -51,7 +51,7 @@ pub use memory::{
     MAX_CLEAN_LOG_ENTRIES, MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport,
     MemoryCleanTargets, MemoryOverview, clean_system_memory, clean_system_memory_with_targets,
     format_freed_bytes, load_clean_history, memory_usage_percent, query_memory_overview,
-    save_clean_history,
+    save_clean_history, write_freed_bytes,
 };
 pub use net::flush_dns_cache;
 pub use peb::{ProcessEnvInfo, inspect_process_env};
