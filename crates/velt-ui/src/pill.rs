@@ -1,5 +1,7 @@
 //! Direct2D floating performance pill view (`Compact`, `Card`, `Micro` layouts).
 
+use std::fmt;
+
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
@@ -229,6 +231,7 @@ pub struct FloatingPillView {
     anim_mem: f32,
     anim_init: bool,
     pulse_phase: f32,
+    text_buf: String,
 }
 
 impl FloatingPillView {
@@ -244,6 +247,7 @@ impl FloatingPillView {
             anim_mem: 0.0,
             anim_init: false,
             pulse_phase: 0.0,
+            text_buf: String::with_capacity(96),
         })
     }
 
@@ -291,7 +295,8 @@ impl FloatingPillView {
         if self.painter.begin(hwnd, t.panel).is_err() {
             return;
         }
-        let (w, h) = pill_dimensions(cfg, gpu_pct.is_some());
+        let ideal = pill_dimensions(cfg, gpu_pct.is_some());
+        let (w, h) = self.painter.viewport_dip();
         self.width = w;
         self.height = h;
         self.clean_btn_rect = None;
@@ -330,6 +335,12 @@ impl FloatingPillView {
         let cpu = disp_cpu.round().clamp(0.0, 100.0) as u8;
         let mem = disp_mem.round().clamp(0.0, 100.0) as u8;
 
+        if w + 0.5 < ideal.0 || h + 0.5 < ideal.1 {
+            self.paint_constrained(cfg, metrics, cpu, mem);
+            self.painter.end();
+            return;
+        }
+
         if cfg.vertical {
             self.painter.fill_circle(w * 0.5, 10.0, halo_r, dot_halo);
             self.painter.fill_circle(w * 0.5, 10.0, 2.6, dot_color);
@@ -346,9 +357,9 @@ impl FloatingPillView {
                     TextAlign::Center,
                     t.text_3,
                 );
-                let val = format!("{cpu:>2}%");
+                let val = crate::format_text(&mut self.text_buf, format_args!("{cpu:>2}%"));
                 self.painter.draw_text(
-                    &val,
+                    val,
                     Rect::new(4.0, y + 10.0, w - 8.0, 13.0),
                     FontStyle::SmallMono,
                     TextAlign::Center,
@@ -372,9 +383,9 @@ impl FloatingPillView {
                     TextAlign::Center,
                     t.text_3,
                 );
-                let val = format!("{mem:>2}%");
+                let val = crate::format_text(&mut self.text_buf, format_args!("{mem:>2}%"));
                 self.painter.draw_text(
-                    &val,
+                    val,
                     Rect::new(4.0, y + 10.0, w - 8.0, 13.0),
                     FontStyle::SmallMono,
                     TextAlign::Center,
@@ -391,17 +402,15 @@ impl FloatingPillView {
                     draw_hsep(&mut self.painter, y);
                     y += 6.0;
                 }
-                let rx_s = format!("↓{}", format_pill_rate(rx_bps));
-                let tx_s = format!("↑{}", format_pill_rate(tx_bps));
                 self.painter.draw_text(
-                    &rx_s,
+                    crate::format_text(&mut self.text_buf, format_args!("↓{}", PillRate(rx_bps))),
                     Rect::new(2.0, y + 1.0, w - 4.0, 14.0),
                     FontStyle::SmallMono,
                     TextAlign::Center,
                     t.text_2,
                 );
                 self.painter.draw_text(
-                    &tx_s,
+                    crate::format_text(&mut self.text_buf, format_args!("↑{}", PillRate(tx_bps))),
                     Rect::new(2.0, y + 15.0, w - 4.0, 14.0),
                     FontStyle::SmallMono,
                     TextAlign::Center,
@@ -425,9 +434,9 @@ impl FloatingPillView {
                     TextAlign::Center,
                     gpu_col,
                 );
-                let val = format!("{gpu:>2}%");
+                let val = crate::format_text(&mut self.text_buf, format_args!("{gpu:>2}%"));
                 self.painter.draw_text(
-                    &val,
+                    val,
                     Rect::new(4.0, y + 10.0, w - 8.0, 13.0),
                     FontStyle::SmallMono,
                     TextAlign::Center,
@@ -449,12 +458,12 @@ impl FloatingPillView {
                 };
 
                 if cfg.show_cpu {
-                    let lbl = format!("CPU {cpu:>2}%");
+                    let lbl = crate::format_text(&mut self.text_buf, format_args!("CPU {cpu:>2}%"));
                     let bw = 64.0;
                     let text_y = if cfg.show_bars { 5.0 } else { 0.0 };
                     let text_h = if cfg.show_bars { h - 11.0 } else { h };
                     self.painter.draw_text(
-                        &lbl,
+                        lbl,
                         Rect::new(x, text_y, bw, text_h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
@@ -471,12 +480,12 @@ impl FloatingPillView {
                         draw_sep(&mut self.painter, x);
                         x += 12.0;
                     }
-                    let lbl = format!("MEM {mem:>2}%");
+                    let lbl = crate::format_text(&mut self.text_buf, format_args!("MEM {mem:>2}%"));
                     let bw = 64.0;
                     let text_y = if cfg.show_bars { 5.0 } else { 0.0 };
                     let text_h = if cfg.show_bars { h - 11.0 } else { h };
                     self.painter.draw_text(
-                        &lbl,
+                        lbl,
                         Rect::new(x, text_y, bw, text_h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
@@ -493,13 +502,12 @@ impl FloatingPillView {
                         draw_sep(&mut self.painter, x);
                         x += 12.0;
                     }
-                    let net = format!(
-                        "↓{} ↑{}",
-                        format_pill_rate(rx_bps),
-                        format_pill_rate(tx_bps)
+                    let net = crate::format_text(
+                        &mut self.text_buf,
+                        format_args!("↓{} ↑{}", PillRate(rx_bps), PillRate(tx_bps)),
                     );
                     self.painter.draw_text(
-                        &net,
+                        net,
                         Rect::new(x, 0.0, 108.0, h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
@@ -517,9 +525,9 @@ impl FloatingPillView {
                     }
                     let gpu = g.round().clamp(0.0, 100.0) as u8;
                     self.painter.fill_circle(x + 3.0, h * 0.5, 2.5, gpu_col);
-                    let lbl = format!("GPU {gpu:>2}%");
+                    let lbl = crate::format_text(&mut self.text_buf, format_args!("GPU {gpu:>2}%"));
                     self.painter.draw_text(
-                        &lbl,
+                        lbl,
                         Rect::new(x + 9.0, 0.0, 56.0, h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
@@ -597,7 +605,7 @@ impl FloatingPillView {
                     t.text_3,
                 );
                 self.painter.draw_text(
-                    &format!("{cpu}%"),
+                    crate::format_text(&mut self.text_buf, format_args!("{cpu}%")),
                     Rect::new(cpu_pod.x + 9.0, cpu_pod.y + 15.0, 56.0, 20.0),
                     FontStyle::Mono,
                     TextAlign::Left,
@@ -623,7 +631,7 @@ impl FloatingPillView {
                     t.text_3,
                 );
                 self.painter.draw_text(
-                    &format!("{mem}%"),
+                    crate::format_text(&mut self.text_buf, format_args!("{mem}%")),
                     Rect::new(mem_pod.x + 9.0, mem_pod.y + 15.0, 56.0, 20.0),
                     FontStyle::Mono,
                     TextAlign::Left,
@@ -664,13 +672,12 @@ impl FloatingPillView {
                 self.painter
                     .draw_line(10.0, foot_y, w - 10.0, foot_y, 1.0, t.border);
                 if cfg.show_net {
-                    let net = format!(
-                        "↓{}  ↑{}",
-                        format_pill_rate(rx_bps),
-                        format_pill_rate(tx_bps)
+                    let net = crate::format_text(
+                        &mut self.text_buf,
+                        format_args!("↓{}  ↑{}", PillRate(rx_bps), PillRate(tx_bps)),
                     );
                     self.painter.draw_text(
-                        &net,
+                        net,
                         Rect::new(10.0, foot_y + 3.0, 150.0, 16.0),
                         FontStyle::SmallMono,
                         TextAlign::Left,
@@ -686,7 +693,7 @@ impl FloatingPillView {
                     self.painter
                         .fill_circle(chip_r.x + 7.5, chip_r.y + 8.0, 2.3, gpu_col);
                     self.painter.draw_text(
-                        &format!("GPU {gpu:>2}%"),
+                        crate::format_text(&mut self.text_buf, format_args!("GPU {gpu:>2}%")),
                         Rect::new(chip_r.x + 13.0, chip_r.y, chip_r.w - 15.0, chip_r.h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
@@ -702,9 +709,9 @@ impl FloatingPillView {
                     p.draw_line(sx + 4.5, 6.0, sx + 4.5, h - 6.0, 1.0, t.border_strong);
                 };
                 if cfg.show_cpu {
-                    let lbl = format!("C {cpu:>2}%");
+                    let lbl = crate::format_text(&mut self.text_buf, format_args!("C {cpu:>2}%"));
                     self.painter.draw_text(
-                        &lbl,
+                        lbl,
                         Rect::new(x, 0.0, 46.0, h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
@@ -718,9 +725,9 @@ impl FloatingPillView {
                         draw_sep(&mut self.painter, x);
                         x += 10.0;
                     }
-                    let lbl = format!("M {mem:>2}%");
+                    let lbl = crate::format_text(&mut self.text_buf, format_args!("M {mem:>2}%"));
                     self.painter.draw_text(
-                        &lbl,
+                        lbl,
                         Rect::new(x, 0.0, 46.0, h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
@@ -734,13 +741,12 @@ impl FloatingPillView {
                         draw_sep(&mut self.painter, x);
                         x += 10.0;
                     }
-                    let net = format!(
-                        "↓{} ↑{}",
-                        format_pill_rate(rx_bps),
-                        format_pill_rate(tx_bps)
+                    let net = crate::format_text(
+                        &mut self.text_buf,
+                        format_args!("↓{} ↑{}", PillRate(rx_bps), PillRate(tx_bps)),
                     );
                     self.painter.draw_text(
-                        &net,
+                        net,
                         Rect::new(x, 0.0, 96.0, h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
@@ -757,9 +763,9 @@ impl FloatingPillView {
                         x += 10.0;
                     }
                     let gpu = g.round().clamp(0.0, 100.0) as u8;
-                    let lbl = format!("G {gpu:>2}%");
+                    let lbl = crate::format_text(&mut self.text_buf, format_args!("G {gpu:>2}%"));
                     self.painter.draw_text(
-                        &lbl,
+                        lbl,
                         Rect::new(x, 0.0, 46.0, h),
                         FontStyle::SmallMono,
                         TextAlign::Left,
@@ -778,6 +784,71 @@ impl FloatingPillView {
         }
 
         self.painter.end();
+    }
+
+    fn paint_constrained(
+        &mut self,
+        cfg: &PillDisplayConfig,
+        metrics: PillMetrics,
+        cpu: u8,
+        mem: u8,
+    ) {
+        let enabled = [
+            cfg.show_cpu,
+            cfg.show_mem,
+            cfg.show_net,
+            cfg.show_gpu && metrics.gpu_pct.is_some(),
+        ];
+        let count = enabled.into_iter().filter(|&on| on).count();
+        if count == 0 {
+            return;
+        }
+        let rows = if cfg.vertical {
+            count
+        } else if self.height >= 32.0 {
+            2.min(count)
+        } else {
+            1
+        };
+        let cols = count.div_ceil(rows);
+        let content = Rect::new(
+            3.0,
+            2.0,
+            (self.width - 6.0).max(0.0),
+            (self.height - 4.0).max(0.0),
+        );
+        let cell_w = content.w / cols as f32;
+        let cell_h = content.h / rows as f32;
+        let mut index = 0;
+        for (metric, on) in enabled.into_iter().enumerate() {
+            if !on {
+                continue;
+            }
+            let text = match metric {
+                0 => crate::format_text(&mut self.text_buf, format_args!("C {cpu}%")),
+                1 => crate::format_text(&mut self.text_buf, format_args!("M {mem}%")),
+                2 => crate::format_text(
+                    &mut self.text_buf,
+                    format_args!(
+                        "↓{} ↑{}",
+                        PillRate(metrics.rx_bps),
+                        PillRate(metrics.tx_bps)
+                    ),
+                ),
+                _ => crate::format_text(
+                    &mut self.text_buf,
+                    format_args!("G {:.0}%", metrics.gpu_pct.unwrap_or(0.0).clamp(0.0, 100.0)),
+                ),
+            };
+            let cell = Rect::new(
+                content.x + (index % cols) as f32 * cell_w,
+                content.y + (index / cols) as f32 * cell_h,
+                cell_w,
+                cell_h,
+            );
+            self.painter.draw_fitted_text(text, cell, self.theme.text_1);
+            index += 1;
+        }
     }
 
     fn draw_mini_bar(&mut self, x: f32, y: f32, w: f32, h: f32, pct: f32, color: D2D1_COLOR_F) {
@@ -799,17 +870,25 @@ impl FloatingPillView {
     }
 }
 
-pub fn format_pill_rate(bps: u64) -> String {
-    const MB: f64 = 1024.0 * 1024.0;
-    const KB: f64 = 1024.0;
-    let b = bps as f64;
-    if b >= MB {
-        format!("{:.1}M", b / MB)
-    } else if b >= KB {
-        format!("{:.0}K", b / KB)
-    } else {
-        format!("{bps}B")
+struct PillRate(u64);
+
+impl fmt::Display for PillRate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MB: f64 = 1024.0 * 1024.0;
+        const KB: f64 = 1024.0;
+        let b = self.0 as f64;
+        if b >= MB {
+            write!(f, "{:.1}M", b / MB)
+        } else if b >= KB {
+            write!(f, "{:.0}K", b / KB)
+        } else {
+            write!(f, "{}B", self.0)
+        }
     }
+}
+
+pub fn format_pill_rate(bps: u64) -> String {
+    PillRate(bps).to_string()
 }
 
 #[cfg(test)]

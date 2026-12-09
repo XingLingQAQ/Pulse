@@ -9,8 +9,40 @@ use velt_state::{
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
+fn history_fraction(timestamp: u64, range: (u64, u64)) -> f32 {
+    (timestamp.saturating_sub(range.0) as f64 / range.1.saturating_sub(range.0).max(1) as f64)
+        .clamp(0.0, 1.0) as f32
+}
+
 impl VeltUi {
+    pub(crate) fn history_index_at(&self, x: f32) -> Option<usize> {
+        let range = self.history_display_range?;
+        let points = self
+            .history_points
+            .get(self.history_start..self.history_end)?;
+        if points.is_empty() {
+            return None;
+        }
+        let norm = ((x - self.history_plot.x) / self.history_plot.w.max(1.0)).clamp(0.0, 1.0);
+        let timestamp =
+            range.0 + (range.1.saturating_sub(range.0) as f64 * f64::from(norm)).round() as u64;
+        let next = points.partition_point(|p| p.timestamp_secs < timestamp);
+        Some(if next == 0 {
+            0
+        } else if next == points.len()
+            || timestamp.abs_diff(points[next - 1].timestamp_secs)
+                <= timestamp.abs_diff(points[next].timestamp_secs)
+        {
+            next - 1
+        } else {
+            next
+        })
+    }
+
     pub(crate) fn zoom_history_at(&mut self, cursor_x: f32, wheel_steps: f32) -> bool {
+        if wheel_steps == 0.0 {
+            return false;
+        }
         let now = now_unix_secs();
         let default_span = if self.history_window_7d {
             SEVEN_DAYS_SECS
@@ -19,6 +51,7 @@ impl VeltUi {
         };
         let (cur_start, cur_end) = self
             .history_zoom_range
+            .or(self.history_display_range)
             .unwrap_or_else(|| (now.saturating_sub(default_span), now));
         let cur_span = cur_end.saturating_sub(cur_start).max(1);
         let norm = if self.history_plot.w > 0.0 {
@@ -196,7 +229,13 @@ impl VeltUi {
             let points = &self.history_points[self.history_start..self.history_end];
             self.history_summary = summarize_history(&points.iter().collect::<Vec<_>>());
             self.history_cpu.clear();
+            self.history_x.clear();
+            self.history_display_range = Some((range_start, range_end));
             for point in points {
+                self.history_x.push(history_fraction(
+                    point.timestamp_secs,
+                    (range_start, range_end),
+                ));
                 let val = match self.history_metric {
                     HistoryMetric::Cpu => point.cpu_percent,
                     HistoryMetric::Memory => point.memory_percent,
@@ -224,33 +263,33 @@ impl VeltUi {
                 12.0
             })
         .max(80.0);
-        let mut sub_buf = std::mem::take(&mut self.label_buf);
-        let sub_text = if let Some((zs, ze)) = self.history_zoom_range {
-            let s_str = format_unix_local(zs);
-            let e_str = format_unix_local(ze);
-            format_text(
-                &mut sub_buf,
-                format_args!("缩放区间 {s_str} ~ {e_str} · {pts_len} 条记录（滚轮缩放）"),
-            )
-        } else {
-            let win_label = if self.history_window_7d {
-                "7 天"
+        if history_changed {
+            if let Some((zs, ze)) = self.history_zoom_range {
+                let s_str = format_unix_local(zs);
+                let e_str = format_unix_local(ze);
+                format_text(
+                    &mut self.history_range_text,
+                    format_args!("缩放区间 {s_str} ~ {e_str} · {pts_len} 条记录（滚轮缩放）"),
+                );
             } else {
-                "24 小时"
-            };
-            format_text(
-                &mut sub_buf,
-                format_args!("最近 {win_label} · {pts_len} 条记录（图表区滚轮可缩放）"),
-            )
-        };
+                let win_label = if self.history_window_7d {
+                    "7 天"
+                } else {
+                    "24 小时"
+                };
+                format_text(
+                    &mut self.history_range_text,
+                    format_args!("最近 {win_label} · {pts_len} 条记录（图表区滚轮可缩放）"),
+                );
+            }
+        }
         self.painter.draw_text(
-            sub_text,
+            &self.history_range_text,
             Rect::new(px, seg_y + 6.0, sub_w, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             t.text_3,
         );
-        self.label_buf = sub_buf;
 
         self.painter.fill_rounded_rect(metric_track_r, 7.0, t.track);
         self.painter
@@ -304,8 +343,16 @@ impl VeltUi {
         self.painter
             .stroke_rounded_rect(chart_r, 12.0, 1.0, t.border);
 
+        let axis_w = 48.0;
+        let plot_r = Rect::new(
+            chart_r.x + 12.0 + axis_w,
+            chart_r.y + 12.0,
+            (chart_r.w - 24.0 - axis_w).max(40.0),
+            (chart_r.h - 24.0).max(20.0),
+        );
+        self.history_plot = plot_r;
+        self.history_hover_idx = None;
         if pts_len == 0 {
-            self.history_plot = Rect::default();
             self.painter.draw_text(
                 if self.history_zoom_range.is_some() {
                     "当前缩放时段内暂无记录，可滚轮缩小或点击「回到最新」"
@@ -320,14 +367,6 @@ impl VeltUi {
             return;
         }
 
-        let axis_w = 48.0;
-        let plot_r = Rect::new(
-            chart_r.x + 12.0 + axis_w,
-            chart_r.y + 12.0,
-            (chart_r.w - 24.0 - axis_w).max(40.0),
-            (chart_r.h - 24.0).max(20.0),
-        );
-        self.history_plot = plot_r;
         let chart_max = self.history_max;
         let mkind = match self.history_metric {
             HistoryMetric::Cpu => MetricKind::Cpu,
@@ -342,11 +381,11 @@ impl VeltUi {
         } else {
             0.10
         };
-        self.painter.draw_area_chart(
+        self.painter.draw_area_chart_x(
             1,
             self.history_revision,
             plot_r,
-            &self.history_cpu,
+            (&self.history_cpu, &self.history_x),
             chart_max,
             ChartColors {
                 stroke: stroke_col,
@@ -387,12 +426,7 @@ impl VeltUi {
         });
 
         let hover_idx = if !overlay_open && plot_r.contains(self.hover_pos.0, self.hover_pos.1) {
-            if pts_len <= 1 {
-                Some(0)
-            } else {
-                let norm = ((self.hover_pos.0 - plot_r.x) / plot_r.w.max(1.0)).clamp(0.0, 1.0);
-                Some((norm * (pts_len - 1) as f32).round() as usize)
-            }
+            self.history_index_at(self.hover_pos.0)
         } else {
             None
         };
@@ -402,8 +436,7 @@ impl VeltUi {
             .unwrap_or(pts_len - 1);
 
         if pts_len >= 2 {
-            let step_x = plot_r.w / (pts_len - 1).max(1) as f32;
-            let cx = (plot_r.x + active_idx as f32 * step_x).round() + 0.5;
+            let cx = plot_r.x + self.history_x[active_idx] * plot_r.w;
             self.painter
                 .draw_line(cx, plot_r.y, cx, plot_r.y + plot_r.h, 1.0, t.border_strong);
             let pad_y = 10.0;
@@ -817,6 +850,10 @@ impl VeltUi {
 
         let prog_idx = self.watch_selected_prog.min(programs.len() - 1);
         let prog = &programs[prog_idx];
+        if self.watch_program_key.as_ref() != prog.key {
+            self.watch_program_key = Arc::from(prog.key.as_str());
+            self.watch_cache_key = None;
+        }
 
         // Program selector strip
         let mut cx = px;
@@ -863,7 +900,7 @@ impl VeltUi {
                 "停止观察",
                 false,
                 true,
-                UiAction::StopWatchProgram(Arc::from(prog.key.as_str())),
+                UiAction::StopWatchProgram(self.watch_program_key.clone()),
             );
         }
 
@@ -921,18 +958,33 @@ impl VeltUi {
             });
         }
 
-        // Populate series
-        self.watch_series.clear();
-        for s in &run.samples {
-            let val = match self.watch_metric {
-                WatchMetric::Cpu => s.cpu_percent,
-                WatchMetric::Memory => s.memory_bytes as f32 / (1024.0 * 1024.0),
-                WatchMetric::Gpu => s.gpu_percent,
-                WatchMetric::Disk => s.disk_bytes_per_sec as f32 / 1024.0,
-                WatchMetric::Threads => s.threads as f32,
-                WatchMetric::Handles => s.handles as f32,
-            };
-            self.watch_series.push(val);
+        let watch_key = (
+            run.run_id,
+            run.pid,
+            run.create_time,
+            self.watch_metric,
+            state.process_watch.sample_revision(),
+        );
+        if self.watch_cache_key != Some(watch_key) {
+            self.watch_cache_key = Some(watch_key);
+            self.watch_run_times.clear();
+            self.watch_run_times.extend(
+                runs.iter()
+                    .map(|run| format_unix_local(run.started_at_secs)),
+            );
+            self.watch_revision = self.watch_revision.wrapping_add(1);
+            self.watch_series.clear();
+            for s in &run.samples {
+                let val = match self.watch_metric {
+                    WatchMetric::Cpu => s.cpu_percent,
+                    WatchMetric::Memory => s.memory_bytes as f32 / (1024.0 * 1024.0),
+                    WatchMetric::Gpu => s.gpu_percent,
+                    WatchMetric::Disk => s.disk_bytes_per_sec as f32 / 1024.0,
+                    WatchMetric::Threads => s.threads as f32,
+                    WatchMetric::Handles => s.handles as f32,
+                };
+                self.watch_series.push(val);
+            }
         }
         let max_val = match self.watch_metric {
             WatchMetric::Cpu | WatchMetric::Gpu => 100.0,
@@ -961,13 +1013,9 @@ impl VeltUi {
             let stroke_col = t.metric_color(mkind);
             let mut fill_col = stroke_col;
             fill_col.a = 0.14;
-            let rev = run
-                .run_id
-                .wrapping_mul(31)
-                .wrapping_add(run.samples.len() as u64);
             self.painter.draw_area_chart(
                 2,
-                rev,
+                self.watch_revision,
                 plot_r,
                 &self.watch_series,
                 max_val,
@@ -1090,7 +1138,7 @@ impl VeltUi {
                 if selected { t.border_strong } else { t.border },
             );
             let rs = r_item.stats();
-            let started = format_unix_local(r_item.started_at_secs);
+            let started = &self.watch_run_times[idx];
             let status = if r_item.ended {
                 "已结束"
             } else {

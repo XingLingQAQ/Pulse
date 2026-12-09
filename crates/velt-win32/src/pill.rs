@@ -422,8 +422,7 @@ pub enum TaskbarDockLayout {
     },
 }
 
-/// Computes the docked pill layout on the taskbar, strictly constraining pills to free areas
-/// outside `[icon_rect.left, icon_rect.right]` and `notify_rect`.
+/// Places docked pills in free horizontal or vertical slots outside task buttons and notifications.
 pub fn compute_taskbar_dock_layout(
     geom: TaskbarGeometry,
     full_w: i32,
@@ -525,11 +524,41 @@ pub fn compute_taskbar_dock_layout(
         }
         None
     } else {
-        let w = full_w.min((tray_w - 6).max(44));
-        let max_h = (geom.notify_rect.top - geom.tray_rect.top - 12).max(44);
-        let h = full_h.min(max_h);
+        let top = geom.tray_rect.top + 8;
+        let bottom = geom.notify_rect.top.min(geom.tray_rect.bottom) - 8;
+        let slots = if let Some(icons) = geom.icon_rect {
+            [
+                (top, (icons.top - 8).clamp(top, bottom.max(top))),
+                ((icons.bottom + 8).clamp(top, bottom.max(top)), bottom),
+            ]
+        } else {
+            [(top, bottom); 2]
+        };
+        let order = match preferred_side {
+            TaskbarDockSide::Left => [0, 1],
+            TaskbarDockSide::Right => [1, 0],
+        };
+        let index = order
+            .into_iter()
+            .find(|&i| slots[i].1 - slots[i].0 >= full_h)
+            .or_else(|| {
+                order
+                    .into_iter()
+                    .filter(|&i| slots[i].1 - slots[i].0 >= 44)
+                    .max_by_key(|&i| slots[i].1 - slots[i].0)
+            })?;
+        let (start, end) = slots[index];
+        let w = full_w.min(tray_w - 6);
+        if w <= 0 {
+            return None;
+        }
+        let h = full_h.min(end - start);
         let x = geom.tray_rect.left + (tray_w - w) / 2;
-        let y = (geom.notify_rect.top - h - 8).max(geom.tray_rect.top + 8);
+        let y = if index == 0 && geom.icon_rect.is_some() {
+            start
+        } else {
+            end - h
+        };
         Some(TaskbarDockLayout::Single { rect: (x, y, w, h) })
     }
 }
@@ -597,7 +626,7 @@ impl Drop for ComGuard {
     }
 }
 
-fn query_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT) -> Option<RECT> {
+fn query_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT, vertical: bool) -> Option<RECT> {
     // SAFETY: Initializes COM on this thread if needed; balanced by ComGuard::drop.
     let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let _guard = ComGuard(com_hr.is_ok());
@@ -638,7 +667,11 @@ fn query_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT) -> Option<REC
             .unwrap_or_default();
 
         if cls.starts_with("SystemTray.") || aid == "SystemTrayIcon" || aid == "NotifyItemIcon" {
-            if rect.left > notify_rc.left - 400 && rect.left < notify_rc.left {
+            if vertical {
+                if rect.top > notify_rc.top - 400 && rect.top < notify_rc.top {
+                    notify_rc.top = rect.top;
+                }
+            } else if rect.left > notify_rc.left - 400 && rect.left < notify_rc.left {
                 notify_rc.left = rect.left;
             }
             continue;
@@ -661,6 +694,7 @@ fn query_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT) -> Option<REC
 #[derive(Default)]
 struct TaskbarUiaCache {
     tray_hwnd: isize,
+    tray_rect: RECT,
     last_query: Option<Instant>,
     in_flight: bool,
     result: Option<(Option<RECT>, RECT)>,
@@ -668,18 +702,30 @@ struct TaskbarUiaCache {
 
 static TASKBAR_UIA_CACHE: Mutex<TaskbarUiaCache> = Mutex::new(TaskbarUiaCache {
     tray_hwnd: 0,
+    tray_rect: RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    },
     last_query: None,
     in_flight: false,
     result: None,
 });
 
-fn cached_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT) -> Option<RECT> {
+fn cached_taskbar_uia_bounds(
+    tray_hwnd: HWND,
+    tray_rect: RECT,
+    notify_rc: &mut RECT,
+) -> Option<RECT> {
+    let vertical = tray_rect.bottom - tray_rect.top > tray_rect.right - tray_rect.left;
     let tray_raw = tray_hwnd.0 as isize;
     let now = Instant::now();
     let (cached, should_spawn) = {
         let mut cache = TASKBAR_UIA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.tray_hwnd != tray_raw {
+        if cache.tray_hwnd != tray_raw || cache.tray_rect != tray_rect {
             cache.tray_hwnd = tray_raw;
+            cache.tray_rect = tray_rect;
             cache.last_query = None;
             cache.result = None;
         }
@@ -699,9 +745,9 @@ fn cached_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT) -> Option<RE
             .spawn(move || {
                 let tray = HWND(tray_raw as *mut c_void);
                 let mut notify_copy = notify_seed;
-                let detected = query_taskbar_uia_bounds(tray, &mut notify_copy);
+                let detected = query_taskbar_uia_bounds(tray, &mut notify_copy, vertical);
                 let mut cache = TASKBAR_UIA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                if cache.tray_hwnd == tray_raw {
+                if cache.tray_hwnd == tray_raw && cache.tray_rect == tray_rect {
                     cache.result = Some((detected, notify_copy));
                     cache.last_query = Some(Instant::now());
                 }
@@ -715,8 +761,10 @@ fn cached_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT) -> Option<RE
         }
     }
     if let Some((detected, cached_notify)) = cached {
-        if cached_notify.left < notify_rc.left {
-            notify_rc.left = cached_notify.left;
+        if vertical {
+            notify_rc.top = notify_rc.top.min(cached_notify.top);
+        } else {
+            notify_rc.left = notify_rc.left.min(cached_notify.left);
         }
         return detected;
     }
@@ -724,7 +772,7 @@ fn cached_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT) -> Option<RE
 }
 
 pub fn query_taskbar_geometry() -> Option<TaskbarGeometry> {
-    // SAFETY: Queries Shell_TrayWnd, TrayNotifyWnd, and UIA/Win32 taskbar icon bounds.
+    // SAFETY: class names are static; borrowed shell handles and writable RECT outputs are used only for queries.
     unsafe {
         let tray = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
         let mut tray_rc = RECT::default();
@@ -755,26 +803,31 @@ pub fn query_taskbar_geometry() -> Option<TaskbarGeometry> {
                 notify_rc = rc;
             }
         }
-        let icon_rect = if tray_w >= tray_h {
-            let mut detected = cached_taskbar_uia_bounds(tray, &mut notify_rc);
-            if detected.is_none()
-                && let Ok(rebar) = FindWindowExW(Some(tray), None, w!("ReBarWindow32"), None)
-                && let Ok(task_sw) = FindWindowExW(Some(rebar), None, w!("MSTaskSwWClass"), None)
-                && let Ok(task_list) =
-                    FindWindowExW(Some(task_sw), None, w!("MSTaskListWClass"), None)
+        let horizontal = tray_w >= tray_h;
+        let mut detected = cached_taskbar_uia_bounds(tray, tray_rc, &mut notify_rc);
+        if detected.is_none()
+            && let Ok(rebar) = FindWindowExW(Some(tray), None, w!("ReBarWindow32"), None)
+            && let Ok(task_sw) = FindWindowExW(Some(rebar), None, w!("MSTaskSwWClass"), None)
+            && let Ok(task_list) = FindWindowExW(Some(task_sw), None, w!("MSTaskListWClass"), None)
+        {
+            let mut rc = RECT::default();
+            if GetWindowRect(task_list, &mut rc).is_ok() && rc.right > rc.left && rc.bottom > rc.top
             {
-                let mut rc = RECT::default();
-                let bar_span = notify_rc.left - tray_rc.left;
-                if GetWindowRect(task_list, &mut rc).is_ok()
-                    && rc.right > rc.left
-                    && rc.left >= tray_rc.left
-                    && rc.right <= notify_rc.left
-                    && bar_span > 0
-                    && (rc.right - rc.left) < (bar_span * 85) / 100
-                {
+                let valid = if horizontal {
+                    let bar_span = notify_rc.left - tray_rc.left;
+                    rc.left >= tray_rc.left
+                        && rc.right <= notify_rc.left
+                        && bar_span > 0
+                        && (rc.right - rc.left) < (bar_span * 85) / 100
+                } else {
+                    rc.top >= tray_rc.top && rc.bottom <= notify_rc.top
+                };
+                if valid {
                     detected = Some(rc);
                 }
             }
+        }
+        let icon_rect = if horizontal {
             detected.or_else(|| {
                 let bar_span = (notify_rc.left - tray_rc.left).max(0);
                 if bar_span > 240 {
@@ -802,7 +855,8 @@ pub fn query_taskbar_geometry() -> Option<TaskbarGeometry> {
                 }
             })
         } else {
-            None
+            // Wait for task-button bounds rather than covering unknown occupied space.
+            Some(detected?)
         };
         Some(TaskbarGeometry {
             tray_rect: tray_rc,
@@ -1427,6 +1481,55 @@ mod tests {
         assert!(TaskbarEdge::from_appbar_edge(ABE_RIGHT).is_vertical());
         assert!(!TaskbarEdge::from_appbar_edge(ABE_TOP).is_vertical());
         assert!(!TaskbarEdge::from_appbar_edge(ABE_BOTTOM).is_vertical());
+    }
+
+    #[test]
+    fn vertical_docking_avoids_buttons_on_left_and_right_taskbars() {
+        for x in [-68, 1852] {
+            let geom = TaskbarGeometry {
+                tray_rect: RECT {
+                    left: x,
+                    top: 0,
+                    right: x + 68,
+                    bottom: 1080,
+                },
+                notify_rect: RECT {
+                    left: x,
+                    top: 900,
+                    right: x + 68,
+                    bottom: 1080,
+                },
+                icon_rect: Some(RECT {
+                    left: x,
+                    top: 50,
+                    right: x + 68,
+                    bottom: 820,
+                }),
+            };
+            for side in [TaskbarDockSide::Left, TaskbarDockSide::Right] {
+                let Some(TaskbarDockLayout::Single { rect }) =
+                    compute_taskbar_dock_layout(geom, 54, 180, None, side)
+                else {
+                    panic!("the lower free slot should fit a shortened pill");
+                };
+                assert_eq!(rect.3, 64);
+                assert!(!rects_overlap_i32(rect, geom.icon_rect.unwrap()));
+                assert!(!rects_overlap_i32(rect, geom.notify_rect));
+                assert!(rect.0 >= x && rect.0 + rect.2 <= x + 68);
+            }
+            let blocked = TaskbarGeometry {
+                icon_rect: Some(RECT {
+                    top: 0,
+                    bottom: 890,
+                    ..geom.tray_rect
+                }),
+                ..geom
+            };
+            assert!(
+                compute_taskbar_dock_layout(blocked, 54, 180, None, TaskbarDockSide::Right)
+                    .is_none()
+            );
+        }
     }
 
     #[test]

@@ -39,6 +39,476 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+fn with_render_window(
+    width: i32,
+    height: i32,
+    test: impl FnOnce(HWND) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    // SAFETY: STATIC is built in; this test owns the hidden window until rendering finishes.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            windows::core::w!("STATIC"),
+            windows::core::w!("Velt regression"),
+            WS_POPUP,
+            0,
+            0,
+            width,
+            height,
+            None,
+            None,
+            None,
+            None,
+        )?
+    };
+    let result = test(hwnd);
+    // SAFETY: the test closure has finished using its owned window.
+    unsafe {
+        DestroyWindow(hwnd)?;
+    }
+    result
+}
+
+fn assert_warmed_no_alloc(mut paint: impl FnMut()) {
+    paint();
+    paint();
+    COUNT.with(|count| count.set(Some(0)));
+    for _ in 0..3 {
+        paint();
+    }
+    let allocations = COUNT.with(|count| count.replace(None)).unwrap_or(0);
+    assert_eq!(
+        allocations, 0,
+        "warmed rendering must reuse Rust heap storage"
+    );
+}
+
+fn watch_process() -> velt_core::ProcessSample {
+    velt_core::ProcessSample {
+        pid: 2000,
+        ppid: 4,
+        name: "sample.exe".into(),
+        group: velt_core::ProcessGroup::App,
+        cpu_percent: 25.0,
+        private_working_set: 64 * 1024 * 1024,
+        disk_bytes_per_sec: 4096,
+        net_bps: 0,
+        threads: 4,
+        handles: 80,
+        priority_base: 8,
+        is_suspended: false,
+        session_id: 1,
+        commit_bytes: 96 * 1024 * 1024,
+        kernel_percent: 5.0,
+        user_percent: 20.0,
+        read_total_bytes: 0,
+        write_total_bytes: 0,
+        create_time: 100,
+        exe_path: Arc::from("C:\\Apps\\sample.exe"),
+        file_description: Arc::from("Sample"),
+        window_title: String::new(),
+        subprocess_role: String::new(),
+        semantic_tag: String::new(),
+        user: Arc::from("User"),
+        arch: "x64".into(),
+        integrity: "中".into(),
+        is_efficiency_mode: false,
+        is_hung: false,
+        has_visible_window: true,
+        category: velt_core::ProcessCategory::App,
+        gpu_percent: 75.0,
+        context_switches: 0,
+        hard_faults: 0,
+        paged_pool_bytes: 0,
+        non_paged_pool_bytes: 0,
+        gpu_dedicated_bytes: 0,
+        gpu_shared_bytes: 0,
+        command_line: Arc::from(""),
+        file_version: Arc::from(""),
+    }
+}
+
+#[test]
+fn nonempty_watch_cache_updates_after_sample_361_and_metric_program_run_switches()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1240, 780, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 780, 96);
+        ui.set_active_tab(ActiveTab::Performance);
+        ui.active_metric = PerfMetric::History;
+        ui.history_view_mode = HistoryViewMode::ProcessWatch;
+        let mut state = AppState::new();
+        let mut process = watch_process();
+        let now = now_unix_secs();
+        state
+            .process_watch
+            .toggle_watch(&process.exe_path, &process.name, Some(&process), now)?;
+        for _ in 1..360 {
+            state
+                .process_watch
+                .record_snapshot(std::slice::from_ref(&process), now);
+        }
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        assert_eq!(ui.watch_series.len(), 360);
+        assert!(ui.watch_series.iter().all(|&value| value == 25.0));
+        let before = ui.watch_revision;
+        assert_eq!(ui.painter.chart_revision(2), Some(before));
+
+        process.cpu_percent = 40.0;
+        state
+            .process_watch
+            .record_snapshot(std::slice::from_ref(&process), now);
+        ui.paint(hwnd, &state);
+        assert_eq!(ui.watch_series.len(), 360);
+        assert_eq!(ui.watch_series.last(), Some(&40.0));
+        assert!(ui.watch_revision > before);
+        assert_eq!(ui.painter.chart_revision(2), Some(ui.watch_revision));
+        let before = ui.watch_revision;
+        ui.watch_metric = WatchMetric::Gpu;
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        assert!(ui.watch_series.iter().all(|&value| value == 75.0));
+        assert!(ui.watch_revision > before);
+        assert_eq!(ui.painter.chart_revision(2), Some(ui.watch_revision));
+
+        let mut other = process.clone();
+        other.name = "other.exe".into();
+        other.exe_path = Arc::from("C:\\Apps\\other.exe");
+        other.pid += 1;
+        other.gpu_percent = 12.0;
+        state
+            .process_watch
+            .toggle_watch(&other.exe_path, &other.name, Some(&other), now)?;
+        state
+            .process_watch
+            .record_snapshot(&[process.clone(), other.clone()], now);
+        let before = ui.watch_revision;
+        ui.watch_selected_prog = 1;
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        assert_eq!(ui.watch_series, [12.0, 12.0]);
+        assert!(ui.watch_revision > before);
+        assert_eq!(ui.painter.chart_revision(2), Some(ui.watch_revision));
+
+        other.create_time += 1;
+        other.gpu_percent = 90.0;
+        state.process_watch.record_snapshot(&[other.clone()], now);
+        state.process_watch.record_snapshot(&[other], now);
+        let before = ui.watch_revision;
+        ui.watch_selected_run = 1;
+        assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+        assert_eq!(ui.watch_series, [90.0, 90.0]);
+        assert!(ui.watch_revision > before);
+        assert_eq!(ui.painter.chart_revision(2), Some(ui.watch_revision));
+        Ok(())
+    })
+}
+
+#[test]
+fn zoomed_and_empty_history_frames_reuse_labels_and_geometry()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1240, 780, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 780, 96);
+        ui.set_active_tab(ActiveTab::Performance);
+        ui.active_metric = PerfMetric::History;
+        let now = now_unix_secs();
+        ui.set_history(
+            [600, 300, 60]
+                .into_iter()
+                .map(|age| HistoryPoint {
+                    timestamp_secs: now - age,
+                    cpu_percent: 25.0,
+                    memory_percent: 40.0,
+                    disk_kbps: 0,
+                    net_kbps: 0,
+                    top_processes: Default::default(),
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let state = AppState::new();
+        for range in [(now - 900, now), (now - 3600, now - 1800)] {
+            ui.set_history_zoom(Some(range));
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            assert!(ui.history_plot.w > 0.0);
+        }
+        assert!(ui.history_cpu.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn pill_styles_and_constrained_dpi_viewports_have_zero_allocation_steady_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::pill::{
+        FloatingPillView, PillDisplayConfig, PillMetrics, PillStyle, pill_dimensions,
+    };
+    for dpi in [96, 144, 192] {
+        for style in [PillStyle::Compact, PillStyle::Card, PillStyle::Micro] {
+            for (vertical, constrained) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let cfg = PillDisplayConfig {
+                    style,
+                    dock_to_taskbar: constrained || vertical,
+                    vertical,
+                    ..Default::default()
+                };
+                let (w, h) = if constrained {
+                    if vertical { (44.0, 64.0) } else { (48.0, 22.0) }
+                } else {
+                    pill_dimensions(&cfg, true)
+                };
+                let scale = dpi as f32 / 96.0;
+                let width = (w * scale).round() as i32;
+                let height = (h * scale).round() as i32;
+                with_render_window(width, height, |hwnd| {
+                    let mut view = FloatingPillView::new(dpi, Theme::light())?;
+                    view.set_render_preference(RenderPreference::Software);
+                    let metrics = PillMetrics {
+                        cpu_pct: 25.0,
+                        mem_pct: 42.0,
+                        rx_bps: 123456,
+                        tx_bps: 9876543,
+                        gpu_pct: Some(70.0),
+                        cpu_spark: [25.0; 16],
+                    };
+                    for theme in [Theme::light(), Theme::dark()] {
+                        view.theme = theme;
+                        assert_warmed_no_alloc(|| view.paint(hwnd, &cfg, metrics));
+                    }
+                    assert!((view.width - width as f32 / scale).abs() < 0.01);
+                    assert!((view.height - height as f32 / scale).abs() < 0.01);
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn npu_history_navigation_and_submenu_remain_clickable_at_480_dip()
+-> Result<(), Box<dyn std::error::Error>> {
+    for dpi in [96, 144, 192] {
+        let scale = dpi as f32 / 96.0;
+        let width = (1000.0 * scale) as i32;
+        let height = (480.0 * scale) as i32;
+        with_render_window(width, height, |hwnd| {
+            let mut ui = VeltUi::new(dpi)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize(width as u32, height as u32, dpi);
+            ui.set_active_tab(ActiveTab::Performance);
+            let mut state = AppState::new();
+            state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+                timestamp_ms: 1000,
+                summary: velt_core::SystemSummary {
+                    npus: vec![velt_core::NpuAdapterSample {
+                        luid: 1,
+                        name: "NPU".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                processes: Vec::new(),
+                ports: Vec::new(),
+            }));
+            ui.paint(hwnd, &state);
+            let nav = ui.perf_nav_scroll.viewport;
+            assert!(ui.perf_nav_scroll.content_h > nav.h);
+            let main_offset = ui.list_scroll.offset;
+            assert!(ui.scroll_at(nav.x + 20.0, nav.y + 20.0, -100.0, 0));
+            assert_eq!(ui.list_scroll.offset, main_offset);
+            assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            let history = ui
+                .hit_regions
+                .iter()
+                .find(|hit| hit.action == UiAction::SelectMetric(PerfMetric::History))
+                .expect("History must be reachable below NPU")
+                .rect;
+            assert_eq!(history.h, 50.0);
+            assert!(history.y >= nav.y && history.y + history.h <= nav.y + nav.h + 0.01);
+            for y in [history.y + 1.0, history.y + history.h - 1.0] {
+                assert_eq!(
+                    ui.hit_test(history.x + 20.0, y),
+                    UiAction::SelectMetric(PerfMetric::History)
+                );
+            }
+
+            for x in [120.0, 900.0] {
+                ui.rclick_regions.clear();
+                ui.context_titles = "sample.exe".into();
+                ui.rclick_regions.push(RClickRegion {
+                    rect: Rect::new(0.0, 0.0, 1000.0, 480.0),
+                    title: 0..ui.context_titles.len(),
+                    target: ContextTarget::Process {
+                        pid: 7777,
+                        has_children: false,
+                        is_expanded: false,
+                        is_suspended: false,
+                        has_exe: true,
+                        has_window: false,
+                        is_watched: false,
+                        is_explorer: false,
+                    },
+                });
+                assert!(ui.open_context_menu_at(x, 200.0));
+                ui.menu_progress = 1.0;
+                let parent_idx = ui
+                    .context_menu
+                    .items
+                    .iter()
+                    .position(|item| item.label == "性能与调度")
+                    .unwrap();
+                assert!(ui.open_context_submenu(parent_idx));
+                ui.paint(hwnd, &state);
+                let sub = ui.context_menu.submenu_rect.unwrap();
+                assert!(sub.y >= MENU_MARGIN && sub.y + sub.h <= 480.0 - MENU_MARGIN);
+                let parent = ui
+                    .context_menu
+                    .parent_item_rect(parent_idx, 1000.0, 480.0, 0.0, 1.0)
+                    .unwrap();
+                let anchor = (parent.x + parent.w * 0.5, parent.y + parent.h * 0.5);
+                ui.update_hover(anchor.0, anchor.1);
+                let edge = if sub.x > anchor.0 {
+                    sub.x
+                } else {
+                    sub.x + sub.w
+                };
+                ui.update_hover(
+                    anchor.0 + (edge - anchor.0) * 0.6,
+                    anchor.1 + (sub.y + sub.h - anchor.1) * 0.4,
+                );
+                assert_eq!(ui.context_menu.active_submenu, Some(parent_idx));
+                let parent_scroll = ui.context_menu_scroll;
+                assert!(ui.scroll_at(sub.x + sub.w * 0.5, sub.y + 20.0, -100.0, 0));
+                assert_eq!(ui.context_menu_scroll, parent_scroll);
+                assert!(ui.context_menu.submenu_scroll_y > 0.0);
+                assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                let last = ui
+                    .hit_regions
+                    .iter()
+                    .find(|hit| hit.action == UiAction::AddProcessRulePid(7777))
+                    .expect("last submenu item must be reachable")
+                    .rect;
+                assert_eq!(last.h, MENU_ITEM_H);
+                assert!(last.y >= sub.y && last.y + last.h <= sub.y + sub.h);
+                assert_eq!(
+                    ui.hit_test(last.x + 10.0, last.y + last.h - 1.0),
+                    UiAction::AddProcessRulePid(7777)
+                );
+                let main = ui.context_menu.compute_main_rect(1000.0, 480.0, 1.0).0;
+                ui.scroll_at(main.x + 10.0, main.y + 20.0, -1.0, 0);
+                assert_eq!(
+                    ui.context_menu.submenu_scroll_y,
+                    (ContextMenuState::compute_items_height(
+                        &ui.context_menu.items[parent_idx].submenu
+                    ) + MENU_PAD * 2.0
+                        - sub.h)
+                        .max(0.0)
+                );
+                ui.close_context_menu();
+                assert_eq!(ui.context_menu.submenu_scroll_y, 0.0);
+                assert!(ui.context_menu.submenu_anchor.is_none());
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_tooltips_and_smart_transfer_totals_reuse_format_buffers()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1240, 780, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        let mut state = AppState::new();
+        state.apply_snapshot(Arc::new(velt_core::SystemSnapshot {
+            timestamp_ms: 1000,
+            summary: velt_core::SystemSummary {
+                memory_total_bytes: 16 << 30,
+                memory_used_bytes: 10 << 30,
+                memory_compressed_bytes: 0,
+                ..Default::default()
+            },
+            processes: Vec::new(),
+            ports: Vec::new(),
+        }));
+        ui.memory_overview = MemoryOverview {
+            phys_total_bytes: 16 << 30,
+            phys_used_bytes: 10 << 30,
+            system_cache_bytes: 3 << 30,
+            compressed_bytes: 2 << 30,
+            ..Default::default()
+        };
+        ui.set_active_tab(ActiveTab::Performance);
+        ui.active_metric = PerfMetric::Memory;
+        ui.hover_pos = (280.0, 124.0);
+        let panel = Rect::new(20.0, 44.0, 1100.0, 680.0);
+        for theme in [Theme::light(), Theme::dark()] {
+            ui.theme = theme;
+            assert_warmed_no_alloc(|| {
+                ui.painter.begin(hwnd, theme.panel).unwrap();
+                ui.hit_regions.clear();
+                ui.draw_performance_tab(panel, &state);
+                ui.painter.end();
+            });
+            assert_eq!(
+                ui.mem_comp_targets[1], 0.0,
+                "sampled zero must not use stale compression"
+            );
+        }
+        let mut pending = (**state.latest.as_ref().unwrap()).clone();
+        pending.summary.telemetry_pending = true;
+        pending.summary.memory_compressed_bytes = 2 << 30;
+        state.apply_snapshot(Arc::new(pending));
+        assert_warmed_no_alloc(|| {
+            ui.painter.begin(hwnd, ui.theme.panel).unwrap();
+            ui.hit_regions.clear();
+            ui.draw_performance_tab(panel, &state);
+            ui.painter.end();
+        });
+        assert_eq!(ui.mem_comp_targets[1], 0.0);
+        assert!(ui.fmt_buf.contains("已压缩内存: 待采样"));
+        ui.hover_pos = (-1.0, -1.0);
+        ui.active_metric = PerfMetric::Disk;
+        ui.disk_smart_view = true;
+        ui.disk_smart_health = Some(velt_core::DiskSmartHealth {
+            drive_index: 0,
+            model: "Test disk".into(),
+            protocol: velt_core::DiskBusProtocol::Nvme,
+            status: velt_core::SmartHealthStatus::Healthy,
+            status_detail: String::new(),
+            remaining_life_percent: Some(99),
+            temperature_celsius: Some(34),
+            power_on_hours: Some(123),
+            power_cycles: Some(45),
+            data_read_bytes: Some(123 << 30),
+            data_written_bytes: Some(45 << 30),
+            media_errors: Some(0),
+        });
+        for (read, written) in [
+            (Some(123 << 30), Some(45 << 30)),
+            (Some(123 << 30), None),
+            (None, Some(45 << 30)),
+        ] {
+            let health = ui.disk_smart_health.as_mut().unwrap();
+            health.data_read_bytes = read;
+            health.data_written_bytes = written;
+            assert_warmed_no_alloc(|| {
+                ui.painter.begin(hwnd, ui.theme.panel).unwrap();
+                ui.hit_regions.clear();
+                ui.draw_performance_tab(panel, &state);
+                ui.painter.end();
+            });
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn per_nic_updates_and_warmed_network_frames_do_not_allocate()
 -> Result<(), Box<dyn std::error::Error>> {

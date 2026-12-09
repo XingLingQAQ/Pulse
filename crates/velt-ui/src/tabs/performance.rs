@@ -54,6 +54,27 @@ pub(crate) fn compute_memory_composition(
     }
 }
 
+fn memory_bar_segments(bar: Rect, ratios: [f32; 3]) -> [Rect; 3] {
+    let mut ratio = 0.0_f32;
+    let mut end = 0.0_f32;
+    ratios.map(|part| {
+        let start = end;
+        ratio = (ratio + part.max(0.0)).min(1.0);
+        end = (bar.w * ratio).round().min(bar.w);
+        let gap = if start > 0.0 {
+            (end - start).min(1.0)
+        } else {
+            0.0
+        };
+        Rect::new(
+            bar.x + start + gap,
+            bar.y,
+            (end - start - gap).max(0.0),
+            bar.h,
+        )
+    })
+}
+
 impl VeltUi {
     pub(crate) fn draw_performance_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
@@ -217,7 +238,19 @@ impl VeltUi {
             TextAlign::Left,
             t.text_3,
         );
-        let mut cy = left_r.y + 28.0;
+        let nav_r = Rect::new(
+            left_r.x,
+            left_r.y + 28.0,
+            left_r.w,
+            (left_r.h - 36.0).max(0.0),
+        );
+        self.perf_nav_scroll.viewport = nav_r;
+        self.perf_nav_scroll.content_h = (card_count - 1) as f32 * 70.0 + 26.0 + 50.0;
+        self.perf_nav_scroll
+            .clamp(nav_r.h, self.perf_nav_scroll.content_h);
+        let nav_hit_start = self.hit_regions.len();
+        let nav_clip = self.painter.push_clip(nav_r);
+        let mut cy = nav_r.y - self.perf_nav_scroll.offset;
         for (metric, title, val, sub) in &cards[..card_count] {
             if *metric == PerfMetric::History {
                 let sep_y = (cy + 2.0).round() + 0.5;
@@ -247,6 +280,7 @@ impl VeltUi {
             let active = self.active_metric == *metric;
             let hovered = !self.run_modal_open
                 && !self.context_menu.open
+                && nav_r.contains(self.hover_pos.0, self.hover_pos.1)
                 && cr.contains(self.hover_pos.0, self.hover_pos.1);
             let mkind = match metric {
                 PerfMetric::Cpu => MetricKind::Cpu,
@@ -356,6 +390,16 @@ impl VeltUi {
             cy += card_h + 6.0;
         }
 
+        drop(nav_clip);
+        self.clip_regions_since(
+            nav_hit_start,
+            self.dbl_regions.len(),
+            self.rclick_regions.len(),
+            nav_r,
+        );
+        self.perf_nav_scroll.thumb = Rect::default();
+        self.perf_nav_scroll
+            .draw_scrollbar(&self.painter, t, self.hover_pos);
         self.perf_cards = Some((cards, card_count));
         let px = right_r.x + 26.0;
         let pw = (right_r.w - 52.0).max(120.0);
@@ -1059,18 +1103,13 @@ impl VeltUi {
             } else {
                 (0, 0, 0)
             };
-            let compressed_b =
-                state
-                    .latest
-                    .as_ref()
-                    .map_or(self.memory_overview.compressed_bytes, |s| {
-                        if s.summary.memory_compressed_bytes > 0 {
-                            s.summary.memory_compressed_bytes
-                        } else {
-                            self.memory_overview.compressed_bytes
-                        }
-                    });
-            let comp = compute_memory_composition(total_b, used_b, compressed_b, cache_b);
+            let compressed_b = state
+                .latest
+                .as_ref()
+                .filter(|s| !s.summary.telemetry_pending)
+                .map(|s| s.summary.memory_compressed_bytes);
+            let comp =
+                compute_memory_composition(total_b, used_b, compressed_b.unwrap_or(0), cache_b);
             self.painter.draw_text(
                 "内存组成",
                 Rect::new(comp_r.x + 12.0, comp_r.y + 5.0, 72.0, 16.0),
@@ -1086,14 +1125,14 @@ impl VeltUi {
             let cache_gb = comp.cache_bytes as f64 / gb_div;
             let avail_gb = comp.avail_bytes as f64 / gb_div;
             let legend = if total_b > 0 {
-                if comp.compressed_bytes > 0 && comp.cache_bytes > 0 {
+                if compressed_b.is_some() && comp.cache_bytes > 0 {
                     format_text(
                         &mut self.fmt_buf,
                         format_args!(
                             "使用中 {active_gb:.1}{gb_unit} · 已压缩 {comp_gb:.1}{gb_unit} · 缓存 {cache_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}"
                         ),
                     )
-                } else if comp.compressed_bytes > 0 {
+                } else if compressed_b.is_some() {
                     format_text(
                         &mut self.fmt_buf,
                         format_args!(
@@ -1146,20 +1185,15 @@ impl VeltUi {
                 ];
                 let anim_active = self.anim_mem_comp[0].clamp(0.0, 1.0);
                 let anim_comp = self.anim_mem_comp[1].clamp(0.0, 1.0 - anim_active);
-                let anim_cache = self.anim_mem_comp[2].clamp(0.0, 1.0 - anim_active - anim_comp);
-                let active_w = (bar_r.w * anim_active).round();
-                let comp_w = (bar_r.w * anim_comp).round();
-                let cache_w = (bar_r.w * anim_cache).round();
+                let anim_cache =
+                    self.anim_mem_comp[2].clamp(0.0, (1.0 - anim_active - anim_comp).max(0.0));
+                let [active_seg, comp_seg, cache_seg] =
+                    memory_bar_segments(bar_r, [anim_active, anim_comp, anim_cache]);
+                let active_w = active_seg.w;
                 if active_w > 0.0 {
-                    self.painter.fill_rounded_rect(
-                        Rect::new(bar_r.x, bar_r.y, active_w, bar_r.h),
-                        3.0,
-                        mem_col,
-                    );
+                    self.painter.fill_rounded_rect(active_seg, 3.0, mem_col);
                 }
-                if comp_w > 1.0 {
-                    let comp_x = bar_r.x + active_w + if active_w > 0.0 { 1.0 } else { 0.0 };
-                    let comp_seg = Rect::new(comp_x, bar_r.y, (comp_w - 1.0).max(2.0), bar_r.h);
+                if comp_seg.w > 0.0 {
                     let comp_bg = D2D1_COLOR_F {
                         r: mem_col.r,
                         g: mem_col.g,
@@ -1187,19 +1221,14 @@ impl VeltUi {
                         sx += 4.0;
                     }
                 }
-                if cache_w > 1.0 {
-                    let cache_x = bar_r.x + active_w + comp_w + 1.0;
+                if cache_seg.w > 0.0 {
                     let cache_col = D2D1_COLOR_F {
                         r: mem_col.r,
                         g: mem_col.g,
                         b: mem_col.b,
                         a: 0.42,
                     };
-                    self.painter.fill_rounded_rect(
-                        Rect::new(cache_x, bar_r.y, (cache_w - 1.0).max(1.0), bar_r.h),
-                        2.0,
-                        cache_col,
-                    );
+                    self.painter.fill_rounded_rect(cache_seg, 2.0, cache_col);
                 }
             }
             if total_b > 0
@@ -1218,29 +1247,33 @@ impl VeltUi {
                 self.painter.fill_rounded_rect(tip_r, 8.0, t.surface);
                 self.painter
                     .stroke_rounded_rect(tip_r, 8.0, 1.0, t.border_strong);
+                self.fmt_buf.clear();
+                self.fmt_buf.push_str(if compressed_b.is_some() {
+                    "使用中(未压缩): "
+                } else {
+                    "使用中: "
+                });
+                write_mem_unit(&mut self.fmt_buf, comp.active_used_bytes, self.byte_unit);
                 self.painter.draw_text(
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!(
-                            "使用中(未压缩): {}",
-                            format_mem_unit(comp.active_used_bytes, self.byte_unit)
-                        ),
-                    ),
+                    &self.fmt_buf,
                     Rect::new(tip_r.x + 12.0, tip_r.y + 8.0, tip_r.w - 24.0, 16.0),
                     FontStyle::SmallMono,
                     TextAlign::Left,
                     t.text_1,
                 );
+                self.fmt_buf.clear();
+                self.fmt_buf.push_str("已压缩内存: ");
+                if compressed_b.is_some() {
+                    write_mem_unit(&mut self.fmt_buf, comp.compressed_bytes, self.byte_unit);
+                } else {
+                    self.fmt_buf.push_str("待采样");
+                }
+                self.fmt_buf.push_str(" · 系统缓存: ");
+                write_mem_unit(&mut self.fmt_buf, comp.cache_bytes, self.byte_unit);
+                self.fmt_buf.push_str(" · 可用: ");
+                write_mem_unit(&mut self.fmt_buf, comp.avail_bytes, self.byte_unit);
                 self.painter.draw_text(
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!(
-                            "已压缩内存: {} · 系统缓存: {} · 可用: {}",
-                            format_mem_unit(comp.compressed_bytes, self.byte_unit),
-                            format_mem_unit(comp.cache_bytes, self.byte_unit),
-                            format_mem_unit(comp.avail_bytes, self.byte_unit),
-                        ),
-                    ),
+                    &self.fmt_buf,
                     Rect::new(tip_r.x + 12.0, tip_r.y + 28.0, tip_r.w - 24.0, 16.0),
                     FontStyle::SmallMono,
                     TextAlign::Left,
@@ -1990,25 +2023,26 @@ impl VeltUi {
                     (None, Some(c)) => format_text(&mut self.fmt_buf, format_args!("{c} 次")),
                     (None, None) => "—",
                 },
-                4 => match (health.data_read_bytes, health.data_written_bytes) {
-                    (Some(rb), Some(wb)) => format_text(
-                        &mut self.fmt_buf,
-                        format_args!(
-                            "{} / {}",
-                            format_mem_unit(rb, self.byte_unit),
-                            format_mem_unit(wb, self.byte_unit)
-                        ),
-                    ),
-                    (Some(rb), None) => format_text(
-                        &mut self.fmt_buf,
-                        format_args!("读 {}", format_mem_unit(rb, self.byte_unit)),
-                    ),
-                    (None, Some(wb)) => format_text(
-                        &mut self.fmt_buf,
-                        format_args!("写 {}", format_mem_unit(wb, self.byte_unit)),
-                    ),
-                    (None, None) => "—",
-                },
+                4 => {
+                    self.fmt_buf.clear();
+                    match (health.data_read_bytes, health.data_written_bytes) {
+                        (Some(rb), Some(wb)) => {
+                            write_mem_unit(&mut self.fmt_buf, rb, self.byte_unit);
+                            self.fmt_buf.push_str(" / ");
+                            write_mem_unit(&mut self.fmt_buf, wb, self.byte_unit);
+                        }
+                        (Some(rb), None) => {
+                            self.fmt_buf.push_str("读 ");
+                            write_mem_unit(&mut self.fmt_buf, rb, self.byte_unit);
+                        }
+                        (None, Some(wb)) => {
+                            self.fmt_buf.push_str("写 ");
+                            write_mem_unit(&mut self.fmt_buf, wb, self.byte_unit);
+                        }
+                        (None, None) => self.fmt_buf.push('—'),
+                    }
+                    &self.fmt_buf
+                }
                 _ => {
                     if let Some(errs) = health.media_errors {
                         format_text(
@@ -2033,7 +2067,32 @@ impl VeltUi {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_memory_composition;
+    use super::{compute_memory_composition, memory_bar_segments};
+    use crate::painter::Rect;
+
+    #[test]
+    fn memory_segments_stay_inside_fractional_and_narrow_bars() {
+        for width in [0.0, 0.5, 1.0, 2.0, 3.4, 17.5, 372.25] {
+            let bar = Rect::new(20.0, 40.0, width, 6.0);
+            for ratios in [
+                [0.99, 0.005, 0.005],
+                [0.0, 0.5, 0.5],
+                [0.33, 0.33, 0.34],
+                [1.0, 1.0, 1.0],
+            ] {
+                let mut right = bar.x;
+                for segment in memory_bar_segments(bar, ratios) {
+                    assert!(segment.x >= right);
+                    assert!(segment.w >= 0.0);
+                    assert!(segment.x + segment.w <= bar.x + bar.w + 0.0001);
+                    right = segment.x + segment.w;
+                }
+            }
+        }
+        let sampled_zero = compute_memory_composition(100, 60, 0, 20);
+        assert_eq!(sampled_zero.active_used_bytes, 60);
+        assert_eq!(sampled_zero.compressed_ratio, 0.0);
+    }
 
     #[test]
     fn memory_composition_splits_active_compressed_cache_and_available() {

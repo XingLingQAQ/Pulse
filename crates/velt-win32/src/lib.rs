@@ -960,6 +960,29 @@ const TRAY_AMBER_SOFT_COLOR: u32 = 0xFFFE_F3C7;
 const TRAY_COBALT_COLOR: u32 = 0xFF25_63EB;
 const TRAY_COBALT_SOFT_COLOR: u32 = 0xFFDB_EAFE;
 
+const TRAY_SPARK_SAMPLES: usize = 12;
+
+fn tray_spark_heights(size: usize, cpu_pct: f32, history: &[f32]) -> [u8; TRAY_SPARK_SAMPLES] {
+    let scale = (size.max(16) / 16).max(1);
+    let height = size.max(16) - 4 * scale;
+    let samples = &history[history.len().saturating_sub(TRAY_SPARK_SAMPLES)..];
+    std::array::from_fn(|col| {
+        let value = if samples.is_empty() {
+            cpu_pct
+        } else {
+            samples[col.saturating_sub(TRAY_SPARK_SAMPLES - samples.len())]
+        };
+        (((value.clamp(0.0, 100.0) / 100.0) * height as f32).round() as usize).clamp(scale, height)
+            as u8
+    })
+}
+
+fn tray_bar_rows(size: usize, percent: f32) -> u32 {
+    let scale = (size.max(16) / 16).max(1);
+    let span = size.max(16) - 6 * scale;
+    (((percent.clamp(0.0, 100.0) / 100.0) * span as f32).round() as u32).max(scale as u32)
+}
+
 /// Renders 32bpp BGRA pixels for a `size x size` (`16` or `32`) dynamic tray icon.
 pub fn render_tray_icon_pixels(
     size: usize,
@@ -1014,25 +1037,12 @@ pub fn render_tray_icon_pixels(
         TrayIconStyle::Sparkline => {
             let pad = 2 * scale;
             let inner_w = s.saturating_sub(pad * 2);
-            let inner_h = s.saturating_sub(pad * 2);
             let bottom_y = s - pad;
-            let fallback = [cpu_pct];
-            let samples = if spark_history.is_empty() {
-                &fallback[..]
-            } else {
-                spark_history
-            };
+            let heights = tray_spark_heights(s, cpu_pct, spark_history);
             for col in 0..inner_w {
                 let x = pad + col;
-                let sample_idx = if inner_w <= samples.len() {
-                    samples.len() - inner_w + col
-                } else {
-                    let offset = inner_w - samples.len();
-                    col.saturating_sub(offset)
-                };
-                let val = samples[sample_idx].clamp(0.0, 100.0);
-                let h_px = ((val / 100.0) * inner_h as f32).round() as usize;
-                let clamped_h = h_px.max(scale).min(inner_h);
+                let sample_idx = col * TRAY_SPARK_SAMPLES / inner_w;
+                let clamped_h = usize::from(heights[sample_idx]);
                 let line_y = bottom_y.saturating_sub(clamped_h);
                 for y in line_y..bottom_y {
                     pixels[y * s + x] = if y < line_y + scale {
@@ -1046,11 +1056,8 @@ pub fn render_tray_icon_pixels(
         TrayIconStyle::Bar => {
             let bar_top = 3 * scale;
             let bar_bottom = s - 3 * scale;
-            let bar_span = bar_bottom.saturating_sub(bar_top);
-            let cpu_rows = ((cpu_pct.clamp(0.0, 100.0) / 100.0) * bar_span as f32).round() as usize;
-            let mem_rows = ((mem_pct.clamp(0.0, 100.0) / 100.0) * bar_span as f32).round() as usize;
-            let cpu_filled = cpu_rows.max(scale);
-            let mem_filled = mem_rows.max(scale);
+            let cpu_filled = tray_bar_rows(s, cpu_pct) as usize;
+            let mem_filled = tray_bar_rows(s, mem_pct) as usize;
             for y in bar_top..bar_bottom {
                 let from_bottom = (bar_bottom - 1).saturating_sub(y);
                 for x in (3 * scale)..(7 * scale) {
@@ -1130,31 +1137,38 @@ pub fn update_tray_icon_metrics(
     style: TrayIconStyle,
     spark_history: &[f32],
 ) {
-    type TrayIconKey = (isize, TrayIconStyle, usize, u32, u32, u32, u32, bool, u64);
+    type TrayIconKey = (
+        isize,
+        TrayIconStyle,
+        usize,
+        u32,
+        u32,
+        u32,
+        u32,
+        bool,
+        [u8; TRAY_SPARK_SAMPLES],
+    );
     thread_local! {
         static LAST: Cell<Option<TrayIconKey>> = const { Cell::new(None) };
     }
     // SAFETY: GetDpiForWindow reads DPI for the live main window handle.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let icon_size: usize = if dpi >= 144 { 32 } else { 16 };
-    let mut spark_hash: u64 = 0;
-    if style == TrayIconStyle::Sparkline {
-        let start = spark_history.len().saturating_sub(16);
-        for &v in &spark_history[start..] {
-            let q = (v.clamp(0.0, 100.0) / 8.0).round() as u64;
-            spark_hash = spark_hash.wrapping_mul(31).wrapping_add(q + 1);
-        }
-    }
+    let spark_heights = if style == TrayIconStyle::Sparkline {
+        tray_spark_heights(icon_size, cpu_pct, spark_history)
+    } else {
+        [0; TRAY_SPARK_SAMPLES]
+    };
     let key = (
         hwnd.0 as isize,
         style,
         icon_size,
         cpu_pct.round() as u32,
         mem_pct.round() as u32,
-        (cpu_pct.clamp(0.0, 100.0) / 10.0).round() as u32,
-        (mem_pct.clamp(0.0, 100.0) / 10.0).round() as u32,
+        tray_bar_rows(icon_size, cpu_pct),
+        tray_bar_rows(icon_size, mem_pct),
         cpu_pct >= 80.0,
-        spark_hash,
+        spark_heights,
     );
     let previous = LAST.with(Cell::get);
     if previous == Some(key) {
@@ -1167,9 +1181,7 @@ pub fn update_tray_icon_metrics(
             || match style {
                 TrayIconStyle::AppIcon => false,
                 TrayIconStyle::Sparkline => (old.7, old.8) != (key.7, key.8),
-                TrayIconStyle::Bar => {
-                    (old.5.max(1), old.6.max(1), old.7) != (key.5.max(1), key.6.max(1), key.7)
-                }
+                TrayIconStyle::Bar => (old.5, old.6, old.7) != (key.5, key.6, key.7),
                 TrayIconStyle::Number => (old.3.min(99), old.7) != (key.3.min(99), key.7),
             }
     });
@@ -2361,6 +2373,78 @@ mod tests {
         assert!((physical_to_dip(144, 144) - 96.0).abs() < 0.01);
         assert!((physical_to_dip(192, 192) - 96.0).abs() < 0.01);
         assert!((physical_to_dip(120, 120) - 96.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn tray_spark_cache_uses_exact_twelve_sample_pixel_heights() {
+        for size in [16, 32] {
+            let mut history = [30.0; 24];
+            let key = tray_spark_heights(size, 30.0, &history);
+            let pixels =
+                render_tray_icon_pixels(size, TrayIconStyle::Sparkline, 30.0, 0.0, &history);
+            history[..12].fill(100.0);
+            assert_eq!(key, tray_spark_heights(size, 30.0, &history));
+            assert_eq!(
+                pixels,
+                render_tray_icon_pixels(size, TrayIconStyle::Sparkline, 30.0, 0.0, &history)
+            );
+            history[12] = 75.0;
+            assert_ne!(key, tray_spark_heights(size, 30.0, &history));
+            assert_ne!(
+                pixels,
+                render_tray_icon_pixels(size, TrayIconStyle::Sparkline, 30.0, 0.0, &history)
+            );
+            assert_eq!(
+                tray_spark_heights(size, 50.0, &[]),
+                tray_spark_heights(size, 0.0, &[50.0])
+            );
+            for value in [0.0, 5.0, 17.0, 51.0, 100.0] {
+                let heights = tray_spark_heights(size, 30.0, &[value]);
+                let image =
+                    render_tray_icon_pixels(size, TrayIconStyle::Sparkline, 30.0, 0.0, &[value]);
+                let scale = size / 16;
+                for (column, height) in heights.into_iter().enumerate() {
+                    let x = 2 * scale + column * scale;
+                    let filled = (2 * scale..size - 2 * scale)
+                        .filter(|&y| {
+                            matches!(
+                                image[y * size + x],
+                                TRAY_COBALT_COLOR | TRAY_COBALT_SOFT_COLOR
+                            )
+                        })
+                        .count();
+                    assert_eq!(filled, usize::from(height));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tray_bar_cache_matches_sixteen_and_thirty_two_pixel_rows() {
+        assert_eq!(tray_bar_rows(16, 11.0), tray_bar_rows(16, 14.0));
+        assert_ne!(tray_bar_rows(32, 11.0), tray_bar_rows(32, 14.0));
+        for size in [16, 32] {
+            for value in [0.0, 11.0, 14.0, 25.0, 62.5, 100.0] {
+                let image = render_tray_icon_pixels(size, TrayIconStyle::Bar, value, value, &[]);
+                let scale = size / 16;
+                for (x, color) in [
+                    (
+                        3 * scale,
+                        if value >= 80.0 {
+                            TRAY_AMBER_COLOR
+                        } else {
+                            TRAY_COBALT_COLOR
+                        },
+                    ),
+                    (9 * scale, 0xFF18_181B),
+                ] {
+                    let rows = (3 * scale..size - 3 * scale)
+                        .filter(|&y| image[y * size + x] == color)
+                        .count();
+                    assert_eq!(rows as u32, tray_bar_rows(size, value));
+                }
+            }
+        }
     }
 
     #[test]

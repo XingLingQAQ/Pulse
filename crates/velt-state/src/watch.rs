@@ -178,11 +178,17 @@ impl WatchedProgram {
 pub struct ProcessWatchStore {
     pub programs: Vec<WatchedProgram>,
     pub dirty: bool,
+    sample_revision: u64,
 }
 
 impl ProcessWatchStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// In-memory revision; advances even when a full sample queue keeps its length.
+    pub fn sample_revision(&self) -> u64 {
+        self.sample_revision
     }
 
     pub fn normalize_key(exe_path: &str, name: &str) -> String {
@@ -228,6 +234,7 @@ impl ProcessWatchStore {
                 }
             }
             self.dirty = true;
+            self.sample_revision = self.sample_revision.wrapping_add(1);
             return Ok(prog.watching);
         }
 
@@ -247,6 +254,7 @@ impl ProcessWatchStore {
         }
         self.programs.push(prog);
         self.dirty = true;
+        self.sample_revision = self.sample_revision.wrapping_add(1);
         Ok(true)
     }
 
@@ -363,6 +371,9 @@ impl ProcessWatchStore {
             changed |= Self::record_program_sample(prog, &matched, now_secs);
         }
         self.dirty |= changed;
+        if changed {
+            self.sample_revision = self.sample_revision.wrapping_add(1);
+        }
         changed
     }
 
@@ -878,6 +889,26 @@ fn collect_threshold_runs(
 mod tests {
     use super::*;
     use velt_core::{ProcessCategory, ProcessGroup, TopProcessStat};
+
+    #[test]
+    fn sample_revision_advances_at_capacity_even_with_repeated_timestamps() {
+        let mut store = ProcessWatchStore::new();
+        let p = make_proc(10, 100, "worker.exe", "worker.exe", 10.0, 100);
+        store
+            .toggle_watch("worker.exe", "worker.exe", Some(&p), 1000)
+            .unwrap();
+        for _ in 1..MAX_SAMPLES_PER_RUN {
+            assert!(store.record_snapshot(std::slice::from_ref(&p), 1000));
+        }
+        let before = store.sample_revision();
+        assert_eq!(store.programs[0].runs[0].samples.len(), MAX_SAMPLES_PER_RUN);
+        assert!(store.record_snapshot(&[p], 1000));
+        assert!(store.sample_revision() > before);
+        assert_eq!(store.programs[0].runs[0].samples.len(), MAX_SAMPLES_PER_RUN);
+        let decoded = ProcessWatchStore::decode(&store.encode()).unwrap();
+        assert_eq!(decoded.programs, store.programs);
+        assert_eq!(decoded.sample_revision(), 0);
+    }
 
     #[test]
     fn instances_are_recorded_independently_and_end_independently() {

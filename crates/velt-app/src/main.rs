@@ -1565,6 +1565,7 @@ impl VeltApp {
                 }
             }
             ActiveTab::Performance => {
+                ui.memory_overview = query_memory_overview();
                 if let Some(tx) = &self.maintenance {
                     let _ = tx.send(Maintenance::History(ui.page_generation));
                 }
@@ -2166,8 +2167,9 @@ impl WindowHandler for VeltApp {
     }
 
     fn on_paint(&mut self, hwnd: HWND) {
-        let pill_settings = self.pill_shared.borrow().settings.clone();
         if let Some(ui) = &mut self.ui {
+            let shared = self.pill_shared.borrow();
+            let pill_settings = &shared.settings;
             ui.floating_pill_enabled = pill_settings.floating_pill_enabled;
             ui.floating_pill_style = pill_settings.floating_pill_style;
             ui.floating_pill_opacity = pill_settings.floating_pill_opacity;
@@ -2320,6 +2322,9 @@ impl WindowHandler for VeltApp {
     fn on_focus_changed(&mut self, hwnd: HWND, focused: bool) {
         if let Some(ui) = &mut self.ui {
             ui.window_focused = focused;
+            if !focused {
+                ui.close_context_menu();
+            }
         }
         if !focused {
             self.sync_ctrl_freeze(hwnd, false);
@@ -3539,7 +3544,10 @@ impl WindowHandler for VeltApp {
                 }
             }
             if let Some(ui) = &mut self.ui
-                && ui.active_tab == ActiveTab::MemoryCleaner
+                && matches!(
+                    ui.active_tab,
+                    ActiveTab::MemoryCleaner | ActiveTab::Performance
+                )
             {
                 ui.memory_overview = query_memory_overview();
             }
@@ -4064,6 +4072,51 @@ mod tests {
         assert_eq!(saved.programs.len(), 1);
         assert!(!saved.programs[0].watching);
         std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn losing_focus_closes_context_menu_and_releases_ctrl_freeze()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        // SAFETY: STATIC is built in; this test owns the hidden window through all callbacks.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Velt focus test"),
+                WS_POPUP,
+                0,
+                0,
+                1000,
+                480,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut app = VeltApp::new(None, None, None);
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize(1000, 480, 96);
+            ui.set_active_tab(ActiveTab::Processes);
+            ui.paint(hwnd, &app.state);
+            assert!((40..200).any(|y| ui.open_context_menu_at(400.0, y as f32)));
+            app.ui = Some(ui);
+            app.state.set_ctrl_frozen(true);
+            app.on_focus_changed(hwnd, false);
+            let ui = app.ui.as_ref().unwrap();
+            assert!(!ui.window_focused);
+            assert!(!ui.is_context_menu_open());
+            assert!(!app.state.ctrl_frozen);
+            Ok(())
+        })();
+        // SAFETY: the app and painter have been dropped; the test still owns hwnd.
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        result
     }
 
     #[test]

@@ -297,6 +297,9 @@ pub(super) fn parse_processes_with_options(
             };
             if is_suspended && !(thread.thread_state == 5 && matches!(thread.wait_reason, 5 | 12)) {
                 is_suspended = false;
+                if !collect_context_switches {
+                    break;
+                }
             }
             if collect_context_switches {
                 context_switches =

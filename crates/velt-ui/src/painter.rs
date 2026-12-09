@@ -563,6 +563,23 @@ impl Painter {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn chart_revision(&self, slot: usize) -> Option<u64> {
+        self.charts
+            .borrow()
+            .get(slot)?
+            .as_ref()
+            .map(|chart| chart.key.0)
+    }
+
+    pub(crate) fn viewport_dip(&self) -> (f32, f32) {
+        let scale = 96.0 / self.dpi as f32;
+        (
+            self.pixel_size.0 as f32 * scale,
+            self.pixel_size.1 as f32 * scale,
+        )
+    }
+
     pub fn dpi(&self) -> u32 {
         self.dpi
     }
@@ -1230,6 +1247,40 @@ impl Painter {
         }
     }
 
+    pub(crate) fn draw_fitted_text(&self, text: &str, rect: Rect, color: D2D1_COLOR_F) {
+        let width = (self.measure_text_width(text, FontStyle::SmallMono) + 2.0).max(1.0);
+        let height = 18.0;
+        let scale = (rect.w / width).min(rect.h / height).min(1.0);
+        if scale <= 0.0 {
+            return;
+        }
+        let Some(target) = &self.target else { return };
+        let mut original = Matrix3x2::default();
+        // SAFETY: target is live; the temporary text transform is restored before returning.
+        unsafe {
+            target.GetTransform(&mut original);
+            target.SetTransform(&Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale,
+                M31: rect.x + (rect.w - width * scale) * 0.5,
+                M32: rect.y + (rect.h - height * scale) * 0.5,
+            });
+        }
+        self.draw_text(
+            text,
+            Rect::new(0.0, 0.0, width, height),
+            FontStyle::SmallMono,
+            TextAlign::Center,
+            color,
+        );
+        // SAFETY: restores the live target's transform saved above.
+        unsafe {
+            target.SetTransform(&original);
+        }
+    }
+
     pub fn draw_area_chart(
         &self,
         slot: usize,
@@ -1239,6 +1290,20 @@ impl Painter {
         max_val: f32,
         colors: ChartColors,
     ) {
+        self.draw_area_chart_x(slot, revision, rect, (values, &[]), max_val, colors);
+    }
+
+    /// Explicit normalized X positions share the same revision contract as sample values.
+    pub(crate) fn draw_area_chart_x(
+        &self,
+        slot: usize,
+        revision: u64,
+        rect: Rect,
+        series: (&[f32], &[f32]),
+        max_val: f32,
+        colors: ChartColors,
+    ) {
+        let (values, x_positions) = series;
         let ChartColors { stroke, fill, grid } = colors;
         for i in 1..=4 {
             let y = rect.y + (rect.h / 5.0) * i as f32;
@@ -1262,7 +1327,10 @@ impl Painter {
         let point_at = |idx: usize, val: f32| -> Vector2 {
             let norm = (val / max_val).clamp(0.0, 1.0);
             Vector2 {
-                X: rect.x + idx as f32 * step_x,
+                X: rect.x
+                    + x_positions
+                        .get(idx)
+                        .map_or(idx as f32 * step_x, |x| x * rect.w),
                 Y: rect.y + rect.h - pad_y - norm * usable_h,
             }
         };
@@ -1299,7 +1367,7 @@ impl Painter {
                         sink.AddLine(point_at(idx, v));
                     }
                     sink.AddLine(Vector2 {
-                        X: rect.x + rect.w,
+                        X: point_at(values.len() - 1, 0.0).X,
                         Y: rect.y + rect.h,
                     });
                     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
@@ -2327,6 +2395,29 @@ mod tests {
                 first,
                 painter.charts.borrow()[0].as_ref().map(|c| c.line.clone())
             );
+            painter.draw_area_chart_x(0, 3, rect, (&values, &[0.1, 0.2, 0.5, 0.9]), 100.0, colors);
+            let charts = painter.charts.borrow();
+            let chart = charts[0].as_ref().expect("chart geometry");
+            // SAFETY: the closed paths belong to this painter; no transform is supplied.
+            let bounds = unsafe { chart.area.GetBounds(None)? };
+            assert!(
+                (bounds.left - (rect.x + rect.w * 0.1)).abs() < 0.01,
+                "bounds={bounds:?}, key={:?}",
+                chart.key
+            );
+            assert!((bounds.right - (rect.x + rect.w * 0.9)).abs() < 0.01);
+            drop(charts);
+            painter.draw_fitted_text(label, Rect::new(2.0, 2.0, 20.0, 12.0), color);
+            let mut transform = Matrix3x2::default();
+            // SAFETY: begin created the live target and transform is writable stack storage.
+            unsafe {
+                painter
+                    .target
+                    .as_ref()
+                    .unwrap()
+                    .GetTransform(&mut transform);
+            }
+            assert_eq!(transform, Matrix3x2::identity());
             painter.draw_text(label, rect, FontStyle::Body, TextAlign::Left, color);
             let layout_count = painter.text_layout_cache.borrow().len();
             for y in [2.0, 80.25, 3.75, -10.5] {

@@ -216,6 +216,29 @@ fn suspension_requires_all_threads_to_wait_for_suspension() {
 }
 
 #[test]
+fn optional_context_switches_still_sum_threads_after_a_running_thread() {
+    let mut bytes = vec![0; 256 + 3 * 80];
+    put_u32(&mut bytes, 4, 3);
+    for (index, switches) in [7, 11, 13].into_iter().enumerate() {
+        let offset = 256 + index * 80;
+        put_u32(
+            &mut bytes,
+            offset + offset_of!(SystemThreadInformation, context_switches),
+            switches,
+        );
+        put_u32(&mut bytes, offset + 68, if index == 0 { 2 } else { 5 });
+        put_u32(&mut bytes, offset + 72, 12);
+    }
+    for collect in [false, true] {
+        let records = parse_processes_with_options(&bytes, collect).unwrap();
+        assert!(!records[0].0.is_suspended);
+        assert_eq!(records[0].0.context_switches, if collect { 31 } else { 0 });
+    }
+    bytes.pop();
+    assert!(parse_processes_with_options(&bytes, false).is_err());
+}
+
+#[test]
 fn rejects_truncated_headers_threads_and_invalid_entry_offsets() {
     assert!(parse_processes(&[]).is_err());
     assert!(parse_processes(&vec![0; 255]).is_err());

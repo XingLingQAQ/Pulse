@@ -575,6 +575,32 @@ pub(crate) struct ContextMenuState {
     items: Vec<ContextMenuItem>,
     active_submenu: Option<usize>,
     submenu_rect: Option<Rect>,
+    submenu_scroll_y: f32,
+    submenu_anchor: Option<(f32, f32)>,
+}
+
+fn submenu_hover_corridor(
+    anchor: (f32, f32),
+    previous: (f32, f32),
+    current: (f32, f32),
+    submenu: Rect,
+) -> bool {
+    let edge_x = if submenu.x > anchor.0 {
+        submenu.x
+    } else {
+        submenu.x + submenu.w
+    };
+    let direction = (edge_x - anchor.0).signum();
+    if (current.0 - previous.0) * direction <= 0.0 {
+        return false;
+    }
+    let progress = (current.0 - anchor.0) / (edge_x - anchor.0);
+    if !(0.0..=1.0).contains(&progress) {
+        return false;
+    }
+    let top = anchor.1 + (submenu.y - 8.0 - anchor.1) * progress;
+    let bottom = anchor.1 + (submenu.y + submenu.h + 8.0 - anchor.1) * progress;
+    (top..=bottom).contains(&current.1)
 }
 
 impl ContextMenuState {
@@ -729,6 +755,7 @@ pub struct VeltUi {
     pub text_selected_all: bool,
     pub caret_visible: bool,
     pub list_scroll: ScrollState,
+    pub(crate) perf_nav_scroll: ScrollState,
     pub hover_pos: (f32, f32),
     pub mouse_down: bool,
     pub width: f32,
@@ -798,10 +825,12 @@ pub struct VeltUi {
     pub(crate) history_end: usize,
     pub(crate) history_summary: velt_core::HistorySummary,
     pub(crate) history_cpu: Vec<f32>,
-    pub(crate) history_mem: Vec<f32>,
+    pub(crate) history_x: Vec<f32>,
+    pub(crate) history_display_range: Option<(u64, u64)>,
     pub(crate) history_max: f32,
     pub(crate) history_summary_text: [String; 4],
     pub(crate) history_top_header: String,
+    pub(crate) history_range_text: String,
     #[cfg(test)]
     pub(crate) history_chart_bottom_y: f32,
     #[cfg(test)]
@@ -826,6 +855,10 @@ pub struct VeltUi {
     pub watch_compare_run: Option<usize>,
     pub watch_metric: WatchMetric,
     pub(crate) watch_series: Vec<f32>,
+    pub(crate) watch_program_key: Arc<str>,
+    pub(crate) watch_run_times: Vec<String>,
+    pub(crate) watch_cache_key: Option<(u64, u32, i64, WatchMetric, u64)>,
+    pub(crate) watch_revision: u64,
     pub auto_check_update: bool,
     pub auto_update: bool,
     pub update_status: UpdateStatus,
@@ -1132,6 +1165,7 @@ impl VeltUi {
             search_dragging: false,
             text_selected_all: false,
             list_scroll: ScrollState::default(),
+            perf_nav_scroll: ScrollState::default(),
             hover_pos: (-1.0, -1.0),
             mouse_down: false,
             width: 1240.0,
@@ -1201,10 +1235,12 @@ impl VeltUi {
             history_end: 0,
             history_summary: Default::default(),
             history_cpu: Vec::new(),
-            history_mem: Vec::new(),
+            history_x: Vec::new(),
+            history_display_range: None,
             history_max: 100.0,
             history_summary_text: std::array::from_fn(|_| String::new()),
             history_top_header: String::with_capacity(48),
+            history_range_text: String::with_capacity(128),
             #[cfg(test)]
             history_chart_bottom_y: 0.0,
             #[cfg(test)]
@@ -1229,6 +1265,10 @@ impl VeltUi {
             watch_compare_run: None,
             watch_metric: WatchMetric::Cpu,
             watch_series: Vec::new(),
+            watch_program_key: Arc::from(""),
+            watch_run_times: Vec::new(),
+            watch_cache_key: None,
+            watch_revision: 0,
             col_menu_open: false,
             col_menu_anchor: Rect::default(),
             show_col_status: true,
@@ -1450,7 +1490,8 @@ impl VeltUi {
                 self.history_points = Arc::from([]);
                 self.history_cache_key = None;
                 self.history_cpu = Vec::new();
-                self.history_mem = Vec::new();
+                self.history_x = Vec::new();
+                self.history_display_range = None;
             }
             self.history_pinned_idx = None;
         }
@@ -1770,6 +1811,8 @@ impl VeltUi {
         self.context_menu.active_submenu = None;
         self.context_menu.submenu_rect = None;
         self.context_menu_scroll = 0.0;
+        self.context_menu.submenu_scroll_y = 0.0;
+        self.context_menu.submenu_anchor = None;
     }
 
     pub fn open_context_submenu(&mut self, idx: usize) -> bool {
@@ -1783,6 +1826,10 @@ impl VeltUi {
             .is_some_and(|item| item.enabled && !item.submenu.is_empty());
         if !valid {
             return false;
+        }
+        if self.context_menu.active_submenu != Some(idx) {
+            self.context_menu.submenu_scroll_y = 0.0;
+            self.context_menu.submenu_anchor = None;
         }
         self.context_menu.active_submenu = Some(idx);
         let alpha = self.menu_progress.clamp(0.0, 1.0);
@@ -2532,7 +2579,12 @@ impl VeltUi {
                 .context_menu
                 .submenu_rect
                 .is_some_and(|sr| sr.contains(x, y));
-            if !in_sub {
+            let aiming_at_submenu = self.context_menu.submenu_rect.is_some_and(|sr| {
+                self.context_menu
+                    .submenu_anchor
+                    .is_some_and(|anchor| submenu_hover_corridor(anchor, old_pos, (x, y), sr))
+            });
+            if !in_sub && !aiming_at_submenu {
                 let alpha = self.menu_progress.clamp(0.0, 1.0);
                 let (main_r, mut iy, _) =
                     self.context_menu
@@ -2557,11 +2609,16 @@ impl VeltUi {
                         iy += ih;
                     }
                     if next_sub != self.context_menu.active_submenu {
+                        self.context_menu.submenu_scroll_y = 0.0;
+                        self.context_menu.submenu_anchor = None;
                         self.context_menu.active_submenu = next_sub;
                         if next_sub.is_none() {
                             self.context_menu.submenu_rect = None;
                         }
                         submenu_changed = true;
+                    }
+                    if next_sub.is_some() {
+                        self.context_menu.submenu_anchor = Some((x, y));
                     }
                 }
             }
@@ -2580,12 +2637,7 @@ impl VeltUi {
             && !self.any_overlay_open()
             && self.history_plot.contains(x, y)
         {
-            let count = self.history_points.len().saturating_sub(self.history_start);
-            (count > 0).then(|| {
-                (((x - self.history_plot.x) / self.history_plot.w.max(1.0)).clamp(0.0, 1.0)
-                    * count.saturating_sub(1) as f32)
-                    .round() as usize
-            })
+            self.history_index_at(x)
         } else {
             None
         };
@@ -2594,7 +2646,10 @@ impl VeltUi {
             || row_idx != self.last_hover_row
             || history_idx != self.history_hover_idx
             || self.list_scroll.thumb.contains(x, y)
-                != self.list_scroll.thumb.contains(old_pos.0, old_pos.1);
+                != self.list_scroll.thumb.contains(old_pos.0, old_pos.1)
+            || (self.active_tab == ActiveTab::Performance
+                && self.perf_nav_scroll.thumb.contains(x, y)
+                    != self.perf_nav_scroll.thumb.contains(old_pos.0, old_pos.1));
         self.history_hover_idx = history_idx;
         self.last_hover_action = action;
         self.last_hover_row = row_idx;
@@ -2635,6 +2690,25 @@ impl VeltUi {
 
     pub fn scroll_at(&mut self, x: f32, y: f32, wheel_steps: f32, total_rows: usize) -> bool {
         if self.context_menu.open {
+            if let Some(idx) = self.context_menu.active_submenu
+                && let Some(sub_r) = self.context_menu.submenu_rect
+                && sub_r.contains(x, y)
+            {
+                let full_h = MENU_PAD * 2.0
+                    + ContextMenuState::compute_items_height(&self.context_menu.items[idx].submenu);
+                let prev = self.context_menu.submenu_scroll_y;
+                self.context_menu.submenu_scroll_y =
+                    (prev - wheel_steps * 42.0).clamp(0.0, (full_h - sub_r.h).max(0.0));
+                return (self.context_menu.submenu_scroll_y - prev).abs() > 0.1;
+            }
+            let (main_r, _, _) = self.context_menu.compute_main_rect(
+                self.width,
+                self.height,
+                self.menu_progress.clamp(0.0, 1.0),
+            );
+            if !main_r.contains(x, y) {
+                return false;
+            }
             let max_h = (self.height - 16.0).max(120.0);
             let header_h = if !self.context_menu.title.is_empty() {
                 28.0
@@ -2648,7 +2722,14 @@ impl VeltUi {
                 let prev = self.context_menu_scroll;
                 self.context_menu_scroll =
                     (self.context_menu_scroll - wheel_steps * 42.0).clamp(0.0, full_h - max_h);
-                return (self.context_menu_scroll - prev).abs() > 0.1;
+                let changed = (self.context_menu_scroll - prev).abs() > 0.1;
+                if changed {
+                    self.context_menu.active_submenu = None;
+                    self.context_menu.submenu_rect = None;
+                    self.context_menu.submenu_scroll_y = 0.0;
+                    self.context_menu.submenu_anchor = None;
+                }
+                return changed;
             }
             return false;
         }
@@ -2676,6 +2757,17 @@ impl VeltUi {
             && self.history_plot.contains(x, y)
         {
             return self.zoom_history_at(x, wheel_steps);
+        }
+        if self.active_tab == ActiveTab::Performance && self.perf_nav_scroll.viewport.contains(x, y)
+        {
+            let nav = &mut self.perf_nav_scroll;
+            return Self::apply_scroll_input(
+                &mut nav.offset,
+                &mut nav.target,
+                (nav.content_h - nav.viewport.h).max(0.0),
+                -wheel_steps * 60.0,
+                true,
+            );
         }
         if self.list_scroll.viewport.w > 0.0 && self.list_scroll.viewport.contains(x, y) {
             return self.scroll(wheel_steps, total_rows);
@@ -3007,15 +3099,19 @@ impl VeltUi {
         if self.any_overlay_open() || self.col_menu_open {
             return false;
         }
+        if self.active_tab == ActiveTab::Performance && self.perf_nav_scroll.start_drag(x, y) {
+            return true;
+        }
         self.list_scroll.start_drag(x, y)
     }
 
     pub fn drag_scrollbar(&mut self, y: f32) -> bool {
-        self.list_scroll.drag(y)
+        self.perf_nav_scroll.drag(y) || self.list_scroll.drag(y)
     }
 
     pub fn stop_scrollbar_drag(&mut self) {
         self.list_scroll.stop_drag();
+        self.perf_nav_scroll.stop_drag();
     }
 
     pub fn tick_animations(&mut self, state: &AppState) -> (bool, bool) {
@@ -3875,6 +3971,8 @@ impl VeltUi {
             items,
             active_submenu: None,
             submenu_rect: None,
+            submenu_scroll_y: 0.0,
+            submenu_anchor: None,
         };
         self.context_menu_scroll = 0.0;
         self.menu_progress = 0.05;
@@ -5860,7 +5958,7 @@ impl VeltUi {
             && let Some(parent_item) = self.context_menu.items.get(sub_idx)
             && !parent_item.submenu.is_empty()
         {
-            let (sub_r, _) = ContextMenuState::compute_submenu_rect(
+            let (sub_r, full_h) = ContextMenuState::compute_submenu_rect(
                 menu_r,
                 parent_r,
                 &parent_item.submenu,
@@ -5885,7 +5983,11 @@ impl VeltUi {
             );
             let sub_hit_start = self.hit_regions.len();
             let _sub_clip_guard = self.painter.push_clip(sub_clip);
-            let mut sy = sub_r.y + MENU_PAD;
+            self.context_menu.submenu_scroll_y = self
+                .context_menu
+                .submenu_scroll_y
+                .clamp(0.0, (full_h - sub_r.h).max(0.0));
+            let mut sy = sub_r.y + MENU_PAD - self.context_menu.submenu_scroll_y;
             for sub_item in &parent_item.submenu {
                 if sub_item.separator_before {
                     let sep_y = (sy + 3.0).round() + 0.5;
@@ -6489,6 +6591,9 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .into();
+        ui.history_start = 0;
+        ui.history_end = 10;
+        ui.history_display_range = Some((0, 9));
         assert!(ui.update_hover(410.0, 110.0));
         assert!(!ui.update_hover(411.0, 111.0));
         assert!(ui.update_hover(480.0, 111.0));
@@ -9277,6 +9382,75 @@ mod tests {
             DestroyWindow(hwnd)?;
         }
         result
+    }
+
+    #[test]
+    fn submenu_hover_tolerance_tracks_both_opening_directions() {
+        for direction in [-1.0_f32, 1.0] {
+            let anchor = (300.0, 200.0);
+            let sub = Rect::new(
+                if direction > 0.0 { 420.0 } else { 0.0 },
+                10.0,
+                180.0,
+                460.0,
+            );
+            let diagonal = (anchor.0 + direction * 50.0, 260.0);
+            assert!(submenu_hover_corridor(anchor, anchor, diagonal, sub));
+            assert!(!submenu_hover_corridor(anchor, diagonal, anchor, sub));
+            assert!(!submenu_hover_corridor(
+                anchor,
+                anchor,
+                (diagonal.0, 450.0),
+                sub
+            ));
+        }
+    }
+
+    #[test]
+    fn history_timestamps_zoom_and_empty_ranges_share_plot_coordinates() -> windows_core::Result<()>
+    {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_active_tab(ActiveTab::Performance);
+        ui.active_metric = PerfMetric::History;
+        let now = now_unix_secs();
+        let start = now - 3600;
+        ui.set_history(
+            [360, 720, 3240]
+                .into_iter()
+                .map(|offset| HistoryPoint {
+                    timestamp_secs: start + offset,
+                    cpu_percent: 30.0,
+                    memory_percent: 40.0,
+                    disk_kbps: 0,
+                    net_kbps: 0,
+                    top_processes: Default::default(),
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let state = AppState::new();
+        let panel = Rect::new(220.0, 44.0, 700.0, 400.0);
+        ui.set_history_zoom(Some((start, now)));
+        ui.draw_history_panel(panel, 246.0, 648.0, &state);
+        for (actual, expected) in ui.history_x.iter().zip([0.1, 0.2, 0.9]) {
+            assert!((actual - expected).abs() < 0.0001);
+        }
+        let x = ui.history_plot.x + ui.history_plot.w * 0.2;
+        assert_eq!(ui.history_index_at(x), Some(1));
+        assert!(ui.zoom_history_at(x, 1.0));
+        let (left, right) = ui.history_zoom_range.unwrap();
+        assert_eq!(left + (right - left) / 5, start + 720);
+
+        ui.set_history_zoom(Some((start + 1200, start + 1500)));
+        ui.hit_regions.clear();
+        ui.draw_history_panel(panel, 246.0, 648.0, &state);
+        assert!(ui.history_cpu.is_empty());
+        assert!(ui.history_plot.w > 0.0);
+        assert_eq!(ui.history_index_at(ui.history_plot.x), None);
+        assert!(ui.scroll_at(ui.history_plot.x + 10.0, ui.history_plot.y + 10.0, -1.0, 0));
+        let (left, right) = ui.history_zoom_range.unwrap();
+        assert!(right - left > 300);
+        Ok(())
     }
 
     #[test]
