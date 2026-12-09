@@ -1398,6 +1398,35 @@ fn center_in_work_area(work: RECT, win_w: i32, win_h: i32) -> (i32, i32) {
     (x, y)
 }
 
+/// Reuses a class only when its window procedure has the same state type.
+///
+/// # Safety
+/// All pointer fields in `class` must remain valid for registration and lookup.
+unsafe fn register_window_class(class: &WNDCLASSEXW) -> windows_core::Result<()> {
+    use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::UI::WindowsAndMessaging::GetClassInfoExW;
+
+    // SAFETY: The caller supplies live, NUL-terminated class data and a valid window procedure.
+    if unsafe { RegisterClassExW(class) } != 0 {
+        return Ok(());
+    }
+    // SAFETY: Read immediately after failed class registration.
+    let error = unsafe { GetLastError() };
+    if error != ERROR_CLASS_ALREADY_EXISTS {
+        return Err(error.into());
+    }
+    let mut existing = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The name is live and existing is writable with the required structure size.
+    unsafe { GetClassInfoExW(Some(class.hInstance), class.lpszClassName, &mut existing) }?;
+    match (existing.lpfnWndProc, class.lpfnWndProc) {
+        (Some(a), Some(b)) if std::ptr::fn_addr_eq(a, b) => Ok(()),
+        _ => Err(ERROR_CLASS_ALREADY_EXISTS.into()),
+    }
+}
+
 /// Creates the borderless main window, initializes DWM/tray/IME, and runs the Win32 message loop.
 pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows_core::Result<()> {
     init_dpi_awareness();
@@ -1420,7 +1449,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
-        RegisterClassExW(&wc);
+        register_window_class(&wc)?;
 
         let state = Box::new(WindowState {
             handler: RefCell::new(handler),
@@ -2104,6 +2133,37 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_class_reuse_rejects_a_different_procedure() -> windows_core::Result<()> {
+        unsafe extern "system" fn first(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            // SAFETY: Forwards the original Win32 callback arguments.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        unsafe extern "system" fn second(_: HWND, _: u32, _: WPARAM, _: LPARAM) -> LRESULT {
+            LRESULT(0)
+        }
+        // SAFETY: Static names and procedure addresses remain live; no window is created.
+        unsafe {
+            let mut class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                hInstance: GetModuleHandleW(None)?.into(),
+                lpszClassName: w!("VeltClassIdentityTest"),
+                lpfnWndProc: Some(first),
+                ..Default::default()
+            };
+            register_window_class(&class)?;
+            register_window_class(&class)?;
+            class.lpfnWndProc = Some(second);
+            assert!(register_window_class(&class).is_err());
+            windows::Win32::UI::WindowsAndMessaging::UnregisterClassW(
+                class.lpszClassName,
+                Some(class.hInstance),
+            )?;
+        }
+        Ok(())
+    }
+
     use windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC;
 
     #[test]

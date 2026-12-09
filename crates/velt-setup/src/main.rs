@@ -2,6 +2,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[path = "../../velt-core/src/autostart_task.rs"]
+pub mod autostart_task;
 mod config;
 mod ops;
 mod painter;
@@ -68,7 +70,22 @@ fn invalidate(hwnd: HWND) {
 }
 
 fn main() {
-    let cli = parse_args(std::env::args().skip(1));
+    let cli = match parse_args(std::env::args().skip(1)) {
+        Ok(cli) => cli,
+        Err(message) => {
+            let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: The message buffer and static title remain live through the modal call.
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                    None,
+                    PCWSTR(message.as_ptr()),
+                    w!("Velt"),
+                    windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+                );
+            }
+            return;
+        }
+    };
 
     // SAFETY: Standard Win32 DPI awareness + window class registration + message loop.
     unsafe {

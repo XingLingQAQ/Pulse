@@ -3,6 +3,7 @@
 //! Pure backend crate with zero UI or Win32 windowing dependencies; all external
 //! kernel/Win32 buffers are bounds-checked and mapped to [`CoreError`].
 
+pub mod autostart_task;
 mod cpu;
 mod disk;
 mod etw;
@@ -56,16 +57,19 @@ pub use peb::{ProcessEnvInfo, inspect_process_env};
 pub use ports::{ListeningPort, PortProtocol, disconnect_tcp_port_connections};
 pub use process::{
     IoPriority, ModuleInfo, PriorityClass, ProcessDetail, ProcessHandleItem, ThreadInfo,
-    ThreadState, attach_debugger, default_minidump_path, empty_working_set, explorer_pids,
-    format_aedebug_command, get_process_io_priority, get_process_memory_priority, inspect_process,
+    ThreadState, attach_debugger, attach_debugger_for_instance, default_minidump_path,
+    empty_working_set, empty_working_set_for_instance, explorer_pids, format_aedebug_command,
+    get_process_io_priority, get_process_memory_priority, inspect_process,
     inspect_process_for_instance, inspect_process_handles, inspect_process_handles_for_instance,
     inspect_process_modules, inspect_process_modules_for_instance, inspect_process_threads,
     inspect_process_threads_for_instance, query_aedebug_command, restart_explorer, resume_process,
     resume_process_for_instance, resume_thread, run_new_task, set_efficiency_mode,
-    set_process_affinity, set_process_io_priority, set_process_memory_priority,
-    set_process_priority, suspend_process, suspend_process_for_instance, suspend_thread,
-    terminate_process, terminate_process_for_instance, terminate_process_tree,
-    trim_current_working_set, write_minidump,
+    set_efficiency_mode_for_instance, set_process_affinity, set_process_affinity_for_instance,
+    set_process_io_priority, set_process_io_priority_for_instance, set_process_memory_priority,
+    set_process_memory_priority_for_instance, set_process_priority,
+    set_process_priority_for_instance, suspend_process, suspend_process_for_instance,
+    suspend_thread, terminate_process, terminate_process_for_instance, terminate_process_tree,
+    trim_current_working_set, write_minidump, write_minidump_for_instance,
 };
 pub use rules::{
     PaletteCommand, RuleAction, RuleAlert, RuleEvaluator, ServiceOp, WatchdogRule,
@@ -85,7 +89,8 @@ pub use settings::{
     EXTRA_COL_GPU_DEDICATED, EXTRA_COL_GPU_SHARED, EXTRA_COL_HARD_FAULTS,
     EXTRA_COL_KERNEL_USER_CPU, EXTRA_COL_NON_PAGED_POOL, EXTRA_COL_PAGED_POOL,
     EXTRA_COL_POWER_USAGE, EXTRA_COL_RUNTIME, TaskbarDockSide, TrayIconStyle, VeltSettings,
-    app_data_dir, is_run_at_startup, load_settings, save_settings, set_run_at_startup,
+    app_data_dir, is_run_at_startup, load_settings, load_settings_from, save_settings,
+    set_run_at_startup,
 };
 pub use smart::{
     DiskBusProtocol, DiskSmartHealth, SmartHealthStatus, parse_physical_drive_index,

@@ -18,16 +18,15 @@ use velt_core::{
     MemoryCleanTargets, PaletteCommand, ReleaseInfo, RuleEvaluator, ServiceInfo, ServiceOp,
     TaskbarDockSide, TrustReport, VeltSettings, WaitChainReport, WatchdogRule,
     analyze_process_wait_chain, check_latest_release, clean_system_memory,
-    clean_system_memory_with_targets, download_and_apply_update, empty_working_set,
-    extract_exe_icon, find_lockers_for_paths, flush_dns_cache, inspect_process,
-    inspect_process_for_instance, inspect_process_handles_for_instance,
-    inspect_process_modules_for_instance, inspect_process_threads_for_instance, is_elevated,
-    is_run_at_startup, is_taskmgr_replaced, list_listening_ports, list_services,
-    list_startup_items, list_user_sessions, load_clean_history, load_rules, load_settings,
-    normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
-    parse_physical_drive_index, query_disk_smart_health, query_memory_overview, restart_service,
-    resume_process_for_instance, save_clean_history, save_rules, save_settings,
-    set_efficiency_mode, set_taskmgr_replacement, start_service, stop_service,
+    clean_system_memory_with_targets, download_and_apply_update, extract_exe_icon,
+    find_lockers_for_paths, flush_dns_cache, inspect_process, inspect_process_for_instance,
+    inspect_process_handles_for_instance, inspect_process_modules_for_instance,
+    inspect_process_threads_for_instance, is_elevated, is_run_at_startup, is_taskmgr_replaced,
+    list_listening_ports, list_services, list_startup_items, list_user_sessions,
+    load_clean_history, load_rules, normalize_lock_path, now_unix_secs, parse_lock_paths,
+    parse_palette_command, parse_physical_drive_index, query_disk_smart_health,
+    query_memory_overview, restart_service, resume_process_for_instance, save_clean_history,
+    save_rules, save_settings, set_taskmgr_replacement, start_service, stop_service,
     suspend_process_for_instance, sync_taskmgr_replacement_if_needed,
     terminate_process_for_instance, top5_from_processes, trim_current_working_set,
     verify_process_trust,
@@ -1038,7 +1037,9 @@ impl VeltApp {
                     lockers
                         .into_iter()
                         .map(|info| {
-                            let sample = snap_procs.iter().find(|p| p.pid == info.pid);
+                            let sample = snap_procs
+                                .iter()
+                                .find(|p| p.pid == info.pid && p.create_time == info.create_time);
                             let exe_path =
                                 sample.map(|p| p.exe_path.to_string()).unwrap_or_default();
                             let is_suspended = sample.is_some_and(|p| p.is_suspended);
@@ -1050,6 +1051,7 @@ impl VeltApp {
                             };
                             HunterLockRow {
                                 pid: info.pid,
+                                create_time: info.create_time,
                                 process_name,
                                 service_name: info.service_name,
                                 app_type: info.app_type,
@@ -1167,12 +1169,30 @@ impl VeltApp {
         initial_tab: Option<u8>,
         instance_guard: Option<SingleInstanceGuard>,
     ) -> Self {
+        Self::new_with_data_dir(
+            takeover_pid,
+            initial_tab,
+            instance_guard,
+            velt_core::app_data_dir().as_deref(),
+        )
+    }
+
+    fn new_with_data_dir(
+        takeover_pid: Option<u32>,
+        initial_tab: Option<u8>,
+        instance_guard: Option<SingleInstanceGuard>,
+        data_dir: Option<&std::path::Path>,
+    ) -> Self {
         let (maintenance_output, maintenance_ready) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let pending_clean = Arc::new(Mutex::new(Vec::new()));
         let clean_in_flight = Arc::new(AtomicBool::new(false));
         let mut state = AppState::new();
-        state.process_watch = velt_state::ProcessWatchStore::load();
+        state.process_watch = data_dir
+            .map(|dir| {
+                velt_state::ProcessWatchStore::load_from_path(&dir.join("process_watch.bin"))
+            })
+            .unwrap_or_default();
         Self {
             state,
             shared: SharedSnapshot::new(),
@@ -1202,7 +1222,9 @@ impl VeltApp {
             icon_queued: HashSet::new(),
             pill_shared: Rc::new(RefCell::new(PillShared {
                 maintenance: None,
-                settings: load_settings(),
+                settings: data_dir
+                    .map(|dir| velt_core::load_settings_from(&dir.join("settings.json")))
+                    .unwrap_or_default(),
                 theme: Theme::light(),
                 cpu_pct: 0.0,
                 mem_pct: 0.0,
@@ -1700,31 +1722,26 @@ impl VeltApp {
             .unwrap_or_default()
     }
 
-    fn terminate_pid_with_toast(&mut self, pid: u32) {
-        let created = self
-            .state
-            .latest
-            .as_ref()
-            .and_then(|snapshot| snapshot.processes.iter().find(|p| p.pid == pid))
-            .map(|p| p.create_time);
-        self.run_task(move || {
-            match created
-                .ok_or(CoreError::NotFound)
-                .and_then(|created| terminate_process_for_instance(pid, Some(created)))
-            {
+    fn terminate_pid_with_toast(&mut self, pid: u32, created: i64) {
+        self.run_task(
+            move || match terminate_process_for_instance(pid, Some(created)) {
                 Ok(()) => format!("已结束进程 PID {pid}"),
                 Err(e) => format!("结束失败: {e}"),
-            }
-        });
+            },
+        );
     }
 
-    fn toggle_suspend_pid(&mut self, pid: u32) {
-        let Some((suspended, created)) = self
+    fn toggle_suspend_pid(&mut self, pid: u32, created: i64) {
+        let Some(suspended) = self
             .state
             .latest
             .as_ref()
-            .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
-            .map(|p| (p.is_suspended, p.create_time))
+            .and_then(|s| {
+                s.processes
+                    .iter()
+                    .find(|p| p.pid == pid && p.create_time == created)
+            })
+            .map(|p| p.is_suspended)
         else {
             return;
         };
@@ -1792,10 +1809,8 @@ impl VeltApp {
         }
     }
 
-    fn resolve_target_pids(&self, target: &str) -> Vec<u32> {
-        if let Ok(pid) = target.trim().parse::<u32>() {
-            return vec![pid];
-        }
+    fn resolve_target_instances(&self, target: &str) -> Vec<(u32, i64)> {
+        let pid = target.trim().parse::<u32>().ok();
         let q = target.trim().to_lowercase();
         self.state
             .latest
@@ -1803,8 +1818,14 @@ impl VeltApp {
             .map(|s| {
                 s.processes
                     .iter()
-                    .filter(|p| p.pid > 4 && p.name.to_lowercase().contains(&q))
-                    .map(|p| p.pid)
+                    .filter(|p| {
+                        p.pid > 4
+                            && pid.map_or_else(
+                                || p.name.to_lowercase().contains(&q),
+                                |pid| p.pid == pid,
+                            )
+                    })
+                    .map(|p| (p.pid, p.create_time))
                     .collect()
             })
             .unwrap_or_default()
@@ -1880,11 +1901,13 @@ impl VeltApp {
                 });
             }
             PaletteCommand::EcoMode(target) => {
-                let pids = self.resolve_target_pids(&target);
+                let instances = self.resolve_target_instances(&target);
                 self.run_task(move || {
                     let mut ok_cnt = 0usize;
-                    for pid in &pids {
-                        if set_efficiency_mode(*pid, true).is_ok() {
+                    for (pid, created) in instances {
+                        if velt_core::set_efficiency_mode_for_instance(pid, Some(created), true)
+                            .is_ok()
+                        {
                             ok_cnt += 1;
                         }
                     }
@@ -1892,11 +1915,11 @@ impl VeltApp {
                 });
             }
             PaletteCommand::TrimMemory(target) => {
-                let pids = self.resolve_target_pids(&target);
+                let instances = self.resolve_target_instances(&target);
                 self.run_task(move || {
                     let mut ok_cnt = 0usize;
-                    for pid in &pids {
-                        if empty_working_set(*pid).is_ok() {
+                    for (pid, created) in instances {
+                        if velt_core::empty_working_set_for_instance(pid, Some(created)).is_ok() {
                             ok_cnt += 1;
                         }
                     }
@@ -2056,6 +2079,10 @@ impl WindowHandler for VeltApp {
             st.settings.clone()
         };
         let startup_on = is_run_at_startup();
+        let elevated_autostart = std::env::current_exe()
+            .ok()
+            .and_then(|exe| velt_core::autostart_task::is_enabled(&exe).ok())
+            .unwrap_or(false);
         self.pill_shared.borrow_mut().settings.launch_at_startup = startup_on;
         if settings_copy.always_on_top {
             set_window_topmost(hwnd, true);
@@ -2106,6 +2133,7 @@ impl WindowHandler for VeltApp {
                 ui.tray_icon_style = settings_copy.tray_icon_style;
                 ui.is_maximized = is_window_maximized(hwnd);
                 ui.launch_at_startup = startup_on;
+                ui.elevated_autostart = elevated_autostart;
                 ui.floating_pill_enabled = settings_copy.floating_pill_enabled;
                 ui.floating_pill_style = settings_copy.floating_pill_style;
                 ui.floating_pill_opacity = settings_copy.floating_pill_opacity;
@@ -2350,8 +2378,12 @@ impl WindowHandler for VeltApp {
             .as_mut()
             .is_some_and(|ui| ui.open_context_menu_at(x, y));
         if opened {
-            if let Some(pid) = self.ui.as_ref().and_then(|ui| ui.context_process_pid()) {
-                self.state.select_process(pid);
+            if let Some((pid, created)) = self
+                .ui
+                .as_ref()
+                .and_then(|ui| ui.context_process_instance())
+            {
+                self.state.select_process_instance(pid, created);
                 if self.state.mode == ViewMode::Pro {
                     self.refresh_selected_detail();
                 }
@@ -3079,9 +3111,9 @@ impl WindowHandler for VeltApp {
                 }
                 // Delete: terminate selected process
                 0x2E => {
-                    if let Some(pid) = self.state.selected_pid() {
+                    if let Some((pid, created)) = self.state.selected_process {
                         if self.is_pid_visible(pid) {
-                            self.terminate_pid_with_toast(pid);
+                            self.terminate_pid_with_toast(pid, created);
                         } else {
                             self.clear_selection_if_hidden();
                         }
@@ -4082,8 +4114,10 @@ mod tests {
 
     #[test]
     fn app_drop_flushes_watch_changes_inside_the_throttle_window() -> std::io::Result<()> {
-        let path = std::env::temp_dir().join(format!("velt-watch-drop-{}.bin", std::process::id()));
-        let mut app = VeltApp::new(None, None, None);
+        let dir = std::env::temp_dir().join(format!("velt-watch-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("process_watch.bin");
+        let mut app = VeltApp::new_with_data_dir(None, None, None, Some(&dir));
         app.state.process_watch = velt_state::ProcessWatchStore::new();
         app.state
             .process_watch
@@ -4101,7 +4135,7 @@ mod tests {
         let saved = velt_state::ProcessWatchStore::load_from_path(&path);
         assert_eq!(saved.programs.len(), 1);
         assert!(!saved.programs[0].watching);
-        std::fs::remove_file(path)
+        std::fs::remove_dir_all(dir)
     }
 
     #[test]
@@ -4126,7 +4160,7 @@ mod tests {
             )?
         };
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            let mut app = VeltApp::new(None, None, None);
+            let mut app = VeltApp::new_with_data_dir(None, None, None, None);
             let mut ui = VeltUi::new(96)?;
             ui.set_render_preference(RenderPreference::Software);
             ui.resize(1000, 480, 96);
@@ -4245,7 +4279,7 @@ mod tests {
     #[test]
     fn detail_refresh_keeps_visible_data_and_does_not_queue_behind_slow_queries()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut app = VeltApp::new(None, None, None);
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
         let mut ui = VeltUi::new(96)?;
         ui.drawer_open = true;
         app.ui = Some(ui);
@@ -4305,7 +4339,7 @@ mod tests {
 
     #[test]
     fn app_drop_drains_queued_rules_and_joins_maintenance() {
-        let mut app = VeltApp::new(None, None, None);
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
         let (tx, rx) = mpsc::channel();
         let (done, completed) = mpsc::channel();
         app.pill_shared.borrow_mut().maintenance = Some(tx.clone());
@@ -4329,7 +4363,7 @@ mod tests {
 
     #[test]
     fn missing_smart_worker_clears_loading() -> windows::core::Result<()> {
-        let mut app = VeltApp::new(None, None, None);
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
         let mut ui = VeltUi::new(96)?;
         ui.disk_smart_loading = true;
         app.ui = Some(ui);
@@ -4347,7 +4381,7 @@ mod tests {
     #[test]
     fn page_switches_return_while_enumeration_is_blocked() -> Result<(), Box<dyn std::error::Error>>
     {
-        let mut app = VeltApp::new(None, None, None);
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
         app.ui = Some(VeltUi::new(96)?);
         let (started, running) = mpsc::channel();
         let (release, gate) = mpsc::channel();
@@ -4391,7 +4425,7 @@ mod tests {
     #[test]
     fn search_box_ctrl_a_select_all_delete_backspace_and_replace()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut app = VeltApp::new(None, None, None);
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
         app.ui = Some(VeltUi::new(96)?);
         let hwnd = HWND::default();
 
@@ -4446,7 +4480,7 @@ mod tests {
     #[test]
     fn search_box_caret_navigation_partial_selection_and_mouse_hit_test()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut app = VeltApp::new(None, None, None);
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
         app.ui = Some(VeltUi::new(96)?);
         let hwnd = HWND::default();
 
@@ -4491,7 +4525,7 @@ mod tests {
     #[test]
     fn ctrl_backspace_esc_and_secondary_inputs_clear_cleanly()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut app = VeltApp::new(None, None, None);
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
         app.ui = Some(VeltUi::new(96)?);
         let hwnd = HWND::default();
 
@@ -4561,7 +4595,7 @@ mod tests {
         };
         use velt_state::ProcessFilter;
 
-        let mut app = VeltApp::new(None, None, None);
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
         app.ui = Some(VeltUi::new(96)?);
         let hwnd = HWND::default();
         let make_proc = |pid: u32, name: &str, category: ProcessCategory| ProcessSample {

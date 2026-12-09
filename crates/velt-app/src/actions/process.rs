@@ -1,9 +1,11 @@
 use velt_core::{
-    attach_debugger, center_process_window, compute_file_sha256, default_minidump_path,
-    empty_working_set, inspect_process, now_unix_secs, resume_thread, run_new_task,
-    set_efficiency_mode, set_process_affinity, set_process_io_priority,
-    set_process_memory_priority, set_process_priority, suspend_thread, terminate_process_tree,
-    toggle_window_topmost, virustotal_file_url, write_minidump,
+    attach_debugger_for_instance, center_process_window, compute_file_sha256,
+    default_minidump_path, empty_working_set_for_instance, inspect_process,
+    inspect_process_for_instance, now_unix_secs, resume_thread, run_new_task,
+    set_efficiency_mode_for_instance, set_process_affinity_for_instance,
+    set_process_io_priority_for_instance, set_process_memory_priority_for_instance,
+    set_process_priority_for_instance, suspend_thread, terminate_process_tree,
+    toggle_window_topmost, virustotal_file_url, write_minidump_for_instance,
 };
 use velt_ui::{AffinityPreset, UiAction};
 use windows::Win32::Foundation::HWND;
@@ -87,12 +89,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             app.refresh_selected_detail();
         }
         UiAction::ToggleSuspendSelected => {
-            if let Some(pid) = app.state.selected_pid() {
-                app.toggle_suspend_pid(pid);
+            if let Some((pid, created)) = app.state.selected_process {
+                app.toggle_suspend_pid(pid, created);
             }
         }
-        UiAction::ToggleSuspendPid(pid) => {
-            app.toggle_suspend_pid(pid);
+        UiAction::ToggleSuspendPid(pid, created) => {
+            app.toggle_suspend_pid(pid, created);
         }
         UiAction::OpenSelectedLocation => {
             if let Some(pid) = app.state.selected_pid() {
@@ -198,31 +200,39 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 });
             }
         }
-        UiAction::SetEfficiencyModePid(pid, enabled) => {
-            app.run_task(move || match set_efficiency_mode(pid, enabled) {
-                Ok(()) => format!(
-                    "PID {pid} {}",
-                    if enabled {
-                        "已开启效率模式 (EcoQoS)"
-                    } else {
-                        "已关闭效率模式"
-                    }
-                ),
-                Err(e) => format!("设置效率模式失败: {e}"),
+        UiAction::SetEfficiencyModePid(pid, created, enabled) => {
+            app.run_task(move || {
+                match set_efficiency_mode_for_instance(pid, Some(created), enabled) {
+                    Ok(()) => format!(
+                        "PID {pid} {}",
+                        if enabled {
+                            "已开启效率模式"
+                        } else {
+                            "已关闭效率模式"
+                        }
+                    ),
+                    Err(e) => format!("设置效率模式失败: {e}"),
+                }
             });
         }
-        UiAction::EmptyWorkingSetPid(pid) => {
-            app.run_task(move || match empty_working_set(pid) {
-                Ok(()) => format!("已清理 PID {pid} 闲置工作集"),
-                Err(e) => format!("内存瘦身失败: {e}"),
-            });
+        UiAction::EmptyWorkingSetPid(pid, created) => {
+            app.run_task(
+                move || match empty_working_set_for_instance(pid, Some(created)) {
+                    Ok(()) => format!("已清理 PID {pid} 闲置工作集"),
+                    Err(e) => format!("内存瘦身失败: {e}"),
+                },
+            );
         }
-        UiAction::WriteMinidumpPid(pid) => {
+        UiAction::WriteMinidumpPid(pid, created) => {
             let name = app
                 .state
                 .latest
                 .as_ref()
-                .and_then(|s| s.processes.iter().find(|p| p.pid == pid))
+                .and_then(|s| {
+                    s.processes
+                        .iter()
+                        .find(|p| p.pid == pid && p.create_time == created)
+                })
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| "process".to_owned());
             if let Some(ui) = &mut app.ui {
@@ -234,7 +244,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .name("velt-minidump".into())
                 .spawn(move || {
                     let path = default_minidump_path(&name, pid);
-                    let msg = match write_minidump(pid, &path) {
+                    let msg = match write_minidump_for_instance(pid, Some(created), &path) {
                         Ok(()) => format!("已生成转储: {}", path.display()),
                         Err(e) => format!("创建转储失败: {e}"),
                     };
@@ -258,20 +268,27 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::EndSelected => {
-            if let Some(pid) = app.state.selected_pid() {
+            if let Some((pid, created)) = app.state.selected_process {
                 if app.is_pid_visible(pid) {
-                    app.terminate_pid_with_toast(pid);
+                    app.terminate_pid_with_toast(pid, created);
                 } else {
                     app.clear_selection_if_hidden();
                 }
             }
         }
-        UiAction::EndProcessPid(pid) => {
-            app.terminate_pid_with_toast(pid);
+        UiAction::EndProcessPid(pid, created) => {
+            app.terminate_pid_with_toast(pid, created);
         }
         UiAction::EndTreeSelected => {
-            if let (Some(pid), Some(snap)) = (app.state.selected_pid(), app.state.latest.clone()) {
-                if app.is_pid_visible(pid) {
+            if let (Some((pid, created)), Some(snap)) =
+                (app.state.selected_process, app.state.latest.clone())
+            {
+                if app.is_pid_visible(pid)
+                    && snap
+                        .processes
+                        .iter()
+                        .any(|p| p.pid == pid && p.create_time == created)
+                {
                     app.run_task(move || match terminate_process_tree(pid, &snap.processes) {
                         Ok(n) => format!("已结束进程树 ({n} 个进程)"),
                         Err(e) => format!("结束进程树失败: {e}"),
@@ -281,8 +298,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
             }
         }
-        UiAction::KillProcessTreePid(pid) => {
-            if let Some(snap) = app.state.latest.clone() {
+        UiAction::KillProcessTreePid(pid, created) => {
+            if let Some(snap) = app.state.latest.clone().filter(|s| {
+                s.processes
+                    .iter()
+                    .any(|p| p.pid == pid && p.create_time == created)
+            }) {
                 app.run_task(move || match terminate_process_tree(pid, &snap.processes) {
                     Ok(n) => format!("已结束进程树 ({n} 个进程)"),
                     Err(e) => format!("结束进程树失败: {e}"),
@@ -300,8 +321,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::SetPrioritySelected(class) => {
-            if let Some(pid) = app.state.selected_pid() {
-                let msg = match set_process_priority(pid, class) {
+            if let Some((pid, created)) = app.state.selected_process {
+                let msg = match set_process_priority_for_instance(pid, Some(created), class) {
                     Ok(()) => {
                         app.detail_request = None;
                         app.refresh_selected_detail();
@@ -314,8 +335,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
             }
         }
-        UiAction::SetProcessPriorityPid(pid, class) => {
-            let msg = match set_process_priority(pid, class) {
+        UiAction::SetProcessPriorityPid(pid, created, class) => {
+            let msg = match set_process_priority_for_instance(pid, Some(created), class) {
                 Ok(()) => {
                     if app.state.selected_pid() == Some(pid) {
                         app.detail_request = None;
@@ -330,8 +351,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::SetIoPrioritySelected(io) => {
-            if let Some(pid) = app.state.selected_pid() {
-                let msg = match set_process_io_priority(pid, io) {
+            if let Some((pid, created)) = app.state.selected_process {
+                let msg = match set_process_io_priority_for_instance(pid, Some(created), io) {
                     Ok(()) => {
                         app.detail_request = None;
                         app.refresh_selected_detail();
@@ -344,8 +365,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
             }
         }
-        UiAction::SetProcessIoPriorityPid(pid, io) => {
-            let msg = match set_process_io_priority(pid, io) {
+        UiAction::SetProcessIoPriorityPid(pid, created, io) => {
+            let msg = match set_process_io_priority_for_instance(pid, Some(created), io) {
                 Ok(()) => {
                     app.detail_request = None;
                     app.refresh_selected_detail();
@@ -358,8 +379,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::SetMemoryPrioritySelected(level) => {
-            if let Some(pid) = app.state.selected_pid() {
-                let msg = match set_process_memory_priority(pid, level) {
+            if let Some((pid, created)) = app.state.selected_process {
+                let msg = match set_process_memory_priority_for_instance(pid, Some(created), level)
+                {
                     Ok(()) => {
                         app.detail_request = None;
                         app.refresh_selected_detail();
@@ -372,8 +394,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
             }
         }
-        UiAction::SetProcessMemoryPriorityPid(pid, level) => {
-            let msg = match set_process_memory_priority(pid, level) {
+        UiAction::SetProcessMemoryPriorityPid(pid, created, level) => {
+            let msg = match set_process_memory_priority_for_instance(pid, Some(created), level) {
                 Ok(()) => {
                     app.detail_request = None;
                     app.refresh_selected_detail();
@@ -385,15 +407,19 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.show_toast(msg);
             }
         }
-        UiAction::AttachDebuggerPid(pid) => {
-            app.run_task(move || match attach_debugger(pid) {
-                Ok(()) => format!("已启动调试器附加到 PID {pid}"),
-                Err(velt_core::CoreError::NotFound) => "未配置即时调试器 (AeDebug)".to_owned(),
-                Err(e) => format!("附加调试器失败: {e}"),
-            });
+        UiAction::AttachDebuggerPid(pid, created) => {
+            app.run_task(
+                move || match attach_debugger_for_instance(pid, Some(created)) {
+                    Ok(()) => format!("已启动调试器附加到 PID {pid}"),
+                    Err(velt_core::CoreError::NotFound) => {
+                        "进程已退出，或尚未设置调试器".to_owned()
+                    }
+                    Err(e) => format!("附加调试器失败: {e}"),
+                },
+            );
         }
         UiAction::ToggleCoreAffinity(core_idx) => {
-            if let Some(pid) = app.state.selected_pid() {
+            if let Some((pid, created)) = app.state.selected_process {
                 let cur_mask = app
                     .ui
                     .as_ref()
@@ -405,7 +431,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 let msg = if new_mask == 0 {
                     "至少保留 1 个核心".to_string()
                 } else {
-                    match set_process_affinity(pid, new_mask) {
+                    match set_process_affinity_for_instance(pid, Some(created), new_mask) {
                         Ok(()) => {
                             app.detail_request = None;
                             app.refresh_selected_detail();
@@ -420,7 +446,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::SetAffinityPreset(preset) => {
-            if let Some(pid) = app.state.selected_pid() {
+            if let Some((pid, created)) = app.state.selected_process {
                 let sys_mask = app
                     .ui
                     .as_ref()
@@ -439,14 +465,15 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     target_mask
                 };
                 if target_mask != 0 {
-                    let msg = match set_process_affinity(pid, target_mask) {
-                        Ok(()) => {
-                            app.detail_request = None;
-                            app.refresh_selected_detail();
-                            format!("已应用 PID {pid} 亲和性预设")
-                        }
-                        Err(e) => format!("绑核失败: {e}"),
-                    };
+                    let msg =
+                        match set_process_affinity_for_instance(pid, Some(created), target_mask) {
+                            Ok(()) => {
+                                app.detail_request = None;
+                                app.refresh_selected_detail();
+                                format!("已应用 PID {pid} 亲和性预设")
+                            }
+                            Err(e) => format!("绑核失败: {e}"),
+                        };
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(msg);
                     }
@@ -507,7 +534,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.show_toast(msg);
             }
         }
-        UiAction::SetProcessAffinityPresetPid(pid, preset) => {
+        UiAction::SetProcessAffinityPresetPid(pid, created, preset) => {
             let cached_mask = app
                 .ui
                 .as_ref()
@@ -519,7 +546,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 let sys_mask = if cached_mask != 0 {
                     cached_mask
                 } else {
-                    inspect_process(pid)
+                    inspect_process_for_instance(pid, Some(created))
                         .map(|d| d.system_affinity_mask)
                         .unwrap_or(0)
                 };
@@ -536,7 +563,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 } else {
                     target_mask
                 };
-                match set_process_affinity(pid, target_mask) {
+                match set_process_affinity_for_instance(pid, Some(created), target_mask) {
                     Ok(()) => format!("已应用 PID {pid} 亲和性预设"),
                     Err(e) => format!("绑核失败: {e}"),
                 }

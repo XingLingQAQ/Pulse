@@ -13,6 +13,7 @@ use crate::{CoreError, ProcessSample, decode_utf16_nul, peb};
 #[derive(Debug, Clone)]
 pub struct FileLockerInfo {
     pub pid: u32,
+    pub create_time: i64,
     pub process_name: String,
     pub service_name: String,
     pub app_type: &'static str,
@@ -215,6 +216,8 @@ fn rm_query_files(
                 .take(count as usize)
                 .map(|info| FileLockerInfo {
                     pid: info.Process.dwProcessId,
+                    create_time: ((info.Process.ProcessStartTime.dwHighDateTime as i64) << 32)
+                        | info.Process.ProcessStartTime.dwLowDateTime as i64,
                     process_name: decode_utf16_nul(&info.strAppName),
                     service_name: decode_utf16_nul(&info.strServiceShortName),
                     app_type: app_type_label(info.ApplicationType),
@@ -299,13 +302,18 @@ pub fn find_lockers_for_paths(
     }
 
     let has_dir = normalized_paths.iter().any(|p| Path::new(p).is_dir());
-    let mut cwd_cache: Vec<(u32, &str, String)> = Vec::new();
+    let mut cwd_cache: Vec<(u32, i64, &str, String)> = Vec::new();
     if has_dir {
         for proc_item in processes {
             if proc_item.pid > 4
                 && let Some(cwd) = peb::read_process_cwd(proc_item.pid)
             {
-                cwd_cache.push((proc_item.pid, proc_item.name.as_str(), cwd));
+                cwd_cache.push((
+                    proc_item.pid,
+                    proc_item.create_time,
+                    proc_item.name.as_str(),
+                    cwd,
+                ));
             }
         }
     }
@@ -352,6 +360,7 @@ pub fn find_lockers_for_paths(
                 any_succeeded = true;
                 matched.push(FileLockerInfo {
                     pid: proc_item.pid,
+                    create_time: proc_item.create_time,
                     process_name: proc_item.name.clone(),
                     service_name: String::new(),
                     app_type: "进程映像",
@@ -361,7 +370,7 @@ pub fn find_lockers_for_paths(
         }
 
         if is_dir {
-            for (pid, name, cwd) in &cwd_cache {
+            for (pid, created, name, cwd) in &cwd_cache {
                 let cwd_lower = cwd.to_lowercase().trim_end_matches(['\\', '/']).to_owned();
                 if (cwd_lower == norm_lower || cwd_lower.starts_with(&dir_prefix))
                     && seen_keys.insert((*pid, norm_lower.clone()))
@@ -369,6 +378,7 @@ pub fn find_lockers_for_paths(
                     any_succeeded = true;
                     matched.push(FileLockerInfo {
                         pid: *pid,
+                        create_time: *created,
                         process_name: (*name).to_owned(),
                         service_name: String::new(),
                         app_type: "工作目录占用",

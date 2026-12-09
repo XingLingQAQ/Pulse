@@ -15,7 +15,7 @@ pub struct CliOptions {
     pub install_dir: Option<String>,
 }
 
-pub fn parse_args<I, S>(args: I) -> CliOptions
+pub fn parse_args<I, S>(args: I) -> Result<CliOptions, &'static str>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -26,31 +26,51 @@ where
     };
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
-        let s = arg.as_ref().trim();
+        let s = arg.as_ref();
         if s.eq_ignore_ascii_case("--uninstall") || s.eq_ignore_ascii_case("/uninstall") {
             opts.uninstall = true;
         } else if let Some(val) = s
             .strip_prefix("--install-dir=")
             .or_else(|| s.strip_prefix("--dir="))
         {
+            validate_install_dir(val)?;
             let norm = normalize_install_dir(val);
             if !norm.is_empty() {
                 opts.install_dir = Some(norm);
             }
-        } else if (s.eq_ignore_ascii_case("--install-dir") || s.eq_ignore_ascii_case("--dir"))
-            && let Some(next) = iter.next()
-        {
+        } else if s.eq_ignore_ascii_case("--install-dir") || s.eq_ignore_ascii_case("--dir") {
+            let next = iter.next().ok_or("请提供安装目录的完整路径")?;
+            validate_install_dir(next.as_ref())?;
             let norm = normalize_install_dir(next.as_ref());
             if !norm.is_empty() {
                 opts.install_dir = Some(norm);
             }
         }
     }
-    opts
+    Ok(opts)
+}
+
+pub fn validate_install_dir(raw: &str) -> Result<(), &'static str> {
+    let path = Path::new(raw);
+    if raw.contains(['"', '\0', '\r', '\n'])
+        || !path.is_absolute()
+        || path.file_name().is_none()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || !matches!(path.components().next(), Some(std::path::Component::Prefix(p))
+            if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::UNC(_, _)))
+    {
+        return Err("请选择有效的绝对目录，路径不能包含引号或换行");
+    }
+    Ok(())
 }
 
 pub fn normalize_install_dir(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"').trim();
+    if raw.contains(['"', '\0', '\r', '\n']) {
+        return raw.to_owned();
+    }
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return DEFAULT_INSTALL_DIR.to_string();
     }
@@ -58,9 +78,6 @@ pub fn normalize_install_dir(raw: &str) -> String {
     // Preserve drive root like "C:\"
     if replaced.len() == 3 && replaced.as_bytes()[1] == b':' && replaced.ends_with('\\') {
         return replaced;
-    }
-    if replaced.len() == 2 && replaced.as_bytes()[1] == b':' {
-        return format!("{replaced}\\");
     }
     let stripped = replaced.trim_end_matches('\\');
     if stripped.is_empty() {
@@ -112,12 +129,8 @@ pub fn unquote_command_path(raw: &str) -> &str {
 pub fn is_velt_ifeo_debugger(debugger: &str, install_dir: &str) -> bool {
     let clean = unquote_command_path(debugger);
     let expected = PathBuf::from(normalize_install_dir(install_dir)).join("velt.exe");
-    if clean.eq_ignore_ascii_case(&expected.to_string_lossy()) {
-        return true;
-    }
-    Path::new(clean)
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("velt.exe") || n.eq_ignore_ascii_case("pulse.exe"))
+    validate_install_dir(install_dir).is_ok()
+        && clean.eq_ignore_ascii_case(&expected.to_string_lossy())
 }
 
 #[cfg(test)]
@@ -131,15 +144,16 @@ mod tests {
             "--uninstall",
             "--install-dir",
             r"D:\Apps\Velt\",
-        ]);
+        ])
+        .unwrap();
         assert!(opts.uninstall);
         assert_eq!(opts.install_dir.as_deref(), Some(r"D:\Apps\Velt"));
 
-        let opts2 = parse_args(["--dir=E:/Tools/Velt/"]);
+        let opts2 = parse_args(["--dir=E:/Tools/Velt/"]).unwrap();
         assert!(!opts2.uninstall);
         assert_eq!(opts2.install_dir.as_deref(), Some(r"E:\Tools\Velt"));
 
-        let opts3 = parse_args(["velt-setup.exe"]);
+        let opts3 = parse_args(["velt-setup.exe"]).unwrap();
         assert!(!opts3.uninstall);
         assert_eq!(opts3.install_dir, None);
     }
@@ -149,10 +163,10 @@ mod tests {
         assert_eq!(normalize_install_dir(""), DEFAULT_INSTALL_DIR);
         assert_eq!(normalize_install_dir("   "), DEFAULT_INSTALL_DIR);
         assert_eq!(
-            normalize_install_dir(r#"  "C:/Program Files/Velt/"  "#),
+            normalize_install_dir("  C:/Program Files/Velt/  "),
             r"C:\Program Files\Velt"
         );
-        assert_eq!(normalize_install_dir("D:"), r"D:\");
+        assert!(validate_install_dir("D:").is_err());
         assert_eq!(normalize_install_dir(r"D:\"), r"D:\");
     }
 
@@ -172,12 +186,32 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unsafe_or_relative_install_paths() {
+        for dir in [
+            "relative",
+            "D:relative",
+            r"\rooted",
+            r"C:\",
+            r"C:\Apps\..\Windows",
+            "C:\\Apps\\bad\"name",
+            "C:\\Apps\\nul\0x",
+            "C:\\Apps\\line\r\nx",
+        ] {
+            assert!(validate_install_dir(dir).is_err(), "{dir:?}");
+            assert!(parse_args(["--dir", dir]).is_err());
+        }
+        assert!(parse_args(["--dir"]).is_err());
+        assert!(validate_install_dir(r"C:\Program Files\Velt").is_ok());
+        assert!(validate_install_dir(r"\\server\share\Velt").is_ok());
+    }
+
+    #[test]
     fn ifeo_debugger_matching_works() {
         assert!(is_velt_ifeo_debugger(
             r#""C:\Program Files\Velt\velt.exe""#,
             r"C:\Program Files\Velt"
         ));
-        assert!(is_velt_ifeo_debugger(
+        assert!(!is_velt_ifeo_debugger(
             r"D:\Custom\velt.exe",
             r"C:\Program Files\Velt"
         ));

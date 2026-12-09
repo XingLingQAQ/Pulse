@@ -366,9 +366,9 @@ fn combine_physical_memory() -> Result<(), i32> {
     if status >= 0 { Ok(()) } else { Err(status) }
 }
 
-fn flush_system_file_cache() -> Result<(), u32> {
+fn flush_system_file_cache() -> windows::core::Result<()> {
     // SAFETY: passing (usize::MAX, usize::MAX, 0) flushes the Windows system file cache.
-    unsafe { SetSystemFileCacheSize(usize::MAX, usize::MAX, 0) }.map_err(|e| e.code().0 as u32)
+    unsafe { SetSystemFileCacheSize(usize::MAX, usize::MAX, 0) }
 }
 
 /// Computes Task Manager-aligned physical memory usage percentage (rounded to nearest integer).
@@ -392,7 +392,7 @@ pub(crate) fn compute_report(
     let before_pct = memory_usage_percent(before_used, total_phys);
     let after_pct = memory_usage_percent(after_used, total_phys);
     let message = if elevated_needed {
-        "权限不足，请以管理员身份运行 Velt 后再清理系统内存".to_owned()
+        "部分清理需要管理员权限，请以管理员身份运行 Velt 后重试".to_owned()
     } else if freed_bytes > 0 {
         format!(
             "已释放 {}（{}% → {}%）",
@@ -451,16 +451,17 @@ pub(crate) fn should_clean_working_set_pid(pid: u32, self_pid: u32) -> bool {
     pid > 4 && pid != self_pid
 }
 
-fn empty_other_working_sets() -> Result<(), u32> {
+fn permission_denied(code: windows::core::HRESULT) -> bool {
+    code == ERROR_ACCESS_DENIED.to_hresult() || code == ERROR_PRIVILEGE_NOT_HELD.to_hresult()
+}
+
+fn empty_other_working_sets() -> windows::core::Result<()> {
     let mut pids = vec![0u32; 1024];
     let mut bytes_returned = 0u32;
     loop {
         let cb = (pids.len() * size_of::<u32>()) as u32;
         // SAFETY: pids is a writable u32 buffer of size cb bytes.
-        if unsafe { EnumProcesses(pids.as_mut_ptr(), cb, &mut bytes_returned) }.is_err() {
-            // SAFETY: GetLastError reads the calling thread's last Win32 error slot.
-            return Err(unsafe { GetLastError().0 });
-        }
+        unsafe { EnumProcesses(pids.as_mut_ptr(), cb, &mut bytes_returned) }?;
         let count = bytes_returned as usize / size_of::<u32>();
         if count < pids.len() {
             pids.truncate(count);
@@ -489,11 +490,13 @@ fn empty_other_working_sets() -> Result<(), u32> {
                 let res = unsafe { EmptyWorkingSet(handle) };
                 // SAFETY: handle was opened by OpenProcess above and is closed exactly once here.
                 let _ = unsafe { CloseHandle(handle) };
-                if res.is_ok() {
-                    ok_count += 1;
+                match res {
+                    Ok(()) => ok_count += 1,
+                    Err(err) if permission_denied(err.code()) => denied = true,
+                    Err(_) => {}
                 }
             }
-            Err(err) if err.code().0 as u32 == ERROR_ACCESS_DENIED.0 => {
+            Err(err) if permission_denied(err.code()) => {
                 denied = true;
             }
             Err(_) => {}
@@ -502,7 +505,7 @@ fn empty_other_working_sets() -> Result<(), u32> {
     if ok_count > 0 {
         Ok(())
     } else if denied {
-        Err(ERROR_ACCESS_DENIED.0)
+        Err(ERROR_ACCESS_DENIED.into())
     } else {
         Ok(())
     }
@@ -516,11 +519,10 @@ pub fn clean_system_memory_with_targets(
     let _ = enable_privilege(SE_PROF_SINGLE_PROCESS_NAME);
     let _ = enable_privilege(SE_INCREASE_QUOTA_NAME);
 
-    let mut succeeded = 0u32;
     let mut privilege_denied = false;
 
     let mut apply_nt = |res: Result<(), i32>| match res {
-        Ok(()) => succeeded += 1,
+        Ok(()) => {}
         Err(code) if code == STATUS_PRIVILEGE_NOT_HELD || code == STATUS_ACCESS_DENIED => {
             privilege_denied = true;
         }
@@ -547,8 +549,8 @@ pub fn clean_system_memory_with_targets(
 
     if targets.working_sets {
         match empty_other_working_sets() {
-            Ok(()) => succeeded += 1,
-            Err(code) if code == ERROR_PRIVILEGE_NOT_HELD.0 || code == ERROR_ACCESS_DENIED.0 => {
+            Ok(()) => {}
+            Err(err) if permission_denied(err.code()) => {
                 privilege_denied = true;
             }
             Err(_) => {}
@@ -557,8 +559,8 @@ pub fn clean_system_memory_with_targets(
 
     if let Some(res) = cache_res {
         match res {
-            Ok(()) => succeeded += 1,
-            Err(code) if code == ERROR_PRIVILEGE_NOT_HELD.0 || code == ERROR_ACCESS_DENIED.0 => {
+            Ok(()) => {}
+            Err(err) if permission_denied(err.code()) => {
                 privilege_denied = true;
             }
             Err(_) => {}
@@ -566,13 +568,25 @@ pub fn clean_system_memory_with_targets(
     }
 
     let (after_used, _) = query_memory_usage();
-    let elevated_needed = succeeded == 0 && privilege_denied;
-    compute_report(mode, before_used, after_used, total_phys, elevated_needed)
+    compute_report(mode, before_used, after_used, total_phys, privilege_denied)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_errors_use_hresult_encoding() {
+        for error in [ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD] {
+            let error = windows::core::Error::from(error);
+            assert!(permission_denied(error.code()));
+        }
+        assert!(!permission_denied(windows::core::HRESULT(5)));
+        assert!(!permission_denied(windows::core::HRESULT(0)));
+        assert!(!permission_denied(
+            windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult()
+        ));
+    }
 
     #[test]
     fn system_commit_uses_performance_page_counts() {
@@ -623,6 +637,15 @@ mod tests {
     }
 
     #[test]
+    fn partial_cleanup_does_not_hide_a_permission_failure() {
+        let report = compute_report(MemoryCleanMode::Deep, 1000, 800, 2000, true);
+        assert_eq!(report.freed_bytes, 200);
+        assert!(report.elevated_needed);
+        assert!(report.message.contains("管理员"));
+        assert!(!report.message.contains("已完成"));
+    }
+
+    #[test]
     fn clean_history_round_trip_and_cap_at_thirty_entries() {
         let dir = std::env::temp_dir().join(format!("velt_clean_hist_test_{}", std::process::id()));
         let path = dir.join("clean_history.json");
@@ -653,6 +676,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "changes host working sets and system memory state"]
     fn clean_system_memory_gentle_executes_without_panic() {
         let report = clean_system_memory(MemoryCleanMode::Gentle);
         assert!(report.before_pct <= 100);

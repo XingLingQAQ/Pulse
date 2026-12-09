@@ -146,8 +146,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             app.refresh_selected_detail();
         }
-        UiAction::KillPortPid(pid) => {
-            app.terminate_pid_with_toast(*pid);
+        UiAction::KillPortPid(pid, created) => {
+            app.terminate_pid_with_toast(*pid, *created);
         }
         UiAction::DisconnectHunterTcp(key) => {
             let target = app

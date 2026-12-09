@@ -2,8 +2,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -41,12 +41,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
     DestroyWindow, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
-    HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindowVisible, LWA_ALPHA, LoadCursorW, RegisterClassW,
-    SIZE_MINIMIZED, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindowVisible, LWA_ALPHA, LoadCursorW, SIZE_MINIMIZED,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::{PCWSTR, w};
@@ -75,31 +75,35 @@ pub trait PillHandler: 'static {
     fn on_pill_workarea_changed(&mut self, _hwnd: HWND) {}
 }
 
-struct PillState<P: PillHandler> {
-    handler: RefCell<P>,
+struct PillState {
+    handler: RefCell<Box<dyn PillHandler>>,
     dpi: Cell<u32>,
     dragging: Cell<bool>,
     moved_during_drag: Cell<bool>,
     tracking_leave: Cell<bool>,
     drag_start_cursor: Cell<POINT>,
     drag_start_win: Cell<POINT>,
-    adopted: Arc<AtomicBool>,
+    destroyed: Cell<bool>,
     deferred_repaint: Cell<bool>,
 }
 
-impl<P: PillHandler> PillState<P> {
-    fn try_with_handler<R>(&self, f: impl FnOnce(&mut P) -> R) -> Option<R> {
+impl PillState {
+    fn try_with_handler<R>(&self, f: impl FnOnce(&mut dyn PillHandler) -> R) -> Option<R> {
+        if self.destroyed.get() {
+            return None;
+        }
         let Ok(mut handler) = self.handler.try_borrow_mut() else {
             return None;
         };
-        Some(f(&mut handler))
+        Some(f(handler.as_mut()))
     }
 
-    fn with_handler(&self, hwnd: HWND, f: impl FnOnce(&mut P)) {
-        if let Ok(mut handler) = self.handler.try_borrow_mut() {
-            f(&mut handler);
-        }
-        if self.handler.try_borrow_mut().is_ok() && self.deferred_repaint.replace(false) {
+    fn with_handler(&self, hwnd: HWND, f: impl FnOnce(&mut dyn PillHandler)) {
+        self.try_with_handler(f);
+        if !self.destroyed.get()
+            && self.handler.try_borrow_mut().is_ok()
+            && self.deferred_repaint.replace(false)
+        {
             super::invalidate(hwnd);
         }
     }
@@ -140,35 +144,35 @@ pub fn create_pill_window<P: PillHandler>(
     unsafe {
         let hinstance = GetModuleHandleW(None)?;
         let class_name = to_wide("VeltFloatingPillClass");
-        let wc = WNDCLASSW {
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
-            lpfnWndProc: Some(pill_wnd_proc::<P>),
+            lpfnWndProc: Some(pill_wnd_proc),
             hInstance: hinstance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
-        RegisterClassW(&wc);
+        crate::register_window_class(&wc)?;
 
         let (x, y) = match pos {
             Some((px, py)) => clamp_pos_to_nearest_monitor(px, py, width, height),
             None => default_pill_pos(width, height),
         };
-        let adopted = Arc::new(AtomicBool::new(false));
-        let state = Box::new(PillState {
-            handler: RefCell::new(handler),
+        let state = Rc::new(PillState {
+            handler: RefCell::new(Box::new(handler)),
             dpi: Cell::new(96),
             dragging: Cell::new(false),
             moved_during_drag: Cell::new(false),
             tracking_leave: Cell::new(false),
             drag_start_cursor: Cell::new(POINT::default()),
             drag_start_win: Cell::new(POINT::default()),
-            adopted: Arc::clone(&adopted),
+            destroyed: Cell::new(false),
             deferred_repaint: Cell::new(false),
         });
-        let state_ptr = Box::into_raw(state);
+        let state_ptr = Rc::as_ptr(&state);
 
-        let hwnd = match CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             PCWSTR(class_name.as_ptr()),
             w!("Velt Monitor"),
@@ -181,21 +185,13 @@ pub fn create_pill_window<P: PillHandler>(
             None,
             Some(hinstance.into()),
             Some(state_ptr as *const c_void),
-        ) {
-            Ok(hwnd) => hwnd,
-            Err(err) => {
-                if !adopted.load(Ordering::Acquire) {
-                    // SAFETY: WM_CREATE never took ownership of state_ptr.
-                    drop(Box::from_raw(state_ptr));
-                }
-                return Err(err);
-            }
-        };
+        )?;
 
         set_pill_opacity(hwnd, opacity_pct);
 
         let dpi = GetDpiForWindow(hwnd);
-        if let Some(st) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PillState<P>).as_ref() {
+        if !state.destroyed.get() {
+            let st = &state;
             if dpi > 0 {
                 st.dpi.set(dpi);
                 st.with_handler(hwnd, |h| h.on_pill_dpi_changed(hwnd, dpi));
@@ -210,6 +206,9 @@ pub fn create_pill_window<P: PillHandler>(
             }
         }
 
+        if state.destroyed.get() {
+            return Err(windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.into());
+        }
         let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -1058,7 +1057,7 @@ fn snap_to_monitor_edges(
     }
 }
 
-unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
+unsafe extern "system" fn pill_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -1067,26 +1066,26 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
     if msg == WM_CREATE {
         // SAFETY: Win32 passes a valid CREATESTRUCTW pointer in lparam during WM_CREATE.
         let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
-        let state_ptr = cs.lpCreateParams as *mut PillState<P>;
-        // SAFETY: state_ptr was allocated via Box::into_raw in create_pill_window and stored in GWLP_USERDATA.
+        let state_ptr = cs.lpCreateParams as *mut PillState;
+        // SAFETY: The constructor owns an Rc; add the window's reference before publishing its pointer.
         unsafe {
-            if let Some(st) = state_ptr.as_ref() {
-                st.adopted.store(true, Ordering::Release);
-            }
+            Rc::increment_strong_count(state_ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         }
         return LRESULT(0);
     }
 
     // SAFETY: GWLP_USERDATA holds the PillState pointer from WM_CREATE until WM_DESTROY.
-    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PillState<P>;
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PillState;
     if state_ptr.is_null() {
         // SAFETY: state_ptr is null before WM_CREATE / after WM_DESTROY; forward to DefWindowProcW.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    // SAFETY: state_ptr is non-null on the UI thread until WM_DESTROY; shared ref + RefCell<P>
-    // prevents aliasing &mut UB across nested modal popup loops.
-    let state = unsafe { &*state_ptr };
+    // SAFETY: GWLP_USERDATA owns an Rc; keep a callback reference across reentrant destruction.
+    let state = unsafe {
+        Rc::increment_strong_count(state_ptr);
+        Rc::from_raw(state_ptr)
+    };
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -1287,10 +1286,11 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
             LRESULT(0)
         }
         WM_DESTROY => {
-            // SAFETY: state_ptr was allocated via Box::into_raw in create_pill_window; zero GWLP_USERDATA before freeing.
+            state.destroyed.set(true);
+            // SAFETY: Detach and release only the window's Rc; active callbacks and construction retain theirs.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(state_ptr));
+                drop(Rc::from_raw(state_ptr));
             }
             LRESULT(0)
         }
@@ -1301,6 +1301,73 @@ unsafe extern "system" fn pill_wnd_proc<P: PillHandler>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct DestroyingHandler {
+        dropped: Rc<Cell<bool>>,
+        destroy_during_creation: bool,
+    }
+
+    impl Drop for DestroyingHandler {
+        fn drop(&mut self) {
+            self.dropped.set(true);
+        }
+    }
+
+    impl PillHandler for DestroyingHandler {
+        fn on_pill_paint(&mut self, _: HWND) {}
+        fn on_pill_dpi_changed(&mut self, hwnd: HWND, _: u32) {
+            if self.destroy_during_creation {
+                destroy_pill_window(hwnd);
+                assert!(!self.dropped.get());
+            }
+        }
+        fn on_pill_double_click(&mut self) {}
+        fn on_pill_moved(&mut self, _: i32, _: i32) {}
+        fn on_pill_right_click(&mut self, hwnd: HWND) {
+            // SAFETY: hwnd is this test's live pill; nested paint must not reborrow the handler.
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SendMessageW(hwnd, WM_PAINT, None, None);
+            }
+            destroy_pill_window(hwnd);
+            assert!(!self.dropped.get());
+        }
+        fn is_pill_locked(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn destruction_waits_for_constructor_and_outer_callback() {
+        for during_creation in [true, false] {
+            let dropped = Rc::new(Cell::new(false));
+            let result = create_pill_window(
+                160,
+                40,
+                None,
+                100,
+                DestroyingHandler {
+                    dropped: dropped.clone(),
+                    destroy_during_creation: during_creation,
+                },
+            );
+            if during_creation {
+                assert!(result.is_err());
+            } else {
+                let hwnd = result.expect("create test pill");
+                assert!(!dropped.get());
+                // SAFETY: This test owns hwnd; the callback synchronously destroys it.
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                        hwnd,
+                        WM_RBUTTONUP,
+                        None,
+                        None,
+                    );
+                }
+            }
+            assert!(dropped.get());
+        }
+    }
 
     fn rects_overlap_i32(a: (i32, i32, i32, i32), b: RECT) -> bool {
         let (ax, ay, aw, ah) = a;

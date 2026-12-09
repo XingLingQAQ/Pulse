@@ -308,8 +308,17 @@ pub fn get_process_io_priority(pid: u32) -> Result<IoPriority, CoreError> {
 }
 
 pub fn set_process_io_priority(pid: u32, priority: IoPriority) -> Result<(), CoreError> {
+    set_process_io_priority_for_instance(pid, None, priority)
+}
+
+/// Verifies the captured instance on the handle used for the change.
+pub fn set_process_io_priority_for_instance(
+    pid: u32,
+    created: Option<i64>,
+    priority: IoPriority,
+) -> Result<(), CoreError> {
     check_control_pid(pid)?;
-    let process = open_control_process(pid, PROCESS_SET_INFORMATION, None)?;
+    let process = open_control_process(pid, PROCESS_SET_INFORMATION, created)?;
     nt::set_process_u32_info(
         HANDLE(process.as_raw_handle()),
         nt::PROCESS_IO_PRIORITY,
@@ -329,11 +338,20 @@ pub fn get_process_memory_priority(pid: u32) -> Result<u32, CoreError> {
 }
 
 pub fn set_process_memory_priority(pid: u32, priority: u32) -> Result<(), CoreError> {
+    set_process_memory_priority_for_instance(pid, None, priority)
+}
+
+/// Verifies the captured instance on the handle used for the change.
+pub fn set_process_memory_priority_for_instance(
+    pid: u32,
+    created: Option<i64>,
+    priority: u32,
+) -> Result<(), CoreError> {
     check_control_pid(pid)?;
     if !(1..=5).contains(&priority) {
         return Err(CoreError::Win32(ERROR_INVALID_PARAMETER.0));
     }
-    let process = open_control_process(pid, PROCESS_SET_INFORMATION, None)?;
+    let process = open_control_process(pid, PROCESS_SET_INFORMATION, created)?;
     nt::set_process_u32_info(
         HANDLE(process.as_raw_handle()),
         nt::PROCESS_PAGE_PRIORITY,
@@ -447,7 +465,12 @@ pub fn format_aedebug_command(template: &str, pid: u32) -> Option<(String, Strin
 }
 
 pub fn attach_debugger(pid: u32) -> Result<(), CoreError> {
-    let _process = open_control_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, None)?;
+    attach_debugger_for_instance(pid, None)
+}
+
+/// Verifies the captured instance before acting on the retained process handle.
+pub fn attach_debugger_for_instance(pid: u32, created: Option<i64>) -> Result<(), CoreError> {
+    let _process = open_control_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, created)?;
     let template = query_aedebug_command().ok_or(CoreError::NotFound)?;
     let (exe, args) =
         format_aedebug_command(&template, pid).ok_or(CoreError::Win32(ERROR_INVALID_DATA.0))?;
@@ -489,26 +512,53 @@ fn setting_error(error: windows::core::Error) -> CoreError {
 }
 
 pub fn set_process_priority(pid: u32, class: PriorityClass) -> Result<(), CoreError> {
+    set_process_priority_for_instance(pid, None, class)
+}
+
+/// Verifies the captured instance on the handle used for the change.
+pub fn set_process_priority_for_instance(
+    pid: u32,
+    created: Option<i64>,
+    class: PriorityClass,
+) -> Result<(), CoreError> {
     check_control_pid(pid)?;
-    let process = open_control_process(pid, PROCESS_SET_INFORMATION, None)?;
+    let process = open_control_process(pid, PROCESS_SET_INFORMATION, created)?;
     // SAFETY: process is live with set-information rights; class is a supported constant.
     unsafe { SetPriorityClass(HANDLE(process.as_raw_handle()), class.windows_value()) }
         .map_err(setting_error)
 }
 
 pub fn set_process_affinity(pid: u32, mask: usize) -> Result<(), CoreError> {
+    set_process_affinity_for_instance(pid, None, mask)
+}
+
+/// Verifies the captured instance on the handle used for the change.
+pub fn set_process_affinity_for_instance(
+    pid: u32,
+    created: Option<i64>,
+    mask: usize,
+) -> Result<(), CoreError> {
     if mask == 0 {
         return Err(CoreError::Win32(ERROR_INVALID_PARAMETER.0));
     }
     check_control_pid(pid)?;
-    let process = open_control_process(pid, PROCESS_SET_INFORMATION, None)?;
+    let process = open_control_process(pid, PROCESS_SET_INFORMATION, created)?;
     // SAFETY: process has set-information rights; Windows validates the affinity mask.
     unsafe { SetProcessAffinityMask(HANDLE(process.as_raw_handle()), mask) }.map_err(setting_error)
 }
 
 pub fn set_efficiency_mode(pid: u32, enabled: bool) -> Result<(), CoreError> {
+    set_efficiency_mode_for_instance(pid, None, enabled)
+}
+
+/// Verifies the captured instance on the handle used for the change.
+pub fn set_efficiency_mode_for_instance(
+    pid: u32,
+    created: Option<i64>,
+    enabled: bool,
+) -> Result<(), CoreError> {
     check_control_pid(pid)?;
-    let process = open_control_process(pid, PROCESS_SET_LIMITED_INFORMATION, None)?;
+    let process = open_control_process(pid, PROCESS_SET_LIMITED_INFORMATION, created)?;
     let state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -531,10 +581,16 @@ pub fn set_efficiency_mode(pid: u32, enabled: bool) -> Result<(), CoreError> {
 }
 
 pub fn empty_working_set(pid: u32) -> Result<(), CoreError> {
+    empty_working_set_for_instance(pid, None)
+}
+
+/// Verifies the captured instance before acting on the retained process handle.
+pub fn empty_working_set_for_instance(pid: u32, created: Option<i64>) -> Result<(), CoreError> {
     if pid == 0 || pid == 4 {
         return Err(CoreError::AccessDenied);
     }
     let process = open_process(pid, PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION)?;
+    verify_process_create_time(HANDLE(process.as_raw_handle()), created)?;
     // SAFETY: process is open with PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION.
     unsafe { EmptyWorkingSet(HANDLE(process.as_raw_handle())) }.map_err(win32_error)
 }
@@ -580,6 +636,15 @@ pub fn default_minidump_path(name: &str, pid: u32) -> PathBuf {
 }
 
 pub fn write_minidump(pid: u32, output_path: &Path) -> Result<(), CoreError> {
+    write_minidump_for_instance(pid, None, output_path)
+}
+
+/// Verifies the captured instance before acting on the retained process handle.
+pub fn write_minidump_for_instance(
+    pid: u32,
+    created: Option<i64>,
+    output_path: &Path,
+) -> Result<(), CoreError> {
     if pid == 0 || pid == 4 {
         return Err(CoreError::AccessDenied);
     }
@@ -587,6 +652,7 @@ pub fn write_minidump(pid: u32, output_path: &Path) -> Result<(), CoreError> {
         let _ = std::fs::create_dir_all(parent);
     }
     let process = open_process(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+    verify_process_create_time(HANDLE(process.as_raw_handle()), created)?;
     let _guard = MINIDUMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let file = std::fs::File::create_new(output_path)
         .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(5) as u32))?;

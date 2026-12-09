@@ -109,6 +109,7 @@ pub enum HunterMode {
 #[derive(Debug, Clone)]
 pub struct HunterLockRow {
     pub pid: u32,
+    pub create_time: i64,
     pub process_name: String,
     pub service_name: String,
     pub app_type: &'static str,
@@ -270,13 +271,13 @@ pub enum UiAction {
     SetAffinityPreset(AffinityPreset),
     CopyCommandLine,
     OpenProInspectorPid(u32),
-    EndProcessPid(u32),
-    KillProcessTreePid(u32),
-    ToggleSuspendPid(u32),
-    SetProcessPriorityPid(u32, PriorityClass),
-    SetProcessIoPriorityPid(u32, IoPriority),
-    SetProcessMemoryPriorityPid(u32, u32),
-    SetProcessAffinityPresetPid(u32, AffinityPreset),
+    EndProcessPid(u32, i64),
+    KillProcessTreePid(u32, i64),
+    ToggleSuspendPid(u32, i64),
+    SetProcessPriorityPid(u32, i64, PriorityClass),
+    SetProcessIoPriorityPid(u32, i64, IoPriority),
+    SetProcessMemoryPriorityPid(u32, i64, u32),
+    SetProcessAffinityPresetPid(u32, i64, AffinityPreset),
     OpenProcessLocationPid(u32),
     CopyProcessPathPid(u32),
     CopyProcessCommandLinePid(u32),
@@ -285,10 +286,10 @@ pub enum UiAction {
     CopyProcessPid(u32),
     CopyProcessNamePid(u32),
     CopyProcessRowPid(u32),
-    SetEfficiencyModePid(u32, bool),
-    EmptyWorkingSetPid(u32),
-    WriteMinidumpPid(u32),
-    AttachDebuggerPid(u32),
+    SetEfficiencyModePid(u32, i64, bool),
+    EmptyWorkingSetPid(u32, i64),
+    WriteMinidumpPid(u32, i64),
+    AttachDebuggerPid(u32, i64),
     AnalyzeWaitChainPid(u32),
     AddProcessRulePid(u32),
     CloseWaitChainModal,
@@ -305,7 +306,7 @@ pub enum UiAction {
     CopyServiceName(Arc<str>),
     CopyServiceRow(Arc<str>),
     LocatePortPid(u32),
-    KillPortPid(u32),
+    KillPortPid(u32, i64),
     CopyHunterPortName(PortKey),
     CopyHunterPortRow(PortKey),
     ExportCsv(ActiveTab),
@@ -352,6 +353,7 @@ pub enum UiAction {
     SelectWatchCompareRun(Option<usize>),
     SetWatchMetric(WatchMetric),
     ToggleLaunchAtStartup,
+    ToggleElevatedAutostart,
     ToggleAlwaysOnTop,
     ToggleTrimOnTrayHide,
     ToggleHardwareAcceleration,
@@ -463,6 +465,7 @@ pub(crate) enum ContextTarget {
     ProcessHeader,
     Process {
         pid: u32,
+        create_time: i64,
         has_children: bool,
         is_expanded: bool,
         is_suspended: bool,
@@ -486,6 +489,7 @@ pub(crate) enum ContextTarget {
     },
     HunterPort {
         key: PortKey,
+        create_time: Option<i64>,
         is_tcp: bool,
     },
 }
@@ -558,7 +562,7 @@ impl ContextMenuItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ContextAnchor {
     ProcessHeader,
-    ProcessPid(u32),
+    ProcessPid(u32, i64),
     ServiceName(String),
     StartupId(String),
     UserSession(u32),
@@ -797,6 +801,7 @@ pub struct VeltUi {
     pub pill_taskbar_side: u8,
     pub pill_click_through: bool,
     pub launch_at_startup: bool,
+    pub elevated_autostart: bool,
     pub always_on_top: bool,
     pub trim_on_tray_hide: bool,
     pub default_tab: u8,
@@ -1207,6 +1212,7 @@ impl VeltUi {
             pill_taskbar_side: 0,
             pill_click_through: false,
             launch_at_startup: false,
+            elevated_autostart: false,
             always_on_top: false,
             trim_on_tray_hide: true,
             default_tab: 0,
@@ -1855,18 +1861,19 @@ impl VeltUi {
         true
     }
 
-    pub fn context_process_pid(&self) -> Option<u32> {
+    pub fn context_process_instance(&self) -> Option<(u32, i64)> {
         if !self.context_menu.open {
             return None;
         }
         match self.context_menu.anchor {
-            Some(ContextAnchor::ProcessPid(pid)) => Some(pid),
+            Some(ContextAnchor::ProcessPid(pid, created)) => Some((pid, created)),
             _ => None,
         }
     }
 
     pub(crate) fn is_context_pid(&self, pid: u32) -> bool {
-        self.context_menu.open && self.context_menu.anchor == Some(ContextAnchor::ProcessPid(pid))
+        self.context_menu.open
+            && matches!(self.context_menu.anchor, Some(ContextAnchor::ProcessPid(p, _)) if p == pid)
     }
 
     pub(crate) fn is_context_service(&self, name: &str) -> bool {
@@ -3382,7 +3389,9 @@ impl VeltUi {
 
         let anchor = match &target {
             ContextTarget::ProcessHeader => ContextAnchor::ProcessHeader,
-            ContextTarget::Process { pid, .. } => ContextAnchor::ProcessPid(*pid),
+            ContextTarget::Process {
+                pid, create_time, ..
+            } => ContextAnchor::ProcessPid(*pid, *create_time),
             ContextTarget::Service { name, .. } => ContextAnchor::ServiceName(name.to_string()),
             ContextTarget::Startup { id, .. } => ContextAnchor::StartupId(id.to_string()),
             ContextTarget::UserSession { session_id } => ContextAnchor::UserSession(*session_id),
@@ -3403,6 +3412,7 @@ impl VeltUi {
             ],
             ContextTarget::Process {
                 pid,
+                create_time,
                 has_children,
                 is_expanded,
                 is_suspended,
@@ -3418,7 +3428,7 @@ impl VeltUi {
                         pid > 4,
                         true,
                         false,
-                        UiAction::EndProcessPid(pid),
+                        UiAction::EndProcessPid(pid, create_time),
                     ),
                     ContextMenuItem::action(
                         "结束进程树",
@@ -3426,7 +3436,7 @@ impl VeltUi {
                         pid > 4,
                         true,
                         false,
-                        UiAction::KillProcessTreePid(pid),
+                        UiAction::KillProcessTreePid(pid, create_time),
                     ),
                     ContextMenuItem::action(
                         if is_suspended {
@@ -3438,7 +3448,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::ToggleSuspendPid(pid),
+                        UiAction::ToggleSuspendPid(pid, create_time),
                     ),
                     ContextMenuItem::action(
                         "查看详情",
@@ -3465,12 +3475,12 @@ impl VeltUi {
                 }
                 let perf_submenu = vec![
                     ContextMenuItem::action(
-                        "效率模式 (EcoQoS)",
+                        "效率模式",
                         "",
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetEfficiencyModePid(pid, true),
+                        UiAction::SetEfficiencyModePid(pid, create_time, true),
                     ),
                     ContextMenuItem::header("CPU 优先级", true),
                     ContextMenuItem::action(
@@ -3479,7 +3489,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetProcessPriorityPid(pid, PriorityClass::High),
+                        UiAction::SetProcessPriorityPid(pid, create_time, PriorityClass::High),
                     ),
                     ContextMenuItem::action(
                         "正常",
@@ -3487,7 +3497,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetProcessPriorityPid(pid, PriorityClass::Normal),
+                        UiAction::SetProcessPriorityPid(pid, create_time, PriorityClass::Normal),
                     ),
                     ContextMenuItem::action(
                         "低",
@@ -3495,7 +3505,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetProcessPriorityPid(pid, PriorityClass::Idle),
+                        UiAction::SetProcessPriorityPid(pid, create_time, PriorityClass::Idle),
                     ),
                     ContextMenuItem::header("I/O 优先级", true),
                     ContextMenuItem::action(
@@ -3504,7 +3514,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetProcessIoPriorityPid(pid, IoPriority::VeryLow),
+                        UiAction::SetProcessIoPriorityPid(pid, create_time, IoPriority::VeryLow),
                     ),
                     ContextMenuItem::action(
                         "低",
@@ -3512,7 +3522,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetProcessIoPriorityPid(pid, IoPriority::Low),
+                        UiAction::SetProcessIoPriorityPid(pid, create_time, IoPriority::Low),
                     ),
                     ContextMenuItem::action(
                         "正常",
@@ -3520,7 +3530,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetProcessIoPriorityPid(pid, IoPriority::Normal),
+                        UiAction::SetProcessIoPriorityPid(pid, create_time, IoPriority::Normal),
                     ),
                     ContextMenuItem::action(
                         "高",
@@ -3528,7 +3538,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetProcessIoPriorityPid(pid, IoPriority::High),
+                        UiAction::SetProcessIoPriorityPid(pid, create_time, IoPriority::High),
                     ),
                     ContextMenuItem::header("内存优先级", true),
                     ContextMenuItem::action(
@@ -3537,7 +3547,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetProcessMemoryPriorityPid(pid, 1),
+                        UiAction::SetProcessMemoryPriorityPid(pid, create_time, 1),
                     ),
                     ContextMenuItem::action(
                         "5 (正常)",
@@ -3545,7 +3555,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetProcessMemoryPriorityPid(pid, 5),
+                        UiAction::SetProcessMemoryPriorityPid(pid, create_time, 5),
                     ),
                     ContextMenuItem::header("CPU 亲和性", true),
                     ContextMenuItem::action(
@@ -3554,7 +3564,11 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetProcessAffinityPresetPid(pid, AffinityPreset::All),
+                        UiAction::SetProcessAffinityPresetPid(
+                            pid,
+                            create_time,
+                            AffinityPreset::All,
+                        ),
                     ),
                     ContextMenuItem::action(
                         "前 4 核 (P 核)",
@@ -3562,7 +3576,11 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetProcessAffinityPresetPid(pid, AffinityPreset::PCores),
+                        UiAction::SetProcessAffinityPresetPid(
+                            pid,
+                            create_time,
+                            AffinityPreset::PCores,
+                        ),
                     ),
                     ContextMenuItem::action(
                         "后 4 核 (E 核)",
@@ -3570,7 +3588,11 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::SetProcessAffinityPresetPid(pid, AffinityPreset::ECores),
+                        UiAction::SetProcessAffinityPresetPid(
+                            pid,
+                            create_time,
+                            AffinityPreset::ECores,
+                        ),
                     ),
                     ContextMenuItem::action(
                         "修剪工作集内存",
@@ -3578,7 +3600,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         true,
-                        UiAction::EmptyWorkingSetPid(pid),
+                        UiAction::EmptyWorkingSetPid(pid, create_time),
                     ),
                     ContextMenuItem::action(
                         "添加自动规则",
@@ -3623,7 +3645,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::WriteMinidumpPid(pid),
+                        UiAction::WriteMinidumpPid(pid, create_time),
                     ),
                     ContextMenuItem::action(
                         "附加调试器",
@@ -3631,7 +3653,7 @@ impl VeltUi {
                         pid > 4,
                         false,
                         false,
-                        UiAction::AttachDebuggerPid(pid),
+                        UiAction::AttachDebuggerPid(pid, create_time),
                     ),
                     ContextMenuItem::action(
                         "复制 SHA-256",
@@ -3896,7 +3918,11 @@ impl VeltUi {
                     UiAction::RequestLogoffSession(session_id),
                 ),
             ],
-            ContextTarget::HunterPort { key, is_tcp } => {
+            ContextTarget::HunterPort {
+                key,
+                create_time,
+                is_tcp,
+            } => {
                 let pid = key.pid;
                 let mut items = vec![
                     ContextMenuItem::action(
@@ -3953,10 +3979,12 @@ impl VeltUi {
                 items.push(ContextMenuItem::action(
                     "释放端口 (结束进程)",
                     "",
-                    pid > 4,
+                    pid > 4 && create_time.is_some(),
                     true,
                     !is_tcp,
-                    UiAction::KillPortPid(pid),
+                    create_time.map_or(UiAction::None, |created| {
+                        UiAction::KillPortPid(pid, created)
+                    }),
                 ));
                 items
             }
@@ -7091,6 +7119,7 @@ mod tests {
                 title: start..ui.context_titles.len(),
                 target: ContextTarget::Process {
                     pid: 123,
+                    create_time: 42,
                     has_children: false,
                     is_expanded: false,
                     is_suspended: false,
@@ -9235,6 +9264,60 @@ mod tests {
     }
 
     #[test]
+    fn context_actions_keep_the_instance_captured_before_pid_reuse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut ui = VeltUi::new(96)?;
+        ui.resize(1200, 760, 96);
+        ui.context_titles.push_str("app.exe");
+        ui.rclick_regions.push(RClickRegion {
+            rect: Rect::new(20.0, 100.0, 400.0, 32.0),
+            title: 0..ui.context_titles.len(),
+            target: ContextTarget::Process {
+                pid: 4321,
+                create_time: 100,
+                has_children: true,
+                is_expanded: false,
+                is_suspended: false,
+                has_exe: true,
+                has_window: false,
+                is_watched: false,
+                is_explorer: false,
+            },
+        });
+        assert!(ui.open_context_menu_at(120.0, 116.0));
+        if let ContextTarget::Process { create_time, .. } = &mut ui.rclick_regions[0].target {
+            *create_time = 200;
+        }
+        assert_eq!(ui.context_process_instance(), Some((4321, 100)));
+        let actions: Vec<_> = ui
+            .context_menu
+            .items
+            .iter()
+            .chain(
+                ui.context_menu
+                    .items
+                    .iter()
+                    .flat_map(|item| item.submenu.iter()),
+            )
+            .map(|item| item.action.clone())
+            .collect();
+        for expected in [
+            UiAction::EndProcessPid(4321, 100),
+            UiAction::KillProcessTreePid(4321, 100),
+            UiAction::ToggleSuspendPid(4321, 100),
+            UiAction::SetProcessPriorityPid(4321, 100, PriorityClass::High),
+            UiAction::SetProcessIoPriorityPid(4321, 100, IoPriority::Normal),
+            UiAction::SetProcessMemoryPriorityPid(4321, 100, 5),
+            UiAction::SetProcessAffinityPresetPid(4321, 100, AffinityPreset::All),
+            UiAction::SetEfficiencyModePid(4321, 100, true),
+            UiAction::WriteMinidumpPid(4321, 100),
+        ] {
+            assert!(actions.contains(&expected), "{expected:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn process_context_menu_is_compact_and_preserves_explorer_restart()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut ui = VeltUi::new(96)?;
@@ -9249,6 +9332,7 @@ mod tests {
                 title: 0..ui.context_titles.len(),
                 target: ContextTarget::Process {
                     pid,
+                    create_time: 42,
                     has_children: false,
                     is_expanded: false,
                     is_suspended: false,
@@ -9319,6 +9403,7 @@ mod tests {
                 title: 0..ui.context_titles.len(),
                 target: ContextTarget::Process {
                     pid: 7777,
+                    create_time: 42,
                     has_children: false,
                     is_expanded: false,
                     is_suspended: false,
@@ -9335,9 +9420,9 @@ mod tests {
             for (label, expected_action) in [
                 (
                     "性能与调度",
-                    UiAction::SetProcessPriorityPid(7777, PriorityClass::High),
+                    UiAction::SetProcessPriorityPid(7777, 42, PriorityClass::High),
                 ),
-                ("诊断与调试", UiAction::WriteMinidumpPid(7777)),
+                ("诊断与调试", UiAction::WriteMinidumpPid(7777, 42)),
                 ("复制", UiAction::CopyProcessCommandLinePid(7777)),
             ] {
                 let parent_idx = ui
@@ -9472,6 +9557,7 @@ mod tests {
             title: 0..ui.context_titles.len(),
             target: ContextTarget::Process {
                 pid: 8888,
+                create_time: 42,
                 has_children: false,
                 is_expanded: false,
                 is_suspended: false,

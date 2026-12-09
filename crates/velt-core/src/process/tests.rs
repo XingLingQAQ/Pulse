@@ -254,11 +254,47 @@ fn destructive_actions_reject_a_reused_pid_on_the_target_handle()
         terminate_process_for_instance(child.pid(), Some(created + 1)),
         suspend_process_for_instance(child.pid(), Some(created + 1)),
         resume_process_for_instance(child.pid(), Some(created + 1)),
+        set_process_priority_for_instance(child.pid(), Some(created + 1), PriorityClass::Normal),
+        set_process_io_priority_for_instance(child.pid(), Some(created + 1), IoPriority::Normal),
+        set_process_memory_priority_for_instance(child.pid(), Some(created + 1), 5),
+        set_process_affinity_for_instance(child.pid(), Some(created + 1), 1),
+        set_efficiency_mode_for_instance(child.pid(), Some(created + 1), true),
+        empty_working_set_for_instance(child.pid(), Some(created + 1)),
+        attach_debugger_for_instance(child.pid(), Some(created + 1)),
+        write_minidump_for_instance(
+            child.pid(),
+            Some(created + 1),
+            &default_minidump_path("stale", child.pid()),
+        ),
     ] {
         assert!(matches!(result, Err(CoreError::NotFound)));
     }
     let mut sample = process(child.pid(), 0);
     sample.create_time = created + 1;
+    let priority = inspect_process(child.pid())?.priority_class;
+    let efficiency = query_efficiency_mode(child.pid());
+    let changed = if priority == PriorityClass::Idle {
+        PriorityClass::Normal
+    } else {
+        PriorityClass::Idle
+    };
+    let rules = [
+        crate::WatchdogRule {
+            id: 1,
+            process_pattern: sample.name.clone(),
+            action: crate::RuleAction::Priority(changed),
+            enabled: true,
+        },
+        crate::WatchdogRule {
+            id: 2,
+            process_pattern: sample.name.clone(),
+            action: crate::RuleAction::EcoQoS(!efficiency),
+            enabled: true,
+        },
+    ];
+    crate::RuleEvaluator::new().evaluate(&rules, std::slice::from_ref(&sample));
+    assert_eq!(inspect_process(child.pid())?.priority_class, priority);
+    assert_eq!(query_efficiency_mode(child.pid()), efficiency);
     assert!(matches!(
         terminate_process_tree(child.pid(), &[sample]),
         Err(CoreError::NotFound)

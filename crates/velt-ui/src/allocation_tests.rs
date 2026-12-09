@@ -84,6 +84,40 @@ fn assert_warmed_no_alloc(mut paint: impl FnMut()) {
     );
 }
 
+#[test]
+fn elevated_autostart_settings_have_zero_allocation_steady_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    with_render_window(1240, 780, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(1240, 780, 96);
+        ui.set_active_tab(ActiveTab::Settings);
+        ui.set_settings_category(2);
+        let state = AppState::new();
+        for elevated in [false, true] {
+            ui.is_elevated = elevated;
+            for enabled in [false, true] {
+                ui.elevated_autostart = enabled;
+                ui.launch_at_startup = !enabled;
+                assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                for action in [
+                    UiAction::ToggleElevatedAutostart,
+                    UiAction::ToggleLaunchAtStartup,
+                ] {
+                    let region = ui
+                        .hit_regions
+                        .iter()
+                        .find(|r| r.action == action)
+                        .expect("startup switch");
+                    let r = region.rect;
+                    assert_eq!(ui.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5), action);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 fn watch_process() -> velt_core::ProcessSample {
     velt_core::ProcessSample {
         pid: 2000,
@@ -348,6 +382,7 @@ fn npu_history_navigation_and_submenu_remain_clickable_at_480_dip()
                     title: 0..ui.context_titles.len(),
                     target: ContextTarget::Process {
                         pid: 7777,
+                        create_time: 42,
                         has_children: false,
                         is_expanded: false,
                         is_suspended: false,

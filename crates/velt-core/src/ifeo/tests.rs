@@ -14,12 +14,12 @@ fn debugger_matching_trims_whitespace_and_outer_quotes() {
 }
 
 #[test]
-fn needs_ifeo_sync_detects_unquoted_moved_or_legacy_pulse_paths() {
+fn needs_ifeo_sync_only_repairs_current_installation() {
     let cur = r"C:\Program Files\Velt\velt.exe";
     assert!(!needs_ifeo_sync(r#""C:\Program Files\Velt\velt.exe""#, cur));
     assert!(needs_ifeo_sync(r"C:\Program Files\Velt\velt.exe", cur));
-    assert!(needs_ifeo_sync(r#""D:\Old\velt.exe""#, cur));
-    assert!(needs_ifeo_sync(
+    assert!(!needs_ifeo_sync(r#""D:\Old\velt.exe""#, cur));
+    assert!(!needs_ifeo_sync(
         r#""C:\Program Files\Pulse\pulse.exe""#,
         cur
     ));
@@ -28,18 +28,18 @@ fn needs_ifeo_sync_detects_unquoted_moved_or_legacy_pulse_paths() {
 }
 
 #[test]
-fn is_velt_debugger_value_handles_quoted_unquoted_moved_and_legacy_paths() {
-    assert!(is_velt_debugger_value(
-        r#""C:\Program Files\Velt\velt.exe""#
-    ));
-    assert!(is_velt_debugger_value(r"  D:\Portable\VELT.EXE  "));
-    assert!(is_velt_debugger_value(
-        r#""C:\Program Files\Pulse\pulse.exe""#
-    ));
-    assert!(!is_velt_debugger_value(
-        r#""C:\Sysinternals\procexp64.exe""#
-    ));
-    assert!(!is_velt_debugger_value(""));
+fn ownership_rejects_relative_paths_arguments_and_other_installations() {
+    let current = r"C:\Velt\velt.exe";
+    for debugger in [
+        r"D:\Velt\velt.exe",
+        "velt.exe",
+        r#""C:\Velt\velt.exe" --debug"#,
+        r"C:\Velt\pulse.exe",
+        "",
+    ] {
+        assert!(!debugger_matches(debugger, current));
+    }
+    assert!(!debugger_matches("velt.exe", "velt.exe"));
 }
 
 #[test]

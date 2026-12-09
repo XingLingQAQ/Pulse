@@ -14,6 +14,85 @@ use crate::{
     toggle_maximize_window, update_tray_icon_metrics,
 };
 
+fn apply_autostart_toggle<E>(
+    enable: bool,
+    other_enabled: bool,
+    mut set_target: impl FnMut(bool) -> Result<(), E>,
+    mut set_other: impl FnMut(bool) -> Result<(), E>,
+) -> Result<(), E> {
+    if enable && other_enabled {
+        set_other(false)?;
+    }
+    if let Err(error) = set_target(enable) {
+        if enable && other_enabled {
+            set_other(true)?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn change_autostart(app: &mut VeltApp, elevated: bool) {
+    let message = (|| -> Result<&'static str, &'static str> {
+        let exe = std::env::current_exe().map_err(|_| "无法获取程序位置，请重新启动后重试")?;
+        let normal = is_run_at_startup();
+        let high = velt_core::autostart_task::is_enabled(&exe)
+            .map_err(|_| "无法读取高权限自启设置，请稍后重试")?;
+        let enable = if elevated { !high } else { !normal };
+        if (elevated || enable && high) && !velt_core::is_elevated() {
+            return Err("请先点击“以管理员身份重启”，再更改高权限自启");
+        }
+        let set_normal = |enabled| {
+            set_run_at_startup(enabled)
+                .map_err(|_| "无法更改普通自启动，请检查是否有其他位置的 Velt 正在使用此设置")
+        };
+        let set_high = |enabled| {
+            let result = if enabled {
+                velt_core::autostart_task::enable(&exe)
+            } else {
+                velt_core::autostart_task::remove(&exe)
+            };
+            result.map_err(|e| {
+                if e.code() == windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult() {
+                    "请以管理员身份重启后，再更改高权限自启"
+                } else if e.code() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult()
+                {
+                    "另一位置的 Velt 已启用高权限自启，请先在那里关闭"
+                } else {
+                    "无法更改高权限自启，请检查 Windows 任务计划程序是否可用"
+                }
+            })
+        };
+        let result = if elevated {
+            apply_autostart_toggle(enable, normal, set_high, set_normal)
+        } else {
+            apply_autostart_toggle(enable, high, set_normal, set_high)
+        };
+        let normal = is_run_at_startup();
+        {
+            let mut shared = app.pill_shared.borrow_mut();
+            shared.settings.launch_at_startup = normal;
+            let _ = save_settings(&shared.settings);
+        }
+        if let Some(ui) = &mut app.ui {
+            ui.launch_at_startup = normal;
+            if let Ok(high) = velt_core::autostart_task::is_enabled(&exe) {
+                ui.elevated_autostart = high;
+            }
+        }
+        result?;
+        Ok(match (elevated, enable) {
+            (true, true) => "已开启高权限自启，普通自启已关闭",
+            (true, false) => "已关闭高权限自启",
+            (false, true) => "已开启普通自启动",
+            (false, false) => "已关闭普通自启动",
+        })
+    })();
+    if let Some(ui) = &mut app.ui {
+        ui.show_toast(message.unwrap_or_else(|message| message));
+    }
+}
+
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
     match *action {
         UiAction::FocusCustomAccentInput => {}
@@ -531,31 +610,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             let next = !app.pill_shared.borrow().settings.floating_pill_enabled;
             app.set_floating_pill_enabled(next);
         }
-        UiAction::ToggleLaunchAtStartup => {
-            let target = !is_run_at_startup();
-            match set_run_at_startup(target) {
-                Ok(()) => {
-                    let actual = is_run_at_startup();
-                    {
-                        let mut st = app.pill_shared.borrow_mut();
-                        st.settings.launch_at_startup = actual;
-                        let _ = save_settings(&st.settings);
-                    }
-                    if let Some(ui) = &mut app.ui {
-                        ui.launch_at_startup = actual;
-                        ui.show_toast(if actual {
-                            "已开启开机自启动"
-                        } else {
-                            "已关闭开机自启动"
-                        });
-                    }
-                }
-                Err(e) => {
-                    if let Some(ui) = &mut app.ui {
-                        ui.show_toast(format!("设置开机自启动失败: {e}"));
-                    }
-                }
-            }
+        UiAction::ToggleLaunchAtStartup | UiAction::ToggleElevatedAutostart => {
+            change_autostart(app, matches!(action, UiAction::ToggleElevatedAutostart));
         }
         UiAction::ToggleCpuUseUtility => {
             let next = {
@@ -586,7 +642,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     if target {
                         "已设为系统默认任务管理器".to_string()
                     } else {
-                        "已恢复系统默认任务管理器".to_string()
+                        "已关闭此程序的任务管理器替换".to_string()
                     }
                 }
                 Err(CoreError::AccessDenied) => {
@@ -595,6 +651,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     } else {
                         "需要管理员权限才能更改默认任务管理器".to_string()
                     }
+                }
+                Err(CoreError::Win32(code))
+                    if code == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0 =>
+                {
+                    "任务管理器已由其他程序接管，请先关闭原设置".to_string()
                 }
                 Err(e) => format!("更改默认任务管理器失败: {e}"),
             };
@@ -826,4 +887,72 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         _ => return None,
     }
     Some(DispatchFlow::Continue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_autostart_toggle;
+    use std::cell::RefCell;
+
+    #[test]
+    fn autostart_switch_disables_other_before_enabling_target() {
+        let calls = RefCell::new(Vec::new());
+        let result: Result<(), ()> = apply_autostart_toggle(
+            true,
+            true,
+            |value| {
+                calls.borrow_mut().push(("target", value));
+                Ok(())
+            },
+            |value| {
+                calls.borrow_mut().push(("other", value));
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(*calls.borrow(), [("other", false), ("target", true)]);
+    }
+
+    #[test]
+    fn autostart_disable_does_not_enable_the_other_mode() {
+        let calls = RefCell::new(Vec::new());
+        let result: Result<(), ()> = apply_autostart_toggle(
+            false,
+            false,
+            |value| {
+                calls.borrow_mut().push(value);
+                Ok(())
+            },
+            |_| panic!("unrelated startup mode must not change"),
+        );
+        assert!(result.is_ok());
+        assert_eq!(*calls.borrow(), [false]);
+    }
+
+    #[test]
+    fn autostart_failure_restores_the_previous_mode() {
+        let calls = RefCell::new(Vec::new());
+        let result = apply_autostart_toggle(
+            true,
+            true,
+            |_| Err("create failed"),
+            |value| {
+                calls.borrow_mut().push(value);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err("create failed"));
+        assert_eq!(*calls.borrow(), [false, true]);
+    }
+
+    #[test]
+    fn autostart_cannot_create_a_duplicate_when_other_removal_is_denied() {
+        let result = apply_autostart_toggle(
+            true,
+            true,
+            |_| panic!("must not enable a second startup entry"),
+            |_| Err("access denied"),
+        );
+        assert_eq!(result, Err("access denied"));
+    }
 }

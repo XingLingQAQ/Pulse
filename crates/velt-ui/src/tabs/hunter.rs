@@ -716,7 +716,7 @@ impl VeltUi {
                     if row.pid > 4 {
                         self.hit_regions.push(HitRegion {
                             rect: kill_r,
-                            action: UiAction::EndProcessPid(row.pid),
+                            action: UiAction::EndProcessPid(row.pid, row.create_time),
                         });
                     }
                     self.dbl_regions.push(DoubleClickRegion {
@@ -734,6 +734,7 @@ impl VeltUi {
                         title: title_start..self.context_titles.len(),
                         target: ContextTarget::Process {
                             pid: row.pid,
+                            create_time: row.create_time,
                             has_children: false,
                             is_expanded: false,
                             is_suspended: row.is_suspended,
@@ -999,16 +1000,13 @@ impl VeltUi {
                     );
                     vx += state_w;
 
-                    let exe_path = state
-                        .latest
-                        .as_ref()
-                        .and_then(|s| {
-                            self.process_indices
-                                .get(&p.pid)
-                                .and_then(|&i| s.processes.get(i))
-                        })
-                        .map(|proc| proc.exe_path.as_ref())
-                        .unwrap_or("");
+                    let process = state.latest.as_ref().and_then(|s| {
+                        self.process_indices
+                            .get(&p.pid)
+                            .and_then(|&i| s.processes.get(i))
+                    });
+                    let create_time = process.map(|p| p.create_time);
+                    let exe_path = process.map(|p| p.exe_path.as_ref()).unwrap_or("");
                     self.draw_process_icon(
                         exe_path,
                         Rect::new(
@@ -1057,10 +1055,12 @@ impl VeltUi {
                         rect: detail_r,
                         action: UiAction::OpenProInspectorPid(p.pid),
                     });
-                    if p.pid > 4 {
+                    if p.pid > 4
+                        && let Some(created) = create_time
+                    {
                         self.hit_regions.push(HitRegion {
                             rect: release_r,
-                            action: UiAction::KillPortPid(p.pid),
+                            action: UiAction::KillPortPid(p.pid, created),
                         });
                     }
                     self.dbl_regions.push(DoubleClickRegion {
@@ -1090,6 +1090,7 @@ impl VeltUi {
                         rect: rr,
                         title: title_start..self.context_titles.len(),
                         target: ContextTarget::HunterPort {
+                            create_time,
                             key: PortKey {
                                 protocol: p.protocol,
                                 local_addr,

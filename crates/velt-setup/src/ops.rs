@@ -1,9 +1,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, FILETIME, HANDLE, HWND, LPARAM,
@@ -22,9 +20,9 @@ use windows::Win32::System::Registry::{
     RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, GetProcessTimes, OpenProcess, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
@@ -39,7 +37,7 @@ use windows_core::{BOOL, GUID, Interface, PCWSTR, PWSTR, w};
 use crate::config::{
     APP_NAME, DEFAULT_INSTALL_DIR, RUN_REG_SUBKEY, TASKMGR_IFEO_SUBKEY, UNINSTALL_REG_SUBKEY,
     UninstallEntry, build_uninstall_entry, format_quoted_command, is_velt_ifeo_debugger,
-    normalize_install_dir,
+    normalize_install_dir, validate_install_dir,
 };
 use crate::payload;
 
@@ -70,7 +68,7 @@ fn reg_sz_bytes(s: &str) -> Vec<u8> {
 }
 
 fn decode_reg_sz(buf: &[u8]) -> Option<String> {
-    if buf.len() < 2 {
+    if buf.len() < 2 || !buf.len().is_multiple_of(2) {
         return None;
     }
     let words: Vec<u16> = buf
@@ -94,7 +92,7 @@ impl Drop for RegHandle {
     }
 }
 
-fn open_reg_key(root: HKEY, subkey: &str, access: u32) -> Option<RegHandle> {
+fn open_reg_key(root: HKEY, subkey: &str, access: u32) -> Result<Option<RegHandle>, String> {
     let wide = to_wide(subkey);
     let mut hkey = HKEY::default();
     // SAFETY: wide is NUL-terminated UTF-16; hkey receives the opened handle.
@@ -107,11 +105,11 @@ fn open_reg_key(root: HKEY, subkey: &str, access: u32) -> Option<RegHandle> {
             &mut hkey,
         )
     };
-    if status.is_ok() {
-        Some(RegHandle(hkey))
-    } else {
-        None
+    if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+        return Ok(None);
     }
+    status.ok().map_err(|e| e.to_string())?;
+    Ok(Some(RegHandle(hkey)))
 }
 
 fn create_reg_key(root: HKEY, subkey: &str) -> Result<RegHandle, String> {
@@ -138,11 +136,15 @@ fn create_reg_key(root: HKEY, subkey: &str) -> Result<RegHandle, String> {
 }
 
 fn query_reg_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
-    let key = open_reg_key(root, subkey, KEY_QUERY_VALUE.0)?;
+    let key = open_reg_key(root, subkey, KEY_QUERY_VALUE.0).ok()??;
+    query_reg_sz_from_key(&key, name).ok().flatten()
+}
+
+fn query_reg_sz_from_key(key: &RegHandle, name: &str) -> Result<Option<String>, String> {
     let wname = to_wide(name);
     let mut reg_type = REG_VALUE_TYPE::default();
     let mut size = 0u32;
-    // SAFETY: queries byte length for the named value.
+    // SAFETY: The live key and terminated name query the value's required byte count.
     let status = unsafe {
         RegQueryValueExW(
             key.0,
@@ -153,12 +155,13 @@ fn query_reg_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
             Some(&mut size),
         )
     };
-    if status.is_err() || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) || size == 0 {
-        return None;
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
     }
+    status.ok().map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; size as usize];
-    // SAFETY: buf has exact byte capacity reported by RegQueryValueExW.
-    let status = unsafe {
+    // SAFETY: buf is writable for the queried size; concurrent growth returns an error.
+    unsafe {
         RegQueryValueExW(
             key.0,
             PCWSTR(wname.as_ptr()),
@@ -167,11 +170,18 @@ fn query_reg_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
             Some(buf.as_mut_ptr()),
             Some(&mut size),
         )
-    };
-    if status.is_err() {
-        return None;
     }
-    decode_reg_sz(&buf[..size as usize])
+    .ok()
+    .map_err(|e| e.to_string())?;
+    let bytes = buf.get(..size as usize).ok_or("读取启动设置失败，请重试")?;
+    decode_owned_reg_string(reg_type, bytes).map(Some)
+}
+
+fn decode_owned_reg_string(kind: REG_VALUE_TYPE, bytes: &[u8]) -> Result<String, String> {
+    if kind != REG_SZ && kind != REG_EXPAND_SZ {
+        return Err("已有设置无法识别，未作更改".into());
+    }
+    decode_reg_sz(bytes).ok_or_else(|| "已有设置无法识别，未作更改".into())
 }
 
 fn set_reg_sz(key: &RegHandle, name: &str, value: &str) -> Result<(), String> {
@@ -201,22 +211,6 @@ fn set_reg_dword(key: &RegHandle, name: &str, value: u32) -> Result<(), String> 
     status
         .ok()
         .map_err(|e| format!("写入注册表值 {name} 失败: {e}"))
-}
-
-fn delete_reg_value(root: HKEY, subkey: &str, name: &str) -> Result<(), String> {
-    let Some(key) = open_reg_key(root, subkey, KEY_SET_VALUE.0) else {
-        return Ok(());
-    };
-    let wname = to_wide(name);
-    // SAFETY: key has KEY_SET_VALUE and wname is NUL-terminated UTF-16.
-    let status = unsafe { RegDeleteValueW(key.0, PCWSTR(wname.as_ptr())) };
-    if status.is_ok() || status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
-        Ok(())
-    } else {
-        status
-            .ok()
-            .map_err(|e| format!("删除注册表值 {name} 失败: {e}"))
-    }
 }
 
 fn delete_reg_key(root: HKEY, subkey: &str) -> Result<(), String> {
@@ -462,14 +456,55 @@ fn write_uninstall_registry(entry: &UninstallEntry) -> Result<(), String> {
     Ok(())
 }
 
-fn set_autostart(enable: bool, exe_path: &Path) -> Result<(), String> {
-    if enable {
-        let key = create_reg_key(HKEY_CURRENT_USER, RUN_REG_SUBKEY)?;
-        let cmd = format!("{} --minimized", format_quoted_command(exe_path));
-        set_reg_sz(&key, APP_NAME, &cmd)
-    } else {
-        delete_reg_value(HKEY_CURRENT_USER, RUN_REG_SUBKEY, APP_NAME)
+fn startup_value_matches(value: &str, exe_path: &Path) -> bool {
+    let quoted = format_quoted_command(exe_path);
+    [
+        quoted.as_str(),
+        &format!("{quoted} --minimized"),
+        &format!("{quoted} --no-elevate"),
+    ]
+    .iter()
+    .any(|expected| value.trim().eq_ignore_ascii_case(expected))
+        || value
+            .trim()
+            .eq_ignore_ascii_case(&exe_path.to_string_lossy())
+}
+
+fn remove_owned_autostart(exe_path: &Path, name: &str) -> Result<(), String> {
+    let Some(key) = open_reg_key(
+        HKEY_CURRENT_USER,
+        RUN_REG_SUBKEY,
+        (KEY_QUERY_VALUE | KEY_SET_VALUE).0,
+    )?
+    else {
+        return Ok(());
+    };
+    if query_reg_sz_from_key(&key, name)?
+        .is_some_and(|value| startup_value_matches(&value, exe_path))
+    {
+        let name = to_wide(name);
+        // SAFETY: The queried key has set-value access; the name buffer is terminated and live.
+        unsafe { RegDeleteValueW(key.0, PCWSTR(name.as_ptr())) }
+            .ok()
+            .map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+fn set_autostart(enable: bool, exe_path: &Path) -> Result<(), String> {
+    if enable && !crate::autostart_task::is_enabled(exe_path).map_err(|e| e.to_string())? {
+        let key = create_reg_key(HKEY_CURRENT_USER, RUN_REG_SUBKEY)?;
+        if query_reg_sz_from_key(&key, APP_NAME)?
+            .is_some_and(|value| !startup_value_matches(&value, exe_path))
+        {
+            return Err("另一位置的 Velt 正在使用自启动设置，请先在那里关闭".into());
+        }
+        let cmd = format!("{} --no-elevate", format_quoted_command(exe_path));
+        set_reg_sz(&key, APP_NAME, &cmd)?;
+    } else {
+        remove_owned_autostart(exe_path, APP_NAME)?;
+    }
+    remove_owned_autostart(exe_path, "Pulse")
 }
 
 fn should_sync_ifeo_on_install(
@@ -499,9 +534,36 @@ fn should_cleanup_ifeo_on_uninstall(existing_debugger: Option<&str>, install_dir
 fn set_ifeo(enable: bool, exe_path: &Path) -> Result<(), String> {
     if enable {
         let key = create_reg_key(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY)?;
+        let Some(dir) = exe_path.parent() else {
+            return Err("缺少安装目录".into());
+        };
+        if query_reg_sz_from_key(&key, "Debugger")?
+            .is_some_and(|value| !is_velt_ifeo_debugger(&value, &dir.to_string_lossy()))
+        {
+            return Err("任务管理器已由其他程序接管，请先关闭原设置".into());
+        }
         set_reg_sz(&key, "Debugger", &format_quoted_command(exe_path))
     } else {
-        delete_reg_value(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger")
+        let Some(key) = open_reg_key(
+            HKEY_LOCAL_MACHINE,
+            TASKMGR_IFEO_SUBKEY,
+            (KEY_QUERY_VALUE | KEY_SET_VALUE).0,
+        )?
+        else {
+            return Ok(());
+        };
+        let Some(dir) = exe_path.parent() else {
+            return Err("缺少安装目录".into());
+        };
+        if !query_reg_sz_from_key(&key, "Debugger")?
+            .is_some_and(|value| is_velt_ifeo_debugger(&value, &dir.to_string_lossy()))
+        {
+            return Ok(());
+        }
+        // SAFETY: The same queried key has set-value access; the static value name is terminated.
+        unsafe { RegDeleteValueW(key.0, w!("Debugger")) }
+            .ok()
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -526,6 +588,7 @@ pub fn run_install<F>(opts: &InstallOptions, mut on_progress: F) -> Result<(), S
 where
     F: FnMut(f32, &str),
 {
+    validate_install_dir(&opts.install_dir)?;
     let raw_bytes = payload::decompress_velt_exe()?;
 
     let install_dir = normalize_install_dir(&opts.install_dir);
@@ -603,17 +666,24 @@ pub fn run_uninstall<F>(opts: &UninstallOptions, mut on_progress: F) -> Result<(
 where
     F: FnMut(f32, &str),
 {
+    validate_install_dir(&opts.install_dir)?;
     let install_dir = normalize_install_dir(&opts.install_dir);
     let dir_path = Path::new(&install_dir);
+    file_ops::reject_reparse_path(dir_path).map_err(|e| e.to_string())?;
+    if !dir_path.is_dir() {
+        return Err("卸载目录无效，请选择 Velt 的安装目录".into());
+    }
     let velt_exe = dir_path.join("velt.exe");
 
     on_progress(0.15, "正在恢复默认任务管理器与启动项...");
+    crate::autostart_task::remove(&velt_exe)
+        .map_err(|e| format!("无法移除高权限自启动，请以管理员身份重试: {e}"))?;
     let existing_debugger = query_reg_sz(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger");
     if should_cleanup_ifeo_on_uninstall(existing_debugger.as_deref(), &install_dir) {
-        delete_reg_value(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, "Debugger")?;
+        set_ifeo(false, &velt_exe)?;
     }
-    delete_reg_value(HKEY_CURRENT_USER, RUN_REG_SUBKEY, APP_NAME)?;
-    let _ = delete_reg_value(HKEY_CURRENT_USER, RUN_REG_SUBKEY, "Pulse");
+    remove_owned_autostart(&velt_exe, APP_NAME)?;
+    remove_owned_autostart(&velt_exe, "Pulse")?;
 
     on_progress(0.35, "正在清理快捷方式与卸载注册表...");
     remove_shortcuts();
@@ -623,7 +693,9 @@ where
     terminate_velt_in_dir(&install_dir);
 
     on_progress(0.78, "正在移除程序文件...");
+    file_ops::reject_reparse_path(dir_path).map_err(|e| e.to_string())?;
     if velt_exe.is_file() {
+        file_ops::reject_reparse_path(&velt_exe).map_err(|e| e.to_string())?;
         fs::remove_file(&velt_exe).map_err(|e| format!("删除 velt.exe 失败: {e}"))?;
     }
 
@@ -647,15 +719,26 @@ pub fn schedule_self_delete(install_dir: &str) {
     let Ok(current_exe) = std::env::current_exe() else {
         return;
     };
-    let dir = normalize_install_dir(install_dir);
-    let script =
-        r#"ping 127.0.0.1 -n 2 > nul & del /f /q "%VELT_SELF_DELETE%" & rmdir "%VELT_REMOVE_DIR%""#;
-    let _ = Command::new("cmd.exe")
-        .env("VELT_SELF_DELETE", current_exe)
-        .env("VELT_REMOVE_DIR", dir)
-        .args(["/D", "/V:OFF", "/C", script])
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn();
+    if validate_install_dir(install_dir).is_err() {
+        return;
+    }
+    let dir = PathBuf::from(normalize_install_dir(install_dir));
+    if current_exe != dir.join("uninstall.exe")
+        || file_ops::reject_reparse_path(&current_exe).is_err()
+    {
+        return;
+    }
+    for path in [&current_exe, &dir] {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: The checked absolute path is terminated; a null destination schedules deletion at reboot.
+        unsafe {
+            let _ = windows::Win32::Storage::FileSystem::MoveFileExW(
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                windows::Win32::Storage::FileSystem::MOVEFILE_DELAY_UNTIL_REBOOT,
+            );
+        }
+    }
 }
 
 pub fn launch_velt(install_dir: &str) {
@@ -686,13 +769,76 @@ mod tests {
     };
 
     #[test]
+    fn malformed_registry_values_never_authorize_replacement() {
+        use windows::Win32::System::Registry::{REG_DWORD, REG_EXPAND_SZ, REG_SZ};
+        let value = super::reg_sz_bytes(r#""C:\Apps\Velt\velt.exe""#);
+        assert!(super::decode_owned_reg_string(REG_SZ, &value).is_ok());
+        assert!(super::decode_owned_reg_string(REG_EXPAND_SZ, &value).is_ok());
+        assert!(super::decode_owned_reg_string(REG_DWORD, &value).is_err());
+        assert!(super::decode_owned_reg_string(REG_SZ, &[0]).is_err());
+        assert!(super::decode_owned_reg_string(REG_SZ, &[0, 0xd8, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn uninstall_rejects_unchecked_directories_before_any_side_effect() {
+        let missing = std::env::temp_dir().join(format!(
+            "velt-missing-{}",
+            super::file_ops::random_name().unwrap()
+        ));
+        let mut progress_called = false;
+        let result = super::run_uninstall(
+            &super::UninstallOptions {
+                install_dir: missing.to_string_lossy().into_owned(),
+                delete_user_data: true,
+            },
+            |_, _| progress_called = true,
+        );
+        assert!(result.is_err());
+        assert!(!progress_called);
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn uninstall_rejects_a_file_as_the_install_directory() {
+        let path = std::env::temp_dir().join(format!(
+            "velt-not-a-directory-{}",
+            super::file_ops::random_name().unwrap()
+        ));
+        super::fs::write(&path, b"keep").unwrap();
+        let result = super::run_uninstall(
+            &super::UninstallOptions {
+                install_dir: path.to_string_lossy().into_owned(),
+                delete_user_data: true,
+            },
+            |_, _| panic!("invalid directory must not reach uninstall operations"),
+        );
+        assert!(result.is_err());
+        assert_eq!(super::fs::read(&path).unwrap(), b"keep");
+        super::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn startup_cleanup_preserves_other_installations_and_extra_arguments() {
+        let exe = std::path::Path::new(r"C:\Apps\Velt\velt.exe");
+        assert!(super::startup_value_matches(
+            r#""C:\Apps\Velt\velt.exe" --no-elevate"#,
+            exe
+        ));
+        assert!(!super::startup_value_matches(r#""D:\Other\velt.exe""#, exe));
+        assert!(!super::startup_value_matches(
+            r#""C:\Apps\Velt\velt.exe" --other"#,
+            exe
+        ));
+    }
+
+    #[test]
     fn overwrite_install_syncs_ifeo_when_velt_debugger_is_active() {
         assert!(should_sync_ifeo_on_install(
             true,
             None,
             r"C:\Program Files\Velt"
         ));
-        assert!(should_sync_ifeo_on_install(
+        assert!(!should_sync_ifeo_on_install(
             false,
             Some(r#""D:\Old\Velt\velt.exe""#),
             r"C:\Program Files\Velt"
@@ -721,7 +867,7 @@ mod tests {
             r"C:\Program Files\Velt",
             false
         ));
-        assert!(should_recover_ifeo_on_install_failure(
+        assert!(!should_recover_ifeo_on_install_failure(
             Some(r"D:\Portable\velt.exe"),
             r"C:\Program Files\Velt",
             false
@@ -749,7 +895,7 @@ mod tests {
             Some(r#""C:\Program Files\Velt\velt.exe""#),
             r"C:\Program Files\Velt"
         ));
-        assert!(should_cleanup_ifeo_on_uninstall(
+        assert!(!should_cleanup_ifeo_on_uninstall(
             Some(r"D:\Old\velt.exe"),
             r"C:\Program Files\Velt"
         ));

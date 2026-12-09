@@ -1,3 +1,5 @@
+//! Full-path ownership checks for the Task Manager debugger registration.
+
 use std::os::windows::ffi::OsStrExt;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -59,28 +61,19 @@ pub fn is_taskmgr_replaced() -> bool {
     debugger_matches(&debugger, &exe.to_string_lossy())
 }
 
-pub fn is_velt_debugger_value(debugger: &str) -> bool {
-    let trimmed = debugger.trim();
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|path| path.strip_suffix('"'))
-        .unwrap_or(trimmed);
-    std::path::Path::new(unquoted)
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("velt.exe") || n.eq_ignore_ascii_case("pulse.exe"))
-}
-
 fn debugger_matches(debugger: &str, exe: &str) -> bool {
     let debugger = debugger.trim();
     let debugger = debugger
         .strip_prefix('"')
         .and_then(|path| path.strip_suffix('"'))
         .unwrap_or(debugger);
-    debugger.to_lowercase() == exe.to_lowercase()
+    std::path::Path::new(exe).is_absolute()
+        && !debugger.contains(['"', '\0', '\r', '\n'])
+        && debugger.to_lowercase() == exe.to_lowercase()
 }
 
 pub fn needs_ifeo_sync(debugger: &str, current_exe: &str) -> bool {
-    if !is_velt_debugger_value(debugger) {
+    if !debugger_matches(debugger, current_exe) {
         return false;
     }
     let expected = format!("\"{current_exe}\"");
@@ -103,8 +96,8 @@ pub fn sync_taskmgr_replacement_if_needed() {
 }
 
 pub fn set_taskmgr_replacement(enable: bool) -> Result<(), CoreError> {
+    let exe = std::env::current_exe().map_err(io_error)?;
     if enable {
-        let exe = std::env::current_exe().map_err(io_error)?;
         // IFEO's Debugger is a command line; quote paths containing spaces.
         let data: Vec<_> = [b'"' as u16]
             .into_iter()
@@ -113,9 +106,30 @@ pub fn set_taskmgr_replacement(enable: bool) -> Result<(), CoreError> {
             .flat_map(u16::to_le_bytes)
             .collect();
         let key = RegistryKey::create(HKEY_LOCAL_MACHINE, TASKMGR_IFEO)?;
+        if let Some((kind, data)) = key.value("Debugger")?
+            && (kind != REG_SZ && kind != REG_EXPAND_SZ
+                || !debugger_matches(&decode_string(&data), &exe.to_string_lossy()))
+        {
+            return Err(CoreError::Win32(
+                windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0,
+            ));
+        }
         return key.set_value("Debugger", REG_SZ, &data);
     }
-    let Some(key) = RegistryKey::open(HKEY_LOCAL_MACHINE, TASKMGR_IFEO, KEY_SET_VALUE)? else {
+    let Some(key) = RegistryKey::open(
+        HKEY_LOCAL_MACHINE,
+        TASKMGR_IFEO,
+        KEY_QUERY_VALUE | KEY_SET_VALUE,
+    )?
+    else {
+        return Ok(());
+    };
+    let Some((kind, data)) = key.value("Debugger")? else {
+        return Ok(());
+    };
+    if (kind != REG_SZ && kind != REG_EXPAND_SZ)
+        || !debugger_matches(&decode_string(&data), &exe.to_string_lossy())
+    {
         return Ok(());
     };
     // SAFETY: key has set-value access and the value name is static NUL-terminated UTF-16.

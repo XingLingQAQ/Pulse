@@ -6,7 +6,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::{CoreError, PriorityClass, ProcessSample, set_efficiency_mode, set_process_priority};
+use crate::{
+    CoreError, PriorityClass, ProcessSample, set_efficiency_mode_for_instance,
+    set_process_priority_for_instance,
+};
 
 static LAST_RULE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -280,12 +283,16 @@ impl RuleEvaluator {
                 }
                 match rule.action {
                     RuleAction::Priority(class) => {
-                        if set_process_priority(p.pid, class).is_ok() {
+                        if set_process_priority_for_instance(p.pid, Some(p.create_time), class)
+                            .is_ok()
+                        {
                             self.applied.insert(key);
                         }
                     }
                     RuleAction::EcoQoS(enabled) => {
-                        if set_efficiency_mode(p.pid, enabled).is_ok() {
+                        if set_efficiency_mode_for_instance(p.pid, Some(p.create_time), enabled)
+                            .is_ok()
+                        {
                             self.applied.insert(key);
                         }
                     }

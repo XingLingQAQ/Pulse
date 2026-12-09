@@ -756,7 +756,7 @@ impl VeltUi {
                 y += 22.0;
                 let uac_ctrl_w = if self.is_elevated { 174.0 } else { 118.0 };
                 let uac_h = Self::setting_seg_row_h(pw, uac_ctrl_w, 280.0);
-                let card2_h = 58.0 + 58.0 + 58.0 + uac_h;
+                let card2_h = 58.0 * 4.0 + uac_h;
                 let card2 = Rect::new(px, y, pw, card2_h);
                 self.painter.fill_rounded_rect(card2, 10.0, t.panel);
                 self.painter.stroke_rounded_rect(card2, 10.0, 1.0, t.border);
@@ -776,9 +776,20 @@ impl VeltUi {
                 self.draw_setting_row_switch(
                     Rect::new(px, c2y, pw, 58.0),
                     "开机自启动",
-                    "通过 HKCU\\...\\Run 注册表项随当前用户登录自动启动",
+                    "登录后自动启动，使用普通权限",
                     self.launch_at_startup,
                     UiAction::ToggleLaunchAtStartup,
+                );
+                c2y += 58.0;
+                self.painter
+                    .draw_line(px, c2y + 0.5, px + pw, c2y + 0.5, 1.0, t.border);
+
+                self.draw_setting_row_switch(
+                    Rect::new(px, c2y, pw, 58.0),
+                    "高权限开机自启（免 UAC）",
+                    "登录后以管理员身份启动，不再弹出确认；开启后替代普通自启",
+                    self.elevated_autostart,
+                    UiAction::ToggleElevatedAutostart,
                 );
                 c2y += 58.0;
                 self.painter

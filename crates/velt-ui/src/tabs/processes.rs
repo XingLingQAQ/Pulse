@@ -493,7 +493,7 @@ impl VeltUi {
             "效率模式",
             row.is_efficiency_mode,
             false,
-            UiAction::SetEfficiencyModePid(row.pid, !row.is_efficiency_mode),
+            UiAction::SetEfficiencyModePid(row.pid, row.create_time, !row.is_efficiency_mode),
         );
         cursor_x = eco_r.x - 6.0;
 
@@ -1604,6 +1604,7 @@ impl VeltUi {
                 title: title_start..self.context_titles.len(),
                 target: ContextTarget::Process {
                     pid: row.pid,
+                    create_time: row.create_time,
                     has_children: item.has_children,
                     is_expanded: item.is_expanded,
                     is_suspended: row.is_suspended,
@@ -2229,7 +2230,7 @@ impl VeltUi {
                 "一键修剪内存",
                 false,
                 false,
-                UiAction::EmptyWorkingSetPid(row.pid),
+                UiAction::EmptyWorkingSetPid(row.pid, row.create_time),
             );
             self.draw_outline_btn(
                 ignore_r,
@@ -2633,14 +2634,14 @@ impl VeltUi {
             "创建转储 (.dmp)",
             false,
             false,
-            UiAction::WriteMinidumpPid(row.pid),
+            UiAction::WriteMinidumpPid(row.pid, row.create_time),
         );
         self.draw_outline_btn(
             dbg_r,
             "附加调试器",
             false,
             false,
-            UiAction::AttachDebuggerPid(row.pid),
+            UiAction::AttachDebuggerPid(row.pid, row.create_time),
         );
         y += 38.0;
 

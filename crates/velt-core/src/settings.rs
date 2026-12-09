@@ -312,13 +312,30 @@ pub fn settings_file_path() -> Option<PathBuf> {
     app_data_dir().map(|dir| dir.join("settings.json"))
 }
 
+fn startup_command_matches(command: &str, exe: &std::path::Path) -> bool {
+    let path = exe.to_string_lossy();
+    let command = command.trim();
+    let quoted = format!("\"{path}\"");
+    [
+        path.as_ref(),
+        &quoted,
+        &format!("{quoted} --minimized"),
+        &format!("{quoted} --no-elevate"),
+    ]
+    .iter()
+    .any(|expected| command.eq_ignore_ascii_case(expected))
+}
+
 pub fn is_run_at_startup() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
     let Ok(Some(key)) = RegistryKey::open(HKEY_CURRENT_USER, RUN_KEY, KEY_QUERY_VALUE) else {
         return false;
     };
     for value_name in ["Velt", "Pulse"] {
         if let Ok(Some((REG_SZ, data))) = key.value(value_name)
-            && !decode_string(&data).trim().is_empty()
+            && startup_command_matches(&decode_string(&data), &exe)
         {
             return true;
         }
@@ -327,27 +344,48 @@ pub fn is_run_at_startup() -> bool {
 }
 
 pub fn set_run_at_startup(enable: bool) -> Result<(), CoreError> {
+    let exe = std::env::current_exe().map_err(io_error)?;
     if enable {
-        let exe = std::env::current_exe().map_err(io_error)?;
         let data: Vec<u8> = [b'"' as u16]
             .into_iter()
             .chain(exe.as_os_str().encode_wide())
-            .chain([b'"' as u16, 0])
+            .chain("\" --no-elevate".encode_utf16())
+            .chain(Some(0))
             .flat_map(u16::to_le_bytes)
             .collect();
         let key = RegistryKey::create(HKEY_CURRENT_USER, RUN_KEY)?;
-        key.set_value("Velt", REG_SZ, &data)?;
-        // SAFETY: key has set-value access and value name is static NUL-terminated UTF-16.
-        let _ = unsafe { RegDeleteValueW(key.0, w!("Pulse")) };
-        return Ok(());
+        if let Some((kind, value)) = key.value("Velt")?
+            && (kind != REG_SZ || !startup_command_matches(&decode_string(&value), &exe))
+        {
+            return Err(CoreError::Win32(
+                windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0,
+            ));
+        }
+        remove_owned_startup_value(&key, "Pulse", &exe)?;
+        return key.set_value("Velt", REG_SZ, &data);
     }
-    let Some(key) = RegistryKey::open(HKEY_CURRENT_USER, RUN_KEY, KEY_SET_VALUE)? else {
+    let Some(key) = RegistryKey::open(HKEY_CURRENT_USER, RUN_KEY, KEY_QUERY_VALUE | KEY_SET_VALUE)?
+    else {
         return Ok(());
     };
-    // SAFETY: key has set-value access and value name is static NUL-terminated UTF-16.
-    let _ = unsafe { RegDeleteValueW(key.0, w!("Pulse")) };
-    // SAFETY: key has set-value access and value name is static NUL-terminated UTF-16.
-    let status = unsafe { RegDeleteValueW(key.0, w!("Velt")) };
+    remove_owned_startup_value(&key, "Pulse", &exe)?;
+    remove_owned_startup_value(&key, "Velt", &exe)
+}
+
+fn remove_owned_startup_value(
+    key: &RegistryKey,
+    name: &str,
+    exe: &std::path::Path,
+) -> Result<(), CoreError> {
+    let Some((kind, value)) = key.value(name)? else {
+        return Ok(());
+    };
+    if kind != REG_SZ || !startup_command_matches(&decode_string(&value), exe) {
+        return Ok(());
+    }
+    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: The same queried key has set-value access; name is NUL-terminated and live.
+    let status = unsafe { RegDeleteValueW(key.0, PCWSTR(name.as_ptr())) };
     if registry::is_missing(status) {
         Ok(())
     } else {
@@ -668,7 +706,8 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
     }
 }
 
-pub(crate) fn load_settings_from(path: &std::path::Path) -> VeltSettings {
+/// Loads settings without resolving or migrating the user's data directory.
+pub fn load_settings_from(path: &std::path::Path) -> VeltSettings {
     let Ok(content) = std::fs::read_to_string(path) else {
         return VeltSettings::default();
     };
@@ -703,6 +742,26 @@ pub fn save_settings(settings: &VeltSettings) -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_values_are_owned_by_full_executable_path() {
+        let exe = std::path::Path::new(r"C:\Apps\Velt\velt.exe");
+        assert!(startup_command_matches(
+            r#""C:\Apps\Velt\velt.exe" --no-elevate"#,
+            exe
+        ));
+        assert!(startup_command_matches(
+            r#""c:\apps\velt\VELT.EXE" --minimized"#,
+            exe
+        ));
+        for command in [
+            r#""D:\Other\velt.exe""#,
+            r#""C:\Apps\Velt\velt.exe" --other"#,
+            "velt.exe",
+        ] {
+            assert!(!startup_command_matches(command, exe));
+        }
+    }
 
     #[test]
     fn settings_round_trip_serialization_and_parsing() {
