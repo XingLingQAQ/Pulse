@@ -5,7 +5,9 @@ use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+};
 use windows::core::{GUID, HRESULT, PCWSTR, s, w};
 
 use crate::{GpuAdapterSample, NpuAdapterSample, decode_utf16_nul};
@@ -130,7 +132,7 @@ pub(crate) fn query_dxcore_npus() -> Vec<GpuAdapterInfo> {
     const PROP_INSTANCE_LUID: u32 = 0;
     const PROP_DRIVER_DESC: u32 = 2;
     const PROP_HARDWARE_ID: u32 = 3;
-    const PROP_IS_HARDWARE: u32 = 7;
+    const PROP_IS_HARDWARE: u32 = 11;
 
     #[repr(C)]
     #[derive(Default)]
@@ -409,6 +411,7 @@ type PdhGetFormattedCounterArrayWFn = unsafe extern "system" fn(
     item_buffer: *mut PdhFmtCounterValueItemW,
 ) -> u32;
 type PdhCloseQueryFn = unsafe extern "system" fn(query: *mut c_void) -> u32;
+type PdhRemoveCounterFn = unsafe extern "system" fn(counter: *mut c_void) -> u32;
 
 type NvmlInitV2Fn = unsafe extern "C" fn() -> u32;
 type NvmlShutdownFn = unsafe extern "C" fn() -> u32;
@@ -452,8 +455,9 @@ impl Drop for NvmlReader {
 
 impl NvmlReader {
     fn try_load() -> Option<Self> {
-        // SAFETY: LoadLibraryW probes optional nvml.dll; returns Err when NVIDIA driver is absent.
-        let lib = unsafe { LoadLibraryW(w!("nvml.dll")) }.ok()?;
+        // SAFETY: Only the trusted System32 directory is searched for the optional NVIDIA library.
+        let lib =
+            unsafe { LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
         // SAFETY: resolving standard NVML C symbols from nvml.dll.
         let loaded = unsafe {
             let (
@@ -579,6 +583,19 @@ fn match_nvml_device<'a>(
     None
 }
 
+fn register_engine_counters(
+    has_npu: bool,
+    mut add: impl FnMut(PCWSTR) -> *mut c_void,
+) -> (*mut c_void, *mut c_void) {
+    let gpu = add(w!("\\GPU Engine(*)\\Utilization Percentage"));
+    let npu = if has_npu {
+        add(w!("\\NPU Engine(*)\\Utilization Percentage"))
+    } else {
+        std::ptr::null_mut()
+    };
+    (gpu, npu)
+}
+
 pub(crate) struct GpuCollector {
     pub name: String,
     pub dedicated_vram_bytes: u64,
@@ -593,7 +610,8 @@ pub(crate) struct GpuCollector {
     shared_mem_counter: *mut c_void,
     proc_dedicated_mem_counter: *mut c_void,
     proc_shared_mem_counter: *mut c_void,
-    proc_vram_initialized: bool,
+    proc_vram_mask: u8,
+    remove_counter_fn: Option<PdhRemoveCounterFn>,
     add_counter_fn: Option<PdhAddEnglishCounterWFn>,
     collect_fn: Option<PdhCollectQueryDataFn>,
     get_arr_fn: Option<PdhGetFormattedCounterArrayWFn>,
@@ -630,6 +648,10 @@ impl GpuCollector {
         let dxgi = query_all_hardware_gpus();
         let dxcore_npus = query_dxcore_npus();
         let (adapters, npu_adapters) = split_gpu_and_npu_adapters(dxgi, dxcore_npus);
+        Self::from_adapters(adapters, npu_adapters)
+    }
+
+    fn from_adapters(adapters: Vec<GpuAdapterInfo>, npu_adapters: Vec<GpuAdapterInfo>) -> Self {
         let (name, dedicated_vram_bytes) = match adapters.first() {
             Some(info) => (info.name.clone(), info.dedicated_vram_bytes),
             None => (String::new(), 0),
@@ -653,7 +675,8 @@ impl GpuCollector {
             shared_mem_counter: std::ptr::null_mut(),
             proc_dedicated_mem_counter: std::ptr::null_mut(),
             proc_shared_mem_counter: std::ptr::null_mut(),
-            proc_vram_initialized: false,
+            proc_vram_mask: 0,
+            remove_counter_fn: None,
             add_counter_fn: None,
             collect_fn: None,
             get_arr_fn: None,
@@ -677,12 +700,13 @@ impl GpuCollector {
         self.pdh_lib = lib;
         // SAFETY: resolving standard PDH functions from pdh.dll.
         unsafe {
-            let (Some(open), Some(add), Some(collect), Some(get_arr), Some(close)) = (
+            let (Some(open), Some(add), Some(collect), Some(get_arr), Some(close), Some(remove)) = (
                 GetProcAddress(lib, s!("PdhOpenQueryW")),
                 GetProcAddress(lib, s!("PdhAddEnglishCounterW")),
                 GetProcAddress(lib, s!("PdhCollectQueryData")),
                 GetProcAddress(lib, s!("PdhGetFormattedCounterArrayW")),
                 GetProcAddress(lib, s!("PdhCloseQuery")),
+                GetProcAddress(lib, s!("PdhRemoveCounter")),
             ) else {
                 return;
             };
@@ -691,34 +715,21 @@ impl GpuCollector {
             let collect_fn: PdhCollectQueryDataFn = std::mem::transmute(collect);
             let get_arr_fn: PdhGetFormattedCounterArrayWFn = std::mem::transmute(get_arr);
             let close_fn: PdhCloseQueryFn = std::mem::transmute(close);
+            let remove_fn: PdhRemoveCounterFn = std::mem::transmute(remove);
 
             let mut query: *mut c_void = std::ptr::null_mut();
             if open_fn(PCWSTR::null(), 0, &mut query) != 0 || query.is_null() {
                 return;
             }
-            let mut engine_counter: *mut c_void = std::ptr::null_mut();
-            if add_fn(
-                query,
-                w!("\\GPU Engine(*)\\Utilization Percentage"),
-                0,
-                &mut engine_counter,
-            ) != 0
-                || engine_counter.is_null()
-            {
-                let _ = close_fn(query);
-                return;
-            }
-            let mut npu_engine_counter: *mut c_void = std::ptr::null_mut();
-            if !self.npu_adapters.is_empty()
-                && add_fn(
-                    query,
-                    w!("\\NPU Engine(*)\\Utilization Percentage"),
-                    0,
-                    &mut npu_engine_counter,
-                ) != 0
-            {
-                npu_engine_counter = std::ptr::null_mut();
-            }
+            let (engine_counter, npu_engine_counter) =
+                register_engine_counters(!self.npu_adapters.is_empty(), |path| {
+                    let mut counter = std::ptr::null_mut();
+                    if add_fn(query, path, 0, &mut counter) == 0 {
+                        counter
+                    } else {
+                        std::ptr::null_mut()
+                    }
+                });
             let mut dedicated_mem_counter: *mut c_void = std::ptr::null_mut();
             if add_fn(
                 query,
@@ -745,10 +756,46 @@ impl GpuCollector {
             self.dedicated_mem_counter = dedicated_mem_counter;
             self.shared_mem_counter = shared_mem_counter;
             self.add_counter_fn = Some(add_fn);
+            self.remove_counter_fn = Some(remove_fn);
             self.collect_fn = Some(collect_fn);
             self.get_arr_fn = Some(get_arr_fn);
             self.close_fn = Some(close_fn);
         }
+    }
+
+    fn set_pid_vram_columns(&mut self, dedicated: bool, shared: bool) {
+        let (Some(add), Some(remove)) = (self.add_counter_fn, self.remove_counter_fn) else {
+            return;
+        };
+        let mask = u8::from(dedicated) | (u8::from(shared) << 1);
+        for (bit, counter, path) in [
+            (
+                1,
+                &mut self.proc_dedicated_mem_counter,
+                w!("\\GPU Process Memory(*)\\Dedicated Usage"),
+            ),
+            (
+                2,
+                &mut self.proc_shared_mem_counter,
+                w!("\\GPU Process Memory(*)\\Shared Usage"),
+            ),
+        ] {
+            if (mask ^ self.proc_vram_mask) & bit == 0 {
+                continue;
+            }
+            if mask & bit != 0 {
+                let mut added = std::ptr::null_mut();
+                // SAFETY: query is live and path is a static UTF-16 counter name; added is writable.
+                if unsafe { add(self.query, path, 0, &mut added) } == 0 {
+                    *counter = added;
+                }
+            } else if !counter.is_null() {
+                // SAFETY: counter belongs to this query and is removed only once.
+                let _ = unsafe { remove(*counter) };
+                *counter = std::ptr::null_mut();
+            }
+        }
+        self.proc_vram_mask = mask;
     }
 
     fn read_counter_array(&mut self, counter: *mut c_void) -> usize {
@@ -800,50 +847,20 @@ impl GpuCollector {
 
     #[cfg(test)]
     pub fn sample(&mut self) -> GpuSample {
-        self.sample_with_pid_vram(false)
+        self.sample_with_pid_vram(false, false)
     }
 
-    pub fn sample_with_pid_vram(&mut self, need_per_pid_vram: bool) -> GpuSample {
+    pub fn sample_with_pid_vram(&mut self, need_dedicated: bool, need_shared: bool) -> GpuSample {
         if self.adapters.is_empty() && self.npu_adapters.is_empty() {
             return GpuSample::default();
         }
         let Some(collect) = self.collect_fn else {
             return GpuSample::default();
         };
-        if self.query.is_null() || self.engine_counter.is_null() {
+        if self.query.is_null() {
             return GpuSample::default();
         }
-        if need_per_pid_vram && !self.proc_vram_initialized {
-            self.proc_vram_initialized = true;
-            if let Some(add_fn) = self.add_counter_fn {
-                let mut ded: *mut c_void = std::ptr::null_mut();
-                // SAFETY: query is an open PDH handle and counter path is a static wide literal.
-                if unsafe {
-                    add_fn(
-                        self.query,
-                        w!("\\GPU Process Memory(*)\\Dedicated Usage"),
-                        0,
-                        &mut ded,
-                    )
-                } == 0
-                {
-                    self.proc_dedicated_mem_counter = ded;
-                }
-                let mut shr: *mut c_void = std::ptr::null_mut();
-                // SAFETY: query is an open PDH handle and counter path is a static wide literal.
-                if unsafe {
-                    add_fn(
-                        self.query,
-                        w!("\\GPU Process Memory(*)\\Shared Usage"),
-                        0,
-                        &mut shr,
-                    )
-                } == 0
-                {
-                    self.proc_shared_mem_counter = shr;
-                }
-            }
-        }
+        self.set_pid_vram_columns(need_dedicated, need_shared);
         // SAFETY: query is an open PDH handle.
         if unsafe { collect(self.query) } != 0 {
             return GpuSample::default();
@@ -921,12 +938,12 @@ impl GpuCollector {
 
         let dedicated_by_luid = self.sample_memory_counter_map(self.dedicated_mem_counter);
         let shared_by_luid = self.sample_memory_counter_map(self.shared_mem_counter);
-        let per_pid_dedicated = if need_per_pid_vram && !self.proc_dedicated_mem_counter.is_null() {
+        let per_pid_dedicated = if need_dedicated && !self.proc_dedicated_mem_counter.is_null() {
             self.sample_proc_memory_map(self.proc_dedicated_mem_counter)
         } else {
             HashMap::new()
         };
-        let per_pid_shared = if need_per_pid_vram && !self.proc_shared_mem_counter.is_null() {
+        let per_pid_shared = if need_shared && !self.proc_shared_mem_counter.is_null() {
             self.sample_proc_memory_map(self.proc_shared_mem_counter)
         } else {
             HashMap::new()
@@ -1224,6 +1241,105 @@ pub(crate) fn aggregate_vram_samples(samples: &[(&str, u32, f64)], target_luid: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npu_registration_and_sampling_survive_missing_gpu_counter() {
+        let mut calls = 0;
+        let handle = std::ptr::dangling_mut::<c_void>();
+        let (gpu, npu) = register_engine_counters(true, |_| {
+            calls += 1;
+            if calls == 1 {
+                std::ptr::null_mut()
+            } else {
+                handle
+            }
+        });
+        assert!(gpu.is_null());
+        assert_eq!(npu, handle);
+        assert_eq!(calls, 2);
+
+        unsafe extern "system" fn collect(_: *mut c_void) -> u32 {
+            0
+        }
+        let mut collector = GpuCollector::from_adapters(Vec::new(), Vec::new());
+        collector.npu_adapters.push(GpuAdapterInfo {
+            name: "NPU".into(),
+            vendor_id: 0,
+            dedicated_vram_bytes: 0,
+            luid_high: 0,
+            luid_low: 1,
+        });
+        collector.query = handle;
+        collector.npu_engine_counter = npu;
+        collector.collect_fn = Some(collect);
+        collector.sample();
+        assert_eq!(collector.sample().npus.len(), 1);
+    }
+
+    #[test]
+    fn process_memory_counters_are_independent_and_removed_when_hidden() {
+        thread_local! {
+            static EVENTS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "system" fn add(
+            _: *mut c_void,
+            path: PCWSTR,
+            _: usize,
+            counter: *mut *mut c_void,
+        ) -> u32 {
+            // SAFETY: The tested caller passes a static NUL-terminated path and writable counter slot.
+            let dedicated = unsafe { path.to_string() }.unwrap().contains("Dedicated");
+            EVENTS.with_borrow_mut(|events| {
+                events.push(if dedicated {
+                    "add-dedicated"
+                } else {
+                    "add-shared"
+                })
+            });
+            // SAFETY: counter is the caller's writable output; test handles are never dereferenced.
+            unsafe {
+                *counter = if dedicated { 1usize } else { 2usize } as *mut c_void;
+            }
+            0
+        }
+        unsafe extern "system" fn remove(counter: *mut c_void) -> u32 {
+            EVENTS.with_borrow_mut(|events| {
+                events.push(if counter as usize == 1 {
+                    "remove-dedicated"
+                } else {
+                    "remove-shared"
+                })
+            });
+            0
+        }
+        let mut collector = GpuCollector::from_adapters(Vec::new(), Vec::new());
+        collector.query = std::ptr::dangling_mut::<c_void>();
+        collector.add_counter_fn = Some(add);
+        collector.remove_counter_fn = Some(remove);
+        collector.set_pid_vram_columns(true, false);
+        assert!(!collector.proc_dedicated_mem_counter.is_null());
+        assert!(collector.proc_shared_mem_counter.is_null());
+        collector.set_pid_vram_columns(true, false);
+        collector.set_pid_vram_columns(false, true);
+        assert!(collector.proc_dedicated_mem_counter.is_null());
+        assert!(!collector.proc_shared_mem_counter.is_null());
+        collector.set_pid_vram_columns(false, false);
+        collector.set_pid_vram_columns(true, false);
+        collector.set_pid_vram_columns(false, false);
+        EVENTS.with_borrow(|events| {
+            assert_eq!(
+                *events,
+                [
+                    "add-dedicated",
+                    "remove-dedicated",
+                    "add-shared",
+                    "remove-shared",
+                    "add-dedicated",
+                    "remove-dedicated",
+                ]
+            )
+        });
+    }
 
     #[test]
     fn gpu_collector_initializes_and_samples_without_panic() {

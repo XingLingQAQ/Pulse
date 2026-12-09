@@ -694,7 +694,7 @@ fn cached_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT) -> Option<RE
     };
     if should_spawn {
         let notify_seed = *notify_rc;
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("velt-taskbar-uia".to_string())
             .spawn(move || {
                 let tray = HWND(tray_raw as *mut c_void);
@@ -707,6 +707,12 @@ fn cached_taskbar_uia_bounds(tray_hwnd: HWND, notify_rc: &mut RECT) -> Option<RE
                 }
                 cache.in_flight = false;
             });
+        if spawned.is_err() {
+            TASKBAR_UIA_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight = false;
+        }
     }
     if let Some((detected, cached_notify)) = cached {
         if cached_notify.left < notify_rc.left {

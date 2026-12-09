@@ -230,17 +230,24 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             let toast_slot = app.pending_toast.clone();
             let raw_hwnd = hwnd.0 as isize;
-            std::thread::spawn(move || {
-                let path = default_minidump_path(&name, pid);
-                let msg = match write_minidump(pid, &path) {
-                    Ok(()) => format!("已生成转储: {}", path.display()),
-                    Err(e) => format!("创建转储失败: {e}"),
-                };
-                if let Ok(mut g) = toast_slot.lock() {
-                    *g = Some(msg);
-                }
-                post_snapshot_ready(raw_hwnd);
-            });
+            let spawned = std::thread::Builder::new()
+                .name("velt-minidump".into())
+                .spawn(move || {
+                    let path = default_minidump_path(&name, pid);
+                    let msg = match write_minidump(pid, &path) {
+                        Ok(()) => format!("已生成转储: {}", path.display()),
+                        Err(e) => format!("创建转储失败: {e}"),
+                    };
+                    if let Ok(mut g) = toast_slot.lock() {
+                        *g = Some(msg);
+                    }
+                    post_snapshot_ready(raw_hwnd);
+                });
+            if let Err(error) = spawned
+                && let Some(ui) = &mut app.ui
+            {
+                ui.show_toast(format!("创建转储失败: {error}"));
+            }
         }
         UiAction::AnalyzeWaitChainPid(pid) => {
             if let Some(ui) = &mut app.ui {

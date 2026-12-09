@@ -14,7 +14,6 @@ pub use popup_menu::{PopupMenuHandler, show_popup_menu};
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM,
@@ -437,7 +436,6 @@ struct WindowState<H: WindowHandler> {
     tray_added: Cell<bool>,
     resources_released: Cell<bool>,
     pending_surrogate: Cell<Option<u16>>,
-    adopted: Arc<AtomicBool>,
     icon_pending: Cell<bool>,
     size: Cell<(u32, u32, u32)>,
     deferred_snapshot: Cell<bool>,
@@ -447,6 +445,7 @@ struct WindowState<H: WindowHandler> {
     deferred_repaint: Cell<bool>,
     deferred_activate: Cell<bool>,
     deferred_hidden: Cell<Option<bool>>,
+    deferred_close: Cell<bool>,
 }
 
 impl<H: WindowHandler> WindowState<H> {
@@ -466,6 +465,10 @@ impl<H: WindowHandler> WindowState<H> {
 
     fn flush_deferred(&self, hwnd: HWND) {
         if self.handler.try_borrow_mut().is_err() {
+            return;
+        }
+        if self.deferred_close.replace(false) {
+            force_close_window(hwnd);
             return;
         }
         if self.deferred_activate.replace(false) {
@@ -505,6 +508,9 @@ impl<H: WindowHandler> WindowState<H> {
         }
         if self.deferred_repaint.replace(false) {
             invalidate(hwnd);
+        }
+        if self.deferred_close.replace(false) {
+            force_close_window(hwnd);
         }
     }
 }
@@ -1404,7 +1410,6 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
         };
         RegisterClassExW(&wc);
 
-        let adopted = Arc::new(AtomicBool::new(false));
         let state = Box::new(WindowState {
             handler: RefCell::new(handler),
             min_width: config.min_width,
@@ -1413,7 +1418,6 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             tray_added: Cell::new(false),
             resources_released: Cell::new(true),
             pending_surrogate: Cell::new(None),
-            adopted: Arc::clone(&adopted),
             icon_pending: Cell::new(false),
             size: Cell::new((0, 0, 0)),
             deferred_snapshot: Cell::new(false),
@@ -1423,8 +1427,9 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             deferred_repaint: Cell::new(false),
             deferred_activate: Cell::new(false),
             deferred_hidden: Cell::new(None),
+            deferred_close: Cell::new(false),
         });
-        let state_ptr = Box::into_raw(state);
+        let state_ptr = (&*state as *const WindowState<H>).cast_mut();
 
         let style = WS_POPUP
             | WS_THICKFRAME
@@ -1484,7 +1489,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
         let init_x = config.x.unwrap_or(centered_x);
         let init_y = config.y.unwrap_or(centered_y);
 
-        let hwnd = match CreateWindowExW(
+        let hwnd = CreateWindowExW(
             Default::default(),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title_wide.as_ptr()),
@@ -1497,16 +1502,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             None,
             Some(hinstance.into()),
             Some(state_ptr as *const c_void),
-        ) {
-            Ok(hwnd) => hwnd,
-            Err(err) => {
-                if !adopted.load(Ordering::Acquire) {
-                    // SAFETY: WM_CREATE never took ownership of state_ptr.
-                    drop(Box::from_raw(state_ptr));
-                }
-                return Err(err);
-            }
-        };
+        )?;
 
         let _ = SendMessageW(
             hwnd,
@@ -1574,11 +1570,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         // SAFETY: Win32 passes a valid CREATESTRUCTW pointer in lparam during WM_CREATE.
         let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let state_ptr = cs.lpCreateParams as *mut WindowState<H>;
-        // SAFETY: state_ptr was allocated via Box::into_raw in run_window and stored in GWLP_USERDATA.
+        // SAFETY: run_window owns the boxed state until all message loops return.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
             if let Some(state) = state_ptr.as_ref() {
-                state.adopted.store(true, Ordering::Release);
                 let dpi = GetDpiForWindow(hwnd);
                 let resolved_dpi = if dpi == 0 { 96 } else { dpi };
                 state.dpi.set(resolved_dpi);
@@ -2051,16 +2046,25 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_CLOSE => {
+            if wparam.0 == FORCE_CLOSE_WPARAM {
+                let menu_active = popup_menu::cancel_owner_menus(hwnd);
+                if menu_active || state.handler.try_borrow_mut().is_err() {
+                    state.deferred_close.set(true);
+                    return LRESULT(0);
+                }
+            }
             let should_close = wparam.0 == FORCE_CLOSE_WPARAM
                 || state
                     .try_with_handler(|handler| handler.on_close_requested(hwnd))
                     .unwrap_or(false);
-            state.flush_deferred(hwnd);
             if should_close {
-                // SAFETY: hwnd is a valid live main window and close is approved or forced.
+                state.deferred_close.set(false);
+                // SAFETY: No handler or menu borrow is active; run_window retains the state through dispatch.
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
+            } else {
+                state.flush_deferred(hwnd);
             }
             LRESULT(0)
         }
@@ -2074,10 +2078,9 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             if state.tray_added.get() {
                 remove_tray_icon(hwnd);
             }
-            // SAFETY: state_ptr was allocated via Box::into_raw in run_window; zero GWLP_USERDATA before freeing.
+            // SAFETY: Detach the pointer; run_window retains ownership until dispatch has unwound.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(state_ptr));
                 PostQuitMessage(0);
             }
             LRESULT(0)
@@ -2092,7 +2095,7 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC;
 
     #[test]
-    fn reentrant_snapshot_and_timer_messages_defer_until_handler_returns()
+    fn reentrant_updates_and_forced_close_defer_until_menu_handler_returns()
     -> windows_core::Result<()> {
         struct ReentrantHandler {
             snapshots: usize,
@@ -2111,7 +2114,26 @@ mod tests {
             fn on_mouse_move(&mut self, _hwnd: HWND, _x: f32, _y: f32) {}
             fn on_mouse_down(&mut self, _hwnd: HWND, _x: f32, _y: f32) {}
             fn on_mouse_up(&mut self, _hwnd: HWND, _x: f32, _y: f32) {}
-            fn on_mouse_right_up(&mut self, _hwnd: HWND, _x: f32, _y: f32) {}
+            fn on_mouse_right_up(&mut self, hwnd: HWND, _x: f32, _y: f32) {
+                struct ClosingMenu(HWND);
+                impl PopupMenuHandler for ClosingMenu {
+                    fn on_menu_paint(&mut self, _: HWND, _: Option<(f32, f32)>, _: bool) {}
+                    fn on_menu_size(&mut self, _: HWND, _: u32, _: u32) {
+                        force_close_window(self.0);
+                    }
+                    fn on_menu_dpi_changed(&mut self, _: HWND, _: u32) {}
+                    fn hit_test_command(&self, _: f32, _: f32) -> Option<usize> {
+                        None
+                    }
+                }
+                assert_eq!(
+                    show_popup_menu(hwnd, 100.0, 100.0, false, ClosingMenu(hwnd)),
+                    None
+                );
+                // SAFETY: Destruction must be deferred until this borrowed handler returns.
+                assert_ne!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 0);
+                self.snapshots += 1;
+            }
             fn on_mouse_double_click(&mut self, _hwnd: HWND, _x: f32, _y: f32) {}
             fn on_mouse_wheel(&mut self, _hwnd: HWND, _x: f32, _y: f32, _delta: f32) {}
             fn on_key_down(&mut self, _hwnd: HWND, _vk: u16, _ctrl: bool) {}
@@ -2180,7 +2202,6 @@ mod tests {
             tray_added: Cell::new(false),
             resources_released: Cell::new(false),
             pending_surrogate: Cell::new(None),
-            adopted: Arc::new(AtomicBool::new(true)),
             icon_pending: Cell::new(false),
             size: Cell::new((0, 0, 0)),
             deferred_snapshot: Cell::new(false),
@@ -2190,11 +2211,12 @@ mod tests {
             deferred_repaint: Cell::new(false),
             deferred_activate: Cell::new(false),
             deferred_hidden: Cell::new(None),
+            deferred_close: Cell::new(false),
         });
         let state_ptr = Box::into_raw(state);
-        // SAFETY: Test owns hwnd and state_ptr; GWLP_WNDPROC and GWLP_USERDATA are restored before DestroyWindow.
+        // SAFETY: Test owns the state until nested dispatch and deferred destruction both finish.
         unsafe {
-            let prev_proc = SetWindowLongPtrW(
+            SetWindowLongPtrW(
                 hwnd,
                 GWLP_WNDPROC,
                 wnd_proc::<ReentrantHandler> as *const () as isize,
@@ -2213,10 +2235,21 @@ mod tests {
             assert_eq!(h.snapshots, 1);
             assert_eq!(h.timers, 1);
             drop(h);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev_proc);
+            let _ = SendMessageW(hwnd, WM_RBUTTONUP, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert_eq!(st.handler.borrow().snapshots, 2);
+            assert_ne!(GetWindowLongPtrW(hwnd, GWLP_USERDATA), 0);
+            let mut message = MSG::default();
+            use windows::Win32::UI::WindowsAndMessaging::{
+                IsWindow, PM_REMOVE, PeekMessageW, WM_QUIT,
+            };
+            assert!(
+                PeekMessageW(&mut message, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool()
+            );
+            DispatchMessageW(&message);
+            assert!(!IsWindow(Some(hwnd)).as_bool());
+            while PeekMessageW(&mut message, None, WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool() {}
+            let _ = PeekMessageW(&mut message, None, WM_QUIT, WM_QUIT, PM_REMOVE);
             drop(Box::from_raw(state_ptr));
-            DestroyWindow(hwnd)?;
         }
         Ok(())
     }

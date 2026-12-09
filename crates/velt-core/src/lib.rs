@@ -676,10 +676,10 @@ impl SystemCollector {
         let disk_total_bytes_per_sec = disks.iter().fold(0_u64, |acc, d| {
             acc.saturating_add(d.read_bytes_per_sec.saturating_add(d.write_bytes_per_sec))
         });
-        let need_per_pid_vram =
-            (self.extra_cols_mask & (EXTRA_COL_GPU_DEDICATED | EXTRA_COL_GPU_SHARED)) != 0;
+        let need_dedicated = self.extra_cols_mask & EXTRA_COL_GPU_DEDICATED != 0;
+        let need_shared = self.extra_cols_mask & EXTRA_COL_GPU_SHARED != 0;
         let gpu_sample = self.gpu.as_mut().map_or_else(Default::default, |g| {
-            g.sample_with_pid_vram(need_per_pid_vram)
+            g.sample_with_pid_vram(need_dedicated, need_shared)
         });
         let etw_rates = self
             .etw
@@ -762,7 +762,7 @@ impl SystemCollector {
                     .unwrap_or(0)
             };
             process.gpu_percent = gpu_sample.per_pid.get(&process.pid).copied().unwrap_or(0.0);
-            if need_per_pid_vram {
+            if need_dedicated || need_shared {
                 process.gpu_dedicated_bytes = gpu_sample
                     .per_pid_dedicated
                     .get(&process.pid)

@@ -1,6 +1,8 @@
 //! Win32 borderless popup menu window and modal message loop.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,17 +24,42 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    IDC_ARROW, IDC_HAND, LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
-    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    IDC_ARROW, IDC_HAND, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WA_INACTIVE,
+    WM_ACTIVATE, WM_CANCELMODE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{PCWSTR, w};
 
 use crate::to_wide;
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+
+struct ActiveMenu {
+    owner: HWND,
+    hwnd: HWND,
+    cancelled: Rc<Cell<bool>>,
+}
+
+thread_local! {
+    static ACTIVE_MENUS: RefCell<Vec<ActiveMenu>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn cancel_owner_menus(owner: HWND) -> bool {
+    ACTIVE_MENUS.with_borrow(|menus| {
+        let mut found = false;
+        for menu in menus.iter().filter(|menu| menu.owner == owner) {
+            found = true;
+            menu.cancelled.set(true);
+            // SAFETY: Posted cancellation wakes the menu pump without reentering its handler.
+            unsafe {
+                let _ = PostMessageW(Some(menu.hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            }
+        }
+        found
+    })
+}
 
 pub trait PopupMenuHandler: 'static {
     fn on_menu_paint(&mut self, hwnd: HWND, hover: Option<(f32, f32)>, pressed: bool);
@@ -144,6 +171,15 @@ pub fn show_popup_menu<H: PopupMenuHandler>(
             }
         };
 
+        let cancelled = Rc::new(Cell::new(false));
+        ACTIVE_MENUS.with_borrow_mut(|menus| {
+            menus.push(ActiveMenu {
+                owner,
+                hwnd,
+                cancelled: cancelled.clone(),
+            })
+        });
+
         let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -186,6 +222,9 @@ pub fn show_popup_menu<H: PopupMenuHandler>(
 
         let mut msg = MSG::default();
         loop {
+            if cancelled.get() {
+                break;
+            }
             let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MenuState<H>;
             if st_ptr.is_null() || (*st_ptr).done {
                 break;
@@ -206,12 +245,16 @@ pub fn show_popup_menu<H: PopupMenuHandler>(
         }
 
         let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MenuState<H>;
-        let selected = if !st_ptr.is_null() {
+        let selected = if !cancelled.get() && !st_ptr.is_null() {
             (*st_ptr).selected
         } else {
             None
         };
         let _ = DestroyWindow(hwnd);
+        ACTIVE_MENUS.with_borrow_mut(|menus| menus.retain(|menu| menu.hwnd != hwnd));
+        if cancelled.get() {
+            crate::force_close_window(owner);
+        }
         selected
     }
 }
@@ -276,6 +319,11 @@ unsafe extern "system" fn menu_wnd_proc<H: PopupMenuHandler>(
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
+            LRESULT(0)
+        }
+        WM_CANCELMODE => {
+            state.done = true;
+            state.selected = None;
             LRESULT(0)
         }
         WM_ACTIVATE => {

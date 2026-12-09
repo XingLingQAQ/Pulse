@@ -15,7 +15,7 @@ use windows::Win32::System::Services::{
     SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_SYSTEM_START, SERVICE_WIN32,
     StartServiceW,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 
 use crate::{CoreError, decode_utf16_nul, win32_error};
 
@@ -94,18 +94,19 @@ impl Drop for ScHandle {
     }
 }
 
-fn read_wide_ptr(ptr: *const u16) -> String {
-    if ptr.is_null() {
+fn read_wide_in_buffer(buffer: &[u8], ptr: *const u16) -> String {
+    let Some(offset) = (ptr as usize).checked_sub(buffer.as_ptr() as usize) else {
         return String::new();
-    }
-    let mut len = 0usize;
-    // SAFETY: Win32 service strings are NUL-terminated UTF-16 buffers inside SCM memory.
-    unsafe {
-        while *ptr.add(len) != 0 && len < 4096 {
-            len += 1;
-        }
-        decode_utf16_nul(std::slice::from_raw_parts(ptr, len))
-    }
+    };
+    let Some(bytes) = buffer.get(offset..) else {
+        return String::new();
+    };
+    let wide: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+        .take_while(|&ch| ch != 0)
+        .collect();
+    decode_utf16_nul(&wide)
 }
 
 pub fn list_services() -> Result<Vec<ServiceInfo>, CoreError> {
@@ -173,8 +174,8 @@ pub fn list_services() -> Result<Vec<ServiceInfo>, CoreError> {
                 .cast::<ENUM_SERVICE_STATUS_PROCESSW>()
                 .read_unaligned()
         };
-        let name = read_wide_ptr(entry.lpServiceName.0);
-        let display_name = read_wide_ptr(entry.lpDisplayName.0);
+        let name = read_wide_in_buffer(&buffer, entry.lpServiceName.0);
+        let display_name = read_wide_in_buffer(&buffer, entry.lpDisplayName.0);
         let pid = (entry.ServiceStatusProcess.dwProcessId != 0)
             .then_some(entry.ServiceStatusProcess.dwProcessId);
         let status = ServiceStatus::from_raw(entry.ServiceStatusProcess.dwCurrentState);
@@ -201,6 +202,24 @@ pub fn list_services() -> Result<Vec<ServiceInfo>, CoreError> {
     Ok(services)
 }
 
+fn query_service_buffer(
+    buffer: &mut Vec<u8>,
+    mut query: impl FnMut(&mut [u8], &mut u32) -> windows::core::Result<()>,
+) -> windows::core::Result<&[u8]> {
+    let mut needed = 0;
+    let mut result = query(buffer, &mut needed);
+    if result
+        .as_ref()
+        .is_err_and(|e| e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult())
+        && needed as usize > buffer.len()
+    {
+        buffer.resize(needed as usize, 0);
+        result = query(buffer, &mut needed);
+    }
+    result?;
+    Ok(buffer)
+}
+
 fn query_service_meta(
     scm: SC_HANDLE,
     name: &str,
@@ -214,34 +233,24 @@ fn query_service_meta(
         Err(_) => return (ServiceStartType::Unknown, String::new()),
     };
 
-    let mut needed = 0u32;
-    // SAFETY: querying config into config_buf.
-    let ok = unsafe {
-        QueryServiceConfigW(
-            svc.0,
-            Some(config_buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
-            config_buf.len() as u32,
-            &mut needed,
-        )
-    };
-    if ok.is_err() && needed as usize > config_buf.len() {
-        config_buf.resize(needed as usize, 0);
-        // SAFETY: svc.0 is a live SC_HANDLE and config_buf was resized to needed bytes.
-        let _ = unsafe {
+    let config = query_service_buffer(config_buf, |buffer, needed| {
+        // SAFETY: svc is live; the writable buffer and its byte length agree.
+        unsafe {
             QueryServiceConfigW(
                 svc.0,
-                Some(config_buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
-                config_buf.len() as u32,
-                &mut needed,
+                Some(buffer.as_mut_ptr().cast()),
+                buffer.len() as u32,
+                needed,
             )
-        };
-    }
-
+        }
+    });
     let mut start_type = ServiceStartType::Unknown;
-    if config_buf.len() >= size_of::<QUERY_SERVICE_CONFIGW>() {
-        // SAFETY: config_buf is at least QUERY_SERVICE_CONFIGW bytes.
+    if let Ok(config) = config
+        && config.len() >= size_of::<QUERY_SERVICE_CONFIGW>()
+    {
+        // SAFETY: The successful query returned a complete config header; no alignment is assumed.
         let cfg = unsafe {
-            config_buf
+            config
                 .as_ptr()
                 .cast::<QUERY_SERVICE_CONFIGW>()
                 .read_unaligned()
@@ -270,41 +279,21 @@ fn query_service_meta(
         start_type = ServiceStartType::from_raw(cfg.dwStartType.0, delayed);
     }
 
-    let mut dneed = 0u32;
-    // SAFETY: querying description into desc_buf.
-    let dok = unsafe {
-        QueryServiceConfig2W(
-            svc.0,
-            SERVICE_CONFIG_DESCRIPTION,
-            Some(desc_buf.as_mut_slice()),
-            &mut dneed,
-        )
-    };
-    if dok.is_err() && dneed as usize > desc_buf.len() {
-        desc_buf.resize(dneed as usize, 0);
-        // SAFETY: svc.0 is a live SC_HANDLE and desc_buf was resized to dneed bytes.
-        let _ = unsafe {
-            QueryServiceConfig2W(
-                svc.0,
-                SERVICE_CONFIG_DESCRIPTION,
-                Some(desc_buf.as_mut_slice()),
-                &mut dneed,
-            )
-        };
-    }
-    let description = if desc_buf.len() >= size_of::<SERVICE_DESCRIPTIONW>() {
-        // SAFETY: desc_buf holds SERVICE_DESCRIPTIONW header at offset 0.
+    let description = query_service_buffer(desc_buf, |buffer, needed| {
+        // SAFETY: svc is live; buffer is writable for its full length.
+        unsafe { QueryServiceConfig2W(svc.0, SERVICE_CONFIG_DESCRIPTION, Some(buffer), needed) }
+    });
+    let description = if let Ok(buffer) = description
+        && buffer.len() >= size_of::<SERVICE_DESCRIPTIONW>()
+    {
+        // SAFETY: Only a successful query exposes the complete description header.
         let desc = unsafe {
-            desc_buf
+            buffer
                 .as_ptr()
                 .cast::<SERVICE_DESCRIPTIONW>()
                 .read_unaligned()
         };
-        if desc.lpDescription == PWSTR::null() {
-            String::new()
-        } else {
-            read_wide_ptr(desc.lpDescription.0)
-        }
+        read_wide_in_buffer(buffer, desc.lpDescription.0)
     } else {
         String::new()
     };
@@ -435,6 +424,58 @@ pub fn delete_service(name: &str) -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_queries_never_expose_reused_or_reallocated_buffers() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        let mut buffer = vec![0xff; 8];
+        let mut calls = 0;
+        let result = query_service_buffer(&mut buffer, |_, needed| {
+            calls += 1;
+            *needed = 8192;
+            Err(if calls == 1 {
+                ERROR_INSUFFICIENT_BUFFER
+            } else {
+                ERROR_ACCESS_DENIED
+            }
+            .into())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+        assert_eq!(buffer.len(), 8192);
+
+        let result = query_service_buffer(&mut buffer, |_, _| Err(ERROR_ACCESS_DENIED.into()));
+        assert!(result.is_err());
+        let result = query_service_buffer(&mut buffer, |bytes, _| {
+            bytes.fill(0);
+            Ok(())
+        });
+        assert!(result.unwrap().iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn service_query_retries_only_once_for_a_growing_buffer() {
+        let mut buffer = vec![0; 8];
+        let mut calls = 0;
+        let result = query_service_buffer(&mut buffer, |bytes, needed| {
+            calls += 1;
+            *needed = bytes.len() as u32 + 8;
+            Err(ERROR_INSUFFICIENT_BUFFER.into())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn service_strings_stay_inside_the_current_buffer() {
+        let bytes = [b'A', 0, 0, 0, b'B', 0];
+        assert_eq!(read_wide_in_buffer(&bytes, bytes.as_ptr().cast()), "A");
+        assert!(read_wide_in_buffer(&bytes, std::ptr::null()).is_empty());
+        assert!(read_wide_in_buffer(&bytes, std::ptr::dangling()).is_empty());
+        assert!(
+            read_wide_in_buffer(&bytes, bytes.as_ptr().wrapping_add(bytes.len()).cast()).is_empty()
+        );
+    }
 
     #[test]
     fn service_status_and_start_type_map_correctly() {

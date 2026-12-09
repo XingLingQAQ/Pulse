@@ -8,7 +8,8 @@
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_DATA, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -521,27 +522,30 @@ fn read_reg_sz(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
     };
     // SAFETY: hkey was opened by RegOpenKeyExW.
     let _ = unsafe { RegCloseKey(hkey) };
-    if read.0 != 0 {
+    if read.0 != 0
+        || reg_type != REG_SZ
+        || byte_len == 0
+        || !byte_len.is_multiple_of(2)
+        || byte_len as usize > buf.len() * 2
+    {
         return None;
     }
-    Some(crate::decode_utf16_nul(&buf))
+    Some(crate::decode_utf16_nul(&buf[..byte_len as usize / 2]))
 }
 
-fn detect_controller_driver_for_drive(drive_index: u32) -> String {
+fn detect_controller_driver_for_drive(drive_index: u32) -> Option<String> {
     let idx_str = HSTRING::from(drive_index.to_string());
-    let Some(pnp_id) = read_reg_sz(
+    let pnp_id = read_reg_sz(
         w!("SYSTEM\\CurrentControlSet\\Services\\disk\\Enum"),
         PCWSTR(idx_str.as_ptr()),
-    ) else {
-        return String::new();
-    };
+    )
+    .filter(|id| !id.is_empty())?;
     // Check the disk's own Service and Enum entries, plus known RST services.
     let disk_enum_key = HSTRING::from(format!("SYSTEM\\CurrentControlSet\\Enum\\{pnp_id}"));
-    if let Some(svc) = read_reg_sz(PCWSTR(disk_enum_key.as_ptr()), w!("Service")) {
-        let lower = svc.to_ascii_lowercase();
-        if lower.contains("iastor") {
-            return svc;
-        }
+    let svc =
+        read_reg_sz(PCWSTR(disk_enum_key.as_ptr()), w!("Service")).filter(|svc| !svc.is_empty())?;
+    if svc.to_ascii_lowercase().contains("iastor") {
+        return Some(svc);
     }
     // Check if iaStorVD or iaStorAC has active enumerated controllers in the system.
     for service in ["iaStorVD", "iaStorAC"] {
@@ -552,17 +556,17 @@ fn detect_controller_driver_for_drive(drive_index: u32) -> String {
             && !inst.is_empty()
             && pnp_id.to_ascii_lowercase().contains("raid")
         {
-            return service.to_owned();
+            return Some(service.to_owned());
         }
         // Also check parent PCI/SCSI device if disk PnP ID starts with SCSI\Disk.
         if let Some(parent_id) = read_reg_sz(PCWSTR(disk_enum_key.as_ptr()), w!("ParentIdPrefix"))
             && !parent_id.is_empty()
             && read_reg_sz(PCWSTR(enum_subkey.as_ptr()), w!("0")).is_some()
         {
-            return service.to_owned();
+            return Some(service.to_owned());
         }
     }
-    String::new()
+    Some(svc)
 }
 
 fn open_physical_drive(drive_index: u32, access: u32) -> Result<OwnedHandle, u32> {
@@ -587,13 +591,9 @@ fn open_physical_drive(drive_index: u32, access: u32) -> Result<OwnedHandle, u32
     }
 }
 
-fn query_device_and_adapter_info(handle: HANDLE) -> (String, u32, u32, String, String) {
-    let mut model = String::new();
-    let mut vendor = String::new();
-    let mut product = String::new();
-    let mut dev_bus = 0u32;
-    let mut adapter_bus = 0u32;
+type DeviceInfo = (String, u32, u32, String, String);
 
+fn query_device_and_adapter_info(handle: HANDLE) -> Option<DeviceInfo> {
     let mut query = StoragePropertyQuery {
         property_id: STORAGE_DEVICE_PROPERTY,
         query_type: PROPERTY_STANDARD_QUERY,
@@ -614,16 +614,28 @@ fn query_device_and_adapter_info(handle: HANDLE) -> (String, u32, u32, String, S
             None,
         )
     };
-    if ok.is_ok() && bytes_ret as usize >= size_of::<StorageDeviceDescriptorHeader>() {
+    if ok.is_err()
+        || !(size_of::<StorageDeviceDescriptorHeader>()..=out_buf.len())
+            .contains(&(bytes_ret as usize))
+    {
+        return None;
+    }
+    let (model, dev_bus, vendor, product) = {
         // SAFETY: bytes_ret >= size_of::<StorageDeviceDescriptorHeader>(), reading unaligned header.
         let desc = unsafe {
             std::ptr::read_unaligned(out_buf.as_ptr().cast::<StorageDeviceDescriptorHeader>())
         };
-        dev_bus = desc.bus_type;
-        let valid_len = (bytes_ret as usize).min(out_buf.len());
-        vendor = read_c_str(&out_buf[..valid_len], desc.vendor_id_offset);
-        product = read_c_str(&out_buf[..valid_len], desc.product_id_offset);
-        model = if product.is_empty() {
+        if desc.size < size_of::<StorageDeviceDescriptorHeader>() as u32
+            || desc.size > bytes_ret
+            || desc.version < size_of::<StorageDeviceDescriptorHeader>() as u32
+            || desc.version > bytes_ret
+        {
+            return None;
+        }
+        let valid_len = desc.size as usize;
+        let vendor = read_c_str(&out_buf[..valid_len], desc.vendor_id_offset);
+        let product = read_c_str(&out_buf[..valid_len], desc.product_id_offset);
+        let model = if product.is_empty() {
             vendor.clone()
         } else if vendor.is_empty()
             || product
@@ -634,8 +646,12 @@ fn query_device_and_adapter_info(handle: HANDLE) -> (String, u32, u32, String, S
         } else {
             format!("{vendor} {product}")
         };
-    }
+        (model, desc.bus_type, vendor, product)
+    };
 
+    if is_protected_raid_controller(dev_bus, 0, &vendor, &product, "") {
+        return Some((model, dev_bus, BUS_TYPE_RAID, vendor, product));
+    }
     query.property_id = STORAGE_ADAPTER_PROPERTY;
     let mut adapter_desc = StorageAdapterDescriptor {
         version: 0,
@@ -667,11 +683,15 @@ fn query_device_and_adapter_info(handle: HANDLE) -> (String, u32, u32, String, S
             None,
         )
     };
-    if ok_adapter.is_ok() && bytes_ret as usize >= size_of::<StorageAdapterDescriptor>() {
-        adapter_bus = u32::from(adapter_desc.bus_type);
+    if ok_adapter.is_err()
+        || bytes_ret as usize != size_of::<StorageAdapterDescriptor>()
+        || adapter_desc.size != bytes_ret
+        || adapter_desc.version < size_of::<StorageAdapterDescriptor>() as u32
+    {
+        return None;
     }
-
-    (model, dev_bus, adapter_bus, vendor, product)
+    let adapter_bus = u32::from(adapter_desc.bus_type);
+    Some((model, dev_bus, adapter_bus, vendor, product))
 }
 
 fn query_storage_temperature(handle: HANDLE) -> Option<i32> {
@@ -714,7 +734,21 @@ fn query_storage_temperature(handle: HANDLE) -> Option<i32> {
             None,
         )
     };
-    if ok.is_ok() && out.info_count > 0 {
+    if ok.is_ok() {
+        return parse_temperature_response(&out, bytes_ret);
+    }
+    None
+}
+
+fn parse_temperature_response(
+    out: &StorageTemperatureDataDescriptor,
+    bytes_ret: u32,
+) -> Option<i32> {
+    if bytes_ret as usize == size_of::<StorageTemperatureDataDescriptor>()
+        && out.size == bytes_ret
+        && out.version == size_of::<StorageTemperatureDataDescriptor>() as u32
+        && out.info_count == 1
+    {
         let temp = i32::from(out.temperature_info[0].temperature);
         if (-40..=150).contains(&temp) {
             return Some(temp);
@@ -775,10 +809,7 @@ fn query_nvme_health_ioctl(handle: HANDLE) -> Result<NvmeHealthParsed, u32> {
     if let Err(e) = res {
         return Err(e.code().0 as u32 & 0xFFFF);
     }
-    if out_buf.protocol_specific.protocol_data_length < 512 {
-        return Err(1);
-    }
-    Ok(parse_nvme_health_log(&out_buf.data))
+    parse_nvme_response(&out_buf, bytes_ret).ok_or(ERROR_INVALID_DATA.0)
 }
 
 fn query_predict_failure(handle: HANDLE) -> Option<bool> {
@@ -800,7 +831,8 @@ fn query_predict_failure(handle: HANDLE) -> Option<bool> {
             None,
         )
     };
-    ok.is_ok().then_some(out.predict_failure != 0)
+    ok.ok()?;
+    parse_predict_failure_response(&out, bytes_ret)
 }
 
 fn query_ata_smart_ioctl(handle: HANDLE, drive_index: u32) -> Result<AtaSmartParsed, u32> {
@@ -848,15 +880,117 @@ fn query_ata_smart_ioctl(handle: HANDLE, drive_index: u32) -> Result<AtaSmartPar
     if let Err(e) = res {
         return Err(e.code().0 as u32 & 0xFFFF);
     }
-    Ok(parse_ata_smart_attributes(&out_params.b_buffer))
+    parse_ata_response(&out_params, bytes_ret).ok_or(ERROR_INVALID_DATA.0)
+}
+
+fn parse_nvme_response(
+    out: &StorageProtocolDataDescriptor,
+    bytes_ret: u32,
+) -> Option<NvmeHealthParsed> {
+    let header_len = std::mem::offset_of!(StorageProtocolDataDescriptor, data);
+    let returned = bytes_ret as usize;
+    let protocol = &out.protocol_specific;
+    if !(header_len..=size_of::<StorageProtocolDataDescriptor>()).contains(&returned)
+        || out.version as usize != header_len
+        || out.size as usize != header_len
+        || protocol.protocol_type != PROTOCOL_TYPE_NVME
+        || protocol.data_type != NVME_DATA_TYPE_LOG_PAGE
+        || protocol.protocol_data_offset < size_of::<StorageProtocolSpecificData>() as u32
+        || protocol.protocol_data_length < 512
+    {
+        return None;
+    }
+    let start = std::mem::offset_of!(StorageProtocolDataDescriptor, protocol_specific)
+        .checked_add(protocol.protocol_data_offset as usize)?;
+    let end = start.checked_add(protocol.protocol_data_length as usize)?;
+    if end > returned {
+        return None;
+    }
+    let data_start = start.checked_sub(header_len)?;
+    let log: &[u8; 512] = out
+        .data
+        .get(data_start..data_start.checked_add(512)?)?
+        .try_into()
+        .ok()?;
+    if log.iter().all(|&byte| byte == 0) {
+        return None;
+    }
+    Some(parse_nvme_health_log(log))
+}
+
+fn parse_ata_response(out: &SendCmdOutParams, bytes_ret: u32) -> Option<AtaSmartParsed> {
+    if bytes_ret as usize != size_of::<SendCmdOutParams>()
+        || out.c_buffer_size != 512
+        || out.driver_status.b_driver_error != 0
+        || out.driver_status.b_ide_error != 0
+        || out.b_buffer.iter().all(|&byte| byte == 0)
+    {
+        return None;
+    }
+    Some(parse_ata_smart_attributes(&out.b_buffer))
+}
+
+fn parse_predict_failure_response(out: &StoragePredictFailure, bytes_ret: u32) -> Option<bool> {
+    (bytes_ret as usize == size_of::<StoragePredictFailure>()).then_some(out.predict_failure != 0)
 }
 
 /// Performs an on-demand single-shot S.M.A.R.T. / NVMe health query for `\\.\PhysicalDrive{drive_index}`.
 pub fn query_disk_smart_health(drive_index: u32) -> DiskSmartHealth {
+    query_disk_smart_health_with(drive_index, &WindowsSmartIo)
+}
+
+trait SmartIo {
+    type Handle;
+    fn open(&self, drive: u32, access: u32) -> Result<Self::Handle, u32>;
+    fn power_on(&self, handle: &Self::Handle) -> Option<bool>;
+    fn device_info(&self, handle: &Self::Handle) -> Option<DeviceInfo>;
+    fn controller_driver(&self, drive: u32) -> Option<String>;
+    fn temperature(&self, handle: &Self::Handle) -> Option<i32>;
+    fn nvme(&self, handle: &Self::Handle) -> Result<NvmeHealthParsed, u32>;
+    fn predict_failure(&self, handle: &Self::Handle) -> Option<bool>;
+    fn ata(&self, handle: &Self::Handle, drive: u32) -> Result<AtaSmartParsed, u32>;
+}
+
+struct WindowsSmartIo;
+
+impl SmartIo for WindowsSmartIo {
+    type Handle = OwnedHandle;
+
+    fn open(&self, drive: u32, access: u32) -> Result<OwnedHandle, u32> {
+        open_physical_drive(drive, access)
+    }
+    fn power_on(&self, handle: &OwnedHandle) -> Option<bool> {
+        let mut is_on = BOOL(0);
+        // SAFETY: handle is live and is_on is writable for the synchronous power query.
+        unsafe { GetDevicePowerState(handle.0, &mut is_on) }
+            .as_bool()
+            .then_some(is_on.as_bool())
+    }
+    fn device_info(&self, handle: &OwnedHandle) -> Option<DeviceInfo> {
+        query_device_and_adapter_info(handle.0)
+    }
+    fn controller_driver(&self, drive: u32) -> Option<String> {
+        detect_controller_driver_for_drive(drive)
+    }
+    fn temperature(&self, handle: &OwnedHandle) -> Option<i32> {
+        query_storage_temperature(handle.0)
+    }
+    fn nvme(&self, handle: &OwnedHandle) -> Result<NvmeHealthParsed, u32> {
+        query_nvme_health_ioctl(handle.0)
+    }
+    fn predict_failure(&self, handle: &OwnedHandle) -> Option<bool> {
+        query_predict_failure(handle.0)
+    }
+    fn ata(&self, handle: &OwnedHandle, drive: u32) -> Result<AtaSmartParsed, u32> {
+        query_ata_smart_ioctl(handle.0, drive)
+    }
+}
+
+fn query_disk_smart_health_with(drive_index: u32, io: &impl SmartIo) -> DiskSmartHealth {
     let default_model = format!("物理磁盘 {drive_index}");
 
     // Open with zero access first to check power state and basic descriptors without waking sleeping drives.
-    let meta_handle = match open_physical_drive(drive_index, 0) {
+    let meta_handle = match io.open(drive_index, 0) {
         Ok(h) => h,
         Err(err) if err == ERROR_ACCESS_DENIED.0 => {
             return DiskSmartHealth {
@@ -884,10 +1018,16 @@ pub fn query_disk_smart_health(drive_index: u32) -> DiskSmartHealth {
         }
     };
 
-    // Sleep protection: check GetDevicePowerState before any health/temperature IOCTL.
-    let mut is_on = BOOL(1);
-    // SAFETY: meta_handle is a valid open device handle and is_on is a stack BOOL.
-    if unsafe { GetDevicePowerState(meta_handle.0, &mut is_on) }.as_bool() && !is_on.as_bool() {
+    let power_on = io.power_on(&meta_handle);
+    if power_on.is_none() {
+        return DiskSmartHealth::unavailable(
+            drive_index,
+            default_model,
+            DiskBusProtocol::Unknown,
+            "无法确认磁盘电源状态，已跳过查询",
+        );
+    }
+    if power_on == Some(false) {
         return DiskSmartHealth {
             drive_index,
             model: default_model,
@@ -904,15 +1044,49 @@ pub fn query_disk_smart_health(drive_index: u32) -> DiskSmartHealth {
         };
     }
 
-    let (raw_model, dev_bus, adapter_bus, vendor, product) =
-        query_device_and_adapter_info(meta_handle.0);
+    let Some(controller_driver) = io.controller_driver(drive_index) else {
+        return DiskSmartHealth::unavailable(
+            drive_index,
+            default_model,
+            DiskBusProtocol::Unknown,
+            "无法确认磁盘控制器，已跳过查询",
+        );
+    };
+    if is_protected_raid_controller(0, 0, "", "", &controller_driver) {
+        let mut health = DiskSmartHealth::unavailable(
+            drive_index,
+            default_model,
+            DiskBusProtocol::Unknown,
+            "已跳过此磁盘的健康查询，以保护设备",
+        );
+        health.status = SmartHealthStatus::ProtectedSkipped;
+        return health;
+    }
+    let Some((raw_model, dev_bus, adapter_bus, vendor, product)) = io.device_info(&meta_handle)
+    else {
+        return DiskSmartHealth::unavailable(
+            drive_index,
+            default_model,
+            DiskBusProtocol::Unknown,
+            "无法确认磁盘控制器，已跳过查询",
+        );
+    };
     let model = if raw_model.is_empty() {
         default_model
     } else {
         raw_model
     };
     let protocol = DiskBusProtocol::from_bus_type(dev_bus);
-    let controller_driver = detect_controller_driver_for_drive(drive_index);
+    if protocol == DiskBusProtocol::Unknown
+        || DiskBusProtocol::from_bus_type(adapter_bus) == DiskBusProtocol::Unknown
+    {
+        return DiskSmartHealth::unavailable(
+            drive_index,
+            model,
+            protocol,
+            "无法确认磁盘控制器，已跳过查询",
+        );
+    }
 
     // BSOD protection: skip low-level SMART / NVMe health IOCTLs behind Intel RST / VMD / RAID.
     if is_protected_raid_controller(dev_bus, adapter_bus, &vendor, &product, &controller_driver) {
@@ -935,7 +1109,7 @@ pub fn query_disk_smart_health(drive_index: u32) -> DiskSmartHealth {
     drop(meta_handle);
 
     // Open with read/write access for StorageDeviceProtocolSpecificProperty / SMART_RCV_DRIVE_DATA.
-    let io_handle = match open_physical_drive(drive_index, GENERIC_READ.0 | GENERIC_WRITE.0) {
+    let io_handle = match io.open(drive_index, GENERIC_READ.0 | GENERIC_WRITE.0) {
         Ok(h) => h,
         Err(err) if err == ERROR_ACCESS_DENIED.0 => {
             return DiskSmartHealth {
@@ -963,10 +1137,18 @@ pub fn query_disk_smart_health(drive_index: u32) -> DiskSmartHealth {
         }
     };
 
-    let fallback_temp = query_storage_temperature(io_handle.0);
+    if io.power_on(&io_handle) != Some(true) {
+        return DiskSmartHealth::unavailable(
+            drive_index,
+            model,
+            protocol,
+            "无法确认磁盘处于工作状态，已跳过查询",
+        );
+    }
+    let fallback_temp = io.temperature(&io_handle);
 
     if protocol == DiskBusProtocol::Nvme {
-        match query_nvme_health_ioctl(io_handle.0) {
+        match io.nvme(&io_handle) {
             Ok(nvme) => {
                 let status = if nvme.critical_warning != 0 || nvme.remaining_life_percent <= 5 {
                     SmartHealthStatus::Critical
@@ -1013,8 +1195,8 @@ pub fn query_disk_smart_health(drive_index: u32) -> DiskSmartHealth {
         }
     }
 
-    let predict_fail = query_predict_failure(io_handle.0);
-    if let Ok(ata) = query_ata_smart_ioctl(io_handle.0, drive_index) {
+    let predict_fail = io.predict_failure(&io_handle);
+    if let Ok(ata) = io.ata(&io_handle, drive_index) {
         let status = if predict_fail == Some(true) || ata.remaining_life_percent == Some(0) {
             SmartHealthStatus::Critical
         } else if ata.media_errors.unwrap_or(0) > 0
@@ -1041,10 +1223,10 @@ pub fn query_disk_smart_health(drive_index: u32) -> DiskSmartHealth {
     }
 
     if fallback_temp.is_some() || predict_fail.is_some() {
-        let status = if predict_fail == Some(true) {
-            SmartHealthStatus::Critical
-        } else {
-            SmartHealthStatus::Healthy
+        let status = match predict_fail {
+            Some(true) => SmartHealthStatus::Critical,
+            Some(false) => SmartHealthStatus::Healthy,
+            None => SmartHealthStatus::Unavailable,
         };
         return DiskSmartHealth {
             drive_index,
@@ -1073,6 +1255,219 @@ pub fn query_disk_smart_health(drive_index: u32) -> DiskSmartHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct MockIo {
+        calls: std::cell::RefCell<Vec<&'static str>>,
+        power: Option<bool>,
+        driver: Option<&'static str>,
+        bus: Option<u32>,
+    }
+
+    impl Default for MockIo {
+        fn default() -> Self {
+            Self {
+                calls: Default::default(),
+                power: Some(true),
+                driver: Some("disk"),
+                bus: Some(BUS_TYPE_SATA),
+            }
+        }
+    }
+
+    impl SmartIo for MockIo {
+        type Handle = ();
+        fn open(&self, _: u32, access: u32) -> Result<(), u32> {
+            self.calls.borrow_mut().push(if access == 0 {
+                "open-meta"
+            } else {
+                "open-data"
+            });
+            Ok(())
+        }
+        fn power_on(&self, _: &()) -> Option<bool> {
+            self.calls.borrow_mut().push("power");
+            self.power
+        }
+        fn device_info(&self, _: &()) -> Option<DeviceInfo> {
+            self.calls.borrow_mut().push("descriptors");
+            self.bus
+                .map(|bus| (String::new(), bus, bus, String::new(), String::new()))
+        }
+        fn controller_driver(&self, _: u32) -> Option<String> {
+            self.calls.borrow_mut().push("controller");
+            self.driver.map(str::to_owned)
+        }
+        fn temperature(&self, _: &()) -> Option<i32> {
+            self.calls.borrow_mut().push("temperature");
+            Some(30)
+        }
+        fn nvme(&self, _: &()) -> Result<NvmeHealthParsed, u32> {
+            self.calls.borrow_mut().push("nvme");
+            Err(ERROR_INVALID_DATA.0)
+        }
+        fn predict_failure(&self, _: &()) -> Option<bool> {
+            self.calls.borrow_mut().push("predict");
+            None
+        }
+        fn ata(&self, _: &(), _: u32) -> Result<AtaSmartParsed, u32> {
+            self.calls.borrow_mut().push("ata");
+            Err(ERROR_INVALID_DATA.0)
+        }
+    }
+
+    #[test]
+    fn sleeping_and_unknown_power_issue_no_ioctl() {
+        for (power, status) in [
+            (Some(false), SmartHealthStatus::Sleeping),
+            (None, SmartHealthStatus::Unavailable),
+        ] {
+            let io = MockIo {
+                power,
+                ..Default::default()
+            };
+            assert_eq!(query_disk_smart_health_with(0, &io).status, status);
+            assert_eq!(*io.calls.borrow(), ["open-meta", "power"]);
+        }
+    }
+
+    #[test]
+    fn protected_or_unknown_controller_stops_before_device_ioctl() {
+        for (driver, status) in [
+            (Some("iaStorVD"), SmartHealthStatus::ProtectedSkipped),
+            (None, SmartHealthStatus::Unavailable),
+        ] {
+            let io = MockIo {
+                driver,
+                ..Default::default()
+            };
+            assert_eq!(query_disk_smart_health_with(0, &io).status, status);
+            assert_eq!(*io.calls.borrow(), ["open-meta", "power", "controller"]);
+        }
+    }
+
+    #[test]
+    fn raid_or_failed_descriptors_issue_no_health_ioctl() {
+        for (bus, status) in [
+            (Some(BUS_TYPE_RAID), SmartHealthStatus::ProtectedSkipped),
+            (Some(0), SmartHealthStatus::Unavailable),
+            (None, SmartHealthStatus::Unavailable),
+        ] {
+            let io = MockIo {
+                bus,
+                ..Default::default()
+            };
+            assert_eq!(query_disk_smart_health_with(0, &io).status, status);
+            assert_eq!(
+                *io.calls.borrow(),
+                ["open-meta", "power", "controller", "descriptors"]
+            );
+        }
+    }
+
+    #[test]
+    fn temperature_alone_is_not_evidence_of_health() {
+        let io = MockIo::default();
+        let health = query_disk_smart_health_with(0, &io);
+        assert_eq!(health.status, SmartHealthStatus::Unavailable);
+        assert_eq!(health.temperature_celsius, Some(30));
+        assert_eq!(
+            *io.calls.borrow(),
+            [
+                "open-meta",
+                "power",
+                "controller",
+                "descriptors",
+                "open-data",
+                "power",
+                "temperature",
+                "predict",
+                "ata"
+            ]
+        );
+    }
+
+    #[test]
+    fn nvme_response_checks_returned_range_and_relative_offset() {
+        // SAFETY: This ABI struct contains only integer fields and byte arrays, all valid at zero.
+        let mut out: StorageProtocolDataDescriptor = unsafe { std::mem::zeroed() };
+        let size = size_of::<StorageProtocolDataDescriptor>() as u32;
+        let header = std::mem::offset_of!(StorageProtocolDataDescriptor, data) as u32;
+        out.version = header;
+        out.size = header;
+        out.protocol_specific.protocol_type = PROTOCOL_TYPE_NVME;
+        out.protocol_specific.data_type = NVME_DATA_TYPE_LOG_PAGE;
+        out.protocol_specific.protocol_data_offset =
+            size_of::<StorageProtocolSpecificData>() as u32;
+        out.protocol_specific.protocol_data_length = 512;
+        assert!(parse_nvme_response(&out, size).is_none());
+        out.data[3] = 100;
+        assert!(parse_nvme_response(&out, size).is_some());
+        for returned in [0, header - 1, size - 1, size + 1] {
+            assert!(parse_nvme_response(&out, returned).is_none());
+        }
+        for offset in [0, 39, 41, u32::MAX] {
+            out.protocol_specific.protocol_data_offset = offset;
+            assert!(parse_nvme_response(&out, size).is_none());
+        }
+        out.protocol_specific.protocol_data_offset = 40;
+        for length in [0, 511, 513, u32::MAX] {
+            out.protocol_specific.protocol_data_length = length;
+            assert!(parse_nvme_response(&out, size).is_none());
+        }
+    }
+
+    #[test]
+    fn ata_response_rejects_short_zero_and_driver_error_data() {
+        // SAFETY: Packed ATA output contains only integer fields and byte arrays.
+        let mut out: SendCmdOutParams = unsafe { std::mem::zeroed() };
+        let size = size_of::<SendCmdOutParams>() as u32;
+        out.c_buffer_size = 512;
+        assert!(parse_ata_response(&out, size).is_none());
+        out.b_buffer[0] = 1;
+        out.b_buffer[2] = 0x09;
+        assert!(parse_ata_response(&out, size).is_some());
+        for returned in [0, size - 1, size + 1] {
+            assert!(parse_ata_response(&out, returned).is_none());
+        }
+        out.c_buffer_size = 0;
+        assert!(parse_ata_response(&out, size).is_none());
+        out.c_buffer_size = 512;
+        out.driver_status.b_driver_error = 1;
+        assert!(parse_ata_response(&out, size).is_none());
+        out.driver_status.b_driver_error = 0;
+        out.driver_status.b_ide_error = 1;
+        assert!(parse_ata_response(&out, size).is_none());
+    }
+
+    #[test]
+    fn temperature_and_prediction_require_complete_responses() {
+        // SAFETY: Both descriptors contain only integer fields and arrays valid at zero.
+        let mut temp: StorageTemperatureDataDescriptor = unsafe { std::mem::zeroed() };
+        let size = size_of::<StorageTemperatureDataDescriptor>() as u32;
+        temp.version = size;
+        temp.size = size;
+        temp.info_count = 1;
+        temp.temperature_info[0].temperature = 30;
+        assert_eq!(parse_temperature_response(&temp, size), Some(30));
+        assert_eq!(parse_temperature_response(&temp, size - 1), None);
+        assert_eq!(parse_temperature_response(&temp, 0), None);
+        temp.size = size + 1;
+        assert_eq!(parse_temperature_response(&temp, size), None);
+        temp.size = size;
+        temp.info_count = 0;
+        assert_eq!(parse_temperature_response(&temp, size), None);
+        let prediction = StoragePredictFailure {
+            predict_failure: 0,
+            vendor_specific: [0; 512],
+        };
+        let size = size_of::<StoragePredictFailure>() as u32;
+        assert_eq!(
+            parse_predict_failure_response(&prediction, size),
+            Some(false)
+        );
+        assert_eq!(parse_predict_failure_response(&prediction, size - 1), None);
+        assert_eq!(parse_predict_failure_response(&prediction, 0), None);
+    }
 
     #[test]
     fn parses_nvme_health_log_512_byte_buffer() {

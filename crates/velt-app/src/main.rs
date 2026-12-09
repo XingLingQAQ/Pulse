@@ -766,6 +766,7 @@ enum Maintenance {
     Snapshot(Arc<velt_core::SystemSnapshot>, Arc<[WatchdogRule]>),
     History(u64),
     Rules(Vec<WatchdogRule>),
+    Shutdown,
 }
 
 enum MaintenanceResult {
@@ -808,6 +809,7 @@ struct VeltApp {
     detail_request: Option<(u32, i64, DrawerTab, u64)>,
     detail_in_flight: bool,
     maintenance: Option<mpsc::Sender<Maintenance>>,
+    maintenance_thread: Option<std::thread::JoinHandle<()>>,
     maintenance_ready: mpsc::Receiver<MaintenanceResult>,
     maintenance_output: Option<mpsc::Sender<MaintenanceResult>>,
     rules: Arc<[WatchdogRule]>,
@@ -842,6 +844,17 @@ struct VeltApp {
     update_rx: mpsc::Receiver<UpdateWorkerMsg>,
     update_in_flight: bool,
     update_toast_shown: bool,
+}
+
+impl Drop for VeltApp {
+    fn drop(&mut self) {
+        if let Some(tx) = self.maintenance.take() {
+            let _ = tx.send(Maintenance::Shutdown);
+        }
+        if let Some(handle) = self.maintenance_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl VeltApp {
@@ -1033,6 +1046,10 @@ impl VeltApp {
                 let mut history_page = None;
                 while let Ok(command) = rx.recv() {
                     match command {
+                        Maintenance::Shutdown => {
+                            history.save();
+                            break;
+                        }
                         Maintenance::Rules(rules) => {
                             let _ = save_rules(&rules);
                         }
@@ -1095,8 +1112,9 @@ impl VeltApp {
                     }
                 }
             });
-        if spawned.is_ok() {
+        if let Ok(handle) = spawned {
             self.maintenance = Some(tx);
+            self.maintenance_thread = Some(handle);
         }
         self.pill_shared.borrow_mut().maintenance = self.maintenance.clone();
         if (self.tab_worker.is_none()
@@ -1133,6 +1151,7 @@ impl VeltApp {
             detail_in_flight: false,
             maintenance: None,
             maintenance_ready,
+            maintenance_thread: None,
             maintenance_output: Some(maintenance_output),
             rules: Arc::from([]),
             wait_worker: None,
@@ -1542,7 +1561,7 @@ impl VeltApp {
             .and_then(|d| parse_physical_drive_index(&d.instance))
             .unwrap_or(0);
         if let Some(ui) = &mut self.ui {
-            ui.disk_smart_loading = true;
+            ui.disk_smart_loading = self.smart_worker.is_some();
         }
         if let Some(worker) = &self.smart_worker {
             worker.request(drive_index);
@@ -4082,6 +4101,41 @@ mod tests {
         ready.recv_timeout(Duration::from_secs(2))?;
         app.on_snapshot_ready(HWND::default());
         assert!(!app.detail_in_flight);
+        Ok(())
+    }
+
+    #[test]
+    fn app_drop_drains_queued_rules_and_joins_maintenance() {
+        let mut app = VeltApp::new(None, None, None);
+        let (tx, rx) = mpsc::channel();
+        let (done, completed) = mpsc::channel();
+        app.pill_shared.borrow_mut().maintenance = Some(tx.clone());
+        app.maintenance = Some(tx.clone());
+        app.maintenance_thread = Some(std::thread::spawn(move || {
+            let mut writes = 0;
+            while let Ok(command) = rx.recv() {
+                match command {
+                    Maintenance::Rules(_) => writes += 1,
+                    Maintenance::Shutdown => break,
+                    _ => {}
+                }
+            }
+            done.send(writes).unwrap();
+        }));
+        tx.send(Maintenance::Rules(Vec::new())).unwrap();
+        tx.send(Maintenance::Rules(Vec::new())).unwrap();
+        drop(app);
+        assert_eq!(completed.try_recv().unwrap(), 2);
+    }
+
+    #[test]
+    fn missing_smart_worker_clears_loading() -> windows::core::Result<()> {
+        let mut app = VeltApp::new(None, None, None);
+        let mut ui = VeltUi::new(96)?;
+        ui.disk_smart_loading = true;
+        app.ui = Some(ui);
+        app.request_disk_smart();
+        assert!(app.ui.as_ref().is_some_and(|ui| !ui.disk_smart_loading));
         Ok(())
     }
 

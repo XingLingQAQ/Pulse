@@ -8,6 +8,31 @@ use crate::{ProcessGroup, SystemCollector};
 
 use super::*;
 
+#[test]
+fn minidump_paths_are_unique_for_concurrent_requests() {
+    let workers: Vec<_> = (0..32)
+        .map(|_| thread::spawn(|| default_minidump_path("test.exe", 42)))
+        .collect();
+    let paths: HashSet<_> = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect();
+    assert_eq!(paths.len(), 32);
+}
+
+#[test]
+fn minidump_never_truncates_an_existing_file() -> Result<(), Box<dyn std::error::Error>> {
+    let path = default_minidump_path("no-overwrite", std::process::id());
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(&path, b"existing dump")?;
+    let result = write_minidump(std::process::id(), &path);
+    let contents = std::fs::read(&path)?;
+    std::fs::remove_file(path)?;
+    assert!(result.is_err());
+    assert_eq!(contents, b"existing dump");
+    Ok(())
+}
+
 struct TestChild(Child);
 
 impl TestChild {

@@ -8,6 +8,7 @@ mod painter;
 mod payload;
 mod ui;
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -28,8 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HTCAPTION,
     HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW,
-    LoadImageW, MSG, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
+    LoadImageW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE, WM_CREATE,
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_MINIMIZEBOX, WS_POPUP,
@@ -41,7 +42,9 @@ use crate::config::parse_args;
 use crate::painter::SetupPainter;
 use crate::ui::{HitId, SetupUi, TITLEBAR_H, WIN_H, WIN_W, WM_APP_PROGRESS, WM_APP_WORK_DONE};
 
-struct WindowState {
+type WindowState = RefCell<WindowData>;
+
+struct WindowData {
     ui: SetupUi,
     painter: SetupPainter,
     dpi: u32,
@@ -75,7 +78,7 @@ fn main() {
 
         let painter = SetupPainter::new(dpi).expect("SetupPainter::new");
         let ui = SetupUi::new(cli.uninstall, cli.install_dir);
-        let state = Box::into_raw(Box::new(WindowState { ui, painter, dpi }));
+        let state = Box::new(RefCell::new(WindowData { ui, painter, dpi }));
 
         let icon = LoadImageW(
             Some(hinstance.into()),
@@ -108,7 +111,7 @@ fn main() {
         let x = ((screen_w - phys_w) / 2).max(0);
         let y = ((screen_h - phys_h) / 2).max(0);
 
-        let title = if (*state).ui.is_uninstall_title() {
+        let title = if state.borrow().ui.is_uninstall_title() {
             w!("Velt 卸载程序")
         } else {
             w!("Velt 安装程序")
@@ -126,7 +129,7 @@ fn main() {
             None,
             None,
             Some(hinstance.into()),
-            Some(state.cast::<c_void>()),
+            Some((&*state as *const WindowState).cast::<c_void>()),
         )
         .expect("CreateWindowExW");
 
@@ -160,6 +163,7 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        state.borrow_mut().ui.on_destroy();
     }
 }
 
@@ -176,7 +180,7 @@ unsafe extern "system" fn wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
             let actual_dpi = GetDpiForWindow(hwnd);
             if actual_dpi >= 96 && !cs.lpCreateParams.is_null() {
-                let state = &mut *(cs.lpCreateParams as *mut WindowState);
+                let mut state = (*(cs.lpCreateParams as *const WindowState)).borrow_mut();
                 state.dpi = actual_dpi;
                 state.painter.set_dpi(actual_dpi);
             }
@@ -190,8 +194,40 @@ unsafe extern "system" fn wnd_proc(
         // SAFETY: GWLP_USERDATA is null before WM_CREATE / after WM_DESTROY; forward to DefWindowProcW.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    // SAFETY: ptr was stored by Box::into_raw in WM_CREATE and is only accessed on the UI thread until WM_DESTROY.
-    let state = unsafe { &mut *ptr };
+    // SAFETY: ptr is live on the UI thread; RefCell guards reentrant state access.
+    let state_cell = unsafe { &*ptr };
+    if msg == WM_CLOSE {
+        if state_cell.try_borrow_mut().is_err() {
+            // SAFETY: Defer destruction until the current UI borrow returns to the message loop.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        } else {
+            // SAFETY: No UI borrow survives destruction of the owned window.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_DESTROY {
+        // SAFETY: main retains the box until all modal and outer message loops return.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            PostQuitMessage(0);
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_LBUTTONUP {
+        // SAFETY: ReleaseCapture may dispatch messages; no UI borrow is held yet.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+    let Ok(mut state_guard) = state_cell.try_borrow_mut() else {
+        return LRESULT(0);
+    };
+    let state = &mut *state_guard;
 
     match msg {
         WM_NCCALCSIZE => LRESULT(0),
@@ -258,16 +294,23 @@ unsafe extern "system" fn wnd_proc(
             let y = dip_y(lparam, state.dpi);
             let released_over = state.ui.hit_test(x, y);
             let pressed = state.ui.pressed.take();
-            // SAFETY: Releases mouse capture started in WM_LBUTTONDOWN.
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-            if let Some(hit) = pressed {
-                if Some(hit) == released_over {
-                    state.ui.on_click(hwnd, hit);
-                }
+            let browse = if let Some(hit) = pressed {
+                Some(hit) == released_over && state.ui.on_click(hwnd, hit)
             } else {
                 state.ui.path_focused = false;
+                false
+            };
+            drop(state_guard);
+            if browse && let Some(dir) = ops::pick_folder_dialog(hwnd) {
+                // SAFETY: Re-fetch after the modal loop; WM_DESTROY may have detached the state.
+                let current =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState };
+                // SAFETY: A non-null current pointer is owned by this live window on the UI thread.
+                if let Some(cell) = unsafe { current.as_ref() }
+                    && let Ok(mut state) = cell.try_borrow_mut()
+                {
+                    state.ui.set_install_dir(&dir);
+                }
             }
             invalidate(hwnd);
             LRESULT(0)
@@ -317,23 +360,6 @@ unsafe extern "system" fn wnd_proc(
                 BeginPaint(hwnd, &mut ps);
                 state.painter.draw(hwnd, |ctx| state.ui.render(ctx));
                 let _ = EndPaint(hwnd, &ps);
-            }
-            LRESULT(0)
-        }
-        WM_CLOSE => {
-            // SAFETY: Destroys the window on user close.
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            state.ui.on_destroy();
-            // SAFETY: Reclaims WindowState allocated in main() and exits message loop.
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(ptr));
-                PostQuitMessage(0);
             }
             LRESULT(0)
         }

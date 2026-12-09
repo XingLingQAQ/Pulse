@@ -248,6 +248,7 @@ pub fn is_installed_at(install_dir: &str) -> bool {
     Path::new(&dir).join("velt.exe").is_file()
 }
 
+/// Runs a modal message loop; the caller must release all window-state borrows first.
 pub fn pick_folder_dialog(hwnd: HWND) -> Option<String> {
     // SAFETY: Standard STA COM FileOpenDialog with FOS_PICKFOLDERS; paired CoUninitialize on exit.
     unsafe {

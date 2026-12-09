@@ -3,6 +3,40 @@ use std::mem::offset_of;
 use super::*;
 
 #[test]
+fn file_probe_slots_stay_reserved_after_caller_timeout() {
+    let active = std::sync::Arc::new(AtomicUsize::new(0));
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let worker_active = active.clone();
+    let worker = thread::spawn(move || {
+        let permits: Vec<_> = (0..MAX_FILE_PROBE_WORKERS)
+            .map(|_| FileProbePermit::acquire(&worker_active).unwrap())
+            .collect();
+        ready_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        drop(permits);
+    });
+    ready_rx.recv().unwrap();
+    for _ in 0..100 {
+        assert!(FileProbePermit::acquire(&active).is_none());
+    }
+    assert_eq!(active.load(Ordering::Acquire), MAX_FILE_PROBE_WORKERS);
+    release_tx.send(()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    assert!(FileProbePermit::acquire(&active).is_some());
+}
+
+#[test]
+fn dropping_unstarted_file_probe_releases_slot() {
+    let active = AtomicUsize::new(0);
+    let permit = FileProbePermit::acquire(&active).unwrap();
+    let unstarted = move || drop(permit);
+    drop(unstarted);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+}
+
+#[test]
 fn command_line_checks_pointer_and_utf16_bounds() {
     let mut bytes = vec![0; 24];
     bytes[..2].copy_from_slice(&6u16.to_ne_bytes());

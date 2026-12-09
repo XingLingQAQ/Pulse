@@ -3,7 +3,8 @@ use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{
     ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, FILETIME, FreeLibrary, HANDLE, HMODULE, HWND,
@@ -18,7 +19,9 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, EnumProcessModulesEx, GetModuleBaseNameW, GetModuleFileNameExW,
     GetModuleInformation, LIST_MODULES_ALL, MODULEINFO,
@@ -411,13 +414,16 @@ struct OwnedLibrary(HMODULE);
 impl Drop for OwnedLibrary {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
-            // SAFETY: self.0 was loaded via LoadLibraryW and is freed once.
+            // SAFETY: self.0 was loaded via LoadLibraryExW and is freed once.
             unsafe {
                 let _ = FreeLibrary(self.0);
             }
         }
     }
 }
+
+static MINIDUMP_LOCK: Mutex<()> = Mutex::new(());
+static MINIDUMP_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 pub fn default_minidump_path(name: &str, pid: u32) -> PathBuf {
     let dir = std::env::temp_dir().join("Velt").join("dumps");
@@ -434,7 +440,9 @@ pub fn default_minidump_path(name: &str, pid: u32) -> PathBuf {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    dir.join(format!("{clean}_{pid}_{ts}.dmp"))
+    let sequence = MINIDUMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let writer = std::process::id();
+    dir.join(format!("{clean}_{pid}_{ts}_{writer}_{sequence}.dmp"))
 }
 
 pub fn write_minidump(pid: u32, output_path: &Path) -> Result<(), CoreError> {
@@ -445,11 +453,15 @@ pub fn write_minidump(pid: u32, output_path: &Path) -> Result<(), CoreError> {
         let _ = std::fs::create_dir_all(parent);
     }
     let process = open_process(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
-    let file = std::fs::File::create(output_path)
+    let _guard = MINIDUMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = std::fs::File::create_new(output_path)
         .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(5) as u32))?;
 
-    // SAFETY: LoadLibraryW loads standard Windows dbghelp.dll dynamically.
-    let lib = OwnedLibrary(unsafe { LoadLibraryW(w!("dbghelp.dll")) }.map_err(win32_error)?);
+    // SAFETY: Only System32 is searched; the module remains loaded through dump_fn.
+    let lib = OwnedLibrary(
+        unsafe { LoadLibraryExW(w!("dbghelp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+            .map_err(win32_error)?,
+    );
     // SAFETY: resolving MiniDumpWriteDump from loaded dbghelp.dll.
     let proc =
         unsafe { GetProcAddress(lib.0, s!("MiniDumpWriteDump")) }.ok_or(CoreError::NotFound)?;

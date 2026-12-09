@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -687,10 +688,42 @@ impl FileProbeBudget {
     }
 }
 
+const MAX_FILE_PROBE_WORKERS: usize = 4;
+static FILE_PROBE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct FileProbePermit<'a>(&'a AtomicUsize);
+
+impl<'a> FileProbePermit<'a> {
+    fn acquire(active: &'a AtomicUsize) -> Option<Self> {
+        let mut count = active.load(Ordering::Acquire);
+        while count < MAX_FILE_PROBE_WORKERS {
+            match active.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(active)),
+                Err(current) => count = current,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for FileProbePermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 fn resolve_disk_file_handle_path(source_proc: HANDLE, remote_handle: usize) -> FileProbeResult {
     if remote_handle == 0 {
         return FileProbeResult::NotDisk;
     }
+    let Some(permit) = FileProbePermit::acquire(&FILE_PROBE_WORKERS) else {
+        return FileProbeResult::TimedOut;
+    };
     let mut dup = HANDLE::default();
     // SAFETY: GetCurrentProcess returns a pseudo-handle; dup receives a newly duplicated handle.
     let current_proc = unsafe { GetCurrentProcess() };
@@ -718,24 +751,31 @@ fn resolve_disk_file_handle_path(source_proc: HANDLE, remote_handle: usize) -> F
         return FileProbeResult::NotDisk;
     }
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = [0u16; 1024];
-        // SAFETY: owned_dup stays alive inside this worker thread for the duration of GetFinalPathNameByHandleW.
-        let len = unsafe {
-            GetFinalPathNameByHandleW(
-                HANDLE(owned_dup.as_raw_handle()),
-                &mut buf,
-                FILE_NAME_NORMALIZED,
-            )
-        } as usize;
-        let path = if len > 0 && len < buf.len() {
-            let raw = crate::decode_utf16_nul(&buf[..len]);
-            Some(strip_win32_device_prefix(&raw).to_owned())
-        } else {
-            None
-        };
-        let _ = tx.send(path);
-    });
+    let spawned = thread::Builder::new()
+        .name("velt-file-path".into())
+        .spawn(move || {
+            let _permit = permit;
+            let mut buf = [0u16; 1024];
+            // SAFETY: owned_dup stays alive inside this worker thread for the duration of GetFinalPathNameByHandleW.
+            let len = unsafe {
+                GetFinalPathNameByHandleW(
+                    HANDLE(owned_dup.as_raw_handle()),
+                    &mut buf,
+                    FILE_NAME_NORMALIZED,
+                )
+            } as usize;
+            let path = if len > 0 && len < buf.len() {
+                let raw = crate::decode_utf16_nul(&buf[..len]);
+                Some(strip_win32_device_prefix(&raw).to_owned())
+            } else {
+                None
+            };
+            drop(owned_dup);
+            let _ = tx.send(path);
+        });
+    if spawned.is_err() {
+        return FileProbeResult::Failed;
+    }
     match rx.recv_timeout(Duration::from_millis(35)) {
         Ok(Some(path)) => FileProbeResult::Resolved(path),
         Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => FileProbeResult::Failed,

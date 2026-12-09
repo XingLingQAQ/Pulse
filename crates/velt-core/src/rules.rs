@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{CoreError, PriorityClass, ProcessSample, set_efficiency_mode, set_process_priority};
 
@@ -171,11 +173,27 @@ pub fn save_rules(rules: &[WatchdogRule]) -> Result<(), CoreError> {
     let Some(path) = rules_file_path() else {
         return Ok(());
     };
+    save_rules_to(&path, rules).map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(5) as u32))
+}
+
+fn save_rules_to(path: &Path, rules: &[WatchdogRule]) -> std::io::Result<()> {
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serialize_rules(rules))
-        .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(5) as u32))
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
+    let mut file = std::fs::File::create_new(&temp)?;
+    let result = (|| {
+        file.write_all(serialize_rules(rules).as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 #[derive(Default)]
@@ -344,6 +362,31 @@ pub fn parse_palette_command(input: &str) -> PaletteCommand {
 mod tests {
     use super::*;
     use crate::ProcessGroup;
+
+    #[test]
+    fn rules_replace_atomically_and_remove_failed_temporary_files() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("velt-rules-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("rules.json");
+        std::fs::write(&path, b"old rules")?;
+        let rules = vec![WatchdogRule {
+            id: 1,
+            process_pattern: "test.exe".into(),
+            action: RuleAction::EcoQoS(true),
+            enabled: true,
+        }];
+        save_rules_to(&path, &rules)?;
+        assert_eq!(parse_rules(&std::fs::read_to_string(&path)?), rules);
+        save_rules_to(&path, &[])?;
+        assert!(parse_rules(&std::fs::read_to_string(&path)?).is_empty());
+        let blocked = dir.join("directory.json");
+        std::fs::create_dir_all(&blocked)?;
+        assert!(save_rules_to(&blocked, &rules).is_err());
+        assert!(blocked.is_dir());
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 2);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn rules_round_trip_serialization_and_parsing() {

@@ -15,10 +15,15 @@ use windows::Win32::System::Diagnostics::Etw::{
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
     ProcessTrace, StartTraceW, WNODE_FLAG_TRACED_GUID,
 };
-use windows::core::{GUID, PCWSTR, PWSTR, w};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::core::{GUID, PCWSTR, PWSTR};
 
-const SESSION_NAME: PCWSTR = w!("VeltKernelTelemetry");
-const SESSION_NAME_LEN: usize = 20; // "VeltKernelTelemetry\0" UTF-16 code units
+fn session_name(session_id: u32) -> Vec<u16> {
+    format!("VeltKernelTelemetry-{session_id}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect()
+}
 
 const DISK_IO_GUID: GUID = GUID::from_u128(0x3d6fa8d4_fe05_11d0_9dda_00c04fd7ba7c);
 const TCPIP_GUID: GUID = GUID::from_u128(0x9a280ac0_c8e0_11d1_84e2_00c04fb998a2);
@@ -166,9 +171,9 @@ unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
     }
 }
 
-fn build_trace_properties() -> Vec<u8> {
+fn build_trace_properties(name: &[u16]) -> Vec<u8> {
     let props_size = size_of::<EVENT_TRACE_PROPERTIES>();
-    let total_size = props_size + SESSION_NAME_LEN * size_of::<u16>();
+    let total_size = props_size + std::mem::size_of_val(name);
     let mut buf = vec![0u8; total_size];
     let props = EVENT_TRACE_PROPERTIES {
         Wnode: windows::Win32::System::Diagnostics::Etw::WNODE_HEADER {
@@ -198,6 +203,7 @@ fn build_trace_properties() -> Vec<u8> {
 }
 
 pub(crate) struct EtwCollector {
+    name: Vec<u16>,
     trace_handle: CONTROLTRACE_HANDLE,
     open_handle: PROCESSTRACE_HANDLE,
     accumulator: Arc<EtwAccumulator>,
@@ -209,12 +215,16 @@ unsafe impl Send for EtwCollector {}
 
 impl EtwCollector {
     pub fn try_start() -> Option<Self> {
-        let mut stop_buf = build_trace_properties();
+        let mut session_id = 0;
+        // SAFETY: Current PID is valid; session_id is a writable DWORD.
+        unsafe { ProcessIdToSessionId(std::process::id(), &mut session_id) }.ok()?;
+        let mut name = session_name(session_id);
+        let mut stop_buf = build_trace_properties(&name);
         // SAFETY: stop_buf holds a valid EVENT_TRACE_PROPERTIES header with trailing name space.
         let stop_err = unsafe {
             ControlTraceW(
                 CONTROLTRACE_HANDLE::default(),
-                SESSION_NAME,
+                PCWSTR(name.as_ptr()),
                 stop_buf.as_mut_ptr().cast(),
                 EVENT_TRACE_CONTROL_STOP,
             )
@@ -223,13 +233,13 @@ impl EtwCollector {
             return None;
         }
 
-        let mut start_buf = build_trace_properties();
+        let mut start_buf = build_trace_properties(&name);
         let mut trace_handle = CONTROLTRACE_HANDLE::default();
         // SAFETY: start_buf holds valid EVENT_TRACE_PROPERTIES; trace_handle is writable.
         let start_err = unsafe {
             StartTraceW(
                 &mut trace_handle,
-                SESSION_NAME,
+                PCWSTR(name.as_ptr()),
                 start_buf.as_mut_ptr().cast(),
             )
         };
@@ -240,8 +250,7 @@ impl EtwCollector {
         let accumulator = Arc::new(EtwAccumulator::default());
         accumulator.active.store(true, Ordering::Release);
 
-        // SAFETY: SESSION_NAME is a static NUL-terminated UTF-16 string; ETW only reads LoggerName.
-        let logger_name = PWSTR(SESSION_NAME.as_ptr().cast_mut());
+        let logger_name = PWSTR(name.as_mut_ptr());
         let mut logfile = EVENT_TRACE_LOGFILEW {
             LoggerName: logger_name,
             Context: Arc::as_ptr(&accumulator).cast::<c_void>().cast_mut(),
@@ -251,15 +260,15 @@ impl EtwCollector {
             PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
         logfile.Anonymous2.EventRecordCallback = Some(event_record_callback);
 
-        // SAFETY: logfile is initialized with a valid static LoggerName and callback pointer.
+        // SAFETY: name is NUL-terminated and retained by the collector; callback context is an owned Arc.
         let open_handle = unsafe { OpenTraceW(&mut logfile) };
         if open_handle.Value == INVALID_PROCESSTRACE_HANDLE {
-            let mut cleanup_buf = build_trace_properties();
+            let mut cleanup_buf = build_trace_properties(&name);
             // SAFETY: trace_handle was opened by StartTraceW and is stopped on OpenTraceW failure.
             let _ = unsafe {
                 ControlTraceW(
                     trace_handle,
-                    SESSION_NAME,
+                    PCWSTR(name.as_ptr()),
                     cleanup_buf.as_mut_ptr().cast(),
                     EVENT_TRACE_CONTROL_STOP,
                 )
@@ -282,10 +291,10 @@ impl EtwCollector {
             // SAFETY: open_handle and trace_handle are valid and cleaned up on spawn failure.
             unsafe {
                 let _ = CloseTrace(open_handle);
-                let mut cleanup_buf = build_trace_properties();
+                let mut cleanup_buf = build_trace_properties(&name);
                 let _ = ControlTraceW(
                     trace_handle,
-                    SESSION_NAME,
+                    PCWSTR(name.as_ptr()),
                     cleanup_buf.as_mut_ptr().cast(),
                     EVENT_TRACE_CONTROL_STOP,
                 );
@@ -294,6 +303,7 @@ impl EtwCollector {
         };
 
         Some(Self {
+            name,
             trace_handle,
             open_handle,
             accumulator,
@@ -313,12 +323,12 @@ impl EtwCollector {
 impl Drop for EtwCollector {
     fn drop(&mut self) {
         self.accumulator.active.store(false, Ordering::Release);
-        let mut stop_buf = build_trace_properties();
+        let mut stop_buf = build_trace_properties(&self.name);
         // SAFETY: trace_handle was started by StartTraceW; stopping unblocks ProcessTrace.
         let _ = unsafe {
             ControlTraceW(
                 self.trace_handle,
-                SESSION_NAME,
+                PCWSTR(self.name.as_ptr()),
                 stop_buf.as_mut_ptr().cast(),
                 EVENT_TRACE_CONTROL_STOP,
             )
@@ -336,6 +346,23 @@ impl Drop for EtwCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_names_and_property_buffers_are_session_scoped() {
+        let a = session_name(1);
+        let b = session_name(2);
+        assert_ne!(a, b);
+        assert_eq!(a.last(), Some(&0));
+        assert_eq!(
+            String::from_utf16_lossy(&a[..a.len() - 1]),
+            "VeltKernelTelemetry-1"
+        );
+        let properties = build_trace_properties(&a);
+        assert_eq!(
+            properties.len(),
+            size_of::<EVENT_TRACE_PROPERTIES>() + a.len() * 2
+        );
+    }
 
     #[test]
     fn parses_disk_io_read_and_write_payloads() {

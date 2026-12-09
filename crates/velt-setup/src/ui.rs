@@ -6,7 +6,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_CLOSE};
 use crate::config::{APP_VERSION, DEFAULT_INSTALL_DIR, normalize_install_dir};
 use crate::ops::{
     InstallOptions, UninstallOptions, detect_installed_dir, is_installed_at, launch_velt,
-    pick_folder_dialog, run_install, run_uninstall, schedule_self_delete,
+    run_install, run_uninstall, schedule_self_delete,
 };
 use crate::painter::{DrawCtx, PALETTE, Rect, TextStyle, rgba};
 
@@ -200,7 +200,13 @@ impl SetupUi {
         false
     }
 
-    pub fn on_click(&mut self, hwnd: HWND, hit: HitId) {
+    pub fn set_install_dir(&mut self, dir: &str) {
+        self.install_dir = normalize_install_dir(dir);
+        self.refresh_installed_flag();
+    }
+
+    /// Returns whether the caller should open the folder picker after releasing UI borrows.
+    pub fn on_click(&mut self, hwnd: HWND, hit: HitId) -> bool {
         self.path_focused = hit == HitId::PathBox;
         match hit {
             HitId::Minimize => {
@@ -219,12 +225,7 @@ impl SetupUi {
                 }
             }
             HitId::PathBox => {}
-            HitId::BrowseBtn => {
-                if let Some(dir) = pick_folder_dialog(hwnd) {
-                    self.install_dir = normalize_install_dir(&dir);
-                    self.refresh_installed_flag();
-                }
-            }
+            HitId::BrowseBtn => return true,
             HitId::CheckDesktop => self.desktop_shortcut = !self.desktop_shortcut,
             HitId::CheckStartMenu => self.start_menu_shortcut = !self.start_menu_shortcut,
             HitId::CheckAutostart => self.autostart = !self.autostart,
@@ -264,6 +265,7 @@ impl SetupUi {
                 _ => {}
             },
         }
+        false
     }
 
     fn start_install(&mut self, hwnd: HWND) {
@@ -856,4 +858,20 @@ fn rect_footer_cancel() -> Rect {
 
 fn rect_footer_primary() -> Rect {
     Rect::new(412.0, 354.0, 120.0, 38.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browse_click_requests_a_dialog_without_entering_a_modal_loop() {
+        let ui = std::cell::RefCell::new(SetupUi::new(false, Some(r"C:\Velt".into())));
+        let browse = ui.borrow_mut().on_click(HWND::default(), HitId::BrowseBtn);
+        assert!(browse);
+        let mut reentrant_paint = ui.try_borrow_mut().unwrap();
+        assert_eq!(reentrant_paint.install_dir, r"C:\Velt");
+        reentrant_paint.set_install_dir(r"D:\Velt");
+        assert_eq!(reentrant_paint.install_dir, r"D:\Velt");
+    }
 }
