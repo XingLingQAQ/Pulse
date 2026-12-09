@@ -583,7 +583,7 @@ impl VeltUi {
             self.settings_switch(
                 &mut child,
                 "固定到任务栏",
-                "将浮窗放在任务栏的空闲区域",
+                "使用任务栏空位，无可用空间时暂时隐藏",
                 self.dock_to_taskbar,
                 UiAction::ToggleDockToTaskbar,
             );
@@ -593,7 +593,7 @@ impl VeltUi {
                 self.settings_segment(
                     &mut dock,
                     "停靠位置",
-                    "自动避开任务栏图标和托盘",
+                    "优先靠所选侧，空间不足时自动避开系统控件",
                     &[
                         (
                             "左侧",

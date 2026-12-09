@@ -56,7 +56,7 @@ use velt_win32::{
     relaunch_elevated, relaunch_elevated_with_args, release_capture, resize_pill_window,
     restore_and_focus_window, run_window, set_animation_timer, set_capture, set_caret_timer,
     set_pill_click_through, set_pill_opacity, set_pill_visible, set_window_topmost,
-    show_message_box, show_popup_menu, sync_pill_dock_position, sync_pill_exact_rect,
+    show_message_box, show_popup_menu, sync_floating_pill_position, sync_pill_exact_rect,
     toggle_main_window_visibility, toggle_maximize_window, try_acquire_single_instance,
     update_tray_icon_metrics,
 };
@@ -267,54 +267,77 @@ fn sync_pills_layout(shared: &Rc<RefCell<PillShared>>) {
             TaskbarDockSide::Left => Win32DockSide::Left,
             TaskbarDockSide::Right => Win32DockSide::Right,
         };
-        match compute_taskbar_dock_plan(fw, fh, split_sizes, win32_side) {
-            Some(TaskbarDockLayout::Split {
-                left: (lx, ly, lw, lh),
-                right: (rx, ry, rw, rh),
-            }) => {
-                shared.borrow_mut().pill_split_active = true;
-                sync_pill_exact_rect(ph, lx, ly, lw, lh, true);
-                apply_pill_region(ph, lw, lh, pill_radius_px(&cfg, lh, scale));
-                set_pill_visible(ph, !hide_fs);
-                if !hide_fs {
-                    invalidate(ph);
-                }
-                if let Some(sh) = secondary_hwnd.or_else(|| ensure_secondary_pill(shared, scale)) {
-                    sync_pill_exact_rect(sh, rx, ry, rw, rh, true);
-                    apply_pill_region(sh, rw, rh, pill_radius_px(&cfg, rh, scale));
-                    set_pill_visible(sh, !hide_fs);
-                    if !hide_fs {
-                        invalidate(sh);
-                    }
-                }
-                return;
-            }
-            Some(TaskbarDockLayout::Single { rect: (x, y, w, h) }) => {
-                shared.borrow_mut().pill_split_active = false;
-                if let Some(sh) = secondary_hwnd {
-                    set_pill_visible(sh, false);
-                }
-                sync_pill_exact_rect(ph, x, y, w, h, true);
-                apply_pill_region(ph, w, h, pill_radius_px(&cfg, h, scale));
-                set_pill_visible(ph, !hide_fs);
-                if !hide_fs {
-                    invalidate(ph);
-                }
-                return;
-            }
-            None => {}
-        }
+        let plan = compute_taskbar_dock_plan(fw, fh, split_sizes, win32_side);
+        sync_docked_pills(shared, plan, &cfg, scale, hide_fs);
+        return;
     }
 
     shared.borrow_mut().pill_split_active = false;
     if let Some(sh) = secondary_hwnd {
         set_pill_visible(sh, false);
     }
-    sync_pill_dock_position(ph, fw, fh, dock, saved_pos);
+    sync_floating_pill_position(ph, fw, fh, saved_pos);
     apply_pill_region(ph, fw, fh, pill_radius_px(&cfg, fh, scale));
     set_pill_visible(ph, !hide_fs);
     if !hide_fs {
         invalidate(ph);
+    }
+}
+
+fn sync_docked_pills(
+    shared: &Rc<RefCell<PillShared>>,
+    plan: Option<TaskbarDockLayout>,
+    cfg: &PillDisplayConfig,
+    scale: f32,
+    hide_fs: bool,
+) {
+    let (primary_hwnd, secondary_hwnd) = {
+        let st = shared.borrow();
+        (st.pill_hwnd, st.pill_hwnd_secondary)
+    };
+    let Some(ph) = primary_hwnd else {
+        return;
+    };
+    match plan {
+        Some(TaskbarDockLayout::Split {
+            left: (lx, ly, lw, lh),
+            right: (rx, ry, rw, rh),
+        }) => {
+            shared.borrow_mut().pill_split_active = true;
+            sync_pill_exact_rect(ph, lx, ly, lw, lh, true);
+            apply_pill_region(ph, lw, lh, pill_radius_px(cfg, lh, scale));
+            set_pill_visible(ph, !hide_fs);
+            if !hide_fs {
+                invalidate(ph);
+            }
+            if let Some(sh) = secondary_hwnd.or_else(|| ensure_secondary_pill(shared, scale)) {
+                sync_pill_exact_rect(sh, rx, ry, rw, rh, true);
+                apply_pill_region(sh, rw, rh, pill_radius_px(cfg, rh, scale));
+                set_pill_visible(sh, !hide_fs);
+                if !hide_fs {
+                    invalidate(sh);
+                }
+            }
+        }
+        Some(TaskbarDockLayout::Single { rect: (x, y, w, h) }) => {
+            shared.borrow_mut().pill_split_active = false;
+            if let Some(sh) = secondary_hwnd {
+                set_pill_visible(sh, false);
+            }
+            sync_pill_exact_rect(ph, x, y, w, h, true);
+            apply_pill_region(ph, w, h, pill_radius_px(cfg, h, scale));
+            set_pill_visible(ph, !hide_fs);
+            if !hide_fs {
+                invalidate(ph);
+            }
+        }
+        None => {
+            shared.borrow_mut().pill_split_active = false;
+            set_pill_visible(ph, false);
+            if let Some(sh) = secondary_hwnd {
+                set_pill_visible(sh, false);
+            }
+        }
     }
 }
 
@@ -2294,12 +2317,8 @@ impl WindowHandler for VeltApp {
             }
             ui.rules = self.rules.to_vec();
         }
-        if pill_cfg.floating_pill_enabled
-            && let Some(ph) = self.ensure_pill_created()
-        {
-            let hide_fs =
-                pill_cfg.floating_pill_auto_hide_fullscreen && is_foreground_fullscreen(hwnd, ph);
-            set_pill_visible(ph, !hide_fs);
+        if pill_cfg.floating_pill_enabled {
+            let _ = self.ensure_pill_created();
         }
         if let Some(snap) = &self.state.latest
             && !self.rules.is_empty()
@@ -4147,6 +4166,93 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_dock_plan_hides_both_pills_without_moving_and_recovers_when_ready()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
+        let shared = app.pill_shared.clone();
+        let create = |role| {
+            create_pill_window(
+                160,
+                38,
+                Some((100, 100)),
+                100,
+                AppPillHandler {
+                    shared: shared.clone(),
+                    view: None,
+                    last_dims: (160, 38, 19),
+                    role,
+                },
+            )
+        };
+        let ph = create(PillRole::Primary)?;
+        let sh = create(PillRole::Secondary)?;
+        let rect = |hwnd| -> windows::core::Result<windows::Win32::Foundation::RECT> {
+            let mut rect = windows::Win32::Foundation::RECT::default();
+            // SAFETY: both test-owned pill windows remain live until the final cleanup.
+            unsafe {
+                GetWindowRect(hwnd, &mut rect)?;
+            }
+            Ok(rect)
+        };
+        // SAFETY: visibility is queried only for the test's live windows.
+        let visible = |hwnd| unsafe { IsWindowVisible(hwnd).as_bool() };
+        {
+            let mut st = shared.borrow_mut();
+            st.pill_hwnd = Some(ph);
+            st.pill_hwnd_secondary = Some(sh);
+            st.settings.floating_pill_enabled = true;
+            st.settings.dock_to_taskbar = true;
+            st.settings.floating_pill_pos = Some((100, 100));
+        }
+        for side in [TaskbarDockSide::Left, TaskbarDockSide::Right] {
+            shared.borrow_mut().settings.pill_taskbar_side = side;
+            let cfg = pill_cfg_from_settings(&shared.borrow().settings);
+            let split = Some(TaskbarDockLayout::Split {
+                left: (100, 100, 160, 38),
+                right: (300, 100, 180, 38),
+            });
+            sync_docked_pills(&shared, split, &cfg, 1.0, false);
+            assert!(shared.borrow().pill_split_active);
+            assert!(visible(ph) && visible(sh));
+            let before = (rect(ph)?, rect(sh)?);
+
+            sync_docked_pills(&shared, None, &cfg, 1.0, false);
+            assert!(!shared.borrow().pill_split_active);
+            assert!(!visible(ph) && !visible(sh));
+            assert_eq!((rect(ph)?, rect(sh)?), before);
+            assert_eq!(app.ensure_pill_created(), Some(ph));
+            assert!(!visible(ph) && !visible(sh));
+
+            let single = Some(TaskbarDockLayout::Single {
+                rect: (200, 100, 320, 38),
+            });
+            sync_docked_pills(&shared, single, &cfg, 1.0, false);
+            assert!(visible(ph) && !visible(sh));
+            assert!(!shared.borrow().pill_split_active);
+            assert_eq!(rect(ph)?.left, 200);
+            sync_docked_pills(&shared, single, &cfg, 1.0, true);
+            assert!(!visible(ph) && !visible(sh));
+            sync_docked_pills(&shared, split, &cfg, 1.0, true);
+            assert!(!visible(ph) && !visible(sh));
+            sync_docked_pills(&shared, None, &cfg, 1.0, false);
+            assert!(!shared.borrow().pill_split_active);
+            let st = shared.borrow();
+            assert_eq!(st.settings.pill_taskbar_side, side);
+            assert_eq!(st.settings.floating_pill_pos, Some((100, 100)));
+            assert!(st.settings.dock_to_taskbar);
+        }
+        shared.borrow_mut().settings.dock_to_taskbar = false;
+        sync_pills_layout(&shared);
+        assert!(visible(ph) && !visible(sh));
+        assert!(!shared.borrow().pill_split_active);
+        velt_win32::destroy_pill_window(ph);
+        velt_win32::destroy_pill_window(sh);
+        Ok(())
+    }
 
     #[test]
     fn takeover_timeout_never_loads_watch_data_or_starts_workers() -> std::io::Result<()> {

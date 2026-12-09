@@ -646,9 +646,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             sync_pills_layout(&app.pill_shared);
             if let Some(ui) = &mut app.ui {
                 ui.show_toast(if next_side == TaskbarDockSide::Left {
-                    "任务栏浮窗已切换至左侧"
+                    "已设为优先靠左，空间不足时自动避让"
                 } else {
-                    "任务栏浮窗已切换至右侧"
+                    "已设为优先靠右，空间不足时自动避让"
                 });
             }
             app.ensure_animating(hwnd);
@@ -674,7 +674,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.dock_to_taskbar = next_dock;
                 ui.floating_pill_enabled = enabled;
                 ui.show_toast(if next_dock {
-                    "浮窗已固定到任务栏"
+                    "已启用任务栏显示，有空位时自动出现"
                 } else {
                     "浮窗已恢复自由悬浮"
                 });

@@ -7,7 +7,7 @@ pub use pill::{
     PillHandler, TaskbarDockLayout, TaskbarDockSide, TaskbarEdge, apply_pill_region,
     compute_taskbar_dock_plan, compute_taskbar_dock_rect, create_pill_window, destroy_pill_window,
     is_foreground_fullscreen, query_taskbar_dpi, query_taskbar_edge, resize_pill_window,
-    set_pill_click_through, set_pill_opacity, set_pill_visible, sync_pill_dock_position,
+    set_pill_click_through, set_pill_opacity, set_pill_visible, sync_floating_pill_position,
     sync_pill_exact_rect, toggle_main_window_visibility,
 };
 pub use popup_menu::{PopupMenuHandler, show_popup_menu};
