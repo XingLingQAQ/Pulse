@@ -557,6 +557,140 @@ pub(crate) fn draw_progress_bar(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CloseBtnStyle {
+    Pill,
+    Ghost,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn draw_close_icon_btn(
+    painter: &Painter,
+    theme: &Theme,
+    hover_pos: (f32, f32),
+    mouse_down: bool,
+    allow_hover: bool,
+    hit_regions: &mut Vec<HitRegion>,
+    rect: Rect,
+    style: CloseBtnStyle,
+    action: UiAction,
+) {
+    let hovered = allow_hover && rect.contains(hover_pos.0, hover_pos.1);
+    match style {
+        CloseBtnStyle::Pill => {
+            painter.fill_rounded_rect(
+                rect,
+                rect.h * 0.5,
+                &if hovered { theme.selected } else { theme.track },
+            );
+            painter.draw_text(
+                "×",
+                rect,
+                FontStyle::Small,
+                TextAlign::Center,
+                &if hovered { theme.text_1 } else { theme.text_2 },
+            );
+        }
+        CloseBtnStyle::Ghost => {
+            if hovered {
+                painter.fill_rounded_rect(
+                    rect,
+                    5.0,
+                    &if mouse_down {
+                        theme.selected
+                    } else {
+                        theme.hover
+                    },
+                );
+            }
+            painter.draw_text(
+                "×",
+                rect,
+                FontStyle::BodyMedium,
+                TextAlign::Center,
+                &if hovered { theme.text_1 } else { theme.text_3 },
+            );
+        }
+    }
+    hit_regions.push(HitRegion { rect, action });
+}
+
+#[inline(never)]
+pub(crate) fn draw_empty_state(
+    painter: &Painter,
+    theme: &Theme,
+    rect: Rect,
+    title: &str,
+    subtitle: Option<&str>,
+    framed_radius: Option<f32>,
+) {
+    if let Some(radius) = framed_radius {
+        draw_card_frame(painter, rect, radius, theme.panel, theme.border);
+    }
+    if let Some(sub) = subtitle {
+        let cy = rect.y + rect.h * 0.36;
+        painter.draw_text(
+            title,
+            Rect::new(rect.x, cy, rect.w, 24.0),
+            FontStyle::BodyMedium,
+            TextAlign::Center,
+            &theme.text_1,
+        );
+        painter.draw_text(
+            sub,
+            Rect::new(rect.x + 24.0, cy + 28.0, (rect.w - 48.0).max(40.0), 18.0),
+            FontStyle::SmallMono,
+            TextAlign::Center,
+            &theme.text_3,
+        );
+    } else {
+        painter.draw_text(
+            title,
+            rect,
+            FontStyle::Small,
+            TextAlign::Center,
+            &theme.text_3,
+        );
+    }
+}
+
+#[inline(never)]
+pub(crate) fn draw_stat_tiles(
+    painter: &Painter,
+    theme: &Theme,
+    x: f32,
+    y: f32,
+    total_w: f32,
+    tile_h: f32,
+    items: &[(&str, &str)],
+) {
+    if items.is_empty() {
+        return;
+    }
+    let count = items.len() as f32;
+    let sw = ((total_w - (count - 1.0) * 10.0) / count).max(40.0);
+    for (i, (k, v)) in items.iter().enumerate() {
+        let sx = x + i as f32 * (sw + 10.0);
+        let tile = Rect::new(sx, y, sw, tile_h);
+        draw_card_frame(painter, tile, 9.0, theme.panel, theme.border);
+        painter.draw_text(
+            k,
+            Rect::new(sx + 12.0, y + 10.0, sw - 24.0, 14.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &theme.text_3,
+        );
+        painter.draw_text(
+            v,
+            Rect::new(sx + 12.0, y + 28.0, sw - 24.0, 20.0),
+            FontStyle::Mono,
+            TextAlign::Left,
+            &theme.text_1,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn draw_outline_btn(

@@ -228,53 +228,28 @@ impl VeltUi {
         match self.hunter_mode {
             HunterMode::File => {
                 let has_inp = !self.hunter_file_input.is_empty();
-                self.painter.fill_rounded_rect(inp_r, 7.0, &t.subtle);
                 let focused = self.is_input_focused(FocusedInput::HunterFile);
-                self.painter.stroke_rounded_rect(
-                    inp_r,
-                    7.0,
-                    1.0,
-                    &if focused { t.accent } else { t.border },
-                );
-                let text_pad = if has_inp { 32.0 } else { 10.0 };
-                self.draw_text_with_caret(
-                    &self.hunter_file_input,
-                    "输入或粘贴文件 / 目录路径，例如 D:\\logs\\app.log",
-                    Rect::new(
-                        inp_r.x + 10.0,
-                        inp_r.y,
-                        (inp_r.w - 10.0 - text_pad).max(20.0),
-                        inp_r.h,
-                    ),
-                    FontStyle::SmallMono,
+                let file_txt = std::mem::take(&mut self.hunter_file_input);
+                self.draw_text_input(TextInputSpec {
+                    rect: inp_r,
+                    text: &file_txt,
+                    placeholder: "输入或粘贴文件 / 目录路径，例如 D:\\logs\\app.log",
+                    font: FontStyle::SmallMono,
+                    radius: 7.0,
+                    bg: t.subtle,
+                    border: if focused { t.accent } else { t.border },
+                    pad_left: 10.0,
+                    pad_right: 10.0,
                     focused,
-                    1.0,
-                );
-                let focus_w = if has_inp {
-                    (inp_r.w - 28.0).max(20.0)
-                } else {
-                    inp_r.w
-                };
-                self.hit_regions.push(HitRegion {
-                    rect: Rect::new(inp_r.x, inp_r.y, focus_w, inp_r.h),
-                    action: UiAction::FocusHunterInput,
+                    alpha: 1.0,
+                    focus_action: Some(UiAction::FocusHunterInput),
+                    clear_action: has_inp.then_some((
+                        UiAction::ClearHunterFile,
+                        widgets::CloseBtnStyle::Pill,
+                        false,
+                    )),
                 });
-                self.text_input_rects.push(inp_r);
-                if has_inp {
-                    let clr_r = Rect::new(inp_r.x + inp_r.w - 24.0, inp_r.y + 7.0, 18.0, 18.0);
-                    self.painter.fill_rounded_rect(clr_r, 9.0, &t.track);
-                    self.painter.draw_text(
-                        "×",
-                        clr_r,
-                        FontStyle::Small,
-                        TextAlign::Center,
-                        &t.text_2,
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: clr_r,
-                        action: UiAction::ClearHunterFile,
-                    });
-                }
+                self.hunter_file_input = file_txt;
 
                 self.draw_primary_btn(primary_r, "检查占用", UiAction::RunHunterFileCheck);
 
@@ -304,53 +279,28 @@ impl VeltUi {
             }
             HunterMode::Port => {
                 let has_inp = !self.hunter_port_input.is_empty();
-                self.painter.fill_rounded_rect(inp_r, 7.0, &t.subtle);
                 let focused = self.is_input_focused(FocusedInput::HunterPort);
-                self.painter.stroke_rounded_rect(
-                    inp_r,
-                    7.0,
-                    1.0,
-                    &if focused { t.accent } else { t.border },
-                );
-                let text_pad = if has_inp { 32.0 } else { 10.0 };
-                self.draw_text_with_caret(
-                    &self.hunter_port_input,
-                    "输入端口号 (如 8080 / :8080) 或协议关键字 (TCP / UDP)",
-                    Rect::new(
-                        inp_r.x + 10.0,
-                        inp_r.y,
-                        (inp_r.w - 10.0 - text_pad).max(20.0),
-                        inp_r.h,
-                    ),
-                    FontStyle::SmallMono,
+                let port_txt = std::mem::take(&mut self.hunter_port_input);
+                self.draw_text_input(TextInputSpec {
+                    rect: inp_r,
+                    text: &port_txt,
+                    placeholder: "输入端口号 (如 8080 / :8080) 或协议关键字 (TCP / UDP)",
+                    font: FontStyle::SmallMono,
+                    radius: 7.0,
+                    bg: t.subtle,
+                    border: if focused { t.accent } else { t.border },
+                    pad_left: 10.0,
+                    pad_right: 10.0,
                     focused,
-                    1.0,
-                );
-                let focus_w = if has_inp {
-                    (inp_r.w - 28.0).max(20.0)
-                } else {
-                    inp_r.w
-                };
-                self.hit_regions.push(HitRegion {
-                    rect: Rect::new(inp_r.x, inp_r.y, focus_w, inp_r.h),
-                    action: UiAction::FocusHunterInput,
+                    alpha: 1.0,
+                    focus_action: Some(UiAction::FocusHunterInput),
+                    clear_action: has_inp.then_some((
+                        UiAction::ClearHunterPort,
+                        widgets::CloseBtnStyle::Pill,
+                        false,
+                    )),
                 });
-                self.text_input_rects.push(inp_r);
-                if has_inp {
-                    let clr_r = Rect::new(inp_r.x + inp_r.w - 24.0, inp_r.y + 7.0, 18.0, 18.0);
-                    self.painter.fill_rounded_rect(clr_r, 9.0, &t.track);
-                    self.painter.draw_text(
-                        "×",
-                        clr_r,
-                        FontStyle::Small,
-                        TextAlign::Center,
-                        &t.text_2,
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: clr_r,
-                        action: UiAction::ClearHunterPort,
-                    });
-                }
+                self.hunter_port_input = port_txt;
 
                 self.draw_primary_btn(primary_r, "查询端口", UiAction::RunHunterPortQuery);
 
@@ -535,44 +485,26 @@ impl VeltUi {
                     return;
                 }
                 if self.hunter_queried_path.is_none() {
-                    self.painter.draw_text(
-                        "输入路径、拖入文件或使用 Ctrl+K lock <path> 开始检查",
+                    widgets::draw_empty_state(
+                        &self.painter,
+                        &t,
                         self.list_scroll.viewport,
-                        FontStyle::Small,
-                        TextAlign::Center,
-                        &t.text_3,
+                        "输入路径、拖入文件或使用 Ctrl+K lock <path> 开始检查",
+                        None,
+                        None,
                     );
                     self.label_buf = label_buf;
                     return;
                 }
                 if self.hunter_lockers.is_empty() {
-                    let cy = self.list_scroll.viewport.y + self.list_scroll.viewport.h * 0.36;
-                    self.painter.draw_text(
+                    widgets::draw_empty_state(
+                        &self.painter,
+                        &t,
+                        self.list_scroll.viewport,
                         "当前无进程占用该文件",
-                        Rect::new(
-                            self.list_scroll.viewport.x,
-                            cy,
-                            self.list_scroll.viewport.w,
-                            24.0,
-                        ),
-                        FontStyle::BodyMedium,
-                        TextAlign::Center,
-                        &t.text_1,
+                        self.hunter_queried_path.as_deref(),
+                        None,
                     );
-                    if let Some(q) = &self.hunter_queried_path {
-                        self.painter.draw_text(
-                            q,
-                            Rect::new(
-                                self.list_scroll.viewport.x + 24.0,
-                                cy + 26.0,
-                                self.list_scroll.viewport.w - 48.0,
-                                20.0,
-                            ),
-                            FontStyle::SmallMono,
-                            TextAlign::Center,
-                            &t.text_3,
-                        );
-                    }
                     self.label_buf = label_buf;
                     return;
                 }
@@ -816,12 +748,13 @@ impl VeltUi {
                     } else {
                         "未找到匹配的监听端口"
                     };
-                    self.painter.draw_text(
-                        msg,
+                    widgets::draw_empty_state(
+                        &self.painter,
+                        &t,
                         self.list_scroll.viewport,
-                        FontStyle::Small,
-                        TextAlign::Center,
-                        &t.text_3,
+                        msg,
+                        None,
+                        None,
                     );
                     self.cached_port_items = port_items;
                     self.port_group_keys = port_group_keys;

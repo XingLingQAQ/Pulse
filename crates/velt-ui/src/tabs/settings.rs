@@ -467,26 +467,23 @@ impl VeltUi {
         let (x, y) = (control.x, control.y);
         let input = Rect::new(x, y, 110.0, 28.0);
         let focused = self.is_input_focused(FocusedInput::CustomAccent);
-        self.painter.fill_rounded_rect(input, 6.0, &t.surface);
-        self.painter.stroke_rounded_rect(
-            input,
-            6.0,
-            1.0,
-            &if focused { t.accent } else { t.border },
-        );
-        self.draw_text_with_caret(
-            &self.custom_accent_input,
-            "#2563EB",
-            Rect::new(input.x + 8.0, input.y, input.w - 16.0, input.h),
-            FontStyle::SmallMono,
-            focused,
-            1.0,
-        );
-        self.hit_regions.push(HitRegion {
+        let accent_txt = std::mem::take(&mut self.custom_accent_input);
+        self.draw_text_input(TextInputSpec {
             rect: input,
-            action: UiAction::FocusCustomAccentInput,
+            text: &accent_txt,
+            placeholder: "#2563EB",
+            font: FontStyle::SmallMono,
+            radius: 6.0,
+            bg: t.surface,
+            border: if focused { t.accent } else { t.border },
+            pad_left: 8.0,
+            pad_right: 8.0,
+            focused,
+            alpha: 1.0,
+            focus_action: Some(UiAction::FocusCustomAccentInput),
+            clear_action: None,
         });
-        self.text_input_rects.push(input);
+        self.custom_accent_input = accent_txt;
         self.draw_outline_btn(
             Rect::new(x + 118.0, y, 60.0, 28.0),
             "应用",
@@ -1080,26 +1077,23 @@ impl VeltUi {
             Rect::new(add_bar.x + 16.0, add_bar.y + 13.0, pw - 274.0, 30.0)
         };
         let rule_focused = self.is_input_focused(FocusedInput::RuleInput);
-        self.painter.fill_rounded_rect(inp_r, 7.0, &t.subtle);
-        self.painter.stroke_rounded_rect(
-            inp_r,
-            7.0,
-            1.0,
-            &if rule_focused { t.ink } else { t.border },
-        );
-        self.draw_text_with_caret(
-            &self.rule_input,
-            "进程名，例如 notepad.exe",
-            Rect::new(inp_r.x + 10.0, inp_r.y, inp_r.w - 20.0, inp_r.h),
-            FontStyle::SmallMono,
-            rule_focused,
-            1.0,
-        );
-        self.hit_regions.push(HitRegion {
+        let rule_txt = std::mem::take(&mut self.rule_input);
+        self.draw_text_input(TextInputSpec {
             rect: inp_r,
-            action: UiAction::FocusRuleInput,
+            text: &rule_txt,
+            placeholder: "进程名，例如 notepad.exe",
+            font: FontStyle::SmallMono,
+            radius: 7.0,
+            bg: t.subtle,
+            border: if rule_focused { t.ink } else { t.border },
+            pad_left: 10.0,
+            pad_right: 10.0,
+            focused: rule_focused,
+            alpha: 1.0,
+            focus_action: Some(UiAction::FocusRuleInput),
+            clear_action: None,
         });
-        self.text_input_rects.push(inp_r);
+        self.rule_input = rule_txt;
 
         let act_label = match self.rule_action_idx % 3 {
             0 => "启用效率模式",
@@ -1128,26 +1122,23 @@ impl VeltUi {
                 TextAlign::Left,
                 &t.text_2,
             );
-            self.painter.fill_rounded_rect(input, 7.0, &t.subtle);
-            self.painter.stroke_rounded_rect(
-                input,
-                7.0,
-                1.0,
-                &if focused { t.ink } else { t.border },
-            );
-            self.draw_text_with_caret(
-                &self.rule_memory_input,
-                "例如 2048",
-                Rect::new(input.x + 10.0, input.y, input.w - 20.0, input.h),
-                FontStyle::SmallMono,
-                focused,
-                1.0,
-            );
-            self.hit_regions.push(HitRegion {
+            let rule_mem_txt = std::mem::take(&mut self.rule_memory_input);
+            self.draw_text_input(TextInputSpec {
                 rect: input,
-                action: UiAction::FocusRuleMemory,
+                text: &rule_mem_txt,
+                placeholder: "例如 2048",
+                font: FontStyle::SmallMono,
+                radius: 7.0,
+                bg: t.subtle,
+                border: if focused { t.ink } else { t.border },
+                pad_left: 10.0,
+                pad_right: 10.0,
+                focused,
+                alpha: 1.0,
+                focus_action: Some(UiAction::FocusRuleMemory),
+                clear_action: None,
             });
-            self.text_input_rects.push(input);
+            self.rule_memory_input = rule_mem_txt;
         }
 
         self.painter.draw_line(
@@ -1161,12 +1152,13 @@ impl VeltUi {
 
         let mut ry = y + add_bar_h;
         if self.rules.is_empty() {
-            self.painter.draw_text(
-                "暂无规则，添加后自动对匹配的程序生效",
+            widgets::draw_empty_state(
+                &self.painter,
+                &t,
                 Rect::new(px, ry, pw, row_h),
-                FontStyle::Small,
-                TextAlign::Center,
-                &t.text_3,
+                "暂无规则，添加后自动对匹配的程序生效",
+                None,
+                None,
             );
         } else {
             let rules = std::mem::take(&mut self.rules);

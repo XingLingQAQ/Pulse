@@ -731,6 +731,22 @@ impl ContextMenuState {
     }
 }
 
+pub(crate) struct TextInputSpec<'a> {
+    pub rect: Rect,
+    pub text: &'a str,
+    pub placeholder: &'a str,
+    pub font: FontStyle,
+    pub radius: f32,
+    pub bg: D2D1_COLOR_F,
+    pub border: D2D1_COLOR_F,
+    pub pad_left: f32,
+    pub pad_right: f32,
+    pub focused: bool,
+    pub alpha: f32,
+    pub focus_action: Option<UiAction>,
+    pub clear_action: Option<(UiAction, widgets::CloseBtnStyle, bool)>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HitRegion {
     rect: Rect,
@@ -2763,6 +2779,66 @@ impl VeltUi {
             if self.search_sel_anchor == Some(self.search_caret) {
                 self.search_sel_anchor = None;
             }
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn draw_text_input(&mut self, spec: TextInputSpec<'_>) {
+        let r = spec.rect;
+        self.painter
+            .fill_rounded_rect(r, spec.radius, &fade_color(spec.bg, spec.alpha));
+        self.painter
+            .stroke_rounded_rect(r, spec.radius, 1.0, &fade_color(spec.border, spec.alpha));
+        let right_pad = if spec.clear_action.is_some() {
+            spec.pad_right.max(32.0)
+        } else {
+            spec.pad_right
+        };
+        self.draw_text_with_caret(
+            spec.text,
+            spec.placeholder,
+            Rect::new(
+                r.x + spec.pad_left,
+                r.y,
+                (r.w - spec.pad_left - right_pad).max(0.0),
+                r.h,
+            ),
+            spec.font,
+            spec.focused,
+            spec.alpha,
+        );
+        if let Some(focus_action) = spec.focus_action {
+            let focus_w = if spec.clear_action.is_some() {
+                (r.w - 28.0).max(20.0)
+            } else {
+                r.w
+            };
+            self.hit_regions.push(HitRegion {
+                rect: Rect::new(r.x, r.y, focus_w, r.h),
+                action: focus_action,
+            });
+        }
+        self.text_input_rects.push(r);
+        if let Some((clear_action, btn_style, allow_hover)) = spec.clear_action {
+            let clear_r = match btn_style {
+                widgets::CloseBtnStyle::Pill => {
+                    Rect::new(r.x + r.w - 24.0, r.y + (r.h - 18.0) * 0.5, 18.0, 18.0)
+                }
+                widgets::CloseBtnStyle::Ghost => {
+                    Rect::new(r.x + r.w - 30.0, r.y + (r.h - 22.0) * 0.5, 22.0, 22.0)
+                }
+            };
+            widgets::draw_close_icon_btn(
+                &self.painter,
+                &self.theme,
+                self.hover_pos,
+                self.mouse_down,
+                allow_hover,
+                &mut self.hit_regions,
+                clear_r,
+                btn_style,
+                clear_action,
+            );
         }
     }
 
@@ -5024,25 +5100,17 @@ impl VeltUi {
             });
             if has_query {
                 let clear_r = Rect::new(pal_btn_r.x - 22.0, search_r.y + 5.0, 18.0, 18.0);
-                let clear_hovered = !self.any_overlay_open()
-                    && !self.col_menu_open
-                    && clear_r.contains(self.hover_pos.0, self.hover_pos.1);
-                self.painter.fill_rounded_rect(
+                widgets::draw_close_icon_btn(
+                    &self.painter,
+                    &t,
+                    self.hover_pos,
+                    self.mouse_down,
+                    !self.any_overlay_open() && !self.col_menu_open,
+                    &mut self.hit_regions,
                     clear_r,
-                    9.0,
-                    &if clear_hovered { t.selected } else { t.track },
+                    widgets::CloseBtnStyle::Pill,
+                    UiAction::ClearSearch,
                 );
-                self.painter.draw_text(
-                    "×",
-                    clear_r,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &if clear_hovered { t.text_1 } else { t.text_2 },
-                );
-                self.hit_regions.push(HitRegion {
-                    rect: clear_r,
-                    action: UiAction::ClearSearch,
-                });
             }
             self.hit_regions.push(HitRegion {
                 rect: pal_btn_r,
@@ -5345,47 +5413,29 @@ impl VeltUi {
         });
 
         let inp = Rect::new(card.x + 14.0, card.y + 14.0, pw - 28.0, 36.0);
-        self.text_input_rects.push(inp);
-        self.painter.fill_rounded_rect(inp, 8.0, &t.subtle);
-        self.painter
-            .stroke_rounded_rect(inp, 8.0, 1.0, &t.border_strong);
         let has_palette_input = !self.palette_input.is_empty();
-        let palette_right_pad = if has_palette_input { 36.0 } else { 58.0 };
-        self.draw_text_with_caret(
-            &self.palette_input,
-            "输入指令 (kill :8080 / eco / trim / svc / theme) 或搜索进程...",
-            Rect::new(
-                inp.x + 12.0,
-                inp.y,
-                (inp.w - 12.0 - palette_right_pad).max(0.0),
-                inp.h,
-            ),
-            FontStyle::SmallMono,
-            true,
-            1.0,
-        );
-        if has_palette_input {
-            let clear_r = Rect::new(inp.x + inp.w - 30.0, inp.y + 7.0, 22.0, 22.0);
-            let clear_hovered = clear_r.contains(self.hover_pos.0, self.hover_pos.1);
-            if clear_hovered {
-                self.painter.fill_rounded_rect(
-                    clear_r,
-                    5.0,
-                    &if self.mouse_down { t.selected } else { t.hover },
-                );
-            }
-            self.painter.draw_text(
-                "×",
-                clear_r,
-                FontStyle::BodyMedium,
-                TextAlign::Center,
-                &if clear_hovered { t.text_1 } else { t.text_3 },
-            );
-            self.hit_regions.push(HitRegion {
-                rect: clear_r,
-                action: UiAction::ClearPaletteInput,
-            });
-        } else {
+        let palette_txt = std::mem::take(&mut self.palette_input);
+        self.draw_text_input(TextInputSpec {
+            rect: inp,
+            text: &palette_txt,
+            placeholder: "输入指令 (kill :8080 / eco / trim / svc / theme) 或搜索进程...",
+            font: FontStyle::SmallMono,
+            radius: 8.0,
+            bg: t.subtle,
+            border: t.border_strong,
+            pad_left: 12.0,
+            pad_right: if has_palette_input { 36.0 } else { 58.0 },
+            focused: true,
+            alpha: 1.0,
+            focus_action: None,
+            clear_action: has_palette_input.then_some((
+                UiAction::ClearPaletteInput,
+                widgets::CloseBtnStyle::Ghost,
+                true,
+            )),
+        });
+        self.palette_input = palette_txt;
+        if !has_palette_input {
             self.painter.draw_text(
                 "Esc",
                 Rect::new(inp.x + inp.w - 46.0, inp.y, 36.0, inp.h),
@@ -5513,34 +5563,27 @@ impl VeltUi {
 
         let inp = Rect::new(px, card.y + 68.0, pw, 34.0);
         let run_input_focused = self.is_input_focused(FocusedInput::RunInput);
-        self.painter
-            .fill_rounded_rect(inp, 8.0, &fade_color(t.subtle, alpha));
-        self.painter.stroke_rounded_rect(
-            inp,
-            8.0,
-            1.0,
-            &fade_color(
-                if run_input_focused {
-                    t.ink
-                } else {
-                    t.border_strong
-                },
-                alpha,
-            ),
-        );
-        self.draw_text_with_caret(
-            &self.run_input,
-            "例如: cmd.exe, wt, powershell",
-            Rect::new(inp.x + 10.0, inp.y, inp.w - 20.0, inp.h),
-            FontStyle::Mono,
-            run_input_focused,
-            alpha,
-        );
-        self.hit_regions.push(HitRegion {
+        let run_txt = std::mem::take(&mut self.run_input);
+        self.draw_text_input(TextInputSpec {
             rect: inp,
-            action: UiAction::FocusRunInput,
+            text: &run_txt,
+            placeholder: "例如: cmd.exe, wt, powershell",
+            font: FontStyle::Mono,
+            radius: 8.0,
+            bg: t.subtle,
+            border: if run_input_focused {
+                t.ink
+            } else {
+                t.border_strong
+            },
+            pad_left: 10.0,
+            pad_right: 10.0,
+            focused: run_input_focused,
+            alpha,
+            focus_action: Some(UiAction::FocusRunInput),
+            clear_action: None,
         });
-        self.text_input_rects.push(inp);
+        self.run_input = run_txt;
 
         let chk_row = Rect::new(px, card.y + 114.0, 200.0, 22.0);
         widgets::draw_checkbox_row(
@@ -5588,49 +5631,14 @@ impl VeltUi {
 
     #[inline(never)]
     fn draw_restart_explorer_modal(&mut self) {
-        let t = self.theme;
-        let card = widgets::draw_modal_card(
-            &self.painter,
-            &t,
-            &mut self.hit_regions,
-            Rect::new(0.0, 0.0, self.width, self.height),
+        self.draw_confirm_modal(
             (390.0, 152.0),
-            0.28,
-            UiAction::CancelRestartExplorer,
-        );
-
-        let px = card.x + 18.0;
-        let pw = card.w - 36.0;
-        self.painter.draw_text(
             "重启资源管理器",
-            Rect::new(px, card.y + 18.0, pw, 22.0),
-            FontStyle::Brand,
-            TextAlign::Left,
-            &t.text_1,
-        );
-        self.painter.draw_text(
             "将结束当前 explorer.exe 并重新启动桌面与任务栏。",
-            Rect::new(px, card.y + 44.0, pw, 36.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            &t.text_2,
-        );
-
-        let cancel_r = Rect::new(card.x + card.w - 178.0, card.y + card.h - 46.0, 74.0, 30.0);
-        self.draw_outline_btn(
-            cancel_r,
-            "取消",
-            false,
-            false,
-            UiAction::CancelRestartExplorer,
-        );
-        let ok_r = Rect::new(card.x + card.w - 96.0, card.y + card.h - 46.0, 78.0, 30.0);
-        self.draw_primary_btn_inner(
-            ok_r,
+            36.0,
             "确认重启",
+            UiAction::CancelRestartExplorer,
             UiAction::ConfirmRestartExplorer,
-            true,
-            1.0,
         );
     }
 
@@ -5736,61 +5744,90 @@ impl VeltUi {
         let Some(target) = self.delete_confirm.as_ref() else {
             return;
         };
+        let mut body_buf = std::mem::take(&mut self.fmt_buf);
+        let (title, confirm_lbl, confirm_action) = match target {
+            DeleteConfirmTarget::Logoff { session } => {
+                format_text(
+                    &mut body_buf,
+                    format_args!(
+                        "注销「{}」将关闭该用户的所有应用，未保存的内容会丢失。",
+                        session.username
+                    ),
+                );
+                (
+                    "确认注销用户",
+                    "注销用户",
+                    UiAction::ConfirmLogoffSession(session.session_id),
+                )
+            }
+            DeleteConfirmTarget::Service { name } => {
+                format_text(
+                    &mut body_buf,
+                    format_args!("将尝试停止并从系统中永久删除服务「{name}」，此操作不可撤销。"),
+                );
+                (
+                    "确认删除服务",
+                    "确认删除",
+                    UiAction::ConfirmDeleteService(name.clone()),
+                )
+            }
+            DeleteConfirmTarget::Startup {
+                id,
+                name,
+                is_folder,
+            } => {
+                if *is_folder {
+                    format_text(
+                        &mut body_buf,
+                        format_args!("将把启动目录条目「{name}」移至回收站。"),
+                    );
+                } else {
+                    format_text(
+                        &mut body_buf,
+                        format_args!("将从注册表启动项中移除「{name}」的对应键值。"),
+                    );
+                }
+                (
+                    "确认删除启动项",
+                    "确认删除",
+                    UiAction::ConfirmDeleteStartup(id.clone()),
+                )
+            }
+        };
+        self.draw_confirm_modal(
+            (410.0, 160.0),
+            title,
+            &body_buf,
+            44.0,
+            confirm_lbl,
+            UiAction::CancelDeleteConfirm,
+            confirm_action,
+        );
+        self.fmt_buf = body_buf;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(crate) fn draw_confirm_modal(
+        &mut self,
+        size: (f32, f32),
+        title: &str,
+        body: &str,
+        body_h: f32,
+        confirm_label: &str,
+        cancel_action: UiAction,
+        confirm_action: UiAction,
+    ) {
         let t = self.theme;
         let card = widgets::draw_modal_card(
             &self.painter,
             &t,
             &mut self.hit_regions,
             Rect::new(0.0, 0.0, self.width, self.height),
-            (410.0, 160.0),
+            size,
             0.28,
-            UiAction::CancelDeleteConfirm,
+            cancel_action.clone(),
         );
-
-        let (title, body_txt, confirm_lbl, confirm_action) = match target {
-            DeleteConfirmTarget::Logoff { session } => (
-                "确认注销用户",
-                format_text(
-                    &mut self.fmt_buf,
-                    format_args!(
-                        "注销「{}」将关闭该用户的所有应用，未保存的内容会丢失。",
-                        session.username
-                    ),
-                ),
-                "注销用户",
-                UiAction::ConfirmLogoffSession(session.session_id),
-            ),
-            DeleteConfirmTarget::Service { name } => (
-                "确认删除服务",
-                format_text(
-                    &mut self.fmt_buf,
-                    format_args!("将尝试停止并从系统中永久删除服务「{name}」，此操作不可撤销。"),
-                ),
-                "确认删除",
-                UiAction::ConfirmDeleteService(name.clone()),
-            ),
-            DeleteConfirmTarget::Startup {
-                id,
-                name,
-                is_folder,
-            } => (
-                "确认删除启动项",
-                if *is_folder {
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!("将把启动目录条目「{name}」移至回收站。"),
-                    )
-                } else {
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!("将从注册表启动项中移除「{name}」的对应键值。"),
-                    )
-                },
-                "确认删除",
-                UiAction::ConfirmDeleteStartup(id.clone()),
-            ),
-        };
-
         let px = card.x + 18.0;
         let pw = card.w - 36.0;
         self.painter.draw_text(
@@ -5801,23 +5838,16 @@ impl VeltUi {
             &t.text_1,
         );
         self.painter.draw_text(
-            body_txt,
-            Rect::new(px, card.y + 44.0, pw, 44.0),
+            body,
+            Rect::new(px, card.y + 44.0, pw, body_h),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_2,
         );
-
         let cancel_r = Rect::new(card.x + card.w - 178.0, card.y + card.h - 46.0, 74.0, 30.0);
-        self.draw_outline_btn(
-            cancel_r,
-            "取消",
-            false,
-            false,
-            UiAction::CancelDeleteConfirm,
-        );
+        self.draw_outline_btn(cancel_r, "取消", false, false, cancel_action);
         let ok_r = Rect::new(card.x + card.w - 96.0, card.y + card.h - 46.0, 78.0, 30.0);
-        self.draw_primary_btn_inner(ok_r, confirm_lbl, confirm_action, true, 1.0);
+        self.draw_primary_btn_inner(ok_r, confirm_label, confirm_action, true, 1.0);
     }
 
     #[inline(never)]

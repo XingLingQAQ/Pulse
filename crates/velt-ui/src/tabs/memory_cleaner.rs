@@ -487,12 +487,13 @@ impl VeltUi {
         widgets::draw_card_frame(&self.painter, log_card, 10.0, t.panel, t.border);
 
         if self.mem_clean_logs.is_empty() {
-            self.painter.draw_text(
-                "暂无清理记录 · 点击上方「立即清理内存」开始首次记录",
+            widgets::draw_empty_state(
+                &self.painter,
+                &t,
                 log_card,
-                FontStyle::Small,
-                TextAlign::Center,
-                &t.text_3,
+                "暂无清理记录 · 点击上方「立即清理内存」开始首次记录",
+                None,
+                None,
             );
         } else {
             for (idx, entry) in self.mem_clean_logs.iter().enumerate() {

@@ -1579,26 +1579,13 @@ impl VeltUi {
         } else {
             58.0
         };
-        let sw = ((pw - 30.0) / 4.0).max(40.0);
-        for (i, (k, v)) in stats.iter().enumerate() {
-            let sx = px + i as f32 * (sw + 10.0);
-            let tile = Rect::new(sx, stats_y, sw, stat_h);
-            widgets::draw_card_frame(&self.painter, tile, 9.0, t.panel, t.border);
-            self.painter.draw_text(
-                k,
-                Rect::new(sx + 12.0, stats_y + 10.0, sw - 24.0, 14.0),
-                FontStyle::Small,
-                TextAlign::Left,
-                &t.text_3,
-            );
-            self.painter.draw_text(
-                v,
-                Rect::new(sx + 12.0, stats_y + 28.0, sw - 24.0, 20.0),
-                FontStyle::Mono,
-                TextAlign::Left,
-                &t.text_1,
-            );
-        }
+        let stat_items = [
+            (stats[0].0, stats[0].1.as_str()),
+            (stats[1].0, stats[1].1.as_str()),
+            (stats[2].0, stats[2].1.as_str()),
+            (stats[3].0, stats[3].1.as_str()),
+        ];
+        widgets::draw_stat_tiles(&self.painter, &t, px, stats_y, pw, stat_h, &stat_items);
 
         if self.active_metric == PerfMetric::Network {
             let panel_y = stats_y + stat_h + 14.0;

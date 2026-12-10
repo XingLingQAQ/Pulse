@@ -604,35 +604,18 @@ impl VeltUi {
             self.history_point_key = Some((self.history_revision, active_idx));
         }
 
-        let sw = ((pw - 30.0) / 4.0).max(40.0);
         let cur_label = if hover_idx.is_some() || self.history_pinned_idx.is_some() {
             "选中时刻"
         } else {
             "当前值"
         };
-        for (i, (k, v)) in [cur_label, "平均值", "峰值", "最低值"]
-            .into_iter()
-            .zip(self.history_summary_text.iter())
-            .enumerate()
-        {
-            let sx = px + i as f32 * (sw + 10.0);
-            let tile = Rect::new(sx, stats_y, sw, stat_h);
-            widgets::draw_card_frame(&self.painter, tile, 9.0, t.panel, t.border);
-            self.painter.draw_text(
-                k,
-                Rect::new(sx + 12.0, stats_y + 10.0, sw - 24.0, 14.0),
-                FontStyle::Small,
-                TextAlign::Left,
-                &t.text_3,
-            );
-            self.painter.draw_text(
-                v,
-                Rect::new(sx + 12.0, stats_y + 28.0, sw - 24.0, 20.0),
-                FontStyle::Mono,
-                TextAlign::Left,
-                &t.text_1,
-            );
-        }
+        let stat_items = [
+            (cur_label, self.history_summary_text[0].as_str()),
+            ("平均值", self.history_summary_text[1].as_str()),
+            ("峰值", self.history_summary_text[2].as_str()),
+            ("最低值", self.history_summary_text[3].as_str()),
+        ];
+        widgets::draw_stat_tiles(&self.painter, &t, px, stats_y, pw, stat_h, &stat_items);
 
         let top_y = stats_y + stat_h + 14.0;
         #[cfg(test)]
@@ -942,13 +925,13 @@ impl VeltUi {
         let programs = &state.process_watch.programs;
         if programs.is_empty() {
             let empty_r = Rect::new(px, right_r.y + 68.0, pw, (right_r.h - 90.0).max(120.0));
-            widgets::draw_card_frame(&self.painter, empty_r, 12.0, t.panel, t.border);
-            self.painter.draw_text(
-                "尚未观察任何进程 · 在进程列表右键菜单或详情「概览」中点击「观察进程」即可跨次运行记录指标",
+            widgets::draw_empty_state(
+                &self.painter,
+                &t,
                 empty_r,
-                FontStyle::Small,
-                TextAlign::Center,
-                &t.text_3,
+                "尚未观察任何进程 · 在进程列表右键菜单或详情「概览」中点击「观察进程」即可跨次运行记录指标",
+                None,
+                Some(12.0),
             );
             return;
         }
@@ -1041,17 +1024,17 @@ impl VeltUi {
         let runs = &prog.runs;
         if runs.is_empty() {
             let empty_r = Rect::new(px, py + 40.0, pw, (right_r.h - 120.0).max(120.0));
-            widgets::draw_card_frame(&self.painter, empty_r, 12.0, t.panel, t.border);
-            self.painter.draw_text(
+            widgets::draw_empty_state(
+                &self.painter,
+                &t,
+                empty_r,
                 if prog.watching {
                     "等待进程启动后记录"
                 } else {
                     "暂无观察记录，可移除此程序"
                 },
-                empty_r,
-                FontStyle::Small,
-                TextAlign::Center,
-                &t.text_3,
+                None,
+                Some(12.0),
             );
             return;
         }
