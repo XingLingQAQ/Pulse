@@ -60,6 +60,11 @@ pub(crate) fn submit_run_modal(app: &mut VeltApp) {
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
     match action {
         UiAction::SelectTab(tab) => app.select_tab(*tab),
+        UiAction::TogglePerfCompact => {
+            if let Some(ui) = &mut app.ui {
+                ui.set_perf_compact(!ui.perf_compact());
+            }
+        }
         UiAction::SelectMetric(metric) => {
             if let Some(ui) = &mut app.ui {
                 ui.active_metric = *metric;
@@ -68,6 +73,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::JumpPerfMetric(metric) => {
             app.select_tab(ActiveTab::Performance);
+            if let Some(ui) = &mut app.ui {
+                ui.set_perf_compact(false);
+            }
             if let Some(ui) = &mut app.ui {
                 ui.active_metric = *metric;
                 ui.reset_scroll();

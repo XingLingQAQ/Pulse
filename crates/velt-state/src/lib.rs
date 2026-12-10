@@ -341,6 +341,7 @@ impl<const N: usize> RingBuffer<N> {
         }
     }
 
+    #[inline(never)]
     pub fn push(&mut self, value: f32) {
         if N == 0 {
             return;
@@ -348,6 +349,17 @@ impl<const N: usize> RingBuffer<N> {
         self.values[self.next] = value;
         self.next = (self.next + 1) % N;
         self.len = (self.len + 1).min(N);
+    }
+
+    #[inline(never)]
+    fn push_seconds(&mut self, value: f32, steps: u64) {
+        if steps == 0 && !self.is_empty() {
+            self.values[(self.next + N - 1) % N] = value;
+        } else {
+            for _ in 0..steps.max(1) {
+                self.push(value);
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -366,11 +378,13 @@ impl<const N: usize> RingBuffer<N> {
         }
     }
 
+    #[inline(never)]
     pub fn copy_values<'a>(&self, output: &'a mut [f32; N]) -> &'a [f32] {
         let start = if self.len == N { self.next } else { 0 };
-        for (index, value) in output.iter_mut().take(self.len).enumerate() {
-            *value = self.values[(start + index) % N];
-        }
+        let tail_len = self.len.min(N - start);
+        let (tail, head) = output[..self.len].split_at_mut(tail_len);
+        tail.copy_from_slice(&self.values[start..start + tail_len]);
+        head.copy_from_slice(&self.values[..self.len - tail_len]);
         &output[..self.len]
     }
 
@@ -404,16 +418,8 @@ impl NetworkHistory {
             .map_or(1, |last| second.saturating_sub(last).min(60));
         let rx = rx as f32 / (1024.0 * 1024.0);
         let tx = tx as f32 / (1024.0 * 1024.0);
-        if steps == 0 {
-            let index = (self.rx.next + 59) % 60;
-            self.rx.values[index] = rx;
-            self.tx.values[index] = tx;
-        } else {
-            for _ in 0..steps {
-                self.rx.push(rx);
-                self.tx.push(tx);
-            }
-        }
+        self.rx.push_seconds(rx, steps);
+        self.tx.push_seconds(tx, steps);
         self.last_second = Some(second);
     }
 }
@@ -651,6 +657,9 @@ pub struct AppState {
     pub expanded_groups: HashSet<String>,
     pub collapsed_tree_pids: HashSet<(u32, i64)>,
     pub cpu_history: RingBuffer<60>,
+    /// One-second buckets in processor-group order; storage changes only with core count.
+    pub per_core_cpu_history: Vec<RingBuffer<60>>,
+    per_core_last_second: Option<u64>,
     pub mem_history: RingBuffer<60>,
     pub disk_history: RingBuffer<60>,
     pub net_history: RingBuffer<60>,
@@ -699,6 +708,8 @@ impl AppState {
             expanded_groups: HashSet::new(),
             collapsed_tree_pids: HashSet::new(),
             cpu_history: RingBuffer::new(),
+            per_core_cpu_history: Vec::new(),
+            per_core_last_second: None,
             mem_history: RingBuffer::new(),
             disk_history: RingBuffer::new(),
             net_history: RingBuffer::new(),
@@ -1080,6 +1091,22 @@ impl AppState {
                     as f32
             };
             self.cpu_history.push(summary.total_cpu_percent);
+            if !summary.per_core_cpu.is_empty() {
+                let second = snapshot.timestamp_ms / 1000;
+                let steps = self
+                    .per_core_last_second
+                    .map_or(1, |last| second.saturating_sub(last).min(60));
+                self.per_core_cpu_history
+                    .resize_with(summary.per_core_cpu.len(), RingBuffer::new);
+                for (history, &value) in self
+                    .per_core_cpu_history
+                    .iter_mut()
+                    .zip(&summary.per_core_cpu)
+                {
+                    history.push_seconds(value, steps);
+                }
+                self.per_core_last_second = Some(second);
+            }
             self.mem_history.push(memory_percent);
             if summary.disk_throughput_available {
                 self.disk_history
@@ -1949,5 +1976,7 @@ pub fn build_port_display_items(
     (items, matched_count)
 }
 
+#[cfg(test)]
+mod per_core_tests;
 #[cfg(test)]
 mod tests;

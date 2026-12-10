@@ -75,17 +75,181 @@ fn memory_bar_segments(bar: Rect, ratios: [f32; 3]) -> [Rect; 3] {
     })
 }
 
+/// Shared geometry for painting and hover hits; gaps are not interactive.
+#[derive(Default)]
+pub(crate) struct CpuGrid {
+    rect: Rect,
+    cols: usize,
+    rows: usize,
+    count: usize,
+}
+
+impl CpuGrid {
+    fn new(rect: Rect, count: usize) -> Self {
+        let mut cols = 1;
+        let mut best = f32::MAX;
+        for candidate in 1..=count {
+            let rows = count.div_ceil(candidate);
+            let aspect = rect.w.max(1.0) * rows as f32 / (rect.h.max(1.0) * candidate as f32 * 1.6);
+            let score = aspect + aspect.recip() - 2.0
+                + (candidate * rows - count) as f32 / count as f32 * 3.0;
+            if score < best {
+                best = score;
+                cols = candidate;
+            }
+        }
+        Self {
+            rect,
+            cols,
+            rows: count.div_ceil(cols).max(1),
+            count,
+        }
+    }
+
+    #[inline(never)]
+    fn cell(&self, index: usize) -> Rect {
+        let w = self.rect.w / self.cols as f32;
+        let h = self.rect.h / self.rows as f32;
+        let gap = 6.0_f32.min(w.min(h) * 0.15);
+        Rect::new(
+            self.rect.x + (index % self.cols) as f32 * w,
+            self.rect.y + (index / self.cols) as f32 * h,
+            (w - gap).max(0.0),
+            (h - gap).max(0.0),
+        )
+    }
+
+    #[inline(never)]
+    pub(crate) fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        if self.count == 0 || !self.rect.contains(x, y) {
+            return None;
+        }
+        let col = ((x - self.rect.x) / self.rect.w * self.cols as f32) as usize;
+        let row = ((y - self.rect.y) / self.rect.h * self.rows as f32) as usize;
+        let index = row * self.cols + col;
+        (col < self.cols && index < self.count && self.cell(index).contains(x, y)).then_some(index)
+    }
+}
+
 impl VeltUi {
+    #[inline(never)]
+    fn draw_perf_heading(&self, r: Rect, title: &str, subtitle: &str, value: &str, value_w: f32) {
+        let t = self.theme;
+        let title_w = (r.w - value_w - 16.0).max(0.0);
+        self.painter.draw_text(
+            title,
+            Rect::new(r.x, r.y + 22.0, title_w, 22.0),
+            FontStyle::Brand,
+            TextAlign::Left,
+            &t.text_1,
+        );
+        self.painter.draw_text(
+            subtitle,
+            Rect::new(r.x, r.y + 44.0, title_w, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_3,
+        );
+        self.painter.draw_text(
+            value,
+            Rect::new(r.x + r.w - value_w, r.y + 20.0, value_w, 28.0),
+            FontStyle::KpiValue,
+            TextAlign::Right,
+            &t.text_1,
+        );
+    }
+
+    #[inline(never)]
+    fn draw_cpu_graphs(&mut self, chart: Rect, state: &AppState) {
+        let t = self.theme;
+        let cores = &state.per_core_cpu_history;
+        self.painter.draw_text(
+            "60 秒内的利用率 %",
+            Rect::new(chart.x + 12.0, chart.y + 6.0, chart.w - 80.0, 18.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_3,
+        );
+        self.painter.draw_text(
+            "100%",
+            Rect::new(chart.x + chart.w - 64.0, chart.y + 6.0, 48.0, 18.0),
+            FontStyle::SmallMono,
+            TextAlign::Right,
+            &t.text_3,
+        );
+        self.cpu_grid = CpuGrid::new(
+            Rect::new(
+                chart.x + 12.0,
+                chart.y + 30.0,
+                (chart.w - 18.0).max(0.0),
+                (chart.h - 36.0).max(0.0),
+            ),
+            cores.len(),
+        );
+        let stroke = t.metric_color(MetricKind::Cpu);
+        let mut values = [0.0; 60];
+        for (index, history) in cores.iter().enumerate() {
+            let cell = self.cpu_grid.cell(index);
+            self.painter.draw_area_chart(
+                index + 3,
+                state.view_rev,
+                cell,
+                history.copy_values(&mut values),
+                100.0,
+                ChartColors {
+                    stroke,
+                    fill: fade_color(stroke, 0.12),
+                    grid: t.border,
+                },
+            );
+            self.painter.stroke_rounded_rect(cell, 0.0, 1.0, &t.border);
+        }
+        if cores.is_empty() {
+            self.painter.draw_text(
+                "等待处理器采样…",
+                chart,
+                FontStyle::Small,
+                TextAlign::Center,
+                &t.text_3,
+            );
+        }
+        if !self.any_overlay_open()
+            && let Some(index) = self.cpu_grid.hit(self.hover_pos.0, self.hover_pos.1)
+        {
+            let cell = self.cpu_grid.cell(index);
+            let tip_w = 148.0_f32.min(chart.w);
+            let tip = Rect::new(
+                cell.x.min(chart.x + chart.w - tip_w),
+                (cell.y - 32.0).max(chart.y),
+                tip_w,
+                28.0,
+            );
+            widgets::draw_card_frame(&self.painter, tip, 6.0, t.surface, t.border_strong);
+            self.painter.draw_text(
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!("CPU {index} · {:.0}%", Fixed::new(cores[index].latest())),
+                ),
+                tip,
+                FontStyle::SmallMono,
+                TextAlign::Center,
+                &t.text_1,
+            );
+        }
+    }
+
     #[inline(never)]
     pub(crate) fn draw_performance_tab(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
-        let left_w = 204.0;
+        let left_w = if self.perf_compact { 0.0 } else { 204.0 };
         let left_r = Rect::new(r.x, r.y, left_w, r.h);
         let right_r = Rect::new(r.x + left_w, r.y, (r.w - left_w).max(200.0), r.h);
 
-        let div_x = (left_r.x + left_r.w).round() - 0.5;
-        self.painter
-            .draw_line(div_x, left_r.y, div_x, left_r.y + left_r.h, 1.0, &t.border);
+        if !self.perf_compact {
+            let div_x = (left_r.x + left_r.w).round() - 0.5;
+            self.painter
+                .draw_line(div_x, left_r.y, div_x, left_r.y + left_r.h, 1.0, &t.border);
+        }
 
         let has_npu = state
             .latest
@@ -191,219 +355,217 @@ impl VeltUi {
                 },
                 hist_sub,
             );
-            if has_npu {
+            let (sixth_card, card_count) = if has_npu {
                 let npu = state
                     .latest
                     .as_ref()
                     .and_then(|s| state.active_npu(&s.summary));
-                let npu_v = npu.map_or_else(
+                let value = npu.map_or_else(
                     || "0%".to_owned(),
                     |n| format!("{:.0}%", Fixed::new(n.utilization_percent)),
                 );
-                let npu_sub = npu.map_or_else(String::new, |n| n.name.clone());
-                self.perf_cards = Some((
-                    [
-                        (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
-                        (PerfMetric::Memory, "内存", mem_v, mem_sub),
-                        (PerfMetric::Disk, "磁盘", dsk_v, "物理磁盘总吞吐".to_owned()),
-                        (PerfMetric::Network, "网络", net_v, net_sub),
-                        (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
-                        (PerfMetric::Npu, "NPU", npu_v, npu_sub),
-                        hist_card,
-                    ],
-                    7,
-                ));
+                let subtitle = npu.map_or_else(String::new, |n| n.name.clone());
+                ((PerfMetric::Npu, "NPU", value, subtitle), 7)
             } else {
-                self.perf_cards = Some((
-                    [
-                        (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
-                        (PerfMetric::Memory, "内存", mem_v, mem_sub),
-                        (PerfMetric::Disk, "磁盘", dsk_v, "物理磁盘总吞吐".to_owned()),
-                        (PerfMetric::Network, "网络", net_v, net_sub),
-                        (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
-                        hist_card.clone(),
-                        hist_card,
-                    ],
-                    6,
-                ));
-            }
+                (hist_card.clone(), 6)
+            };
+            self.perf_cards = Some((
+                [
+                    (PerfMetric::Cpu, "CPU", cpu_v, cpu_sub),
+                    (PerfMetric::Memory, "内存", mem_v, mem_sub),
+                    (PerfMetric::Disk, "磁盘", dsk_v, "物理磁盘总吞吐".to_owned()),
+                    (PerfMetric::Network, "网络", net_v, net_sub),
+                    (PerfMetric::Gpu, "GPU", gpu_v, gpu_sub),
+                    sixth_card,
+                    hist_card,
+                ],
+                card_count,
+            ));
         }
         let Some((cards, card_count)) = self.perf_cards.take() else {
             return;
         };
-        let mut spark_buf = [0.0f32; 60];
-        self.painter.draw_text(
-            "硬件资源",
-            Rect::new(left_r.x + 16.0, left_r.y + 10.0, left_w - 32.0, 14.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            &t.text_3,
-        );
-        let nav_r = Rect::new(
-            left_r.x,
-            left_r.y + 28.0,
-            left_r.w,
-            (left_r.h - 36.0).max(0.0),
-        );
-        self.perf_nav_scroll.viewport = nav_r;
-        self.perf_nav_scroll.content_h = (card_count - 1) as f32 * 70.0 + 26.0 + 50.0;
-        self.perf_nav_scroll
-            .clamp(nav_r.h, self.perf_nav_scroll.content_h);
-        let nav_hit_start = self.hit_regions.len();
-        let nav_clip = self.painter.push_clip(nav_r);
-        let mut cy = nav_r.y - self.perf_nav_scroll.offset;
-        for (metric, title, val, sub) in &cards[..card_count] {
-            if *metric == PerfMetric::History {
-                let sep_y = (cy + 2.0).round() + 0.5;
-                self.painter.draw_line(
-                    left_r.x + 16.0,
-                    sep_y,
-                    left_r.x + left_w - 16.0,
-                    sep_y,
-                    1.0,
-                    &t.border,
-                );
-                self.painter.draw_text(
-                    "历史记录",
-                    Rect::new(left_r.x + 16.0, cy + 8.0, left_w - 32.0, 14.0),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-                cy += 26.0;
-            }
-            let card_h = if *metric == PerfMetric::History {
-                50.0
-            } else {
-                64.0
-            };
-            let cr = Rect::new(left_r.x + 12.0, cy, left_w - 24.0, card_h);
-            let active = self.active_metric == *metric;
-            let hovered = !self.run_modal_open
-                && !self.context_menu.open
-                && nav_r.contains(self.hover_pos.0, self.hover_pos.1)
-                && cr.contains(self.hover_pos.0, self.hover_pos.1);
-            let mkind = match metric {
-                PerfMetric::Cpu => MetricKind::Cpu,
-                PerfMetric::Memory => MetricKind::Memory,
-                PerfMetric::Disk => MetricKind::Disk,
-                PerfMetric::Network => MetricKind::Network,
-                PerfMetric::Gpu => MetricKind::Gpu,
-                PerfMetric::Npu => MetricKind::Npu,
-                PerfMetric::History => MetricKind::History,
-            };
-            let metric_col = t.metric_color(mkind);
-            if active {
-                let soft_a = if t.mode == ThemeMode::Dark {
-                    0.20
-                } else {
-                    0.13
-                };
-                self.painter
-                    .fill_rounded_rect(cr, 9.0, &fade_color(metric_col, soft_a));
-                self.painter
-                    .stroke_rounded_rect(cr, 9.0, 1.5, &fade_color(metric_col, 0.55));
-                self.painter.fill_circle(
-                    cr.x + 12.0,
-                    cr.y + 16.0,
-                    6.0,
-                    &fade_color(metric_col, 0.22),
-                );
-                self.painter
-                    .fill_circle(cr.x + 12.0, cr.y + 16.0, 3.5, &metric_col);
-            } else {
-                self.painter
-                    .fill_rounded_rect(cr, 9.0, &if hovered { t.hover } else { t.panel });
-                self.painter.stroke_rounded_rect(cr, 9.0, 1.0, &t.border);
-                self.painter
-                    .fill_circle(cr.x + 12.0, cr.y + 16.0, 2.8, &t.text_3);
-            }
+        if !self.perf_compact {
+            let mut spark_buf = [0.0f32; 60];
             self.painter.draw_text(
-                title,
-                Rect::new(cr.x + 21.0, cr.y + 6.0, 62.0, 20.0),
-                if active {
-                    FontStyle::BodyMedium
-                } else {
-                    FontStyle::Body
-                },
-                TextAlign::Left,
-                &if active { metric_col } else { t.text_2 },
-            );
-            self.painter.draw_text(
-                val,
-                Rect::new(cr.x + 76.0, cr.y + 6.0, cr.w - 88.0, 20.0),
-                FontStyle::SmallMono,
-                TextAlign::Right,
-                &if active { metric_col } else { t.text_2 },
-            );
-            self.painter.draw_text(
-                sub,
-                Rect::new(cr.x + 12.0, cr.y + 26.0, cr.w - 24.0, 15.0),
+                "硬件资源",
+                Rect::new(left_r.x + 16.0, left_r.y + 10.0, left_w - 32.0, 14.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 &t.text_3,
             );
-            if *metric != PerfMetric::History {
-                let (vals, max_v) = match metric {
-                    PerfMetric::Cpu => (state.cpu_history.copy_values(&mut spark_buf), 100.0),
-                    PerfMetric::Memory => (state.mem_history.copy_values(&mut spark_buf), 100.0),
-                    PerfMetric::Disk => (state.disk_history.copy_values(&mut spark_buf), 50.0),
-                    PerfMetric::Network => {
-                        let values = if let Some(history) = state.active_net_history() {
-                            let mut tx = [0.0; 60];
-                            let len = history.rx.copy_values(&mut spark_buf).len();
-                            for (rx, tx) in
-                                spark_buf.iter_mut().zip(history.tx.copy_values(&mut tx))
-                            {
-                                *rx += tx;
-                            }
-                            &spark_buf[..len]
-                        } else {
-                            &[][..]
-                        };
-                        let peak = values.iter().copied().fold(0.0_f32, f32::max);
-                        (values, network_chart_max(peak))
-                    }
-                    PerfMetric::Gpu => (state.gpu_history.copy_values(&mut spark_buf), 100.0),
-                    PerfMetric::Npu => (
-                        state.active_npu_history().copy_values(&mut spark_buf),
-                        100.0,
-                    ),
-                    PerfMetric::History => (&[][..], 100.0),
-                };
-                let tail = if vals.len() > 20 {
-                    &vals[vals.len() - 20..]
+            let nav_r = Rect::new(
+                left_r.x,
+                left_r.y + 28.0,
+                left_r.w,
+                (left_r.h - 36.0).max(0.0),
+            );
+            self.perf_nav_scroll.viewport = nav_r;
+            self.perf_nav_scroll.content_h = (card_count - 1) as f32 * 70.0 + 26.0 + 50.0;
+            self.perf_nav_scroll
+                .clamp(nav_r.h, self.perf_nav_scroll.content_h);
+            let nav_hit_start = self.hit_regions.len();
+            let nav_clip = self.painter.push_clip(nav_r);
+            let mut cy = nav_r.y - self.perf_nav_scroll.offset;
+            for (metric, title, val, sub) in &cards[..card_count] {
+                if *metric == PerfMetric::History {
+                    let sep_y = (cy + 2.0).round() + 0.5;
+                    self.painter.draw_line(
+                        left_r.x + 16.0,
+                        sep_y,
+                        left_r.x + left_w - 16.0,
+                        sep_y,
+                        1.0,
+                        &t.border,
+                    );
+                    self.painter.draw_text(
+                        "历史记录",
+                        Rect::new(left_r.x + 16.0, cy + 8.0, left_w - 32.0, 14.0),
+                        FontStyle::Small,
+                        TextAlign::Left,
+                        &t.text_3,
+                    );
+                    cy += 26.0;
+                }
+                let card_h = if *metric == PerfMetric::History {
+                    50.0
                 } else {
-                    vals
+                    64.0
                 };
-                self.painter.draw_sparkline(
-                    Rect::new(cr.x + 12.0, cr.y + 45.0, cr.w - 24.0, 13.0),
-                    tail,
-                    max_v,
-                    1.4,
-                    t.metric_color(mkind),
+                let cr = Rect::new(left_r.x + 12.0, cy, left_w - 24.0, card_h);
+                let active = self.active_metric == *metric;
+                let hovered = !self.run_modal_open
+                    && !self.context_menu.open
+                    && nav_r.contains(self.hover_pos.0, self.hover_pos.1)
+                    && cr.contains(self.hover_pos.0, self.hover_pos.1);
+                let mkind = match metric {
+                    PerfMetric::Cpu => MetricKind::Cpu,
+                    PerfMetric::Memory => MetricKind::Memory,
+                    PerfMetric::Disk => MetricKind::Disk,
+                    PerfMetric::Network => MetricKind::Network,
+                    PerfMetric::Gpu => MetricKind::Gpu,
+                    PerfMetric::Npu => MetricKind::Npu,
+                    PerfMetric::History => MetricKind::History,
+                };
+                let metric_col = t.metric_color(mkind);
+                if active {
+                    let soft_a = if t.mode == ThemeMode::Dark {
+                        0.20
+                    } else {
+                        0.13
+                    };
+                    self.painter
+                        .fill_rounded_rect(cr, 9.0, &fade_color(metric_col, soft_a));
+                    self.painter
+                        .stroke_rounded_rect(cr, 9.0, 1.5, &fade_color(metric_col, 0.55));
+                    self.painter.fill_circle(
+                        cr.x + 12.0,
+                        cr.y + 16.0,
+                        6.0,
+                        &fade_color(metric_col, 0.22),
+                    );
+                    self.painter
+                        .fill_circle(cr.x + 12.0, cr.y + 16.0, 3.5, &metric_col);
+                } else {
+                    self.painter.fill_rounded_rect(
+                        cr,
+                        9.0,
+                        &if hovered { t.hover } else { t.panel },
+                    );
+                    self.painter.stroke_rounded_rect(cr, 9.0, 1.0, &t.border);
+                    self.painter
+                        .fill_circle(cr.x + 12.0, cr.y + 16.0, 2.8, &t.text_3);
+                }
+                self.painter.draw_text(
+                    title,
+                    Rect::new(cr.x + 21.0, cr.y + 6.0, 62.0, 20.0),
+                    if active {
+                        FontStyle::BodyMedium
+                    } else {
+                        FontStyle::Body
+                    },
+                    TextAlign::Left,
+                    &if active { metric_col } else { t.text_2 },
                 );
+                self.painter.draw_text(
+                    val,
+                    Rect::new(cr.x + 76.0, cr.y + 6.0, cr.w - 88.0, 20.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Right,
+                    &if active { metric_col } else { t.text_2 },
+                );
+                self.painter.draw_text(
+                    sub,
+                    Rect::new(cr.x + 12.0, cr.y + 26.0, cr.w - 24.0, 15.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+                if *metric != PerfMetric::History {
+                    let (vals, max_v) = match metric {
+                        PerfMetric::Cpu => (state.cpu_history.copy_values(&mut spark_buf), 100.0),
+                        PerfMetric::Memory => {
+                            (state.mem_history.copy_values(&mut spark_buf), 100.0)
+                        }
+                        PerfMetric::Disk => (state.disk_history.copy_values(&mut spark_buf), 50.0),
+                        PerfMetric::Network => {
+                            let values = if let Some(history) = state.active_net_history() {
+                                let mut tx = [0.0; 60];
+                                let len = history.rx.copy_values(&mut spark_buf).len();
+                                for (rx, tx) in
+                                    spark_buf.iter_mut().zip(history.tx.copy_values(&mut tx))
+                                {
+                                    *rx += tx;
+                                }
+                                &spark_buf[..len]
+                            } else {
+                                &[][..]
+                            };
+                            let peak = values.iter().copied().fold(0.0_f32, f32::max);
+                            (values, network_chart_max(peak))
+                        }
+                        PerfMetric::Gpu => (state.gpu_history.copy_values(&mut spark_buf), 100.0),
+                        PerfMetric::Npu => (
+                            state.active_npu_history().copy_values(&mut spark_buf),
+                            100.0,
+                        ),
+                        PerfMetric::History => (&[][..], 100.0),
+                    };
+                    let tail = if vals.len() > 20 {
+                        &vals[vals.len() - 20..]
+                    } else {
+                        vals
+                    };
+                    self.painter.draw_sparkline(
+                        Rect::new(cr.x + 12.0, cr.y + 45.0, cr.w - 24.0, 13.0),
+                        tail,
+                        max_v,
+                        1.4,
+                        t.metric_color(mkind),
+                    );
+                }
+                self.hit_regions.push(HitRegion {
+                    rect: cr,
+                    action: UiAction::SelectMetric(*metric),
+                });
+                cy += card_h + 6.0;
             }
-            self.hit_regions.push(HitRegion {
-                rect: cr,
-                action: UiAction::SelectMetric(*metric),
-            });
-            cy += card_h + 6.0;
-        }
 
-        drop(nav_clip);
-        self.clip_regions_since(
-            nav_hit_start,
-            self.dbl_regions.len(),
-            self.rclick_regions.len(),
-            nav_r,
-        );
-        self.perf_nav_scroll.thumb = Rect::default();
-        self.perf_nav_scroll
-            .draw_scrollbar(&self.painter, t, self.hover_pos);
+            drop(nav_clip);
+            self.clip_regions_since(
+                nav_hit_start,
+                self.dbl_regions.len(),
+                self.rclick_regions.len(),
+                nav_r,
+            );
+            self.perf_nav_scroll.thumb = Rect::default();
+            self.perf_nav_scroll
+                .draw_scrollbar(&self.painter, t, self.hover_pos);
+        }
         self.perf_cards = Some((cards, card_count));
         let px = right_r.x + 26.0;
         let pw = (right_r.w - 52.0).max(120.0);
+        let cpu_controls_wrap = self.active_metric == PerfMetric::Cpu && pw < 360.0;
         if self.active_metric == PerfMetric::History {
             self.perf_text_key = Some(text_key);
             self.draw_history_panel(right_r, px, pw, state);
@@ -416,8 +578,15 @@ impl VeltUi {
                     let vals = state.cpu_history.copy_values(&mut series_buf);
                     let s = state.latest.as_ref().map(|x| &x.summary);
                     let title = s
-                        .map(|x| format!("CPU · {}", x.cpu_name))
-                        .unwrap_or_else(|| "CPU".to_owned());
+                        .map(|x| {
+                            let count = (x.logical_cpus as usize).max(x.per_core_cpu.len());
+                            if count > 0 {
+                                format!("{} · {count} 逻辑核心", x.cpu_name)
+                            } else {
+                                x.cpu_name.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| "正在采集处理器信息...".to_owned());
                     let big = s
                         .map(|x| format!("{:.1}%", Fixed::new(x.total_cpu_percent)))
                         .unwrap_or_else(|| "—".to_owned());
@@ -772,29 +941,19 @@ impl VeltUi {
             _ => state.active_gpu_history().copy_values(&mut series_buf),
         };
         if self.active_metric == PerfMetric::Cpu {
-            let s = state.latest.as_ref().map(|x| &x.summary);
-            let logical_cpus = s
-                .map(|x| x.logical_cpus as usize)
-                .filter(|&n| n > 0)
-                .unwrap_or_else(|| s.map_or(0, |x| x.per_core_cpu.len()));
-            if text_changed {
-                self.cpu_labels.0 = if logical_cpus > 0 {
-                    format!("逻辑核心 ({logical_cpus})")
-                } else {
-                    "逻辑核心".to_owned()
-                };
-            }
             let seg1_w = 58.0;
-            let seg2_w = if logical_cpus >= 100 {
-                114.0
-            } else if logical_cpus > 0 {
-                104.0
-            } else {
-                78.0
-            };
+            let seg2_w = 100.0;
             let track_w = seg1_w + seg2_w + 8.0;
-            let seg_y = (right_r.y + 20.0 + (44.0 - 28.0) * 0.5).round();
-            let track_r = Rect::new((px + pw - track_w).round(), seg_y, track_w, 28.0);
+            let track_r = if cpu_controls_wrap {
+                Rect::new(px, right_r.y + 74.0, track_w, 28.0)
+            } else {
+                Rect::new((px + pw - track_w).round(), right_r.y + 28.0, track_w, 28.0)
+            };
+            let text_w = if cpu_controls_wrap {
+                pw
+            } else {
+                pw - track_w - 16.0
+            };
 
             self.painter.draw_text(
                 "CPU",
@@ -805,47 +964,37 @@ impl VeltUi {
             );
             self.painter.draw_text(
                 &big_val,
-                Rect::new(
-                    px + 48.0,
-                    right_r.y + 18.0,
-                    (pw - track_w - 60.0).max(80.0),
-                    28.0,
-                ),
+                Rect::new(px + 48.0, right_r.y + 18.0, (text_w - 48.0).max(0.0), 28.0),
                 FontStyle::KpiValue,
                 TextAlign::Left,
                 &t.text_1,
             );
-            if text_changed {
-                self.cpu_labels.1 = s
-                    .map(|x| {
-                        if logical_cpus > 0 {
-                            format!("{} · {} 逻辑核心", x.cpu_name, logical_cpus)
-                        } else {
-                            x.cpu_name.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| "正在采集处理器信息...".to_owned());
-            }
             self.painter.draw_text(
-                &self.cpu_labels.1,
-                Rect::new(px, right_r.y + 48.0, (pw - track_w - 16.0).max(120.0), 16.0),
+                &title,
+                Rect::new(px, right_r.y + 48.0, text_w.max(0.0), 16.0),
                 FontStyle::Small,
                 TextAlign::Left,
                 &t.text_3,
             );
 
-            let cpu_labels = std::mem::take(&mut self.cpu_labels);
             self.draw_segmented_two(
                 track_r,
                 seg1_w,
-                "总览",
-                &cpu_labels.0,
+                "总体",
+                "逻辑处理器",
                 !self.cpu_grid_mode,
                 self.cpu_seg_x,
                 UiAction::SetCpuGrid(false),
                 UiAction::SetCpuGrid(true),
             );
-            self.cpu_labels = cpu_labels;
+        } else if self.perf_compact {
+            self.draw_perf_heading(
+                Rect::new(px, right_r.y, pw, 64.0),
+                &title,
+                "最近 60 秒",
+                &big_val,
+                144.0,
+            );
         } else if self.active_metric == PerfMetric::Memory {
             let btn_w = 84.0;
             let track_w = 96.0;
@@ -907,31 +1056,17 @@ impl VeltUi {
             let btn_w = 84.0;
             let ctrl_y = (right_r.y + 20.0 + (44.0 - 28.0) * 0.5).round();
             let dns_r = Rect::new((px + pw - btn_w).round(), ctrl_y, btn_w, 28.0);
-            self.painter.draw_text(
-                &title,
-                Rect::new(px, right_r.y + 22.0, (pw - btn_w - 154.0).max(120.0), 22.0),
-                FontStyle::Brand,
-                TextAlign::Left,
-                &t.text_1,
-            );
             let net_sub = if state.selected_net_adapter.is_some() {
                 "最近 60 秒 · 单网卡视图"
             } else {
                 "最近 60 秒 · 全部活动网卡"
             };
-            self.painter.draw_text(
+            self.draw_perf_heading(
+                Rect::new(px, right_r.y, dns_r.x - px - 14.0, 64.0),
+                &title,
                 net_sub,
-                Rect::new(px, right_r.y + 44.0, (pw - btn_w - 154.0).max(120.0), 16.0),
-                FontStyle::Small,
-                TextAlign::Left,
-                &t.text_3,
-            );
-            self.painter.draw_text(
                 &big_val,
-                Rect::new(dns_r.x - 142.0, ctrl_y, 128.0, 28.0),
-                FontStyle::KpiValue,
-                TextAlign::Right,
-                &t.text_1,
+                128.0,
             );
             self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
         } else {
@@ -965,28 +1100,12 @@ impl VeltUi {
                     track_w,
                     28.0,
                 );
-                let big_w = 82.0;
-                let title_w = (pw - track_w - big_w - 20.0).max(80.0);
-                self.painter.draw_text(
+                self.draw_perf_heading(
+                    Rect::new(px, right_r.y, track_r.x - px - 10.0, 64.0),
                     &title,
-                    Rect::new(px, right_r.y + 22.0, title_w, 22.0),
-                    FontStyle::Brand,
-                    TextAlign::Left,
-                    &t.text_1,
-                );
-                self.painter.draw_text(
                     "最近 60 秒 · 每秒刷新",
-                    Rect::new(px, right_r.y + 44.0, title_w, 16.0),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-                self.painter.draw_text(
                     &big_val,
-                    Rect::new(track_r.x - big_w - 10.0, right_r.y + 20.0, big_w, 28.0),
-                    FontStyle::KpiValue,
-                    TextAlign::Right,
-                    &t.text_1,
+                    82.0,
                 );
                 self.painter.fill_rounded_rect(track_r, 8.0, &t.subtle);
                 self.painter
@@ -1030,28 +1149,12 @@ impl VeltUi {
                     track_w,
                     28.0,
                 );
-                let big_w = 96.0;
-                let title_w = (pw - track_w - big_w - 20.0).max(80.0);
-                self.painter.draw_text(
+                self.draw_perf_heading(
+                    Rect::new(px, right_r.y, track_r.x - px - 10.0, 64.0),
                     &title,
-                    Rect::new(px, right_r.y + 22.0, title_w, 22.0),
-                    FontStyle::Brand,
-                    TextAlign::Left,
-                    &t.text_1,
-                );
-                self.painter.draw_text(
                     "最近 60 秒 · 每秒刷新",
-                    Rect::new(px, right_r.y + 44.0, title_w, 16.0),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-                self.painter.draw_text(
                     &big_val,
-                    Rect::new(track_r.x - big_w - 10.0, right_r.y + 20.0, big_w, 28.0),
-                    FontStyle::KpiValue,
-                    TextAlign::Right,
-                    &t.text_1,
+                    96.0,
                 );
                 self.painter.fill_rounded_rect(track_r, 8.0, &t.subtle);
                 self.painter
@@ -1098,32 +1201,22 @@ impl VeltUi {
                     });
                 }
             } else {
-                self.painter.draw_text(
+                self.draw_perf_heading(
+                    Rect::new(px, right_r.y, pw, 64.0),
                     &title,
-                    Rect::new(px, right_r.y + 22.0, pw - 150.0, 22.0),
-                    FontStyle::Brand,
-                    TextAlign::Left,
-                    &t.text_1,
-                );
-                self.painter.draw_text(
                     "最近 60 秒 · 每秒刷新",
-                    Rect::new(px, right_r.y + 44.0, pw - 150.0, 16.0),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-                self.painter.draw_text(
                     &big_val,
-                    Rect::new(px + pw - 134.0, right_r.y + 22.0, 134.0, 28.0),
-                    FontStyle::KpiValue,
-                    TextAlign::Right,
-                    &t.text_1,
+                    134.0,
                 );
             }
         }
 
         let mut memory_tooltip = None;
-        let chart_y = if self.active_metric == PerfMetric::Memory {
+        let chart_y = if cpu_controls_wrap {
+            right_r.y + 112.0
+        } else if self.perf_compact {
+            right_r.y + 78.0
+        } else if self.active_metric == PerfMetric::Memory {
             let comp_r = Rect::new(px, right_r.y + 74.0, pw, 40.0);
             self.mem_comp_rect = comp_r;
             widgets::draw_card_frame(&self.painter, comp_r, 9.0, t.panel, t.border);
@@ -1155,52 +1248,26 @@ impl VeltUi {
             let base = self.byte_unit.base();
             let gb_unit = self.byte_unit.size_units()[3];
             let gb_div = base * base * base;
-            let active_gb = comp.active_used_bytes as f64 / gb_div;
-            let comp_gb = comp.compressed_bytes as f64 / gb_div;
-            let cache_gb = comp.cache_bytes as f64 / gb_div;
-            let avail_gb = comp.avail_bytes as f64 / gb_div;
             let legend = if total_b > 0 {
-                if compressed_b.is_some() && comp.cache_bytes > 0 {
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!(
-                            "使用中 {active_gb:.1}{gb_unit} · 已压缩 {comp_gb:.1}{gb_unit} · 缓存 {cache_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}",
-                            active_gb = Fixed::new(active_gb),
-                            comp_gb = Fixed::new(comp_gb),
-                            cache_gb = Fixed::new(cache_gb),
-                            avail_gb = Fixed::new(avail_gb)
-                        ),
-                    )
-                } else if compressed_b.is_some() {
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!(
-                            "使用中 {active_gb:.1}{gb_unit} · 已压缩 {comp_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}",
-                            active_gb = Fixed::new(active_gb),
-                            comp_gb = Fixed::new(comp_gb),
-                            avail_gb = Fixed::new(avail_gb)
-                        ),
-                    )
-                } else if comp.cache_bytes > 0 {
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!(
-                            "使用中 {active_gb:.1}{gb_unit} · 缓存 {cache_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}",
-                            active_gb = Fixed::new(active_gb),
-                            cache_gb = Fixed::new(cache_gb),
-                            avail_gb = Fixed::new(avail_gb)
-                        ),
-                    )
-                } else {
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!(
-                            "使用中 {active_gb:.1}{gb_unit} · 可用 {avail_gb:.1}{gb_unit}",
-                            active_gb = Fixed::new(active_gb),
-                            avail_gb = Fixed::new(avail_gb)
-                        ),
-                    )
+                self.fmt_buf.clear();
+                for (label, bytes, show) in [
+                    ("使用中", comp.active_used_bytes, true),
+                    ("已压缩", comp.compressed_bytes, compressed_b.is_some()),
+                    ("缓存", comp.cache_bytes, comp.cache_bytes > 0),
+                    ("可用", comp.avail_bytes, true),
+                ] {
+                    if show {
+                        if !self.fmt_buf.is_empty() {
+                            self.fmt_buf.push_str(" · ");
+                        }
+                        let _ = write!(
+                            self.fmt_buf,
+                            "{label} {:.1}{gb_unit}",
+                            Fixed::new(bytes as f64 / gb_div)
+                        );
+                    }
                 }
+                self.fmt_buf.as_str()
             } else {
                 "—"
             };
@@ -1338,9 +1405,11 @@ impl VeltUi {
             right_r.y + 78.0
         };
 
-        let gpu_layout = (self.active_metric == PerfMetric::Gpu)
+        let gpu_layout = (!self.perf_compact && self.active_metric == PerfMetric::Gpu)
             .then(|| layout_gpu_perf_regions(right_r, px, pw));
-        let chart_h = if let Some(gl) = gpu_layout {
+        let chart_h = if self.perf_compact {
+            (right_r.y + right_r.h - chart_y - 20.0).max(0.0)
+        } else if let Some(gl) = gpu_layout {
             gl.chart_r.h
         } else if self.active_metric == PerfMetric::Memory {
             (right_r.h - 124.0 - 98.0).clamp(160.0, 320.0)
@@ -1349,108 +1418,18 @@ impl VeltUi {
         } else if self.active_metric == PerfMetric::Network {
             (right_r.h - 78.0 - 210.0).clamp(110.0, 240.0)
         } else {
-            (right_r.h - 78.0 - 96.0).clamp(180.0, 340.0)
+            (right_r.h - (chart_y - right_r.y) - 96.0).clamp(180.0, 340.0)
         };
         let chart_r = Rect::new(px, chart_y, pw, chart_h);
+        self.perf_chart_rect = chart_r;
+        self.dbl_regions.push(DoubleClickRegion {
+            rect: chart_r,
+            action: DoubleClickAction::TogglePerfCompact,
+        });
         widgets::draw_card_frame(&self.painter, chart_r, 12.0, t.panel, t.border);
 
         if self.active_metric == PerfMetric::Cpu && self.cpu_grid_mode {
-            let cores = state
-                .latest
-                .as_ref()
-                .map(|s| s.summary.per_core_cpu.as_slice())
-                .unwrap_or(&[]);
-            if cores.is_empty() {
-                self.painter.draw_text(
-                    "等待第二次采样以计算每核占用...",
-                    chart_r,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &t.text_3,
-                );
-            } else {
-                let cols = if cores.len() <= 4 {
-                    2
-                } else if cores.len() <= 16 {
-                    4
-                } else if cores.len() <= 32 && pw < 720.0 {
-                    6
-                } else {
-                    8
-                };
-                let rows_cnt = cores.len().div_ceil(cols).max(1);
-                let pad = 12.0;
-                let gap = 8.0;
-                let cell_w =
-                    ((chart_r.w - pad * 2.0 - gap * (cols - 1) as f32) / cols as f32).floor();
-                let avail_h = chart_r.h - pad * 2.0 - gap * (rows_cnt - 1) as f32;
-                let cell_h = (avail_h / rows_cnt as f32).clamp(46.0, 74.0).floor();
-                let grid_h = pad * 2.0 + rows_cnt as f32 * cell_h + (rows_cnt - 1) as f32 * gap;
-                self.list_scroll.viewport = chart_r;
-                self.list_scroll.content_h = grid_h;
-                self.clamp_list_scroll(chart_r.h, grid_h);
-
-                let _clip = self.painter.push_clip(chart_r);
-                let first =
-                    (self.list_scroll.offset / (cell_h + gap)).floor().max(0.0) as usize * cols;
-                let count = ((chart_r.h / (cell_h + gap)).ceil() as usize + 2) * cols;
-                for (idx, &pct) in cores.iter().enumerate().skip(first).take(count) {
-                    let c = idx % cols;
-                    let rr = idx / cols;
-                    let cr = Rect::new(
-                        (chart_r.x + pad + c as f32 * (cell_w + gap)).round(),
-                        (chart_r.y + pad + rr as f32 * (cell_h + gap) - self.list_scroll.offset)
-                            .round(),
-                        cell_w,
-                        cell_h,
-                    );
-                    if cr.y + cr.h < chart_r.y || cr.y > chart_r.y + chart_r.h {
-                        continue;
-                    }
-                    widgets::draw_card_frame(&self.painter, cr, 6.0, t.subtle, t.border);
-                    self.painter.draw_text(
-                        format_text(&mut self.fmt_buf, format_args!("CPU {idx}")),
-                        Rect::new(cr.x + 8.0, cr.y + 6.0, (cr.w * 0.54).max(36.0), 16.0),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_3,
-                    );
-                    self.painter.draw_text(
-                        format_text(
-                            &mut self.fmt_buf,
-                            format_args!("{pct:.0}%", pct = Fixed::new(pct)),
-                        ),
-                        Rect::new(
-                            cr.x + cr.w * 0.45,
-                            cr.y + 6.0,
-                            (cr.w * 0.55 - 8.0).max(28.0),
-                            16.0,
-                        ),
-                        FontStyle::SmallMono,
-                        TextAlign::Right,
-                        &t.text_1,
-                    );
-                    let bar_w = (cr.w - 16.0).max(8.0);
-                    let bar_y = (cr.y + cr.h - 12.0).round();
-                    self.painter.fill_rounded_rect(
-                        Rect::new(cr.x + 8.0, bar_y, bar_w, 4.0),
-                        2.0,
-                        &t.track,
-                    );
-                    let fill_w = (bar_w * (pct / 100.0).clamp(0.0, 1.0)).max(if pct > 0.5 {
-                        2.0
-                    } else {
-                        0.0
-                    });
-                    if fill_w > 0.0 {
-                        self.painter.fill_rounded_rect(
-                            Rect::new(cr.x + 8.0, bar_y, fill_w, 4.0),
-                            2.0,
-                            &t.metric_color(MetricKind::Cpu),
-                        );
-                    }
-                }
-            }
+            self.draw_cpu_graphs(chart_r, state);
         } else {
             let mkind = match self.active_metric {
                 PerfMetric::Cpu => MetricKind::Cpu,
@@ -1542,6 +1521,11 @@ impl VeltUi {
                     .fill_circle(px_end, py, 10.0, &fade_color(stroke_col, 0.22));
                 self.painter.fill_circle(px_end, py, 2.8, &stroke_col);
             }
+        }
+
+        if self.perf_compact {
+            self.perf_text = Some((title, big_val, max_val, stats));
+            return;
         }
 
         let stats_y = if let Some(gl) = gpu_layout {
@@ -2116,8 +2100,60 @@ impl VeltUi {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_memory_composition, memory_bar_segments};
+    use super::{CpuGrid, compute_memory_composition, memory_bar_segments};
     use crate::painter::Rect;
+
+    #[test]
+    fn cpu_grid_adapts_to_count_and_viewport() {
+        for count in [0, 1, 4, 6, 8, 12, 16, 20, 24, 32, 64, 128, 256] {
+            for (w, h) in [(720.0, 360.0), (360.0, 720.0), (320.5, 120.25)] {
+                let r = Rect::new(20.0, 40.0, w, h);
+                let grid = CpuGrid::new(r, count);
+                assert!(grid.cols * grid.rows >= count);
+                for i in 0..count {
+                    let cell = grid.cell(i);
+                    assert!(cell.w > 0.0 && cell.h > 0.0);
+                    assert!(cell.x >= r.x && cell.y >= r.y);
+                    assert!(cell.x + cell.w <= r.x + r.w);
+                    assert!(cell.y + cell.h <= r.y + r.h);
+                    assert_eq!(
+                        grid.hit(cell.x + cell.w * 0.5, cell.y + cell.h * 0.5),
+                        Some(i)
+                    );
+                    assert_eq!(
+                        grid.hit(cell.x + cell.w + 0.01, cell.y + cell.h * 0.5),
+                        None
+                    );
+                }
+                assert_eq!(grid.hit(r.x - 1.0, r.y), None);
+                assert_eq!(grid.hit(r.x + r.w, r.y + r.h), None);
+            }
+        }
+        for (count, expected) in [
+            (4, (2, 2)),
+            (6, (3, 2)),
+            (8, (4, 2)),
+            (12, (4, 3)),
+            (16, (4, 4)),
+            (24, (6, 4)),
+            (32, (8, 4)),
+        ] {
+            let grid = CpuGrid::new(Rect::new(0.0, 0.0, 720.0, 360.0), count);
+            assert_eq!((grid.cols, grid.rows), expected, "{count} processors");
+        }
+        let portrait = CpuGrid::new(Rect::new(0.0, 0.0, 360.0, 720.0), 16);
+        assert!(portrait.cols < portrait.rows);
+    }
+
+    #[test]
+    fn cpu_grid_does_not_hit_unused_cells() {
+        let grid = CpuGrid::new(Rect::new(0.0, 0.0, 600.0, 300.0), 11);
+        for i in grid.count..grid.cols * grid.rows {
+            let cell = grid.cell(i);
+            assert_eq!(grid.hit(cell.x + 1.0, cell.y + 1.0), None);
+        }
+        assert_eq!(CpuGrid::default().hit(0.0, 0.0), None);
+    }
 
     #[test]
     fn memory_segments_stay_inside_fractional_and_narrow_bars() {

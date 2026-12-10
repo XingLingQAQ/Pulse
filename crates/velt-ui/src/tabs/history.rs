@@ -293,7 +293,7 @@ impl VeltUi {
 
         let key = (
             self.history_points.len(),
-            now / 60,
+            range_end / 60,
             self.history_window_7d,
             self.history_metric,
             self.history_zoom_range,

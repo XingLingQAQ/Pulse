@@ -321,7 +321,7 @@ struct VectorCanvas<'a> {
 }
 
 pub struct Painter {
-    charts: RefCell<[Option<ChartGeometry>; 3]>,
+    charts: RefCell<Vec<Option<ChartGeometry>>>,
     pixel_size: (u32, u32),
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
@@ -490,7 +490,7 @@ impl Painter {
             };
             let round_style = factory.CreateStrokeStyle(&round_props, None).ok();
             Ok(Self {
-                charts: RefCell::new(std::array::from_fn(|_| None)),
+                charts: RefCell::new(vec![None, None, None]),
                 pixel_size: (0, 0),
                 factory,
                 dwrite,
@@ -633,7 +633,10 @@ impl Painter {
         let bgra = self.bgra_buf.get_mut();
         bgra.clear();
         bgra.shrink_to(4096);
-        *self.charts.get_mut() = std::array::from_fn(|_| None);
+        self.charts
+            .get_mut()
+            .iter_mut()
+            .for_each(|chart| *chart = None);
         self.pixel_size = (0, 0);
         self.aa_mode.set(None);
         self.clip_depth.set(0);
@@ -1301,6 +1304,7 @@ impl Painter {
     }
 
     /// Explicit normalized X positions share the same revision contract as sample values.
+    #[inline(never)]
     pub(crate) fn draw_area_chart_x(
         &self,
         slot: usize,
@@ -1326,7 +1330,7 @@ impl Painter {
             return;
         };
 
-        let pad_y = 10.0;
+        let pad_y = (rect.h * 0.1).min(10.0);
         let usable_h = (rect.h - pad_y * 2.0).max(1.0);
         let slots = (values.len() - 1).max(1) as f32;
         let step_x = rect.w / slots;
@@ -1353,9 +1357,10 @@ impl Painter {
             ],
         );
         let mut charts = self.charts.borrow_mut();
-        let Some(cached) = charts.get_mut(slot) else {
-            return;
-        };
+        if slot >= charts.len() {
+            charts.resize_with(slot + 1, || None);
+        }
+        let cached = &mut charts[slot];
         if cached.as_ref().is_none_or(|chart| chart.key != key) {
             // SAFETY: factory owns both paths; sinks close before rendering.
             let geometry = unsafe {

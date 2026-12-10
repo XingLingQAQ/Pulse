@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "anomaly_allocation_tests.rs"]
 mod anomaly_allocation_tests;
+#[path = "performance_allocation_tests.rs"]
+mod performance_allocation_tests;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -579,7 +581,7 @@ fn minimum_history_window_wraps_controls_and_top_five_and_clips_hits()
             ui.resize((720.0 * scale) as u32, (480.0 * scale) as u32, dpi);
             ui.set_active_tab(ActiveTab::Performance);
             ui.active_metric = PerfMetric::History;
-            let now = now_unix_secs();
+            let now = now_unix_secs().saturating_sub(120);
             ui.set_history(
                 vec![HistoryPoint {
                     timestamp_secs: now - 60,
@@ -594,6 +596,10 @@ fn minimum_history_window_wraps_controls_and_top_five_and_clips_hits()
             ui.set_history_zoom(Some((now - 600, now)));
             let state = AppState::new();
             assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            assert_eq!(
+                ui.history_cache_key.as_ref().map(|key| key.1),
+                Some(now / 60)
+            );
             let viewport = ui.list_scroll.viewport;
             let controls: Vec<_> = ui
                 .hit_regions

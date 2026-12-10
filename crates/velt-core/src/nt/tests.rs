@@ -3,6 +3,44 @@ use std::mem::offset_of;
 use super::*;
 
 #[test]
+fn per_core_cpu_keeps_processor_group_order_above_sixty_four() {
+    let previous = vec![CorePerfCounters::default(); 128];
+    let current: Vec<_> = (0..128)
+        .map(|index| CorePerfCounters {
+            idle_time: 100 - index % 101,
+            kernel_time: 100,
+            user_time: 0,
+            ..Default::default()
+        })
+        .collect();
+    let values = compute_per_core_cpu(&previous, &current);
+    for (index, value) in values.into_iter().enumerate() {
+        assert!((value - (index % 101) as f32).abs() < 0.001);
+    }
+}
+
+#[test]
+fn per_core_cpu_handles_initial_samples_and_counter_resets() {
+    let counter = CorePerfCounters {
+        idle_time: 80,
+        kernel_time: 100,
+        user_time: 100,
+        ..Default::default()
+    };
+    assert_eq!(compute_per_core_cpu(&[], &[counter]), [0.0]);
+    assert!(compute_per_core_cpu(&[counter], &[]).is_empty());
+    assert_eq!(compute_per_core_cpu(&[counter], &[counter]), [0.0]);
+    assert_eq!(
+        compute_per_core_cpu(&[counter], &[CorePerfCounters::default()]),
+        [0.0]
+    );
+    assert_eq!(
+        compute_per_core_cpu(&[CorePerfCounters::default()], &[counter]),
+        [60.0]
+    );
+}
+
+#[test]
 fn file_probe_slots_stay_reserved_after_caller_timeout() {
     let active = std::sync::Arc::new(AtomicUsize::new(0));
     let (ready_tx, ready_rx) = mpsc::channel();

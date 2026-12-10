@@ -229,6 +229,7 @@ pub enum UiAction {
     None,
     SelectTab(ActiveTab),
     SelectMetric(PerfMetric),
+    TogglePerfCompact,
     SelectNetAdapter(Option<u64>),
     SelectGpu(Option<u64>),
     SelectNpu(Option<u64>),
@@ -437,6 +438,7 @@ pub enum UiAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoubleClickAction {
+    TogglePerfCompact,
     ToggleExpandGroup(u32),
     ToggleTreeNode(u32),
     OpenProInspector(u32),
@@ -752,7 +754,6 @@ pub(crate) type PaletteCache = RefCell<(u64, String, Arc<[(String, String, Strin
 pub struct VeltUi {
     pub(crate) perf_text_key: Option<(u64, PerfMetric, bool, usize, u64, ByteUnit)>,
     pub(crate) perf_cards: Option<MetricCards>,
-    pub(crate) cpu_labels: (String, String),
     pub(crate) process_time_key: Option<(i64, u64)>,
     pub(crate) process_time_text: String,
     pub(crate) palette_cache: PaletteCache,
@@ -764,6 +765,9 @@ pub struct VeltUi {
     pub page_generation: u64,
     pub active_metric: PerfMetric,
     pub cpu_grid_mode: bool,
+    pub(crate) perf_compact: bool,
+    pub(crate) perf_chart_rect: Rect,
+    pub(crate) cpu_grid: tabs::performance::CpuGrid,
     pub disk_smart_view: bool,
     pub disk_smart_loading: bool,
     pub disk_smart_health: Option<DiskSmartHealth>,
@@ -1127,7 +1131,6 @@ impl VeltUi {
             perf_text_key: None,
             perf_cards: None,
             perf_text: None,
-            cpu_labels: (String::new(), String::new()),
             process_time_key: None,
             process_time_text: String::new(),
             palette_cache: RefCell::new((u64::MAX, String::new(), Arc::from([]))),
@@ -1138,6 +1141,9 @@ impl VeltUi {
             page_generation: 0,
             active_metric: PerfMetric::Cpu,
             cpu_grid_mode: false,
+            perf_compact: false,
+            perf_chart_rect: Rect::default(),
+            cpu_grid: tabs::performance::CpuGrid::default(),
             disk_smart_view: false,
             disk_smart_loading: false,
             disk_smart_health: None,
@@ -1408,6 +1414,7 @@ impl VeltUi {
         if self.active_tab == tab {
             return;
         }
+        self.set_perf_compact(false);
         self.active_tab = tab;
         self.page_generation = self.page_generation.wrapping_add(1);
         self.clear_text_focus();
@@ -1417,6 +1424,25 @@ impl VeltUi {
         self.hit_regions.clear();
         self.dbl_regions.clear();
         self.rclick_regions.clear();
+    }
+
+    /// Whether only the selected live performance graph is shown.
+    pub fn perf_compact(&self) -> bool {
+        self.perf_compact
+    }
+
+    /// Switches the live performance shell without changing the resource or CPU view.
+    #[inline(never)]
+    pub fn set_perf_compact(&mut self, compact: bool) {
+        self.perf_compact = compact
+            && self.active_tab == ActiveTab::Performance
+            && self.active_metric != PerfMetric::History;
+        self.clear_text_focus();
+        self.reset_scroll();
+        self.perf_nav_scroll = ScrollState::default();
+        self.layout_cache_key = None;
+        self.hit_regions.clear();
+        self.dbl_regions.clear();
     }
 
     pub fn clear_text_focus(&mut self) {
@@ -2783,7 +2809,9 @@ impl VeltUi {
                     .flatten(),
             )
         };
-        let changed = visual_hover(old_pos) != visual_hover((x, y))
+        let changed = (!self.any_overlay_open()
+            && self.cpu_grid.hit(old_pos.0, old_pos.1) != self.cpu_grid.hit(x, y))
+            || visual_hover(old_pos) != visual_hover((x, y))
             || submenu_changed
             || action != self.last_hover_action
             || row_idx != self.last_hover_row
@@ -4183,13 +4211,27 @@ impl VeltUi {
         if self.layout_cache_key == Some(key) {
             return self.cached_shell_layout;
         }
-        self.cached_shell_layout = self.shell_layout.compute(self.width, self.height);
+        self.cached_shell_layout = if self.perf_compact {
+            (
+                Rect::default(),
+                Rect::new(0.0, 0.0, self.width, HEADER_H),
+                Rect::new(0.0, HEADER_H, self.width, (self.height - HEADER_H).max(0.0)),
+            )
+        } else {
+            self.shell_layout.compute(self.width, self.height)
+        };
         self.layout_cache_key = Some(key);
         self.cached_shell_layout
     }
 
     pub fn paint(&mut self, hwnd: HWND, state: &AppState) {
         self.release_inactive_tab_data();
+        if self.perf_compact
+            && (self.active_tab != ActiveTab::Performance
+                || self.active_metric == PerfMetric::History)
+        {
+            self.set_perf_compact(false);
+        }
         let t = self.theme;
         if self.painter.begin(hwnd, t.surface).is_err() {
             return;
@@ -4201,6 +4243,8 @@ impl VeltUi {
         self.context_titles.clear();
         self.col_dividers.clear();
         self.mem_comp_rect = Rect::default();
+        self.perf_chart_rect = Rect::default();
+        self.cpu_grid = tabs::performance::CpuGrid::default();
         self.heatmap_cells.clear();
         self.col_menu_anchor = Rect::default();
         self.drawer_edge_x = None;
@@ -4233,7 +4277,9 @@ impl VeltUi {
         } else {
             state.latest.as_ref().map_or(0, |s| s.processes.len())
         };
-        self.draw_sidebar(sidebar_r, state, proc_badge);
+        if !self.perf_compact {
+            self.draw_sidebar(sidebar_r, state, proc_badge);
+        }
         self.draw_header(header_r, state);
 
         let tab_fading = self.tab_fade < 0.999;
@@ -4615,6 +4661,20 @@ impl VeltUi {
         self.painter
             .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, &t.border);
 
+        if self.perf_compact {
+            self.search_rect = Rect::default();
+            self.search_text_rect = Rect::default();
+            self.draw_outline_btn(
+                Rect::new(r.x + r.w - 284.0, r.y + 8.0, 98.0, 28.0),
+                "退出简洁",
+                false,
+                false,
+                UiAction::TogglePerfCompact,
+            );
+            self.draw_window_controls(r);
+            return;
+        }
+
         let cap_w = 44.0 * 4.0;
         let run_w = 98.0;
         let ctrl_h = 28.0;
@@ -4622,6 +4682,7 @@ impl VeltUi {
         let sep_x = (r.x + r.w - cap_w - 8.0).round() + 0.5;
         let run_r = Rect::new(sep_x - 8.0 - run_w, ctrl_y, run_w, ctrl_h);
         let spy_r = Rect::new(run_r.x - 8.0 - ctrl_h, ctrl_y, ctrl_h, ctrl_h);
+        let compact_r = Rect::new(spy_r.x - 92.0, ctrl_y, 84.0, ctrl_h);
 
         let crumb = self.active_tab.title();
         let crumb_w = 64.0;
@@ -4639,7 +4700,12 @@ impl VeltUi {
         let mut left_content_end = crumb_r.x + crumb_r.w;
         let show_run = run_r.x >= left_content_end + 8.0;
         let show_spy = show_run && spy_r.x >= left_content_end + 8.0;
-        let right_edge = if show_spy {
+        let show_compact = self.active_tab == ActiveTab::Performance
+            && self.active_metric != PerfMetric::History
+            && compact_r.x >= left_content_end + 8.0;
+        let right_edge = if show_compact {
+            compact_r.x - 12.0
+        } else if show_spy {
             spy_r.x - 12.0
         } else if show_run {
             run_r.x - 12.0
@@ -4697,6 +4763,17 @@ impl VeltUi {
             self.header_control_rects.push(stat_r);
         }
 
+        if show_compact {
+            self.draw_outline_btn(
+                compact_r,
+                "简洁显示",
+                false,
+                false,
+                UiAction::TogglePerfCompact,
+            );
+            #[cfg(test)]
+            self.header_control_rects.push(compact_r);
+        }
         if show_spy {
             self.draw_outline_btn_inner(
                 spy_r,
@@ -4744,84 +4821,7 @@ impl VeltUi {
         self.painter
             .draw_line(sep_x, r.y + 15.0, sep_x, r.y + 29.0, 1.0, &t.border_strong);
 
-        let cap_x = r.x + r.w - cap_w;
-        let pin_r = Rect::new(cap_x, r.y, 44.0, r.h - 1.0);
-        let pin_hovered =
-            !self.any_overlay_open() && pin_r.contains(self.hover_pos.0, self.hover_pos.1);
-        if self.always_on_top {
-            let pill_r = Rect::new(pin_r.x + 7.0, pin_r.y + 8.0, 30.0, pin_r.h - 16.0);
-            self.painter.fill_rounded_rect(pill_r, 6.0, &t.accent_soft);
-        } else if pin_hovered {
-            self.painter.fill_rect(pin_r, &t.hover);
-        }
-        let px = (pin_r.x + pin_r.w * 0.5).round();
-        let py = (pin_r.y + pin_r.h * 0.5).round();
-        let pin_col = if self.always_on_top {
-            t.accent
-        } else if pin_hovered {
-            t.text_1
-        } else {
-            t.text_2
-        };
-        if self.always_on_top {
-            self.painter
-                .draw_line(px - 4.0, py - 5.5, px + 4.0, py - 5.5, 1.4, &pin_col);
-            self.painter
-                .draw_line(px - 2.5, py - 5.5, px - 3.0, py - 0.5, 1.3, &pin_col);
-            self.painter
-                .draw_line(px + 2.5, py - 5.5, px + 3.0, py - 0.5, 1.3, &pin_col);
-            self.painter
-                .draw_line(px - 5.0, py - 0.5, px + 5.0, py - 0.5, 1.4, &pin_col);
-            self.painter
-                .draw_line(px, py - 0.5, px, py + 6.5, 1.5, &pin_col);
-        } else {
-            self.painter
-                .draw_line(px - 0.5, py - 6.0, px + 5.0, py - 0.5, 1.3, &pin_col);
-            self.painter
-                .draw_line(px - 1.5, py - 4.5, px - 4.0, py - 0.5, 1.2, &pin_col);
-            self.painter
-                .draw_line(px + 3.5, py + 0.5, px - 0.5, py + 3.0, 1.2, &pin_col);
-            self.painter
-                .draw_line(px - 5.5, py - 1.5, px + 0.5, py + 4.5, 1.3, &pin_col);
-            self.painter
-                .draw_line(px - 2.5, py + 1.5, px - 6.5, py + 5.5, 1.4, &pin_col);
-        }
-        self.hit_regions.push(HitRegion {
-            rect: pin_r,
-            action: UiAction::ToggleAlwaysOnTop,
-        });
-        #[cfg(test)]
-        self.header_control_rects.push(pin_r);
-
-        let max_glyph = if self.is_maximized { "❐" } else { "☐" };
-        let caps = [
-            ("─", UiAction::WinMinimize, false),
-            (max_glyph, UiAction::WinMaximize, false),
-            ("✕", UiAction::WinClose, true),
-        ];
-        for (i, (glyph, action, is_close)) in caps.into_iter().enumerate() {
-            let cr = Rect::new(cap_x + (i + 1) as f32 * 44.0, r.y, 44.0, r.h - 1.0);
-            let hovered =
-                !self.any_overlay_open() && cr.contains(self.hover_pos.0, self.hover_pos.1);
-            if hovered {
-                self.painter
-                    .fill_rect(cr, &if is_close { t.danger } else { t.hover });
-            }
-            self.painter.draw_text(
-                glyph,
-                cr,
-                FontStyle::Small,
-                TextAlign::Center,
-                &if hovered && is_close {
-                    t.ink_inv
-                } else {
-                    t.text_2
-                },
-            );
-            self.hit_regions.push(HitRegion { rect: cr, action });
-            #[cfg(test)]
-            self.header_control_rects.push(cr);
-        }
+        self.draw_window_controls(r);
 
         let left_edge = left_content_end + 12.0;
         let avail = (right_edge - left_edge).max(0.0);
@@ -4936,6 +4936,87 @@ impl VeltUi {
         } else {
             self.search_rect = Rect::default();
             self.search_text_rect = Rect::default();
+        }
+    }
+
+    #[inline(never)]
+    fn draw_window_controls(&mut self, r: Rect) {
+        let t = self.theme;
+        let cap_x = r.x + r.w - 176.0;
+        let pin_r = Rect::new(cap_x, r.y, 44.0, r.h - 1.0);
+        let pin_hovered =
+            !self.any_overlay_open() && pin_r.contains(self.hover_pos.0, self.hover_pos.1);
+        if self.always_on_top {
+            let pill_r = Rect::new(pin_r.x + 7.0, pin_r.y + 8.0, 30.0, pin_r.h - 16.0);
+            self.painter.fill_rounded_rect(pill_r, 6.0, &t.accent_soft);
+        } else if pin_hovered {
+            self.painter.fill_rect(pin_r, &t.hover);
+        }
+        let px = (pin_r.x + pin_r.w * 0.5).round();
+        let py = (pin_r.y + pin_r.h * 0.5).round();
+        let pin_col = if self.always_on_top {
+            t.accent
+        } else if pin_hovered {
+            t.text_1
+        } else {
+            t.text_2
+        };
+        let segments = if self.always_on_top {
+            &[
+                [-4.0, -5.5, 4.0, -5.5, 1.4],
+                [-2.5, -5.5, -3.0, -0.5, 1.3],
+                [2.5, -5.5, 3.0, -0.5, 1.3],
+                [-5.0, -0.5, 5.0, -0.5, 1.4],
+                [0.0, -0.5, 0.0, 6.5, 1.5],
+            ]
+        } else {
+            &[
+                [-0.5, -6.0, 5.0, -0.5, 1.3],
+                [-1.5, -4.5, -4.0, -0.5, 1.2],
+                [3.5, 0.5, -0.5, 3.0, 1.2],
+                [-5.5, -1.5, 0.5, 4.5, 1.3],
+                [-2.5, 1.5, -6.5, 5.5, 1.4],
+            ]
+        };
+        for &[x0, y0, x1, y1, width] in segments {
+            self.painter
+                .draw_line(px + x0, py + y0, px + x1, py + y1, width, &pin_col);
+        }
+        self.hit_regions.push(HitRegion {
+            rect: pin_r,
+            action: UiAction::ToggleAlwaysOnTop,
+        });
+        #[cfg(test)]
+        self.header_control_rects.push(pin_r);
+
+        let max_glyph = if self.is_maximized { "❐" } else { "☐" };
+        let caps = [
+            ("─", UiAction::WinMinimize, false),
+            (max_glyph, UiAction::WinMaximize, false),
+            ("✕", UiAction::WinClose, true),
+        ];
+        for (i, (glyph, action, is_close)) in caps.into_iter().enumerate() {
+            let cr = Rect::new(cap_x + (i + 1) as f32 * 44.0, r.y, 44.0, r.h - 1.0);
+            let hovered =
+                !self.any_overlay_open() && cr.contains(self.hover_pos.0, self.hover_pos.1);
+            if hovered {
+                self.painter
+                    .fill_rect(cr, &if is_close { t.danger } else { t.hover });
+            }
+            self.painter.draw_text(
+                glyph,
+                cr,
+                FontStyle::Small,
+                TextAlign::Center,
+                &if hovered && is_close {
+                    t.ink_inv
+                } else {
+                    t.text_2
+                },
+            );
+            self.hit_regions.push(HitRegion { rect: cr, action });
+            #[cfg(test)]
+            self.header_control_rects.push(cr);
         }
     }
 

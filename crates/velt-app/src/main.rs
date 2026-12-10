@@ -2614,6 +2614,11 @@ impl WindowHandler for VeltApp {
             return;
         };
         match action {
+            DoubleClickAction::TogglePerfCompact => {
+                if let Some(ui) = &mut self.ui {
+                    ui.set_perf_compact(!ui.perf_compact());
+                }
+            }
             DoubleClickAction::ToggleExpandGroup(pid) => {
                 if let Some(name) = self
                     .state
@@ -2927,6 +2932,9 @@ impl WindowHandler for VeltApp {
         if ctrl && (vk == b'F' as u16) {
             if let Some(ui) = &mut self.ui {
                 ui.close_context_menu();
+                if ui.perf_compact() {
+                    ui.set_perf_compact(false);
+                }
                 ui.clear_text_focus();
                 ui.select_all_search(&self.state.search_query);
             }
@@ -2944,6 +2952,9 @@ impl WindowHandler for VeltApp {
                     handled = true;
                 } else if ui.is_context_menu_open() {
                     ui.close_context_menu();
+                    handled = true;
+                } else if ui.perf_compact() {
+                    ui.set_perf_compact(false);
                     handled = true;
                 } else if ui.is_input_focused(FocusedInput::RuleMemory) {
                     ui.clear_text_focus();
@@ -4795,6 +4806,83 @@ mod tests {
         assert_eq!(app.state.search_query, "Hi world");
         assert_eq!(app.ui.as_ref().map(|u| u.search_caret), Some(2));
         Ok(())
+    }
+
+    #[test]
+    fn performance_compact_double_click_button_escape_and_navigation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        // SAFETY: STATIC is built in; this test owns the hidden window until the closure finishes.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Velt compact regression"),
+                WS_POPUP,
+                0,
+                0,
+                1240,
+                780,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut app = VeltApp::new_with_data_dir(None, None, None, None);
+            let mut ui = VeltUi::new(96)?;
+            ui.resize(1240, 780, 96);
+            ui.set_active_tab(ActiveTab::Performance);
+            ui.cpu_grid_mode = true;
+            app.ui = Some(ui);
+            app.ui.as_mut().unwrap().paint(hwnd, &app.state);
+            assert_eq!(
+                app.ui.as_ref().unwrap().double_click_at(600.0, 250.0),
+                Some(DoubleClickAction::TogglePerfCompact)
+            );
+            app.on_mouse_down(hwnd, 600.0, 250.0);
+            app.on_mouse_up(hwnd, 600.0, 250.0);
+            assert!(!app.ui.as_ref().unwrap().perf_compact());
+            app.on_mouse_double_click(hwnd, 600.0, 250.0);
+            assert!(app.ui.as_ref().unwrap().perf_compact());
+            app.ui.as_mut().unwrap().paint(hwnd, &app.state);
+            app.on_mouse_double_click(hwnd, 600.0, 250.0);
+            assert!(!app.ui.as_ref().unwrap().perf_compact());
+            actions::dispatch(&mut app, hwnd, &UiAction::TogglePerfCompact);
+            app.on_key_down(hwnd, 0x1B, false);
+            assert!(!app.ui.as_ref().unwrap().perf_compact());
+            assert!(app.ui.as_ref().unwrap().cpu_grid_mode);
+            actions::dispatch(&mut app, hwnd, &UiAction::TogglePerfCompact);
+            app.on_key_down(hwnd, b'F' as u16, true);
+            assert!(!app.ui.as_ref().unwrap().perf_compact());
+            assert!(
+                app.ui
+                    .as_ref()
+                    .unwrap()
+                    .is_input_focused(FocusedInput::Search)
+            );
+            actions::dispatch(&mut app, hwnd, &UiAction::TogglePerfCompact);
+            app.ui.as_mut().unwrap().paint(hwnd, &app.state);
+            app.on_mouse_down(hwnd, 1000.0, 20.0);
+            assert!(!app.ui.as_ref().unwrap().perf_compact());
+            actions::dispatch(&mut app, hwnd, &UiAction::TogglePerfCompact);
+            actions::dispatch(
+                &mut app,
+                hwnd,
+                &UiAction::JumpPerfMetric(velt_ui::PerfMetric::Memory),
+            );
+            assert!(!app.ui.as_ref().unwrap().perf_compact());
+            actions::dispatch(&mut app, hwnd, &UiAction::TogglePerfCompact);
+            app.select_tab(ActiveTab::Processes);
+            assert!(!app.ui.as_ref().unwrap().perf_compact());
+            Ok(())
+        })();
+        // SAFETY: rendering and event dispatch have finished using the owned window.
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        result
     }
 
     #[test]
