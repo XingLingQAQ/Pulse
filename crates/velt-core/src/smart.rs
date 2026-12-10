@@ -7,8 +7,10 @@
 
 use std::ffi::c_void;
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_DATA, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_DATA, GENERIC_READ, GENERIC_WRITE, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -16,10 +18,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Power::GetDevicePowerState;
-use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
-    RegQueryValueExW,
-};
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ};
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
@@ -145,17 +144,6 @@ impl DiskSmartHealth {
             data_read_bytes: None,
             data_written_bytes: None,
             media_errors: None,
-        }
-    }
-}
-
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && !self.0.0.is_null() {
-            // SAFETY: OwnedHandle exclusively owns a valid Win32 file/device handle.
-            let _ = unsafe { CloseHandle(self.0) };
         }
     }
 }
@@ -487,67 +475,28 @@ fn read_c_str(buf: &[u8], offset: u32) -> String {
     String::from_utf8_lossy(&slice[..end]).trim().to_owned()
 }
 
-fn read_reg_sz(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
-    let mut hkey = windows::Win32::System::Registry::HKEY::default();
-    // SAFETY: RegOpenKeyExW opens an HKLM read-only key handle.
-    let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, Some(0), KEY_READ, &mut hkey) };
-    if status.0 != 0 {
+fn read_reg_sz(subkey: PCWSTR, value_name: &str) -> Option<String> {
+    let key = crate::registry::RegistryKey::open(HKEY_LOCAL_MACHINE, subkey, KEY_READ)
+        .ok()
+        .flatten()?;
+    let (reg_type, data) = key.value(value_name).ok().flatten()?;
+    if reg_type != REG_SZ || data.is_empty() || data.len() > 4096 || !data.len().is_multiple_of(2) {
         return None;
     }
-    let mut reg_type = REG_VALUE_TYPE::default();
-    let mut byte_len = 0u32;
-    // SAFETY: querying required buffer size for REG_SZ registry value.
-    let probe = unsafe {
-        RegQueryValueExW(
-            hkey,
-            value_name,
-            None,
-            Some(&mut reg_type),
-            None,
-            Some(&mut byte_len),
-        )
-    };
-    if probe.0 != 0 || reg_type != REG_SZ || byte_len == 0 || byte_len > 4096 {
-        // SAFETY: hkey was opened by RegOpenKeyExW.
-        let _ = unsafe { RegCloseKey(hkey) };
-        return None;
-    }
-    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
-    // SAFETY: buf has byte_len bytes available for RegQueryValueExW.
-    let read = unsafe {
-        RegQueryValueExW(
-            hkey,
-            value_name,
-            None,
-            Some(&mut reg_type),
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut byte_len),
-        )
-    };
-    // SAFETY: hkey was opened by RegOpenKeyExW.
-    let _ = unsafe { RegCloseKey(hkey) };
-    if read.0 != 0
-        || reg_type != REG_SZ
-        || byte_len == 0
-        || !byte_len.is_multiple_of(2)
-        || byte_len as usize > buf.len() * 2
-    {
-        return None;
-    }
-    Some(crate::decode_utf16_nul(&buf[..byte_len as usize / 2]))
+    Some(crate::registry::decode_string(&data))
 }
 
 fn detect_controller_driver_for_drive(drive_index: u32) -> Option<String> {
-    let idx_str = HSTRING::from(drive_index.to_string());
+    let idx_str = drive_index.to_string();
     let pnp_id = read_reg_sz(
         w!("SYSTEM\\CurrentControlSet\\Services\\disk\\Enum"),
-        PCWSTR(idx_str.as_ptr()),
+        &idx_str,
     )
     .filter(|id| !id.is_empty())?;
     // Check the disk's own Service and Enum entries, plus known RST services.
     let disk_enum_key = HSTRING::from(format!("SYSTEM\\CurrentControlSet\\Enum\\{pnp_id}"));
     let svc =
-        read_reg_sz(PCWSTR(disk_enum_key.as_ptr()), w!("Service")).filter(|svc| !svc.is_empty())?;
+        read_reg_sz(PCWSTR(disk_enum_key.as_ptr()), "Service").filter(|svc| !svc.is_empty())?;
     if svc.to_ascii_lowercase().contains("iastor") {
         return Some(svc);
     }
@@ -556,16 +505,16 @@ fn detect_controller_driver_for_drive(drive_index: u32) -> Option<String> {
         let enum_subkey = HSTRING::from(format!(
             "SYSTEM\\CurrentControlSet\\Services\\{service}\\Enum"
         ));
-        if let Some(inst) = read_reg_sz(PCWSTR(enum_subkey.as_ptr()), w!("0"))
+        if let Some(inst) = read_reg_sz(PCWSTR(enum_subkey.as_ptr()), "0")
             && !inst.is_empty()
             && pnp_id.to_ascii_lowercase().contains("raid")
         {
             return Some(service.to_owned());
         }
         // Also check parent PCI/SCSI device if disk PnP ID starts with SCSI\Disk.
-        if let Some(parent_id) = read_reg_sz(PCWSTR(disk_enum_key.as_ptr()), w!("ParentIdPrefix"))
+        if let Some(parent_id) = read_reg_sz(PCWSTR(disk_enum_key.as_ptr()), "ParentIdPrefix")
             && !parent_id.is_empty()
-            && read_reg_sz(PCWSTR(enum_subkey.as_ptr()), w!("0")).is_some()
+            && read_reg_sz(PCWSTR(enum_subkey.as_ptr()), "0").is_some()
         {
             return Some(service.to_owned());
         }
@@ -588,7 +537,10 @@ fn open_physical_drive(drive_index: u32, access: u32) -> Result<OwnedHandle, u32
         )
     };
     match handle {
-        Ok(h) if h != INVALID_HANDLE_VALUE && !h.is_invalid() => Ok(OwnedHandle(h)),
+        Ok(h) if h != INVALID_HANDLE_VALUE && !h.is_invalid() => {
+            // SAFETY: CreateFileW returned a valid, uniquely owned device handle.
+            Ok(unsafe { OwnedHandle::from_raw_handle(h.0) })
+        }
         // SAFETY: GetLastError reads the calling thread's last Win32 error code.
         Ok(_) => Err(unsafe { windows::Win32::Foundation::GetLastError().0 }),
         Err(e) => Err(e.code().0 as u32 & 0xFFFF),
@@ -966,27 +918,27 @@ impl SmartIo for WindowsSmartIo {
     fn power_on(&self, handle: &OwnedHandle) -> Option<bool> {
         let mut is_on = BOOL(0);
         // SAFETY: handle is live and is_on is writable for the synchronous power query.
-        unsafe { GetDevicePowerState(handle.0, &mut is_on) }
+        unsafe { GetDevicePowerState(HANDLE(handle.as_raw_handle()), &mut is_on) }
             .as_bool()
             .then_some(is_on.as_bool())
     }
     fn device_info(&self, handle: &OwnedHandle) -> Option<DeviceInfo> {
-        query_device_and_adapter_info(handle.0)
+        query_device_and_adapter_info(HANDLE(handle.as_raw_handle()))
     }
     fn controller_driver(&self, drive: u32) -> Option<String> {
         detect_controller_driver_for_drive(drive)
     }
     fn temperature(&self, handle: &OwnedHandle) -> Option<i32> {
-        query_storage_temperature(handle.0)
+        query_storage_temperature(HANDLE(handle.as_raw_handle()))
     }
     fn nvme(&self, handle: &OwnedHandle) -> Result<NvmeHealthParsed, u32> {
-        query_nvme_health_ioctl(handle.0)
+        query_nvme_health_ioctl(HANDLE(handle.as_raw_handle()))
     }
     fn predict_failure(&self, handle: &OwnedHandle) -> Option<bool> {
-        query_predict_failure(handle.0)
+        query_predict_failure(HANDLE(handle.as_raw_handle()))
     }
     fn ata(&self, handle: &OwnedHandle, drive: u32) -> Result<AtaSmartParsed, u32> {
-        query_ata_smart_ioctl(handle.0, drive)
+        query_ata_smart_ioctl(HANDLE(handle.as_raw_handle()), drive)
     }
 }
 

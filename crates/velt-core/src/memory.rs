@@ -3,9 +3,11 @@
 use crate::Fixed;
 use std::ffi::c_void;
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOT_ALL_ASSIGNED, ERROR_PRIVILEGE_NOT_HELD,
-    GetLastError, HANDLE, LUID,
+    ERROR_ACCESS_DENIED, ERROR_NOT_ALL_ASSIGNED, ERROR_PRIVILEGE_NOT_HELD, GetLastError, HANDLE,
+    LUID,
 };
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_INCREASE_QUOTA_NAME,
@@ -18,8 +20,7 @@ use windows::Win32::System::ProcessStatus::{
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_QUOTA,
+    GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
 use windows::core::PCWSTR;
 
@@ -303,43 +304,41 @@ fn query_memory_usage() -> (u64, u64) {
 }
 
 fn enable_privilege(name: PCWSTR) -> bool {
-    let mut token = HANDLE::default();
-    // SAFETY: current process pseudo-handle is valid; token receives the opened handle.
-    if unsafe {
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut token,
-        )
-    }
-    .is_err()
-    {
+    // SAFETY: current process pseudo-handle is valid.
+    let Ok(token) = crate::process::open_process_token(
+        unsafe { GetCurrentProcess() },
+        TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+    ) else {
         return false;
-    }
+    };
 
     let mut luid = LUID::default();
     // SAFETY: name is a static NUL-terminated UTF-16 privilege constant.
     let lookup_ok = unsafe { LookupPrivilegeValueW(None, name, &mut luid) }.is_ok();
-    let ok = if lookup_ok {
-        let tp = TOKEN_PRIVILEGES {
-            PrivilegeCount: 1,
-            Privileges: [LUID_AND_ATTRIBUTES {
-                Luid: luid,
-                Attributes: SE_PRIVILEGE_ENABLED,
-            }],
-        };
-        // SAFETY: token has TOKEN_ADJUST_PRIVILEGES and tp points to a 1-element struct.
-        let adj_ok =
-            unsafe { AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None) }.is_ok();
-        // SAFETY: reading thread-local Win32 error code immediately after AdjustTokenPrivileges.
-        adj_ok && unsafe { GetLastError() } != ERROR_NOT_ALL_ASSIGNED
-    } else {
-        false
+    if !lookup_ok {
+        return false;
+    }
+    let tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
     };
-
-    // SAFETY: token was opened by OpenProcessToken and is closed once.
-    let _ = unsafe { CloseHandle(token) };
-    ok
+    // SAFETY: token has TOKEN_ADJUST_PRIVILEGES and tp points to a 1-element struct.
+    let adj_ok = unsafe {
+        AdjustTokenPrivileges(
+            HANDLE(token.as_raw_handle()),
+            false,
+            Some(&tp),
+            0,
+            None,
+            None,
+        )
+    }
+    .is_ok();
+    // SAFETY: reading thread-local Win32 error code immediately after AdjustTokenPrivileges.
+    adj_ok && unsafe { GetLastError() } != ERROR_NOT_ALL_ASSIGNED
 }
 
 fn set_memory_list(mut command: u32) -> Result<(), i32> {
@@ -495,10 +494,10 @@ fn empty_other_working_sets() -> windows::core::Result<()> {
             )
         } {
             Ok(handle) => {
-                // SAFETY: handle is a valid process handle with PROCESS_SET_QUOTA.
-                let res = unsafe { EmptyWorkingSet(handle) };
-                // SAFETY: handle was opened by OpenProcess above and is closed exactly once here.
-                let _ = unsafe { CloseHandle(handle) };
+                // SAFETY: OpenProcess transferred ownership of a valid process handle.
+                let owned = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+                // SAFETY: owned holds a valid process handle with PROCESS_SET_QUOTA.
+                let res = unsafe { EmptyWorkingSet(HANDLE(owned.as_raw_handle())) };
                 match res {
                     Ok(()) => ok_count += 1,
                     Err(err) if permission_denied(err.code()) => denied = true,

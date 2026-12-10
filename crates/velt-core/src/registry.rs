@@ -107,7 +107,7 @@ pub(super) fn wide_name(name: &str) -> Result<Vec<u16>, CoreError> {
     if name.contains('\0') {
         return Err(CoreError::Win32(ERROR_INVALID_PARAMETER.0));
     }
-    Ok(name.encode_utf16().chain(Some(0)).collect())
+    Ok(crate::to_wide_null(name))
 }
 
 pub(super) fn decode_string(data: &[u8]) -> String {

@@ -396,7 +396,7 @@ fn remove_owned_startup_value(
     if kind != REG_SZ || !startup_command_matches(&decode_string(&value), exe) {
         return Ok(());
     }
-    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let name = crate::to_wide_null(name);
     // SAFETY: The same queried key has set-value access; name is NUL-terminated and live.
     let status = unsafe { RegDeleteValueW(key.0, PCWSTR(name.as_ptr())) };
     if registry::is_missing(status) {

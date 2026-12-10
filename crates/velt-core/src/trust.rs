@@ -73,7 +73,7 @@ pub fn verify_process_trust(exe_path: &str, process_name: &str) -> TrustReport {
         };
     }
 
-    let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = crate::to_wide_null(exe_path);
     let mut file_info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: PCWSTR(wide.as_ptr()),

@@ -392,7 +392,7 @@ fn expand_debugger_environment(template: &str) -> Option<String> {
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '_')
         {
-            let wide: Vec<u16> = rest[..=end].encode_utf16().chain(Some(0)).collect();
+            let wide = crate::to_wide_null(&rest[..=end]);
             // SAFETY: wide is terminated; None requests the required UTF-16 capacity.
             let size = unsafe {
                 windows::Win32::System::Environment::ExpandEnvironmentStringsW(
@@ -977,8 +977,8 @@ fn shell_execute(file: &str, args: &str, as_admin: bool) -> Result<(), CoreError
     if file.contains('\0') || args.contains('\0') {
         return Err(CoreError::Win32(ERROR_INVALID_PARAMETER.0));
     }
-    let file_w: Vec<u16> = file.encode_utf16().chain(std::iter::once(0)).collect();
-    let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+    let file_w = crate::to_wide_null(file);
+    let args_w = crate::to_wide_null(args);
     let verb = if as_admin { w!("runas") } else { w!("open") };
     let params = if args.is_empty() {
         PCWSTR::null()
@@ -1081,7 +1081,8 @@ fn windows_explorer_path() -> Result<String, CoreError> {
     ))
 }
 
-fn process_token(
+#[inline(never)]
+pub(crate) fn open_process_token(
     handle: HANDLE,
     rights: windows::Win32::Security::TOKEN_ACCESS_MASK,
 ) -> Result<OwnedHandle, CoreError> {
@@ -1092,7 +1093,8 @@ fn process_token(
     Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
 }
 
-fn token_data(
+#[inline(never)]
+pub(crate) fn query_token_buffer(
     token: HANDLE,
     class: windows::Win32::Security::TOKEN_INFORMATION_CLASS,
 ) -> Result<Vec<usize>, CoreError> {
@@ -1118,7 +1120,7 @@ fn token_data(
 }
 
 fn token_user_sid(token: HANDLE) -> Result<Vec<u8>, CoreError> {
-    let data = token_data(token, TokenUser)?;
+    let data = query_token_buffer(token, TokenUser)?;
     if std::mem::size_of_val(data.as_slice()) < size_of::<TOKEN_USER>() {
         return Err(CoreError::Win32(ERROR_INVALID_DATA.0));
     }
@@ -1144,7 +1146,7 @@ fn token_u32(
     token: HANDLE,
     class: windows::Win32::Security::TOKEN_INFORMATION_CLASS,
 ) -> Result<u32, CoreError> {
-    let data = token_data(token, class)?;
+    let data = query_token_buffer(token, class)?;
     data.first()
         .map(|value| *value as u32)
         .ok_or(CoreError::Win32(ERROR_INVALID_DATA.0))
@@ -1152,7 +1154,7 @@ fn token_u32(
 
 fn current_token_elevated() -> Result<bool, CoreError> {
     // SAFETY: GetCurrentProcess returns the caller's borrowed pseudo-handle.
-    let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    let token = open_process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
     Ok(token_u32(
         HANDLE(token.as_raw_handle()),
         windows::Win32::Security::TokenElevation,
@@ -1164,9 +1166,9 @@ fn trusted_explorer_token(handle: HANDLE, path: &str) -> Result<OwnedHandle, Cor
     if !process_image_path(handle)?.eq_ignore_ascii_case(path) {
         return Err(CoreError::AccessDenied);
     }
-    let token = process_token(handle, TOKEN_QUERY | TOKEN_DUPLICATE)?;
+    let token = open_process_token(handle, TOKEN_QUERY | TOKEN_DUPLICATE)?;
     // SAFETY: GetCurrentProcess returns the caller's borrowed pseudo-handle.
-    let current = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    let current = open_process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
     let target = HANDLE(token.as_raw_handle());
     let current = HANDLE(current.as_raw_handle());
     if token_u32(target, TokenElevation)? != 0
@@ -1206,11 +1208,8 @@ fn start_explorer_with_token(token: HANDLE, path: &str) -> Result<(), CoreError>
         CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW,
         PROCESS_INFORMATION, STARTUPINFOW,
     };
-    let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
-    let mut command: Vec<u16> = format!("\"{path}\"")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    let wide = crate::to_wide_null(path);
+    let mut command = crate::to_wide_null(&format!("\"{path}\""));
     let mut env = std::ptr::null_mut();
     // SAFETY: token is live; env receives a block freed below.
     unsafe { CreateEnvironmentBlock(&mut env, Some(token), false) }.map_err(win32_error)?;
@@ -1437,138 +1436,95 @@ fn query_token_info(
     sid_cache: &mut HashMap<Vec<u8>, Arc<str>>,
     user_cache: &mut HashSet<Arc<str>>,
 ) -> (Arc<str>, String) {
-    let mut token = HANDLE::default();
-    // SAFETY: handle is open; token receives a new token handle closed below.
-    if unsafe { OpenProcessToken(handle, TOKEN_QUERY, &mut token) }.is_err() || token.is_invalid() {
+    let Ok(token_guard) = open_process_token(handle, TOKEN_QUERY) else {
         return (Arc::default(), String::new());
-    }
-    // SAFETY: token was just opened by OpenProcessToken.
-    let _token_guard = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    };
+    let token = HANDLE(token_guard.as_raw_handle());
 
-    let mut needed = 0u32;
-    // SAFETY: token is valid; passing None/0 queries the required buffer size into needed.
-    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
-    let user: Arc<str> = if needed > 0 {
-        let mut buf = vec![0u8; needed as usize];
-        // SAFETY: token is valid and buf is sized to needed bytes for TokenUser.
-        if unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buf.as_mut_ptr().cast::<c_void>()),
-                needed,
-                &mut needed,
-            )
-        }
-        .is_ok()
-            && buf.len() >= size_of::<TOKEN_USER>()
-        {
-            // SAFETY: buf holds TOKEN_USER returned by GetTokenInformation.
-            let tu = unsafe { buf.as_ptr().cast::<TOKEN_USER>().read_unaligned() };
-            // SAFETY: tu.User.Sid points inside buf; IsValidSid and GetLengthSid validate and bound it.
-            let sid_bytes = unsafe {
-                if IsValidSid(tu.User.Sid).as_bool() {
-                    let len = GetLengthSid(tu.User.Sid) as usize;
-                    let ptr = tu.User.Sid.0.cast::<u8>();
-                    let buf_start = buf.as_ptr() as usize;
-                    let buf_end = buf_start + buf.len();
-                    let sid_start = ptr as usize;
-                    if len > 0 && sid_start >= buf_start && sid_start + len <= buf_end {
-                        Some(std::slice::from_raw_parts(ptr, len))
-                    } else {
-                        None
-                    }
+    let user: Arc<str> = if let Ok(buf) = query_token_buffer(token, TokenUser)
+        && std::mem::size_of_val(buf.as_slice()) >= size_of::<TOKEN_USER>()
+    {
+        // SAFETY: buf holds an aligned TOKEN_USER returned by query_token_buffer.
+        let tu = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+        // SAFETY: tu.User.Sid points inside buf; IsValidSid and GetLengthSid validate and bound it.
+        let sid_bytes = unsafe {
+            if IsValidSid(tu.User.Sid).as_bool() {
+                let len = GetLengthSid(tu.User.Sid) as usize;
+                let ptr = tu.User.Sid.0.cast::<u8>();
+                let buf_start = buf.as_ptr() as usize;
+                let buf_end = buf_start + std::mem::size_of_val(buf.as_slice());
+                let sid_start = ptr as usize;
+                if len > 0 && sid_start >= buf_start && sid_start + len <= buf_end {
+                    Some(std::slice::from_raw_parts(ptr, len))
                 } else {
                     None
                 }
-            };
-            if let Some(bytes) = sid_bytes
-                && let Some(cached) = sid_cache.get(bytes)
+            } else {
+                None
+            }
+        };
+        if let Some(bytes) = sid_bytes
+            && let Some(cached) = sid_cache.get(bytes)
+        {
+            Arc::clone(cached)
+        } else {
+            let mut name = [0u16; 128];
+            let mut name_len = name.len() as u32;
+            let mut domain = [0u16; 128];
+            let mut dom_len = domain.len() as u32;
+            let mut sid_use = SID_NAME_USE::default();
+            // SAFETY: tu.User.Sid points inside buf; output buffers are writable.
+            let resolved = if unsafe {
+                LookupAccountSidW(
+                    PCWSTR::null(),
+                    tu.User.Sid,
+                    Some(PWSTR(name.as_mut_ptr())),
+                    &mut name_len,
+                    Some(PWSTR(domain.as_mut_ptr())),
+                    &mut dom_len,
+                    &mut sid_use,
+                )
+            }
+            .is_ok()
             {
+                decode_utf16_nul(&name[..(name_len as usize).min(name.len())])
+            } else {
+                String::new()
+            };
+            let user: Arc<str> = if let Some(cached) = user_cache.get(resolved.as_str()) {
                 Arc::clone(cached)
             } else {
-                let mut name = [0u16; 128];
-                let mut name_len = name.len() as u32;
-                let mut domain = [0u16; 128];
-                let mut dom_len = domain.len() as u32;
-                let mut sid_use = SID_NAME_USE::default();
-                // SAFETY: tu.User.Sid points inside buf; output buffers are writable.
-                let resolved = if unsafe {
-                    LookupAccountSidW(
-                        PCWSTR::null(),
-                        tu.User.Sid,
-                        Some(PWSTR(name.as_mut_ptr())),
-                        &mut name_len,
-                        Some(PWSTR(domain.as_mut_ptr())),
-                        &mut dom_len,
-                        &mut sid_use,
-                    )
-                }
-                .is_ok()
-                {
-                    decode_utf16_nul(&name[..(name_len as usize).min(name.len())])
-                } else {
-                    String::new()
-                };
-                let user: Arc<str> = if let Some(cached) = user_cache.get(resolved.as_str()) {
-                    Arc::clone(cached)
-                } else {
-                    let user: Arc<str> = resolved.into();
-                    user_cache.insert(Arc::clone(&user));
-                    user
-                };
-                if let Some(bytes) = sid_bytes {
-                    sid_cache.insert(bytes.to_vec(), Arc::clone(&user));
-                }
+                let user: Arc<str> = resolved.into();
+                user_cache.insert(Arc::clone(&user));
                 user
+            };
+            if let Some(bytes) = sid_bytes {
+                sid_cache.insert(bytes.to_vec(), Arc::clone(&user));
             }
-        } else {
-            Arc::default()
+            user
         }
     } else {
         Arc::default()
     };
 
-    let mut ineeded = 0u32;
-    // SAFETY: token is valid; passing None/0 queries the required buffer size into ineeded.
-    let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut ineeded) };
-    let integrity = if ineeded > 0 {
-        let mut buf = vec![0u8; ineeded as usize];
-        // SAFETY: token is valid and buf is sized to ineeded bytes for TokenIntegrityLevel.
-        if unsafe {
-            GetTokenInformation(
-                token,
-                TokenIntegrityLevel,
-                Some(buf.as_mut_ptr().cast::<c_void>()),
-                ineeded,
-                &mut ineeded,
-            )
-        }
-        .is_ok()
-            && buf.len() >= size_of::<TOKEN_MANDATORY_LABEL>()
-        {
-            // SAFETY: buf holds TOKEN_MANDATORY_LABEL returned by GetTokenInformation.
-            let label = unsafe {
-                buf.as_ptr()
-                    .cast::<TOKEN_MANDATORY_LABEL>()
-                    .read_unaligned()
-            };
-            // SAFETY: label.Label.Sid is a valid SID inside buf.
-            let count = unsafe { *GetSidSubAuthorityCount(label.Label.Sid) } as u32;
-            if count > 0 {
-                // SAFETY: count - 1 is within subauthority bounds.
-                let rid = unsafe { *GetSidSubAuthority(label.Label.Sid, count - 1) };
-                if rid >= 0x4000 {
-                    "系统".to_owned()
-                } else if rid >= 0x3000 {
-                    "高".to_owned()
-                } else if rid >= 0x2000 {
-                    "中".to_owned()
-                } else {
-                    "低".to_owned()
-                }
+    let integrity = if let Ok(buf) = query_token_buffer(token, TokenIntegrityLevel)
+        && std::mem::size_of_val(buf.as_slice()) >= size_of::<TOKEN_MANDATORY_LABEL>()
+    {
+        // SAFETY: buf holds an aligned TOKEN_MANDATORY_LABEL returned by query_token_buffer.
+        let label = unsafe { &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+        // SAFETY: label.Label.Sid is a valid SID inside buf.
+        let count = unsafe { *GetSidSubAuthorityCount(label.Label.Sid) } as u32;
+        if count > 0 {
+            // SAFETY: count - 1 is within subauthority bounds.
+            let rid = unsafe { *GetSidSubAuthority(label.Label.Sid, count - 1) };
+            if rid >= 0x4000 {
+                "系统".to_owned()
+            } else if rid >= 0x3000 {
+                "高".to_owned()
+            } else if rid >= 0x2000 {
+                "中".to_owned()
             } else {
-                String::new()
+                "低".to_owned()
             }
         } else {
             String::new()
@@ -1581,7 +1537,7 @@ fn query_token_info(
 }
 
 fn query_file_description(exe_path: &str) -> String {
-    let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = crate::to_wide_null(exe_path);
     let mut dummy = 0u32;
     // SAFETY: wide is NUL-terminated.
     let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut dummy)) };
@@ -1632,7 +1588,7 @@ fn query_file_description(exe_path: &str) -> String {
     subblocks.push("\\StringFileInfo\\080404e4\\FileDescription".to_owned());
 
     for block in subblocks {
-        let block_w: Vec<u16> = block.encode_utf16().chain(std::iter::once(0)).collect();
+        let block_w = crate::to_wide_null(&block);
         let mut val_ptr: *mut c_void = std::ptr::null_mut();
         let mut val_len = 0u32;
         // SAFETY: block_w is NUL-terminated; data is valid version info.
@@ -1669,7 +1625,7 @@ pub(crate) fn query_file_version(exe_path: &str) -> String {
     if exe_path.is_empty() {
         return String::new();
     }
-    let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = crate::to_wide_null(exe_path);
     let mut dummy = 0u32;
     // SAFETY: wide is NUL-terminated.
     let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut dummy)) };

@@ -1,16 +1,18 @@
 //! Full-path ownership checks for the Task Manager debugger registration.
 
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Security::{TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, RegDeleteValueW,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::{PCWSTR, w};
 
 use crate::CoreError;
+use crate::process::{open_process_token, query_token_buffer};
 use crate::registry::{self, RegistryKey, decode_string, io_error};
 
 const TASKMGR_IFEO: PCWSTR = w!(
@@ -18,26 +20,19 @@ const TASKMGR_IFEO: PCWSTR = w!(
 );
 
 pub fn is_elevated() -> bool {
-    let mut token = HANDLE::default();
-    // SAFETY: the current-process pseudo-handle is valid; token is writable handle storage.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+    // SAFETY: the current-process pseudo-handle is always valid.
+    let Ok(token) = open_process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY) else {
+        return false;
+    };
+    let Ok(data) = query_token_buffer(HANDLE(token.as_raw_handle()), TokenElevation) else {
+        return false;
+    };
+    if std::mem::size_of_val(data.as_slice()) < size_of::<TOKEN_ELEVATION>() {
         return false;
     }
-    let mut elevation = TOKEN_ELEVATION::default();
-    let mut length = 0;
-    // SAFETY: token has query access; elevation and length match the requested information.
-    let result = unsafe {
-        GetTokenInformation(
-            token,
-            TokenElevation,
-            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut length,
-        )
-    };
-    // SAFETY: this function owns token and closes it exactly once.
-    let _ = unsafe { CloseHandle(token) };
-    result.is_ok() && elevation.TokenIsElevated != 0
+    // SAFETY: query_token_buffer returned an aligned buffer at least TOKEN_ELEVATION in size.
+    let elevation = unsafe { &*data.as_ptr().cast::<TOKEN_ELEVATION>() };
+    elevation.TokenIsElevated != 0
 }
 
 fn query_ifeo_debugger() -> Option<String> {

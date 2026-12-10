@@ -1018,12 +1018,18 @@ pub fn list_listening_ports(processes: &[ProcessSample]) -> Result<Vec<Listening
     ports::collect(&mut Vec::new(), processes)
 }
 
-fn decode_utf16_nul(value: &[u16]) -> String {
-    let end = value
+#[inline(never)]
+pub fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[inline(never)]
+pub fn decode_utf16_nul(units: &[u16]) -> String {
+    let end = units
         .iter()
         .position(|&unit| unit == 0)
-        .unwrap_or(value.len());
-    String::from_utf16_lossy(&value[..end])
+        .unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
 }
 
 #[cfg(test)]

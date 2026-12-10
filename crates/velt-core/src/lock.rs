@@ -168,10 +168,7 @@ fn rm_query_files(
     let _session = RmSession(session_handle);
 
     for chunk in file_paths.chunks(64) {
-        let wide_paths: Vec<Vec<u16>> = chunk
-            .iter()
-            .map(|p| p.encode_utf16().chain(std::iter::once(0)).collect())
-            .collect();
+        let wide_paths: Vec<Vec<u16>> = chunk.iter().map(|p| crate::to_wide_null(p)).collect();
         let resources: Vec<PCWSTR> = wide_paths.iter().map(|w| PCWSTR(w.as_ptr())).collect();
         // SAFETY: resources holds valid NUL-terminated UTF-16 file paths.
         let reg_status =

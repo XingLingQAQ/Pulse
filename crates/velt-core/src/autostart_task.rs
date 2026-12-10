@@ -1,7 +1,7 @@
 //! Current-user, full-path-owned elevated logon task. No shell or stored credentials.
 
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use windows::Win32::Foundation::{
@@ -11,8 +11,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows::Win32::Security::{
-    CopySid, EqualSid, GetLengthSid, GetTokenInformation, LookupAccountNameW, PSID, SID_NAME_USE,
-    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+    CopySid, EqualSid, GetLengthSid, LookupAccountNameW, PSID, SID_NAME_USE, TOKEN_ELEVATION,
+    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -24,7 +24,7 @@ use windows::Win32::System::TaskScheduler::{
     TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST, TASK_TRIGGER_LOGON, TASK_UPDATE,
     TaskScheduler,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BSTR, HRESULT, Interface, PCWSTR, PWSTR, Result};
 
@@ -175,49 +175,27 @@ impl Drop for ComApartment {
 }
 
 fn current_user_sid(require_elevated: bool) -> Result<BSTR> {
-    let mut token = HANDLE::default();
-    // SAFETY: The current process is live; token receives a uniquely owned query handle.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }?;
-    // SAFETY: OpenProcessToken transferred ownership of the successful handle.
-    let _token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    // SAFETY: The current process is live.
+    let token = crate::process::open_process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)
+        .map_err(|_| windows::core::Error::from(ERROR_ACCESS_DENIED))?;
+    let raw_token = HANDLE(token.as_raw_handle());
     if require_elevated {
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut size = 0;
-        // SAFETY: The token has query access; elevation is writable with its exact ABI size.
-        unsafe {
-            GetTokenInformation(
-                token,
-                TokenElevation,
-                Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
-                size_of::<TOKEN_ELEVATION>() as u32,
-                &mut size,
-            )
-        }?;
+        let data = crate::process::query_token_buffer(raw_token, TokenElevation)
+            .map_err(|_| windows::core::Error::from(ERROR_ACCESS_DENIED))?;
+        if std::mem::size_of_val(data.as_slice()) < size_of::<TOKEN_ELEVATION>() {
+            return Err(ERROR_INVALID_DATA.into());
+        }
+        // SAFETY: query_token_buffer returned an aligned buffer at least TOKEN_ELEVATION in size.
+        let elevation = unsafe { &*data.as_ptr().cast::<TOKEN_ELEVATION>() };
         if elevation.TokenIsElevated == 0 {
             return Err(ERROR_ACCESS_DENIED.into());
         }
     }
-    let mut needed = 0;
-    // SAFETY: Null storage requests the required TokenUser buffer size.
-    if let Err(error) = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) }
-        && error.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult()
-    {
-        return Err(error);
-    }
-    if (needed as usize) < size_of::<TOKEN_USER>() {
+    let buffer = crate::process::query_token_buffer(raw_token, TokenUser)
+        .map_err(|_| windows::core::Error::from(ERROR_INVALID_DATA))?;
+    if std::mem::size_of_val(buffer.as_slice()) < size_of::<TOKEN_USER>() {
         return Err(ERROR_INVALID_DATA.into());
     }
-    let mut buffer = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
-    // SAFETY: The usize buffer is aligned for TOKEN_USER and has at least needed writable bytes.
-    unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buffer.as_mut_ptr().cast()),
-            needed,
-            &mut needed,
-        )
-    }?;
     // SAFETY: Successful TokenUser query initialized the aligned structure and its in-buffer SID.
     let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
     let mut sid = PWSTR::null();
@@ -236,7 +214,7 @@ fn resolve_sid(identity: &str) -> Result<Vec<u32>> {
     if identity.is_empty() || identity.contains('\0') {
         return Err(ERROR_INVALID_DATA.into());
     }
-    let name: Vec<u16> = identity.encode_utf16().chain(Some(0)).collect();
+    let name = crate::to_wide_null(identity);
     if identity
         .get(..2)
         .is_some_and(|s| s.eq_ignore_ascii_case("S-"))

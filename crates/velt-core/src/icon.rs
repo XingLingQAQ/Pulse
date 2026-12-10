@@ -155,7 +155,7 @@ pub fn extract_exe_icon(exe_path: &str) -> Option<IconPixels> {
     if exe_path.is_empty() {
         return None;
     }
-    let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = crate::to_wide_null(exe_path);
     let mut small = HICON::default();
     // SAFETY: wide is NUL-terminated; small receives 1 small icon handle if available.
     let count = unsafe { ExtractIconExW(PCWSTR(wide.as_ptr()), 0, None, Some(&mut small), 1) };

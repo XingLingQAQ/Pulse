@@ -14,14 +14,15 @@ pub use pill::{
     sync_pill_exact_rect, toggle_main_window_visibility,
 };
 pub use popup_menu::{PopupMenuHandler, show_popup_menu};
-use velt_core::{Fixed, HotkeyConfig};
+use velt_core::{Fixed, HotkeyConfig, decode_utf16_nul, to_wide_null as to_wide};
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM,
-    LRESULT, POINT, RECT, WPARAM,
+    ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT,
+    RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -362,8 +363,7 @@ pub fn pick_startup_file_dialog(hwnd: HWND) -> Option<String> {
     if !ok {
         return None;
     }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let path = String::from_utf16_lossy(&buf[..len]);
+    let path = decode_utf16_nul(&buf);
     (!path.is_empty()).then_some(path)
 }
 
@@ -391,8 +391,7 @@ pub fn pick_save_csv_dialog(hwnd: HWND, default_name: &str) -> Option<String> {
     if !ok {
         return None;
     }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let path = String::from_utf16_lossy(&buf[..len]);
+    let path = decode_utf16_nul(&buf);
     (!path.is_empty()).then_some(path)
 }
 
@@ -787,8 +786,7 @@ pub fn read_from_clipboard(hwnd: HWND) -> Option<String> {
                 return None;
             }
             let raw = std::slice::from_raw_parts(ptr, max_units);
-            let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-            let text = String::from_utf16_lossy(&raw[..len]);
+            let text = decode_utf16_nul(raw);
             let _ = GlobalUnlock(hglobal);
             Some(text)
         });
@@ -806,18 +804,7 @@ pub struct WindowBounds {
     pub maximized: bool,
 }
 
-pub struct SingleInstanceGuard(HANDLE);
-
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: self.0 is a valid mutex handle owned by this guard.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
+pub struct SingleInstanceGuard(#[allow(dead_code)] OwnedHandle);
 
 pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
     // SAFETY: CreateMutexW with a static local-session mutex name is safe.
@@ -826,11 +813,14 @@ pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
         else {
             return None;
         };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = CloseHandle(handle);
+        if handle.is_invalid() {
             return None;
         }
-        Some(SingleInstanceGuard(handle))
+        let owned = OwnedHandle::from_raw_handle(handle.0);
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return None;
+        }
+        Some(SingleInstanceGuard(owned))
     }
 }
 
@@ -905,8 +895,8 @@ pub fn close_and_wait_takeover(old_pid: u32) -> Option<SingleInstanceGuard> {
         unsafe {
             let _ = EnumWindows(Some(enum_close_cb), LPARAM(old_pid as isize));
             if let Ok(proc_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) {
-                let _ = WaitForSingleObject(proc_handle, 5000);
-                let _ = CloseHandle(proc_handle);
+                let owned = OwnedHandle::from_raw_handle(proc_handle.0);
+                let _ = WaitForSingleObject(HANDLE(owned.as_raw_handle()), 5000);
             }
         }
     }
@@ -947,10 +937,6 @@ pub fn relaunch_elevated_with_args(args: &str) -> bool {
 
 pub fn relaunch_elevated() -> bool {
     relaunch_elevated_with_args("")
-}
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn load_app_icon(size: i32) -> HICON {

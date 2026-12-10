@@ -123,10 +123,10 @@ fn collect_registry_items_handles_odd_reg_sz_non_string_types_and_corrupt_approv
     let base = format!("Software\\VeltTestStartup_{}", std::process::id());
     let run_path = format!("{base}\\Run");
     let approved_path = format!("{base}\\Approved");
-    let _guard = TempRegKey(base.encode_utf16().chain(Some(0)).collect());
+    let _guard = TempRegKey(crate::to_wide_null(&base));
 
-    let run_wide: Vec<u16> = run_path.encode_utf16().chain(Some(0)).collect();
-    let approved_wide: Vec<u16> = approved_path.encode_utf16().chain(Some(0)).collect();
+    let run_wide = crate::to_wide_null(&run_path);
+    let approved_wide = crate::to_wide_null(&approved_path);
 
     let run_create = RegistryKey::create(HKEY_CURRENT_USER, PCWSTR(run_wide.as_ptr()))
         .expect("create temp Run key");

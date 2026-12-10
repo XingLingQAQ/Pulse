@@ -229,7 +229,7 @@ fn query_service_meta(
     config_buf: &mut Vec<u8>,
     desc_buf: &mut Vec<u8>,
 ) -> (ServiceStartType, String) {
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = crate::to_wide_null(name);
     // SAFETY: wide is NUL-terminated; requesting read-only query config rights.
     let svc = match unsafe { OpenServiceW(scm, PCWSTR(wide.as_ptr()), SERVICE_QUERY_CONFIG) } {
         Ok(svc) => ScHandle(svc),
@@ -305,7 +305,7 @@ fn query_service_meta(
 }
 
 pub fn start_service(name: &str) -> Result<(), CoreError> {
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = crate::to_wide_null(name);
     // SAFETY: OpenSCManagerW opens local SCM for connecting to services.
     let scm = ScHandle(
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
@@ -321,7 +321,7 @@ pub fn start_service(name: &str) -> Result<(), CoreError> {
 }
 
 pub fn stop_service(name: &str) -> Result<(), CoreError> {
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = crate::to_wide_null(name);
     // SAFETY: OpenSCManagerW opens local SCM for connecting to services.
     let scm = ScHandle(
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
@@ -344,7 +344,7 @@ pub fn stop_service(name: &str) -> Result<(), CoreError> {
 }
 
 pub fn restart_service(name: &str) -> Result<(), CoreError> {
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = crate::to_wide_null(name);
     // SAFETY: OpenSCManagerW opens local SCM for connecting to services.
     let scm = ScHandle(
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }

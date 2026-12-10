@@ -75,9 +75,7 @@ fn current_arch_suffix() -> &'static str {
     }
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
+use crate::to_wide_null;
 
 struct WinHttpHandle(*mut c_void);
 
@@ -524,7 +522,7 @@ pub fn signal_update_ready() {
     if !name.starts_with("Local\\VeltUpdate-") {
         return;
     }
-    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let name = to_wide_null(&name);
     // SAFETY: name is terminated; only signaling rights are requested on an existing event.
     let Ok(event) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr())) })
     else {
@@ -574,7 +572,7 @@ pub fn run_update_helper(current: &Path, old_pid: u32) -> Result<(), String> {
         "Local\\VeltUpdate-{}",
         random_name().map_err(|e| e.to_string())?
     );
-    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let wide = to_wide_null(&name);
     // SAFETY: wide is terminated; the returned manual-reset event is owned below.
     let event = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) }
         .map_err(|e| e.to_string())?;
