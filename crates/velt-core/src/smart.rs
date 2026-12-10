@@ -162,15 +162,22 @@ impl Drop for OwnedHandle {
 
 /// Extracts the leading physical drive number from a PDH instance name (e.g. `"0 C:" -> Some(0)`).
 pub fn parse_physical_drive_index(instance: &str) -> Option<u32> {
-    let digits: String = instance
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
+    let trimmed = instance.trim_start();
+    let digit_end = trimmed
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    if digit_end == 0 {
         return None;
     }
-    digits.parse::<u32>().ok()
+    if let Some(&next) = trimmed.as_bytes().get(digit_end)
+        && !next.is_ascii_whitespace()
+        && next != b':'
+        && next != b'-'
+    {
+        return None;
+    }
+    trimmed[..digit_end].parse::<u32>().ok()
 }
 
 /// Returns `true` if the drive is behind an Intel RST / VMD / RAID controller where low-level

@@ -869,7 +869,9 @@ struct VeltApp {
     maintenance_output: Option<mpsc::Sender<MaintenanceResult>>,
     rules: Arc<[WatchdogRule]>,
     wait_worker: Option<QueryWorker<velt_core::ProcessKey, Result<WaitChainReport, String>>>,
-    smart_worker: Option<QueryWorker<u32, DiskSmartHealth>>,
+    smart_worker: Option<QueryWorker<(u64, Vec<u32>), (u64, Vec<DiskSmartHealth>)>>,
+    smart_request_seq: u64,
+    smart_request_page_gen: u64,
     pending_toast: Arc<Mutex<Option<String>>>,
     pending_clipboard: Arc<Mutex<Option<String>>>,
     pending_clean: PendingCleanQueue,
@@ -942,6 +944,26 @@ impl Drop for VeltApp {
             eprintln!("Could not save rules: {error}");
         }
     }
+}
+
+fn collect_smart_drive_indices(state: &AppState) -> Vec<u32> {
+    let Some(snapshot) = state.latest.as_ref() else {
+        return Vec::new();
+    };
+    if let Some(selected) = state.active_disk(&snapshot.summary) {
+        return parse_physical_drive_index(&selected.instance)
+            .into_iter()
+            .collect();
+    }
+    let mut indices: Vec<u32> = snapshot
+        .summary
+        .disks
+        .iter()
+        .filter_map(|d| parse_physical_drive_index(&d.instance))
+        .collect();
+    indices.sort_unstable();
+    indices.dedup();
+    indices
 }
 
 impl VeltApp {
@@ -1073,9 +1095,16 @@ impl VeltApp {
             move || post_snapshot_ready(raw_hwnd),
         )
         .ok();
-        self.smart_worker = QueryWorker::start(query_disk_smart_health, move || {
-            post_snapshot_ready(raw_hwnd)
-        })
+        self.smart_worker = QueryWorker::start(
+            |(req_id, drive_indices): (u64, Vec<u32>)| {
+                let mut results = Vec::with_capacity(drive_indices.len());
+                for idx in drive_indices {
+                    results.push(query_disk_smart_health(idx));
+                }
+                (req_id, results)
+            },
+            move || post_snapshot_ready(raw_hwnd),
+        )
         .ok();
         self.copy_path_worker = QueryWorker::start(
             |pid| resolve_process_path(pid, String::new()),
@@ -1294,6 +1323,8 @@ impl VeltApp {
             rules: Arc::from([]),
             wait_worker: None,
             smart_worker: None,
+            smart_request_seq: 0,
+            smart_request_page_gen: 0,
             pending_toast: Arc::new(Mutex::new(None)),
             pending_clipboard: Arc::new(Mutex::new(None)),
             pending_clean: pending_clean.clone(),
@@ -1741,23 +1772,34 @@ impl VeltApp {
         }
     }
 
-    pub(crate) fn request_disk_smart(&mut self) {
-        let drive_index = self
-            .state
-            .latest
-            .as_ref()
-            .and_then(|s| {
-                self.state
-                    .active_disk(&s.summary)
-                    .or_else(|| s.summary.disks.first())
-            })
-            .and_then(|d| parse_physical_drive_index(&d.instance))
-            .unwrap_or(0);
+    pub(crate) fn invalidate_disk_smart_request(&mut self) {
+        self.smart_request_seq = self.smart_request_seq.wrapping_add(1);
         if let Some(ui) = &mut self.ui {
-            ui.disk_smart_loading = self.smart_worker.is_some();
+            ui.disk_smart_loading = false;
+        }
+    }
+
+    pub(crate) fn request_disk_smart(&mut self) {
+        let drive_indices = collect_smart_drive_indices(&self.state);
+        self.smart_request_seq = self.smart_request_seq.wrapping_add(1);
+        let req_id = self.smart_request_seq;
+        let page_gen = self.ui.as_ref().map_or(0, |ui| ui.page_generation);
+        self.smart_request_page_gen = page_gen;
+
+        if drive_indices.is_empty() || self.smart_worker.is_none() {
+            if let Some(ui) = &mut self.ui {
+                ui.disk_smart_loading = false;
+                if drive_indices.is_empty() {
+                    ui.disk_smart_health.clear();
+                }
+            }
+            return;
+        }
+        if let Some(ui) = &mut self.ui {
+            ui.disk_smart_loading = true;
         }
         if let Some(worker) = &self.smart_worker {
-            worker.request(drive_index);
+            worker.request((req_id, drive_indices));
         }
     }
 
@@ -3702,12 +3744,15 @@ impl WindowHandler for VeltApp {
                 }
             }
         }
-        if let Some(health) = self.smart_worker.as_ref().and_then(QueryWorker::take)
+        if let Some((req_id, mut results)) = self.smart_worker.as_ref().and_then(QueryWorker::take)
             && let Some(ui) = &mut self.ui
+            && req_id == self.smart_request_seq
+            && ui.page_generation == self.smart_request_page_gen
         {
+            results.sort_unstable_by_key(|h| h.drive_index);
             dirty = true;
             ui.disk_smart_loading = false;
-            ui.disk_smart_health = Some(health);
+            ui.disk_smart_health = results;
         }
 
         if let Some(snap) = self.shared.take() {
@@ -4740,6 +4785,49 @@ mod tests {
         tx.send(Maintenance::Rules(Arc::from([])));
         drop(app);
         assert_eq!(completed.try_recv().unwrap(), 1);
+    }
+
+    #[test]
+    fn collect_smart_drive_indices_queries_all_unique_disks_and_never_defaults_to_zero() {
+        let mut state = AppState::new();
+        assert!(collect_smart_drive_indices(&state).is_empty());
+
+        let mut summary = velt_core::SystemSummary::default();
+        summary.disks = vec![
+            velt_core::DiskSample {
+                instance: "1 D:".into(),
+                ..Default::default()
+            },
+            velt_core::DiskSample {
+                instance: "0 C:".into(),
+                ..Default::default()
+            },
+            velt_core::DiskSample {
+                instance: "0 E:".into(),
+                ..Default::default()
+            },
+            velt_core::DiskSample {
+                instance: "_Total".into(),
+                ..Default::default()
+            },
+            velt_core::DiskSample {
+                instance: "99999999999999999999 X:".into(),
+                ..Default::default()
+            },
+        ];
+        state.latest = Some(Arc::new(velt_core::SystemSnapshot {
+            timestamp_ms: 1,
+            summary,
+            processes: Vec::new(),
+            ports: Vec::new(),
+        }));
+        assert_eq!(collect_smart_drive_indices(&state), vec![0, 1]);
+
+        state.select_disk(Some("1 D:".into()));
+        assert_eq!(collect_smart_drive_indices(&state), vec![1]);
+
+        state.select_disk(Some("_Total".into()));
+        assert!(collect_smart_drive_indices(&state).is_empty());
     }
 
     #[test]

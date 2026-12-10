@@ -1284,26 +1284,42 @@ fn memory_tooltips_and_smart_transfer_totals_reuse_format_buffers()
         ui.hover_pos = (-1.0, -1.0);
         ui.active_metric = PerfMetric::Disk;
         ui.disk_smart_view = true;
-        ui.disk_smart_health = Some(velt_core::DiskSmartHealth {
-            drive_index: 0,
-            model: "Test disk".into(),
-            protocol: velt_core::DiskBusProtocol::Nvme,
-            status: velt_core::SmartHealthStatus::Healthy,
-            status_detail: String::new(),
-            remaining_life_percent: Some(99),
-            temperature_celsius: Some(34),
-            power_on_hours: Some(123),
-            power_cycles: Some(45),
-            data_read_bytes: Some(123 << 30),
-            data_written_bytes: Some(45 << 30),
-            media_errors: Some(0),
-        });
+        ui.disk_smart_health = vec![
+            velt_core::DiskSmartHealth {
+                drive_index: 0,
+                model: "Test NVMe 0".into(),
+                protocol: velt_core::DiskBusProtocol::Nvme,
+                status: velt_core::SmartHealthStatus::Healthy,
+                status_detail: String::new(),
+                remaining_life_percent: Some(99),
+                temperature_celsius: Some(34),
+                power_on_hours: Some(123),
+                power_cycles: Some(45),
+                data_read_bytes: Some(123 << 30),
+                data_written_bytes: Some(45 << 30),
+                media_errors: Some(0),
+            },
+            velt_core::DiskSmartHealth {
+                drive_index: 1,
+                model: "Test NVMe 1".into(),
+                protocol: velt_core::DiskBusProtocol::Nvme,
+                status: velt_core::SmartHealthStatus::Healthy,
+                status_detail: String::new(),
+                remaining_life_percent: Some(97),
+                temperature_celsius: Some(38),
+                power_on_hours: Some(210),
+                power_cycles: Some(60),
+                data_read_bytes: Some(256 << 30),
+                data_written_bytes: Some(90 << 30),
+                media_errors: Some(0),
+            },
+        ];
         for (read, written) in [
             (Some(123 << 30), Some(45 << 30)),
             (Some(123 << 30), None),
             (None, Some(45 << 30)),
         ] {
-            let health = ui.disk_smart_health.as_mut().unwrap();
+            let health = &mut ui.disk_smart_health[0];
             health.data_read_bytes = read;
             health.data_written_bytes = written;
             assert_warmed_no_alloc(|| {

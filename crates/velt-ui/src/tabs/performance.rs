@@ -1396,7 +1396,7 @@ impl VeltUi {
                     UiAction::RefreshDiskSmart,
                 );
                 let panel_r = Rect::new(px, right_r.y + 112.0, pw, (right_r.h - 124.0).max(180.0));
-                self.draw_disk_smart_panel(panel_r);
+                self.draw_disk_smart_panel(panel_r, state);
                 self.perf_text = Some((title, big_val, max_val, stats));
                 return;
             }
@@ -1872,13 +1872,23 @@ impl VeltUi {
     }
 
     #[inline(never)]
-    fn draw_disk_smart_panel(&mut self, r: Rect) {
+    fn draw_disk_smart_panel(&mut self, r: Rect, state: &AppState) {
         let t = self.theme;
-        let summary_h = 92.0;
-        let summary_r = Rect::new(r.x, r.y, r.w, summary_h);
-        widgets::draw_card_frame(&self.painter, summary_r, 12.0, t.panel, t.border);
+        let selected_drive = state
+            .latest
+            .as_ref()
+            .and_then(|s| state.active_disk(&s.summary))
+            .and_then(|d| velt_core::parse_physical_drive_index(&d.instance));
 
-        if self.disk_smart_loading && self.disk_smart_health.is_none() {
+        let matching_count = self
+            .disk_smart_health
+            .iter()
+            .filter(|h| selected_drive.is_none_or(|idx| h.drive_index == idx))
+            .count();
+
+        if self.disk_smart_loading && matching_count == 0 {
+            let summary_r = Rect::new(r.x, r.y, r.w, 92.0);
+            widgets::draw_card_frame(&self.painter, summary_r, 12.0, t.panel, t.border);
             self.painter.draw_text(
                 "正在按需读取磁盘 S.M.A.R.T. 健康信息...",
                 summary_r,
@@ -1889,7 +1899,9 @@ impl VeltUi {
             return;
         }
 
-        let Some(health) = self.disk_smart_health.as_ref() else {
+        if matching_count == 0 {
+            let summary_r = Rect::new(r.x, r.y, r.w, 92.0);
+            widgets::draw_card_frame(&self.painter, summary_r, 12.0, t.panel, t.border);
             self.painter.draw_text(
                 "点击「重新读取」获取当前磁盘 S.M.A.R.T. 健康详情（按需单次读取，不唤醒休眠磁盘）",
                 summary_r,
@@ -1898,9 +1910,71 @@ impl VeltUi {
                 &t.text_3,
             );
             return;
+        }
+
+        const SUMMARY_H: f32 = 92.0;
+        const CARD_H: f32 = 68.0;
+        const ROW_GAP: f32 = 10.0;
+        const BLOCK_H: f32 = SUMMARY_H + 12.0 + CARD_H * 2.0 + ROW_GAP;
+        const BLOCK_GAP: f32 = 16.0;
+
+        let total_h = matching_count as f32 * BLOCK_H
+            + matching_count.saturating_sub(1) as f32 * BLOCK_GAP;
+        self.list_scroll.viewport = r;
+        self.list_scroll.content_h = total_h;
+        self.list_scroll.clamp(r.h, total_h);
+        let scroll_y = self.list_scroll.offset;
+        let show_scrollbar = total_h > r.h + 1.0;
+        let content_w = if show_scrollbar {
+            (r.w - 10.0).max(160.0)
+        } else {
+            r.w
         };
 
-        let status_col = match health.status {
+        let clip = self.painter.push_clip(r);
+        let mut slot = 0usize;
+        for health_idx in 0..self.disk_smart_health.len() {
+            if let Some(target_drive) = selected_drive
+                && self.disk_smart_health[health_idx].drive_index != target_drive
+            {
+                continue;
+            }
+            let block_y = r.y - scroll_y + slot as f32 * (BLOCK_H + BLOCK_GAP);
+            slot += 1;
+            if block_y + BLOCK_H < r.y || block_y > r.y + r.h {
+                continue;
+            }
+            self.draw_single_disk_smart_block(
+                Rect::new(r.x, block_y, content_w, BLOCK_H),
+                health_idx,
+            );
+        }
+        drop(clip);
+        if show_scrollbar {
+            self.list_scroll
+                .draw_scrollbar(&self.painter, t, self.hover_pos);
+        }
+    }
+
+    #[inline(never)]
+    fn draw_single_disk_smart_block(&mut self, r: Rect, health_idx: usize) {
+        let t = self.theme;
+        let summary_h = 92.0;
+        let summary_r = Rect::new(r.x, r.y, r.w, summary_h);
+        widgets::draw_card_frame(&self.painter, summary_r, 12.0, t.panel, t.border);
+
+        let status = self.disk_smart_health[health_idx].status;
+        let drive_index = self.disk_smart_health[health_idx].drive_index;
+        let protocol = self.disk_smart_health[health_idx].protocol;
+        let remaining_life_percent = self.disk_smart_health[health_idx].remaining_life_percent;
+        let temperature_celsius = self.disk_smart_health[health_idx].temperature_celsius;
+        let power_on_hours = self.disk_smart_health[health_idx].power_on_hours;
+        let power_cycles = self.disk_smart_health[health_idx].power_cycles;
+        let data_read_bytes = self.disk_smart_health[health_idx].data_read_bytes;
+        let data_written_bytes = self.disk_smart_health[health_idx].data_written_bytes;
+        let media_errors = self.disk_smart_health[health_idx].media_errors;
+
+        let status_col = match status {
             SmartHealthStatus::Healthy => t.metric_color(MetricKind::Disk),
             SmartHealthStatus::Warning => t.amber,
             SmartHealthStatus::Critical => t.danger,
@@ -1914,9 +1988,9 @@ impl VeltUi {
             &mut self.fmt_buf,
             format_args!(
                 "{} · PhysicalDrive{} · {}",
-                health.model,
-                health.drive_index,
-                health.protocol.label()
+                self.disk_smart_health[health_idx].model,
+                drive_index,
+                protocol.label()
             ),
         );
         self.painter.draw_text(
@@ -1942,14 +2016,14 @@ impl VeltUi {
         self.painter
             .fill_rounded_rect(badge_r, 6.0, &fade_color(status_col, 0.14));
         self.painter.draw_text(
-            health.status.label(),
+            status.label(),
             badge_r,
             FontStyle::Small,
             TextAlign::Center,
             &status_col,
         );
 
-        if let Some(life) = health.remaining_life_percent {
+        if let Some(life) = remaining_life_percent {
             let life_txt = format_text(&mut self.fmt_buf, format_args!("剩余寿命 {life}%"));
             self.painter.draw_text(
                 life_txt,
@@ -1959,7 +2033,7 @@ impl VeltUi {
                 &t.text_2,
             );
             self.painter.draw_text(
-                &health.status_detail,
+                &self.disk_smart_health[health_idx].status_detail,
                 Rect::new(
                     summary_r.x + 140.0,
                     summary_r.y + 42.0,
@@ -1985,7 +2059,7 @@ impl VeltUi {
             );
         } else {
             self.painter.draw_text(
-                &health.status_detail,
+                &self.disk_smart_health[health_idx].status_detail,
                 Rect::new(
                     summary_r.x + 16.0,
                     summary_r.y + 48.0,
@@ -2033,22 +2107,22 @@ impl VeltUi {
             );
 
             let val_txt = match idx {
-                0 => health.status.label(),
+                0 => status.label(),
                 1 => {
-                    if let Some(temp) = health.temperature_celsius {
+                    if let Some(temp) = temperature_celsius {
                         format_text(&mut self.fmt_buf, format_args!("{temp} °C"))
                     } else {
                         "—"
                     }
                 }
                 2 => {
-                    if let Some(life) = health.remaining_life_percent {
+                    if let Some(life) = remaining_life_percent {
                         format_text(&mut self.fmt_buf, format_args!("{life}%"))
                     } else {
                         "—"
                     }
                 }
-                3 => match (health.power_on_hours, health.power_cycles) {
+                3 => match (power_on_hours, power_cycles) {
                     (Some(h), Some(c)) => {
                         format_text(&mut self.fmt_buf, format_args!("{h} 小时 · {c} 次"))
                     }
@@ -2058,7 +2132,7 @@ impl VeltUi {
                 },
                 4 => {
                     self.fmt_buf.clear();
-                    match (health.data_read_bytes, health.data_written_bytes) {
+                    match (data_read_bytes, data_written_bytes) {
                         (Some(rb), Some(wb)) => {
                             write_mem_unit(&mut self.fmt_buf, rb, self.byte_unit);
                             self.fmt_buf.push_str(" / ");
@@ -2077,13 +2151,13 @@ impl VeltUi {
                     &self.fmt_buf
                 }
                 _ => {
-                    if let Some(errs) = health.media_errors {
+                    if let Some(errs) = media_errors {
                         format_text(
                             &mut self.fmt_buf,
-                            format_args!("{errs} 次 · {}", health.protocol.label()),
+                            format_args!("{errs} 次 · {}", protocol.label()),
                         )
                     } else {
-                        health.protocol.label()
+                        protocol.label()
                     }
                 }
             };

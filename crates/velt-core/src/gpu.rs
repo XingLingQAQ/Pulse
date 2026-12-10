@@ -19,6 +19,19 @@ const PDH_MORE_DATA: u32 = 0x8000_07D2;
 const PDH_CSTATUS_VALID_DATA: u32 = 0x0000_0000;
 const PDH_CSTATUS_NEW_DATA: u32 = 0x0000_0001;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PciAddress {
+    pub bus: u32,
+    pub device: u32,
+    pub function: u32,
+}
+
+impl PciAddress {
+    fn is_trusted(self) -> bool {
+        self.bus != 0 || self.device != 0 || self.function != 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GpuAdapterInfo {
     pub name: String,
@@ -26,11 +39,18 @@ pub(crate) struct GpuAdapterInfo {
     pub dedicated_vram_bytes: u64,
     pub luid_high: u32,
     pub luid_low: u32,
+    pub pci_addr: Option<PciAddress>,
+    pub alias_luids: Vec<(u32, u32)>,
 }
 
 impl GpuAdapterInfo {
     pub fn luid_u64(&self) -> u64 {
         ((self.luid_high as u64) << 32) | (self.luid_low as u64)
+    }
+
+    pub fn matches_luid(&self, high: u32, low: u32) -> bool {
+        (self.luid_high == high && self.luid_low == low)
+            || self.alias_luids.contains(&(high, low))
     }
 }
 
@@ -72,10 +92,20 @@ fn accumulate_process_engine(
     instance: &GpuEngineInstance<'_>,
     value: f64,
 ) {
-    let luid = (u64::from(instance.luid_high) << 32) | u64::from(instance.luid_low);
-    if value.is_finite() && value > 0.0 && gpus.iter().any(|g| g.luid_u64() == luid) {
+    if !value.is_finite() || value <= 0.0 {
+        return;
+    }
+    if let Some(canonical) = gpus
+        .iter()
+        .find(|g| g.matches_luid(instance.luid_high, instance.luid_low))
+    {
         *totals
-            .entry((instance.pid, luid, instance.phys, instance.eng))
+            .entry((
+                instance.pid,
+                canonical.luid_u64(),
+                instance.phys,
+                instance.eng,
+            ))
             .or_default() += value;
     }
 }
@@ -329,6 +359,8 @@ pub(crate) fn query_dxcore_npus() -> Vec<GpuAdapterInfo> {
                     dedicated_vram_bytes: 0,
                     luid_high: luid.high_part as u32,
                     luid_low: luid.low_part,
+                    pci_addr: None,
+                    alias_luids: Vec::new(),
                 });
                 com_release(adapter);
             }
@@ -378,11 +410,179 @@ pub(crate) fn select_primary_gpu(adapters: &[GpuAdapterInfo]) -> Option<GpuAdapt
         .cloned()
 }
 
+#[repr(C)]
+struct D3dkmtLuid {
+    low_part: u32,
+    high_part: i32,
+}
+
+#[repr(C)]
+struct D3dkmtOpenAdapterFromLuid {
+    adapter_luid: D3dkmtLuid,
+    h_adapter: u32,
+}
+
+#[repr(C)]
+struct D3dkmtQueryAdapterInfo {
+    h_adapter: u32,
+    query_type: u32,
+    private_driver_data: *mut c_void,
+    private_driver_data_size: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct D3dkmtAdapterAddress {
+    bus_number: u32,
+    device_number: u32,
+    function_number: u32,
+}
+
+#[repr(C)]
+struct D3dkmtCloseAdapter {
+    h_adapter: u32,
+}
+
+type D3dkmtOpenAdapterFromLuidFn =
+    unsafe extern "system" fn(*mut D3dkmtOpenAdapterFromLuid) -> i32;
+type D3dkmtQueryAdapterInfoFn = unsafe extern "system" fn(*const D3dkmtQueryAdapterInfo) -> i32;
+type D3dkmtCloseAdapterFn = unsafe extern "system" fn(*const D3dkmtCloseAdapter) -> i32;
+
+struct D3dkmtAddressProber {
+    lib: HMODULE,
+    open_fn: D3dkmtOpenAdapterFromLuidFn,
+    query_fn: D3dkmtQueryAdapterInfoFn,
+    close_fn: D3dkmtCloseAdapterFn,
+}
+
+impl Drop for D3dkmtAddressProber {
+    fn drop(&mut self) {
+        if !self.lib.is_invalid() {
+            // SAFETY: self.lib was loaded by LoadLibraryExW in try_load.
+            unsafe {
+                let _ = FreeLibrary(self.lib);
+            }
+        }
+    }
+}
+
+impl D3dkmtAddressProber {
+    fn try_load() -> Option<Self> {
+        // SAFETY: Loads standard System32 gdi32.dll for optional D3DKMT PCI address queries.
+        let lib =
+            unsafe { LoadLibraryExW(w!("gdi32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
+        // SAFETY: Resolving standard Windows D3DKMT entry points from gdi32.dll.
+        unsafe {
+            let (Some(open), Some(query), Some(close)) = (
+                GetProcAddress(lib, s!("D3DKMTOpenAdapterFromLuid")),
+                GetProcAddress(lib, s!("D3DKMTQueryAdapterInfo")),
+                GetProcAddress(lib, s!("D3DKMTCloseAdapter")),
+            ) else {
+                let _ = FreeLibrary(lib);
+                return None;
+            };
+            Some(Self {
+                lib,
+                open_fn: std::mem::transmute::<_, D3dkmtOpenAdapterFromLuidFn>(open),
+                query_fn: std::mem::transmute::<_, D3dkmtQueryAdapterInfoFn>(query),
+                close_fn: std::mem::transmute::<_, D3dkmtCloseAdapterFn>(close),
+            })
+        }
+    }
+
+    fn query_pci(&self, luid_high: u32, luid_low: u32) -> Option<PciAddress> {
+        const KMTQAITYPE_ADAPTERADDRESS: u32 = 23;
+        let mut open = D3dkmtOpenAdapterFromLuid {
+            adapter_luid: D3dkmtLuid {
+                low_part: luid_low,
+                high_part: luid_high as i32,
+            },
+            h_adapter: 0,
+        };
+        // SAFETY: open points to a valid D3dkmtOpenAdapterFromLuid struct.
+        if unsafe { (self.open_fn)(&mut open) } != 0 || open.h_adapter == 0 {
+            return None;
+        }
+        let mut addr = D3dkmtAdapterAddress::default();
+        let query = D3dkmtQueryAdapterInfo {
+            h_adapter: open.h_adapter,
+            query_type: KMTQAITYPE_ADAPTERADDRESS,
+            private_driver_data: (&raw mut addr).cast(),
+            private_driver_data_size: size_of::<D3dkmtAdapterAddress>() as u32,
+        };
+        // SAFETY: query points to a valid D3dkmtQueryAdapterInfo with matching D3dkmtAdapterAddress buffer.
+        let status = unsafe { (self.query_fn)(&query) };
+        let close = D3dkmtCloseAdapter {
+            h_adapter: open.h_adapter,
+        };
+        // SAFETY: open.h_adapter was opened by D3DKMTOpenAdapterFromLuid above.
+        unsafe {
+            let _ = (self.close_fn)(&close);
+        }
+        if status != 0 {
+            return None;
+        }
+        let pci = PciAddress {
+            bus: addr.bus_number,
+            device: addr.device_number,
+            function: addr.function_number,
+        };
+        pci.is_trusted().then_some(pci)
+    }
+}
+
+pub(crate) fn deduplicate_gpu_adapters(adapters: Vec<GpuAdapterInfo>) -> Vec<GpuAdapterInfo> {
+    let mut merged: Vec<GpuAdapterInfo> = Vec::with_capacity(adapters.len());
+    for candidate in adapters {
+        let cand_luid = (candidate.luid_high, candidate.luid_low);
+        let existing_idx = merged.iter().position(|existing| {
+            if existing.matches_luid(cand_luid.0, cand_luid.1) {
+                return true;
+            }
+            if existing.vendor_id == candidate.vendor_id
+                && let (Some(a), Some(b)) = (existing.pci_addr, candidate.pci_addr)
+                && a.is_trusted()
+                && a == b
+            {
+                return true;
+            }
+            false
+        });
+        if let Some(idx) = existing_idx {
+            let dst = &mut merged[idx];
+            if !dst.matches_luid(cand_luid.0, cand_luid.1) {
+                dst.alias_luids.push(cand_luid);
+            }
+            for alias in candidate.alias_luids {
+                if !dst.matches_luid(alias.0, alias.1) {
+                    dst.alias_luids.push(alias);
+                }
+            }
+            if candidate.dedicated_vram_bytes > dst.dedicated_vram_bytes {
+                dst.dedicated_vram_bytes = candidate.dedicated_vram_bytes;
+            }
+            if dst.pci_addr.is_none() {
+                dst.pci_addr = candidate.pci_addr;
+            }
+        } else {
+            merged.push(candidate);
+        }
+    }
+    merged.sort_by(|a, b| {
+        b.dedicated_vram_bytes
+            .cmp(&a.dedicated_vram_bytes)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.luid_u64().cmp(&b.luid_u64()))
+    });
+    merged
+}
+
 pub(crate) fn query_all_hardware_gpus() -> Vec<GpuAdapterInfo> {
     // SAFETY: CreateDXGIFactory1 initializes a standard DXGI 1.1 factory.
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
         return Vec::new();
     };
+    let d3dkmt = D3dkmtAddressProber::try_load();
     let mut candidates = Vec::new();
     let mut index = 0u32;
     loop {
@@ -400,20 +600,22 @@ pub(crate) fn query_all_hardware_gpus() -> Vec<GpuAdapterInfo> {
         if is_software_adapter(desc.Flags, desc.VendorId, desc.DeviceId, &name) {
             continue;
         }
+        let luid_high = desc.AdapterLuid.HighPart as u32;
+        let luid_low = desc.AdapterLuid.LowPart;
+        let pci_addr = d3dkmt
+            .as_ref()
+            .and_then(|prober| prober.query_pci(luid_high, luid_low));
         candidates.push(GpuAdapterInfo {
             name,
             vendor_id: desc.VendorId,
             dedicated_vram_bytes: desc.DedicatedVideoMemory as u64,
-            luid_high: desc.AdapterLuid.HighPart as u32,
-            luid_low: desc.AdapterLuid.LowPart,
+            luid_high,
+            luid_low,
+            pci_addr,
+            alias_luids: Vec::new(),
         });
     }
-    candidates.sort_by(|a, b| {
-        b.dedicated_vram_bytes
-            .cmp(&a.dedicated_vram_bytes)
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    candidates
+    deduplicate_gpu_adapters(candidates)
 }
 
 #[repr(C)]
@@ -464,9 +666,24 @@ type NvmlDeviceGetTemperatureFn =
 type NvmlDeviceGetPowerUsageFn =
     unsafe extern "C" fn(device: *mut c_void, power_mw: *mut u32) -> u32;
 
+#[repr(C)]
+struct NvmlPciInfo {
+    bus_id_legacy: [u8; 16],
+    domain: u32,
+    bus: u32,
+    device: u32,
+    pci_device_id: u32,
+    pci_sub_system_id: u32,
+    bus_id: [u8; 32],
+}
+
+type NvmlDeviceGetPciInfoV3Fn =
+    unsafe extern "C" fn(device: *mut c_void, pci: *mut NvmlPciInfo) -> u32;
+
 struct NvmlDevice {
     handle: *mut c_void,
     name: String,
+    pci_bus_device: Option<(u32, u32)>,
 }
 
 struct NvmlReader {
@@ -526,6 +743,8 @@ impl NvmlReader {
             let get_temp_fn: NvmlDeviceGetTemperatureFn = std::mem::transmute(get_temp);
             let get_power_fn: Option<NvmlDeviceGetPowerUsageFn> =
                 GetProcAddress(lib, s!("nvmlDeviceGetPowerUsage")).map(|f| std::mem::transmute(f));
+            let get_pci_fn: Option<NvmlDeviceGetPciInfoV3Fn> =
+                GetProcAddress(lib, s!("nvmlDeviceGetPciInfo_v3")).map(|f| std::mem::transmute(f));
 
             if init_fn() != 0 {
                 let _ = FreeLibrary(lib);
@@ -554,7 +773,24 @@ impl NvmlReader {
                 } else {
                     String::new()
                 };
-                devices.push(NvmlDevice { handle, name });
+                let pci_bus_device = get_pci_fn.and_then(|get_pci| {
+                    let mut pci = NvmlPciInfo {
+                        bus_id_legacy: [0; 16],
+                        domain: 0,
+                        bus: 0,
+                        device: 0,
+                        pci_device_id: 0,
+                        pci_sub_system_id: 0,
+                        bus_id: [0; 32],
+                    };
+                    (get_pci(handle, &mut pci) == 0 && (pci.bus != 0 || pci.device != 0))
+                        .then_some((pci.bus, pci.device))
+                });
+                devices.push(NvmlDevice {
+                    handle,
+                    name,
+                    pci_bus_device,
+                });
             }
             if devices.is_empty() {
                 let _ = shutdown_fn();
@@ -572,13 +808,8 @@ impl NvmlReader {
         Some(loaded)
     }
 
-    fn query_for_adapter(
-        &self,
-        adapter_name: &str,
-        nvidia_adapter_count: usize,
-    ) -> (Option<u32>, Option<f32>) {
-        let dev = match_nvml_device(&self.devices, adapter_name, nvidia_adapter_count);
-        let Some(dev) = dev else {
+    fn query_device(&self, device_index: usize) -> (Option<u32>, Option<f32>) {
+        let Some(dev) = self.devices.get(device_index) else {
             return (None, None);
         };
         const NVML_TEMPERATURE_GPU: u32 = 0;
@@ -596,30 +827,83 @@ impl NvmlReader {
     }
 }
 
-fn match_nvml_device<'a>(
-    devices: &'a [NvmlDevice],
-    adapter_name: &str,
-    nvidia_adapter_count: usize,
-) -> Option<&'a NvmlDevice> {
-    let norm = |s: &str| {
-        s.trim()
-            .to_ascii_lowercase()
-            .replace("nvidia ", "")
-            .replace("geforce ", "")
-    };
-    let target = norm(adapter_name);
-    if !target.is_empty()
-        && let Some(found) = devices.iter().find(|d| {
-            let dn = norm(&d.name);
-            !dn.is_empty() && (dn == target || dn.contains(&target) || target.contains(&dn))
-        })
-    {
-        return Some(found);
+fn normalize_gpu_name(s: &str) -> String {
+    s.trim()
+        .to_ascii_lowercase()
+        .replace("nvidia ", "")
+        .replace("geforce ", "")
+}
+
+/// Assigns at most one NVML device index to each NVIDIA adapter:
+/// 1. Exact PCI (bus, device) match (strict 1-to-1).
+/// 2. Exact normalized name match only when both sides are uniquely named (strict 1-to-1).
+/// 3. Single remaining NVIDIA adapter + single remaining NVML device fallback.
+fn assign_nvml_devices(adapters: &[GpuAdapterInfo], devices: &[NvmlDevice]) -> Vec<Option<usize>> {
+    let mut assigned = vec![None; adapters.len()];
+    let mut used = vec![false; devices.len()];
+
+    // Pass 1: trusted PCI (bus, device) match.
+    for (ai, adapter) in adapters.iter().enumerate() {
+        if adapter.vendor_id != 0x10DE {
+            continue;
+        }
+        let Some(pci) = adapter.pci_addr else {
+            continue;
+        };
+        if let Some((di, _)) = devices
+            .iter()
+            .enumerate()
+            .find(|&(di, d)| !used[di] && d.pci_bus_device == Some((pci.bus, pci.device)))
+        {
+            assigned[ai] = Some(di);
+            used[di] = true;
+        }
     }
-    if nvidia_adapter_count == 1 && devices.len() == 1 {
-        return devices.first();
+
+    // Pass 2: strict 1-to-1 normalized exact name match (no fuzzy substrings, no duplicate-name cross-binding).
+    let norm_adapters: Vec<String> = adapters
+        .iter()
+        .map(|a| normalize_gpu_name(&a.name))
+        .collect();
+    let norm_devices: Vec<String> = devices
+        .iter()
+        .map(|d| normalize_gpu_name(&d.name))
+        .collect();
+
+    for ai in 0..adapters.len() {
+        if adapters[ai].vendor_id != 0x10DE || assigned[ai].is_some() {
+            continue;
+        }
+        let target = &norm_adapters[ai];
+        if target.is_empty() {
+            continue;
+        }
+        let matching_adapters = (0..adapters.len())
+            .filter(|&i| {
+                adapters[i].vendor_id == 0x10DE && assigned[i].is_none() && norm_adapters[i] == *target
+            })
+            .count();
+        if matching_adapters != 1 {
+            continue;
+        }
+        let mut matching_devices = (0..devices.len())
+            .filter(|&di| !used[di] && norm_devices[di] == *target);
+        if let (Some(di), None) = (matching_devices.next(), matching_devices.next()) {
+            assigned[ai] = Some(di);
+            used[di] = true;
+        }
     }
-    None
+
+    // Pass 3: single unbound NVIDIA adapter + single unbound NVML device.
+    let unbound_adapters: Vec<usize> = (0..adapters.len())
+        .filter(|&i| adapters[i].vendor_id == 0x10DE && assigned[i].is_none())
+        .collect();
+    let unbound_devices: Vec<usize> = (0..devices.len()).filter(|&di| !used[di]).collect();
+    if unbound_adapters.len() == 1 && unbound_devices.len() == 1 {
+        assigned[unbound_adapters[0]] = Some(unbound_devices[0]);
+    }
+
+    assigned
 }
 
 fn register_engine_counters(
@@ -641,6 +925,7 @@ pub(crate) struct GpuCollector {
     adapters: Vec<GpuAdapterInfo>,
     npu_adapters: Vec<GpuAdapterInfo>,
     nvml: Option<NvmlReader>,
+    nvml_indices: Vec<Option<usize>>,
     pdh_lib: HMODULE,
     query: *mut c_void,
     engine_counter: *mut c_void,
@@ -691,6 +976,7 @@ impl GpuCollector {
     }
 
     fn from_adapters(adapters: Vec<GpuAdapterInfo>, npu_adapters: Vec<GpuAdapterInfo>) -> Self {
+        let adapters = deduplicate_gpu_adapters(adapters);
         let (name, dedicated_vram_bytes) = match adapters.first() {
             Some(info) => (info.name.clone(), info.dedicated_vram_bytes),
             None => (String::new(), 0),
@@ -700,12 +986,16 @@ impl GpuCollector {
         } else {
             None
         };
+        let nvml_indices = nvml
+            .as_ref()
+            .map_or_else(|| vec![None; adapters.len()], |n| assign_nvml_devices(&adapters, &n.devices));
         let mut collector = Self {
             name,
             dedicated_vram_bytes,
             adapters,
             npu_adapters,
             nvml,
+            nvml_indices,
             pdh_lib: HMODULE::default(),
             query: std::ptr::null_mut(),
             engine_counter: std::ptr::null_mut(),
@@ -985,15 +1275,8 @@ impl GpuCollector {
         } else {
             HashMap::new()
         };
-        let nvidia_count = self
-            .adapters
-            .iter()
-            .filter(|a| a.vendor_id == 0x10DE)
-            .count();
-
         let mut adapters = Vec::with_capacity(self.adapters.len());
-        for info in &self.adapters {
-            let luid_pair = (info.luid_high, info.luid_low);
+        for (adapter_idx, info) in self.adapters.iter().enumerate() {
             let mut util = 0.0_f64;
             let mut e_3d = 0.0_f64;
             let mut e_copy = 0.0_f64;
@@ -1001,7 +1284,7 @@ impl GpuCollector {
             let mut e_dec = 0.0_f64;
 
             for (&(luid, _phys, _eng, bucket), &sum) in &engine_totals {
-                if luid != luid_pair {
+                if !info.matches_luid(luid.0, luid.1) {
                     continue;
                 }
                 util = util.max(sum);
@@ -1014,10 +1297,28 @@ impl GpuCollector {
                 }
             }
 
-            let (temp_celsius, power_watts) = if info.vendor_id == 0x10DE
-                && let Some(nvml) = &self.nvml
-            {
-                nvml.query_for_adapter(&info.name, nvidia_count)
+            let mut vram_used_bytes = dedicated_by_luid
+                .get(&(info.luid_high, info.luid_low))
+                .copied()
+                .unwrap_or(0);
+            let mut shared_vram_used_bytes = shared_by_luid
+                .get(&(info.luid_high, info.luid_low))
+                .copied()
+                .unwrap_or(0);
+            for &alias in &info.alias_luids {
+                if let Some(&v) = dedicated_by_luid.get(&alias) {
+                    vram_used_bytes = vram_used_bytes.max(v);
+                }
+                if let Some(&s) = shared_by_luid.get(&alias) {
+                    shared_vram_used_bytes = shared_vram_used_bytes.max(s);
+                }
+            }
+
+            let (temp_celsius, power_watts) = if let (Some(nvml), Some(dev_idx)) = (
+                &self.nvml,
+                self.nvml_indices.get(adapter_idx).copied().flatten(),
+            ) {
+                nvml.query_device(dev_idx)
             } else {
                 (None, None)
             };
@@ -1027,9 +1328,9 @@ impl GpuCollector {
                 name: info.name.clone(),
                 vendor_id: info.vendor_id,
                 utilization_percent: util.clamp(0.0, 100.0) as f32,
-                vram_used_bytes: dedicated_by_luid.get(&luid_pair).copied().unwrap_or(0),
+                vram_used_bytes,
                 vram_total_bytes: info.dedicated_vram_bytes,
-                shared_vram_used_bytes: shared_by_luid.get(&luid_pair).copied().unwrap_or(0),
+                shared_vram_used_bytes,
                 engine_3d: e_3d.clamp(0.0, 100.0) as f32,
                 engine_copy: e_copy.clamp(0.0, 100.0) as f32,
                 engine_video_encode: e_enc.clamp(0.0, 100.0) as f32,
@@ -1288,6 +1589,8 @@ mod tests {
             dedicated_vram_bytes: 0,
             luid_high: 1,
             luid_low: 2,
+            pci_addr: None,
+            alias_luids: Vec::new(),
         };
         let mut totals = ProcessEngineTotals::new();
         let mut inst = GpuEngineInstance {
@@ -1340,6 +1643,8 @@ mod tests {
             dedicated_vram_bytes: 0,
             luid_high: 0,
             luid_low: 1,
+            pci_addr: None,
+            alias_luids: Vec::new(),
         });
         collector.query = handle;
         collector.npu_engine_counter = npu;
@@ -1611,6 +1916,8 @@ mod tests {
                 dedicated_vram_bytes: 512 * 1024 * 1024,
                 luid_high: 0,
                 luid_low: 0x9999,
+                pci_addr: None,
+                alias_luids: Vec::new(),
             },
             GpuAdapterInfo {
                 name: "NVIDIA GeForce RTX 5070 Laptop GPU".to_owned(),
@@ -1618,6 +1925,8 @@ mod tests {
                 dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
                 luid_high: 0,
                 luid_low: 0x1_A2B3,
+                pci_addr: None,
+                alias_luids: Vec::new(),
             },
         ];
         let picked = select_primary_gpu(&adapters).unwrap();
@@ -1626,7 +1935,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_four_gpu_engines_and_matches_nvml_name() {
+    fn classifies_four_gpu_engines_and_assigns_nvml_one_to_one() {
         assert_eq!(classify_engine_bucket("3D"), EngineBucket::ThreeD);
         assert_eq!(classify_engine_bucket("Copy"), EngineBucket::Copy);
         assert_eq!(
@@ -1641,9 +1950,139 @@ mod tests {
         let devices = [NvmlDevice {
             handle: std::ptr::null_mut(),
             name: "NVIDIA GeForce RTX 4090".to_owned(),
+            pci_bus_device: Some((1, 0)),
         }];
-        assert!(match_nvml_device(&devices, "NVIDIA GeForce RTX 4090", 1).is_some());
-        assert!(match_nvml_device(&devices, "RTX 4090", 1).is_some());
+        let single_adapter = [GpuAdapterInfo {
+            name: "NVIDIA GeForce RTX 4090".to_owned(),
+            vendor_id: 0x10DE,
+            dedicated_vram_bytes: 24 * 1024 * 1024 * 1024,
+            luid_high: 0,
+            luid_low: 0x1001,
+            pci_addr: Some(PciAddress {
+                bus: 1,
+                device: 0,
+                function: 0,
+            }),
+            alias_luids: Vec::new(),
+        }];
+        assert_eq!(assign_nvml_devices(&single_adapter, &devices), vec![Some(0)]);
+
+        // Two same-named NVIDIA adapters with different PCI addresses and only one NVML device
+        // must never bind the same NVML device twice or guess when PCI is absent.
+        let dual_same_name_no_pci = [
+            GpuAdapterInfo {
+                name: "NVIDIA GeForce RTX 4090".to_owned(),
+                vendor_id: 0x10DE,
+                dedicated_vram_bytes: 24 * 1024 * 1024 * 1024,
+                luid_high: 0,
+                luid_low: 0x1001,
+                pci_addr: None,
+                alias_luids: Vec::new(),
+            },
+            GpuAdapterInfo {
+                name: "NVIDIA GeForce RTX 4090".to_owned(),
+                vendor_id: 0x10DE,
+                dedicated_vram_bytes: 24 * 1024 * 1024 * 1024,
+                luid_high: 0,
+                luid_low: 0x1002,
+                pci_addr: None,
+                alias_luids: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            assign_nvml_devices(&dual_same_name_no_pci, &devices),
+            vec![None, None]
+        );
+    }
+
+    #[test]
+    fn deduplicates_gpus_by_luid_and_trusted_pci_without_merging_distinct_cards() {
+        let laptop_dgpu_pci = Some(PciAddress {
+            bus: 1,
+            device: 0,
+            function: 0,
+        });
+        let second_slot_pci = Some(PciAddress {
+            bus: 2,
+            device: 0,
+            function: 0,
+        });
+        let raw = vec![
+            // Real dGPU
+            GpuAdapterInfo {
+                name: "NVIDIA GeForce RTX 4070 Laptop GPU".to_owned(),
+                vendor_id: 0x10DE,
+                dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
+                luid_high: 0,
+                luid_low: 0x1001,
+                pci_addr: laptop_dgpu_pci,
+                alias_luids: Vec::new(),
+            },
+            // Duplicate dGPU with different LUID but identical trusted PCI address
+            GpuAdapterInfo {
+                name: "NVIDIA GeForce RTX 4070 Laptop GPU".to_owned(),
+                vendor_id: 0x10DE,
+                dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
+                luid_high: 0,
+                luid_low: 0x1002,
+                pci_addr: laptop_dgpu_pci,
+                alias_luids: Vec::new(),
+            },
+            // Duplicate exact LUID
+            GpuAdapterInfo {
+                name: "NVIDIA GeForce RTX 4070 Laptop GPU".to_owned(),
+                vendor_id: 0x10DE,
+                dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
+                luid_high: 0,
+                luid_low: 0x1001,
+                pci_addr: None,
+                alias_luids: Vec::new(),
+            },
+            // Genuine second identical GPU in another PCI slot (must NOT merge)
+            GpuAdapterInfo {
+                name: "NVIDIA GeForce RTX 4070 Laptop GPU".to_owned(),
+                vendor_id: 0x10DE,
+                dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
+                luid_high: 0,
+                luid_low: 0x1003,
+                pci_addr: second_slot_pci,
+                alias_luids: Vec::new(),
+            },
+            // Integrated GPU with no PCI info (must remain preserved)
+            GpuAdapterInfo {
+                name: "AMD Radeon(TM) Graphics".to_owned(),
+                vendor_id: 0x1002,
+                dedicated_vram_bytes: 512 * 1024 * 1024,
+                luid_high: 0,
+                luid_low: 0x2001,
+                pci_addr: None,
+                alias_luids: Vec::new(),
+            },
+        ];
+
+        let deduped = deduplicate_gpu_adapters(raw);
+        assert_eq!(deduped.len(), 3);
+        let first = deduped.iter().find(|g| g.luid_low == 0x1001).unwrap();
+        assert_eq!(first.dedicated_vram_bytes, 8 * 1024 * 1024 * 1024);
+        assert!(first.matches_luid(0, 0x1001));
+        assert!(first.matches_luid(0, 0x1002));
+        assert!(!first.matches_luid(0, 0x1003));
+
+        // Alias LUID process engine samples map onto the canonical LUID.
+        let mut totals = ProcessEngineTotals::new();
+        let alias_inst = GpuEngineInstance {
+            pid: 77,
+            luid_high: 0,
+            luid_low: 0x1002,
+            phys: 0,
+            eng: 0,
+            engtype: "3D",
+        };
+        accumulate_process_engine(&mut totals, &deduped, &alias_inst, 35.0);
+        let (per_pid, engines) = finish_process_engines(totals);
+        assert_eq!(per_pid.get(&77), Some(&35.0));
+        assert_eq!(engines.len(), 1);
+        assert_eq!(engines[0].luid, 0x1001);
     }
 
     #[test]
@@ -1661,6 +2100,8 @@ mod tests {
                 dedicated_vram_bytes: 24 * 1024 * 1024 * 1024,
                 luid_high: 0,
                 luid_low: 0x1001,
+                pci_addr: None,
+                alias_luids: Vec::new(),
             },
             GpuAdapterInfo {
                 name: "Intel(R) AI Boost".to_owned(),
@@ -1668,6 +2109,8 @@ mod tests {
                 dedicated_vram_bytes: 0,
                 luid_high: 0,
                 luid_low: 0x2002,
+                pci_addr: None,
+                alias_luids: Vec::new(),
             },
         ];
         let dxcore_npus = vec![GpuAdapterInfo {
@@ -1676,6 +2119,8 @@ mod tests {
             dedicated_vram_bytes: 0,
             luid_high: 0,
             luid_low: 0x2002,
+            pci_addr: None,
+            alias_luids: Vec::new(),
         }];
         let (gpus, npus) = split_gpu_and_npu_adapters(dxgi, dxcore_npus);
         assert_eq!(gpus.len(), 1);
