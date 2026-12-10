@@ -1154,7 +1154,7 @@ impl VeltUi {
         };
         let defaults = velt_core::VeltSettings::default();
         Ok(Self {
-            shell_layout: ShellLayout::default(),
+            shell_layout: ShellLayout,
             perf_text_key: None,
             perf_cards: None,
             perf_text: None,
@@ -2132,10 +2132,11 @@ impl VeltUi {
         btn_y: f32,
         btn_h: f32,
         summary: Option<(&str, FontStyle, f32, f32, f32)>,
-        buttons: &[(&str, f32, UiAction)],
+        buttons: &[(&str, f32)],
+        make_action: &mut dyn FnMut(usize) -> UiAction,
     ) {
         let mut right = right_edge_x;
-        for (idx, (label, width, action)) in buttons.iter().enumerate() {
+        for (idx, (label, width)) in buttons.iter().enumerate() {
             let x = if idx == 0 {
                 (right - *width).round()
             } else {
@@ -2146,7 +2147,7 @@ impl VeltUi {
                 label,
                 false,
                 false,
-                action.clone(),
+                make_action(idx),
             );
             right = x;
         }

@@ -178,10 +178,14 @@ impl VeltUi {
                     seg_r.y,
                     28.0,
                 )),
-                &[
-                    ("选择文件夹", 88.0, UiAction::PickHunterFolder),
-                    ("选择文件", 76.0, UiAction::PickHunterFiles),
-                ],
+                &[("选择文件夹", 88.0), ("选择文件", 76.0)],
+                &mut |i| {
+                    if i == 0 {
+                        UiAction::PickHunterFolder
+                    } else {
+                        UiAction::PickHunterFiles
+                    }
+                },
             );
         } else {
             let right_edge = (card_r.x + card_r.w - 14.0).round();
@@ -198,7 +202,8 @@ impl VeltUi {
                     seg_r.y,
                     28.0,
                 )),
-                &[("导出 CSV…", 88.0, UiAction::ExportCsv(ActiveTab::Hunter))],
+                &[("导出 CSV…", 88.0)],
+                &mut |_| UiAction::ExportCsv(ActiveTab::Hunter),
             );
         }
 
@@ -571,23 +576,22 @@ impl VeltUi {
                     );
                     rx += path_w;
 
-                    let mut actions = [
+                    let actions = [
                         InlineAction {
                             label: "查看详情",
                             width: 56.0,
                             danger: false,
                             enabled: true,
-                            action: Some(UiAction::OpenProInspectorPid(row.pid)),
                         },
                         InlineAction {
                             label: "结束任务",
                             width: 56.0,
                             danger: true,
                             enabled: row.pid > 4,
-                            action: (row.pid > 4)
-                                .then_some(UiAction::EndProcessPid(row.pid, row.create_time)),
                         },
                     ];
+                    let pid = row.pid;
+                    let create_time = row.create_time;
                     table::draw_inline_actions(
                         &self.painter,
                         &t,
@@ -596,7 +600,14 @@ impl VeltUi {
                         act_w,
                         rr,
                         6.0,
-                        &mut actions,
+                        &actions,
+                        &mut |i| {
+                            if i == 0 {
+                                Some(UiAction::OpenProInspectorPid(pid))
+                            } else {
+                                (pid > 4).then_some(UiAction::EndProcessPid(pid, create_time))
+                            }
+                        },
                     );
                     self.dbl_regions.push(DoubleClickRegion {
                         rect: rr,
@@ -908,25 +919,21 @@ impl VeltUi {
                     );
                     vx += pid_w;
 
-                    let mut actions = [
+                    let actions = [
                         InlineAction {
                             label: "查看详情",
                             width: 56.0,
                             danger: false,
                             enabled: true,
-                            action: Some(UiAction::OpenProInspectorPid(p.pid)),
                         },
                         InlineAction {
                             label: "释放端口",
                             width: 56.0,
                             danger: true,
                             enabled: p.pid > 4,
-                            action: (p.pid > 4)
-                                .then_some(create_time)
-                                .flatten()
-                                .map(|created| UiAction::KillPortPid(p.pid, created)),
                         },
                     ];
+                    let pid = p.pid;
                     table::draw_inline_actions(
                         &self.painter,
                         &t,
@@ -935,7 +942,17 @@ impl VeltUi {
                         act_w,
                         rr,
                         6.0,
-                        &mut actions,
+                        &actions,
+                        &mut |i| {
+                            if i == 0 {
+                                Some(UiAction::OpenProInspectorPid(pid))
+                            } else {
+                                (pid > 4)
+                                    .then_some(create_time)
+                                    .flatten()
+                                    .map(|created| UiAction::KillPortPid(pid, created))
+                            }
+                        },
                     );
                     self.dbl_regions.push(DoubleClickRegion {
                         rect: rr,

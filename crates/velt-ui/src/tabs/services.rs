@@ -58,7 +58,8 @@ impl VeltUi {
                 r.y + 18.0,
                 20.0,
             )),
-            &[("导出 CSV…", 88.0, UiAction::ExportCsv(ActiveTab::Services))],
+            &[("导出 CSV…", 88.0)],
+            &mut |_| UiAction::ExportCsv(ActiveTab::Services),
         );
 
         let hdr = Rect::new(
@@ -237,20 +238,18 @@ impl VeltUi {
                 .get(svc_idx)
                 .cloned()
                 .unwrap_or_else(|| Arc::from(s.name.as_str()));
-            let mut actions = [
+            let actions = [
                 InlineAction {
                     label: if is_running { "停止" } else { "启动" },
                     width: 34.0,
                     danger: false,
                     enabled: true,
-                    action: Some(UiAction::ToggleService(Arc::clone(&name_key))),
                 },
                 InlineAction {
                     label: "重启",
                     width: 34.0,
                     danger: false,
                     enabled: true,
-                    action: Some(UiAction::RestartService(Arc::clone(&name_key))),
                 },
             ];
             table::draw_inline_actions(
@@ -261,7 +260,14 @@ impl VeltUi {
                 act_w,
                 rr,
                 6.0,
-                &mut actions,
+                &actions,
+                &mut |i| {
+                    Some(if i == 0 {
+                        UiAction::ToggleService(Arc::clone(&name_key))
+                    } else {
+                        UiAction::RestartService(Arc::clone(&name_key))
+                    })
+                },
             );
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{}", s.name);

@@ -245,10 +245,10 @@ pub(crate) enum SegmentStyle {
     Subtle,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct SegmentItem<'a> {
     pub label: &'a str,
     pub active: bool,
-    pub action: UiAction,
     pub width: Option<f32>,
 }
 
@@ -264,6 +264,7 @@ pub(crate) fn draw_segmented_control(
     items: &[SegmentItem<'_>],
     style: SegmentStyle,
     font: FontStyle,
+    make_action: &mut dyn FnMut(usize) -> UiAction,
 ) {
     if items.is_empty() {
         return;
@@ -349,7 +350,7 @@ pub(crate) fn draw_segmented_control(
         painter.draw_text(item.label, sr, font, TextAlign::Center, &fg);
         hit_regions.push(HitRegion {
             rect: sr,
-            action: item.action.clone(),
+            action: make_action(i),
         });
         x += w + gap;
     }
@@ -691,11 +692,11 @@ pub(crate) fn draw_stat_tiles(
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct UnderlineTabItem<'a> {
     pub label: &'a str,
     pub width: f32,
     pub active: bool,
-    pub action: Option<UiAction>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -722,11 +723,12 @@ pub(crate) fn draw_underline_tabs(
     y: f32,
     h: f32,
     style: UnderlineTabsStyle,
-    items: &mut [UnderlineTabItem<'_>],
+    items: &[UnderlineTabItem<'_>],
+    make_action: &mut dyn FnMut(usize) -> Option<UiAction>,
 ) -> Option<(f32, f32)> {
     let mut x = x0;
     let mut active_span = None;
-    for item in items.iter_mut() {
+    for (i, item) in items.iter().enumerate() {
         let tr = Rect::new(x, y, item.width, h);
         let hovered = allow_hover && tr.contains(hover_pos.0, hover_pos.1);
         if style.hover_radius > 0.0 && hovered {
@@ -753,7 +755,7 @@ pub(crate) fn draw_underline_tabs(
         if item.active {
             active_span = Some((tr.x, tr.w));
         }
-        if let Some(action) = item.action.take() {
+        if let Some(action) = make_action(i) {
             hit_regions.push(HitRegion { rect: tr, action });
         }
         x += item.width + style.gap;

@@ -131,19 +131,16 @@ impl VeltUi {
             widgets::SegmentItem {
                 label: "系统历史",
                 active: self.history_view_mode == HistoryViewMode::System,
-                action: UiAction::SetHistoryViewMode(HistoryViewMode::System),
                 width: Some(v_w),
             },
             widgets::SegmentItem {
                 label: "30 天热力图",
                 active: self.history_view_mode == HistoryViewMode::Heatmap30d,
-                action: UiAction::SetHistoryViewMode(HistoryViewMode::Heatmap30d),
                 width: Some(v_w),
             },
             widgets::SegmentItem {
                 label: "进程观察",
                 active: self.history_view_mode == HistoryViewMode::ProcessWatch,
-                action: UiAction::SetHistoryViewMode(HistoryViewMode::ProcessWatch),
                 width: Some(v_w),
             },
         ];
@@ -157,6 +154,13 @@ impl VeltUi {
             &view_items,
             widgets::SegmentStyle::Bordered,
             FontStyle::Small,
+            &mut |i| {
+                UiAction::SetHistoryViewMode(match i {
+                    0 => HistoryViewMode::System,
+                    1 => HistoryViewMode::Heatmap30d,
+                    _ => HistoryViewMode::ProcessWatch,
+                })
+            },
         );
 
         let right_r = if stacked_header {
@@ -382,25 +386,21 @@ impl VeltUi {
             widgets::SegmentItem {
                 label: "CPU",
                 active: self.history_metric == HistoryMetric::Cpu,
-                action: UiAction::SetHistoryMetric(HistoryMetric::Cpu),
                 width: Some(m_seg_w),
             },
             widgets::SegmentItem {
                 label: "内存",
                 active: self.history_metric == HistoryMetric::Memory,
-                action: UiAction::SetHistoryMetric(HistoryMetric::Memory),
                 width: Some(m_seg_w),
             },
             widgets::SegmentItem {
                 label: "磁盘",
                 active: self.history_metric == HistoryMetric::Disk,
-                action: UiAction::SetHistoryMetric(HistoryMetric::Disk),
                 width: Some(m_seg_w),
             },
             widgets::SegmentItem {
                 label: "网络",
                 active: self.history_metric == HistoryMetric::Network,
-                action: UiAction::SetHistoryMetric(HistoryMetric::Network),
                 width: Some(m_seg_w),
             },
         ];
@@ -414,6 +414,14 @@ impl VeltUi {
             &metric_seg_items,
             widgets::SegmentStyle::Bordered,
             FontStyle::Small,
+            &mut |i| {
+                UiAction::SetHistoryMetric(match i {
+                    0 => HistoryMetric::Cpu,
+                    1 => HistoryMetric::Memory,
+                    2 => HistoryMetric::Disk,
+                    _ => HistoryMetric::Network,
+                })
+            },
         );
 
         self.draw_segmented_two(

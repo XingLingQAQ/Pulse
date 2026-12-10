@@ -37,10 +37,14 @@ impl VeltUi {
                 r.y + 18.0,
                 20.0,
             )),
-            &[
-                ("+ 添加启动项", 104.0, UiAction::AddStartupItem),
-                ("导出 CSV…", 88.0, UiAction::ExportCsv(ActiveTab::Startup)),
-            ],
+            &[("+ 添加启动项", 104.0), ("导出 CSV…", 88.0)],
+            &mut |i| {
+                if i == 0 {
+                    UiAction::AddStartupItem
+                } else {
+                    UiAction::ExportCsv(ActiveTab::Startup)
+                }
+            },
         );
 
         let hdr = Rect::new(

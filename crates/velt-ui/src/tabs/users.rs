@@ -169,22 +169,21 @@ impl VeltUi {
             );
             vx += mem_w;
 
-            let mut actions = [
+            const ACTIONS: [InlineAction<'static>; 2] = [
                 InlineAction {
                     label: "断开",
                     width: 34.0,
                     danger: false,
                     enabled: true,
-                    action: Some(UiAction::DisconnectSession(u.session_id)),
                 },
                 InlineAction {
                     label: "注销",
                     width: 34.0,
                     danger: true,
                     enabled: true,
-                    action: Some(UiAction::RequestLogoffSession(u.session_id)),
                 },
             ];
+            let session_id = u.session_id;
             table::draw_inline_actions(
                 &self.painter,
                 &t,
@@ -193,7 +192,14 @@ impl VeltUi {
                 act_w,
                 rr,
                 6.0,
-                &mut actions,
+                &ACTIONS,
+                &mut |i| {
+                    Some(if i == 0 {
+                        UiAction::DisconnectSession(session_id)
+                    } else {
+                        UiAction::RequestLogoffSession(session_id)
+                    })
+                },
             );
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{} · S{}", u.username, u.session_id);

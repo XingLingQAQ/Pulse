@@ -106,12 +106,12 @@ pub(crate) fn draw_row_shell(
 }
 
 /// Inline text action link rendered inside a table's trailing action column.
+#[derive(Clone, Copy)]
 pub(crate) struct InlineAction<'a> {
     pub label: &'a str,
     pub width: f32,
     pub danger: bool,
     pub enabled: bool,
-    pub action: Option<UiAction>,
 }
 
 /// Draws horizontally centered inline action links inside `[cell_x, cell_x + cell_w]`.
@@ -125,7 +125,8 @@ pub(crate) fn draw_inline_actions(
     cell_w: f32,
     rr: Rect,
     gap: f32,
-    actions: &mut [InlineAction<'_>],
+    actions: &[InlineAction<'_>],
+    make_action: &mut dyn FnMut(usize) -> Option<UiAction>,
 ) {
     if actions.is_empty() {
         return;
@@ -135,7 +136,7 @@ pub(crate) fn draw_inline_actions(
         total_w += act.width;
     }
     let mut x = (cell_x + (cell_w - total_w) * 0.5).round();
-    for act in actions.iter_mut() {
+    for (i, act) in actions.iter().enumerate() {
         let ar = Rect::new(x, rr.y, act.width, rr.h);
         let color = if !act.enabled {
             &theme.text_3
@@ -145,7 +146,7 @@ pub(crate) fn draw_inline_actions(
             &theme.text_2
         };
         painter.draw_text(act.label, ar, FontStyle::Small, TextAlign::Center, color);
-        if let Some(ui_action) = act.action.take() {
+        if let Some(ui_action) = make_action(i) {
             hit_regions.push(HitRegion {
                 rect: ar,
                 action: ui_action,

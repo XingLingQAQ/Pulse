@@ -25,36 +25,31 @@ impl VeltUi {
         let indicator_x = *self
             .settings_anchor_x
             .get_or_insert(self.settings_anchor_target);
-        let mut tabs = [
+        let tabs = [
             widgets::UnderlineTabItem {
                 label: SETTINGS_CATEGORIES[0],
                 width: tab_w,
                 active: active == 0,
-                action: Some(UiAction::JumpSettingsSection(0)),
             },
             widgets::UnderlineTabItem {
                 label: SETTINGS_CATEGORIES[1],
                 width: tab_w,
                 active: active == 1,
-                action: Some(UiAction::JumpSettingsSection(1)),
             },
             widgets::UnderlineTabItem {
                 label: SETTINGS_CATEGORIES[2],
                 width: tab_w,
                 active: active == 2,
-                action: Some(UiAction::JumpSettingsSection(2)),
             },
             widgets::UnderlineTabItem {
                 label: SETTINGS_CATEGORIES[3],
                 width: tab_w,
                 active: active == 3,
-                action: Some(UiAction::JumpSettingsSection(3)),
             },
             widgets::UnderlineTabItem {
                 label: SETTINGS_CATEGORIES[4],
                 width: tab_w,
                 active: active == 4,
-                action: Some(UiAction::JumpSettingsSection(4)),
             },
         ];
         widgets::draw_underline_tabs(
@@ -74,7 +69,8 @@ impl VeltUi {
                 hover_brighten: false,
                 inactive_muted: false,
             },
-            &mut tabs,
+            &tabs,
+            &mut |i| Some(UiAction::JumpSettingsSection(i)),
         );
         self.painter.fill_rounded_rect(
             Rect::new(
@@ -250,16 +246,18 @@ impl VeltUi {
         }
     }
 
+    #[inline(never)]
     fn settings_segment(
         &mut self,
         page: &mut Rect,
         title: &str,
         desc: &str,
-        options: &[(&str, bool, UiAction)],
+        options: &[(&str, bool)],
         width: f32,
+        make_action: &mut dyn FnMut(usize) -> UiAction,
     ) {
         let control = self.settings_row(page, title, desc, (width, 26.0));
-        self.draw_setting_segments(control, options);
+        self.draw_setting_segments(control, options, make_action);
     }
 
     fn settings_button(
@@ -299,23 +297,21 @@ impl VeltUi {
             "关闭窗口时",
             "选择留在托盘继续监控，或退出应用",
             &[
-                (
-                    "询问",
-                    self.close_behavior == CloseBehavior::Ask,
-                    UiAction::SetCloseBehavior(CloseBehavior::Ask),
-                ),
+                ("询问", self.close_behavior == CloseBehavior::Ask),
                 (
                     "留在托盘",
                     self.close_behavior == CloseBehavior::MinimizeToTray,
-                    UiAction::SetCloseBehavior(CloseBehavior::MinimizeToTray),
                 ),
-                (
-                    "退出",
-                    self.close_behavior == CloseBehavior::Exit,
-                    UiAction::SetCloseBehavior(CloseBehavior::Exit),
-                ),
+                ("退出", self.close_behavior == CloseBehavior::Exit),
             ],
             222.0,
+            &mut |i| {
+                UiAction::SetCloseBehavior(match i {
+                    0 => CloseBehavior::Ask,
+                    1 => CloseBehavior::MinimizeToTray,
+                    _ => CloseBehavior::Exit,
+                })
+            },
         );
         self.settings_switch(
             page,
@@ -392,20 +388,19 @@ impl VeltUi {
                 (
                     "浅色",
                     !self.theme_follow_system && self.theme.mode == ThemeMode::Light,
-                    UiAction::SetThemeDark(false),
                 ),
                 (
                     "深色",
                     !self.theme_follow_system && self.theme.mode == ThemeMode::Dark,
-                    UiAction::SetThemeDark(true),
                 ),
-                (
-                    "跟随系统",
-                    self.theme_follow_system,
-                    UiAction::SetThemeFollowSystem,
-                ),
+                ("跟随系统", self.theme_follow_system),
             ],
             228.0,
+            &mut |i| match i {
+                0 => UiAction::SetThemeDark(false),
+                1 => UiAction::SetThemeDark(true),
+                _ => UiAction::SetThemeFollowSystem,
+            },
         );
         let row = self.settings_card(page, Self::accent_pills_row_h(page.w));
         self.draw_accent_pills_row(row);
@@ -419,23 +414,18 @@ impl VeltUi {
             "文字大小",
             "调整界面文字的显示大小",
             &[
-                (
-                    "95%",
-                    self.font_scale_pct == 95,
-                    UiAction::SetFontScalePct(95),
-                ),
-                (
-                    "100%",
-                    self.font_scale_pct == 100,
-                    UiAction::SetFontScalePct(100),
-                ),
-                (
-                    "110%",
-                    self.font_scale_pct == 110,
-                    UiAction::SetFontScalePct(110),
-                ),
+                ("95%", self.font_scale_pct == 95),
+                ("100%", self.font_scale_pct == 100),
+                ("110%", self.font_scale_pct == 110),
             ],
             168.0,
+            &mut |i| {
+                UiAction::SetFontScalePct(match i {
+                    0 => 95,
+                    1 => 100,
+                    _ => 110,
+                })
+            },
         );
         page.y += GROUP_GAP;
         self.settings_heading(page, "列表与数值");
@@ -444,11 +434,12 @@ impl VeltUi {
             "列表密度",
             "调整列表行之间的留白",
             &[
-                ("紧凑", self.row_density == 0, UiAction::SetRowDensity(0)),
-                ("标准", self.row_density == 1, UiAction::SetRowDensity(1)),
-                ("宽松", self.row_density == 2, UiAction::SetRowDensity(2)),
+                ("紧凑", self.row_density == 0),
+                ("标准", self.row_density == 1),
+                ("宽松", self.row_density == 2),
             ],
             192.0,
+            &mut |i| UiAction::SetRowDensity(i as u8),
         );
         self.settings_switch(
             page,
@@ -469,23 +460,18 @@ impl VeltUi {
             "容量与速率单位",
             "用于内存、存储空间、网速和图表",
             &[
-                (
-                    "传统 KB",
-                    self.byte_unit == ByteUnit::Legacy,
-                    UiAction::SetByteUnit(ByteUnit::Legacy),
-                ),
-                (
-                    "二进制 KiB",
-                    self.byte_unit == ByteUnit::BinaryIec,
-                    UiAction::SetByteUnit(ByteUnit::BinaryIec),
-                ),
-                (
-                    "十进制 kB",
-                    self.byte_unit == ByteUnit::DecimalSi,
-                    UiAction::SetByteUnit(ByteUnit::DecimalSi),
-                ),
+                ("传统 KB", self.byte_unit == ByteUnit::Legacy),
+                ("二进制 KiB", self.byte_unit == ByteUnit::BinaryIec),
+                ("十进制 kB", self.byte_unit == ByteUnit::DecimalSi),
             ],
             264.0,
+            &mut |i| {
+                UiAction::SetByteUnit(match i {
+                    0 => ByteUnit::Legacy,
+                    1 => ByteUnit::BinaryIec,
+                    _ => ByteUnit::DecimalSi,
+                })
+            },
         );
     }
 
@@ -544,84 +530,52 @@ impl VeltUi {
                 "显示样式",
                 "选择适合桌面的大小和布局",
                 &[
-                    (
-                        "胶囊",
-                        self.floating_pill_style == 0,
-                        UiAction::SetFloatingPillStyle(0),
-                    ),
-                    (
-                        "卡片",
-                        self.floating_pill_style == 1,
-                        UiAction::SetFloatingPillStyle(1),
-                    ),
-                    (
-                        "窄条",
-                        self.floating_pill_style == 2,
-                        UiAction::SetFloatingPillStyle(2),
-                    ),
+                    ("胶囊", self.floating_pill_style == 0),
+                    ("卡片", self.floating_pill_style == 1),
+                    ("窄条", self.floating_pill_style == 2),
                 ],
                 192.0,
+                &mut |i| UiAction::SetFloatingPillStyle(i as u8),
             );
             self.settings_segment(
                 &mut child,
                 "显示内容",
                 "点选需要显示的指标",
                 &[
-                    (
-                        "CPU",
-                        self.floating_pill_show_cpu,
-                        UiAction::ToggleFloatingPillShowCpu,
-                    ),
-                    (
-                        "内存",
-                        self.floating_pill_show_mem,
-                        UiAction::ToggleFloatingPillShowMem,
-                    ),
-                    (
-                        "网速",
-                        self.floating_pill_show_net,
-                        UiAction::ToggleFloatingPillShowNet,
-                    ),
-                    (
-                        "GPU",
-                        self.floating_pill_show_gpu,
-                        UiAction::ToggleFloatingPillShowGpu,
-                    ),
-                    (
-                        "进度条",
-                        self.floating_pill_show_bars,
-                        UiAction::ToggleFloatingPillShowBars,
-                    ),
+                    ("CPU", self.floating_pill_show_cpu),
+                    ("内存", self.floating_pill_show_mem),
+                    ("网速", self.floating_pill_show_net),
+                    ("GPU", self.floating_pill_show_gpu),
+                    ("进度条", self.floating_pill_show_bars),
                 ],
                 270.0,
+                &mut |i| match i {
+                    0 => UiAction::ToggleFloatingPillShowCpu,
+                    1 => UiAction::ToggleFloatingPillShowMem,
+                    2 => UiAction::ToggleFloatingPillShowNet,
+                    3 => UiAction::ToggleFloatingPillShowGpu,
+                    _ => UiAction::ToggleFloatingPillShowBars,
+                },
             );
             self.settings_segment(
                 &mut child,
                 "不透明度",
                 "降低后可透过浮窗看到下方内容",
                 &[
-                    (
-                        "100%",
-                        self.floating_pill_opacity == 100,
-                        UiAction::SetFloatingPillOpacity(100),
-                    ),
-                    (
-                        "92%",
-                        self.floating_pill_opacity == 92,
-                        UiAction::SetFloatingPillOpacity(92),
-                    ),
-                    (
-                        "82%",
-                        self.floating_pill_opacity == 82,
-                        UiAction::SetFloatingPillOpacity(82),
-                    ),
-                    (
-                        "72%",
-                        self.floating_pill_opacity == 72,
-                        UiAction::SetFloatingPillOpacity(72),
-                    ),
+                    ("100%", self.floating_pill_opacity == 100),
+                    ("92%", self.floating_pill_opacity == 92),
+                    ("82%", self.floating_pill_opacity == 82),
+                    ("72%", self.floating_pill_opacity == 72),
                 ],
                 212.0,
+                &mut |i| {
+                    UiAction::SetFloatingPillOpacity(match i {
+                        0 => 100,
+                        1 => 92,
+                        2 => 82,
+                        _ => 72,
+                    })
+                },
             );
             self.settings_switch(
                 &mut child,
@@ -644,18 +598,11 @@ impl VeltUi {
                     "停靠位置",
                     "优先靠所选侧，空间不足时自动避开系统控件",
                     &[
-                        (
-                            "左侧",
-                            self.pill_taskbar_side == 0,
-                            UiAction::SetPillTaskbarSide(0),
-                        ),
-                        (
-                            "右侧",
-                            self.pill_taskbar_side == 1,
-                            UiAction::SetPillTaskbarSide(1),
-                        ),
+                        ("左侧", self.pill_taskbar_side == 0),
+                        ("右侧", self.pill_taskbar_side == 1),
                     ],
                     152.0,
+                    &mut |i| UiAction::SetPillTaskbarSide(i as u8),
                 );
                 child.y = dock.y;
             } else {
@@ -694,28 +641,20 @@ impl VeltUi {
             "托盘图标",
             "在托盘查看 CPU 用量，高负载时以颜色提示",
             &[
-                (
-                    "应用图标",
-                    self.tray_icon_style == TrayIconStyle::AppIcon,
-                    UiAction::SetTrayIconStyle(TrayIconStyle::AppIcon),
-                ),
-                (
-                    "实时走势",
-                    self.tray_icon_style == TrayIconStyle::Sparkline,
-                    UiAction::SetTrayIconStyle(TrayIconStyle::Sparkline),
-                ),
-                (
-                    "占比柱",
-                    self.tray_icon_style == TrayIconStyle::Bar,
-                    UiAction::SetTrayIconStyle(TrayIconStyle::Bar),
-                ),
-                (
-                    "数字",
-                    self.tray_icon_style == TrayIconStyle::Number,
-                    UiAction::SetTrayIconStyle(TrayIconStyle::Number),
-                ),
+                ("应用图标", self.tray_icon_style == TrayIconStyle::AppIcon),
+                ("实时走势", self.tray_icon_style == TrayIconStyle::Sparkline),
+                ("占比柱", self.tray_icon_style == TrayIconStyle::Bar),
+                ("数字", self.tray_icon_style == TrayIconStyle::Number),
             ],
             288.0,
+            &mut |i| {
+                UiAction::SetTrayIconStyle(match i {
+                    0 => TrayIconStyle::AppIcon,
+                    1 => TrayIconStyle::Sparkline,
+                    2 => TrayIconStyle::Bar,
+                    _ => TrayIconStyle::Number,
+                })
+            },
         );
     }
 
@@ -727,23 +666,18 @@ impl VeltUi {
             "刷新间隔",
             "间隔越长，资源占用越低",
             &[
-                (
-                    "0.5 秒",
-                    self.sample_interval_ms == 500,
-                    UiAction::SetSampleInterval(500),
-                ),
-                (
-                    "1 秒",
-                    self.sample_interval_ms == 1000,
-                    UiAction::SetSampleInterval(1000),
-                ),
-                (
-                    "2 秒",
-                    self.sample_interval_ms == 2000,
-                    UiAction::SetSampleInterval(2000),
-                ),
+                ("0.5 秒", self.sample_interval_ms == 500),
+                ("1 秒", self.sample_interval_ms == 1000),
+                ("2 秒", self.sample_interval_ms == 2000),
             ],
             192.0,
+            &mut |i| {
+                UiAction::SetSampleInterval(match i {
+                    0 => 500,
+                    1 => 1000,
+                    _ => 2000,
+                })
+            },
         );
         self.settings_switch(
             page,
@@ -1475,20 +1409,22 @@ impl VeltUi {
         }
     }
 
-    fn draw_setting_segments(&mut self, seg_r: Rect, options: &[(&str, bool, UiAction)]) {
-        let mut items: [widgets::SegmentItem<'_>; 6] =
-            std::array::from_fn(|_| widgets::SegmentItem {
-                label: "",
-                active: false,
-                action: UiAction::None,
-                width: None,
-            });
+    fn draw_setting_segments(
+        &mut self,
+        seg_r: Rect,
+        options: &[(&str, bool)],
+        make_action: &mut dyn FnMut(usize) -> UiAction,
+    ) {
+        let mut items = [widgets::SegmentItem {
+            label: "",
+            active: false,
+            width: None,
+        }; 6];
         let count = options.len().min(items.len());
-        for (dst, (lbl, active, action)) in items.iter_mut().zip(options.iter()) {
+        for (dst, (lbl, active)) in items.iter_mut().zip(options.iter()) {
             *dst = widgets::SegmentItem {
                 label: lbl,
                 active: *active,
-                action: action.clone(),
                 width: None,
             };
         }
@@ -1502,6 +1438,7 @@ impl VeltUi {
             &items[..count],
             widgets::SegmentStyle::Compact,
             FontStyle::Small,
+            make_action,
         );
     }
 }

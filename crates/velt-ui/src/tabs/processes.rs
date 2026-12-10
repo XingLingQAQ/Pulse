@@ -696,36 +696,31 @@ impl VeltUi {
                 fallback
             }
         };
-        let mut tab_items = [
+        let tab_items = [
             widgets::UnderlineTabItem {
                 label: tab_label(0, filters[0].1),
                 width: filters[0].3,
                 active: state.filter == filters[0].0,
-                action: Some(UiAction::SetFilter(filters[0].0)),
             },
             widgets::UnderlineTabItem {
                 label: tab_label(1, filters[1].1),
                 width: filters[1].3,
                 active: state.filter == filters[1].0,
-                action: Some(UiAction::SetFilter(filters[1].0)),
             },
             widgets::UnderlineTabItem {
                 label: tab_label(2, filters[2].1),
                 width: filters[2].3,
                 active: state.filter == filters[2].0,
-                action: Some(UiAction::SetFilter(filters[2].0)),
             },
             widgets::UnderlineTabItem {
                 label: tab_label(3, filters[3].1),
                 width: filters[3].3,
                 active: state.filter == filters[3].0,
-                action: Some(UiAction::SetFilter(filters[3].0)),
             },
             widgets::UnderlineTabItem {
                 label: tab_label(4, filters[4].1),
                 width: filters[4].3,
                 active: state.filter == filters[4].0,
-                action: Some(UiAction::SetFilter(filters[4].0)),
             },
         ];
         let target_ul = widgets::draw_underline_tabs(
@@ -745,7 +740,8 @@ impl VeltUi {
                 hover_brighten: true,
                 inactive_muted: false,
             },
-            &mut tab_items,
+            &tab_items,
+            &mut |i| Some(UiAction::SetFilter(filters[i].0)),
         )
         .map_or((x + 8.0, 32.0), |(tx, tw)| {
             (tx + 8.0, (tw - 16.0).max(12.0))
@@ -932,13 +928,11 @@ impl VeltUi {
             widgets::SegmentItem {
                 label: "普通",
                 active: state.mode == ViewMode::Normal,
-                action: UiAction::SetMode(ViewMode::Normal),
                 width: Some(45.0),
             },
             widgets::SegmentItem {
                 label: "专业",
                 active: state.mode == ViewMode::Pro,
-                action: UiAction::SetMode(ViewMode::Pro),
                 width: Some(45.0),
             },
         ];
@@ -952,6 +946,13 @@ impl VeltUi {
             &mode_items,
             widgets::SegmentStyle::Compact,
             FontStyle::Small,
+            &mut |i| {
+                UiAction::SetMode(if i == 0 {
+                    ViewMode::Normal
+                } else {
+                    ViewMode::Pro
+                })
+            },
         );
     }
 
@@ -2263,24 +2264,21 @@ impl VeltUi {
 
         let tabs_h = 34.0;
         let tab_w = (r.w - 24.0) / 3.0;
-        let mut drawer_tabs = [
+        let drawer_tabs = [
             widgets::UnderlineTabItem {
                 label: "概览",
                 width: tab_w,
                 active: state.drawer_tab == DrawerTab::Overview,
-                action: Some(UiAction::SetDrawerTab(DrawerTab::Overview)),
             },
             widgets::UnderlineTabItem {
                 label: "模块",
                 width: tab_w,
                 active: state.drawer_tab == DrawerTab::Modules,
-                action: Some(UiAction::SetDrawerTab(DrawerTab::Modules)),
             },
             widgets::UnderlineTabItem {
                 label: "线程 & 句柄",
                 width: tab_w,
                 active: state.drawer_tab == DrawerTab::ThreadsHandles,
-                action: Some(UiAction::SetDrawerTab(DrawerTab::ThreadsHandles)),
             },
         ];
         widgets::draw_underline_tabs(
@@ -2300,7 +2298,14 @@ impl VeltUi {
                 hover_brighten: false,
                 inactive_muted: true,
             },
-            &mut drawer_tabs,
+            &drawer_tabs,
+            &mut |i| {
+                Some(UiAction::SetDrawerTab(match i {
+                    0 => DrawerTab::Overview,
+                    1 => DrawerTab::Modules,
+                    _ => DrawerTab::ThreadsHandles,
+                }))
+            },
         );
         // Sliding drawer tab indicator
         let ind_x = r.x + 12.0 + self.dtab_indicator_x * tab_w + 6.0;
@@ -2729,31 +2734,26 @@ impl VeltUi {
             widgets::SegmentItem {
                 label: "低",
                 active: cur_prio == Some(PriorityClass::Idle),
-                action: UiAction::SetPrioritySelected(PriorityClass::Idle),
                 width: None,
             },
             widgets::SegmentItem {
                 label: "低于正常",
                 active: cur_prio == Some(PriorityClass::BelowNormal),
-                action: UiAction::SetPrioritySelected(PriorityClass::BelowNormal),
                 width: None,
             },
             widgets::SegmentItem {
                 label: "正常",
                 active: cur_prio == Some(PriorityClass::Normal),
-                action: UiAction::SetPrioritySelected(PriorityClass::Normal),
                 width: None,
             },
             widgets::SegmentItem {
                 label: "高于正常",
                 active: cur_prio == Some(PriorityClass::AboveNormal),
-                action: UiAction::SetPrioritySelected(PriorityClass::AboveNormal),
                 width: None,
             },
             widgets::SegmentItem {
                 label: "高",
                 active: cur_prio == Some(PriorityClass::High),
-                action: UiAction::SetPrioritySelected(PriorityClass::High),
                 width: None,
             },
         ];
@@ -2767,6 +2767,15 @@ impl VeltUi {
             &prio_items,
             widgets::SegmentStyle::Compact,
             FontStyle::Small,
+            &mut |i| {
+                UiAction::SetPrioritySelected(match i {
+                    0 => PriorityClass::Idle,
+                    1 => PriorityClass::BelowNormal,
+                    2 => PriorityClass::Normal,
+                    3 => PriorityClass::AboveNormal,
+                    _ => PriorityClass::High,
+                })
+            },
         );
         y += 40.0;
 
@@ -2796,25 +2805,21 @@ impl VeltUi {
             widgets::SegmentItem {
                 label: "极低",
                 active: cur_io == Some(IoPriority::VeryLow),
-                action: UiAction::SetIoPrioritySelected(IoPriority::VeryLow),
                 width: None,
             },
             widgets::SegmentItem {
                 label: "低",
                 active: cur_io == Some(IoPriority::Low),
-                action: UiAction::SetIoPrioritySelected(IoPriority::Low),
                 width: None,
             },
             widgets::SegmentItem {
                 label: "正常",
                 active: cur_io == Some(IoPriority::Normal),
-                action: UiAction::SetIoPrioritySelected(IoPriority::Normal),
                 width: None,
             },
             widgets::SegmentItem {
                 label: "高",
                 active: cur_io == Some(IoPriority::High),
-                action: UiAction::SetIoPrioritySelected(IoPriority::High),
                 width: None,
             },
         ];
@@ -2828,6 +2833,14 @@ impl VeltUi {
             &io_items,
             widgets::SegmentStyle::Compact,
             FontStyle::Small,
+            &mut |i| {
+                UiAction::SetIoPrioritySelected(match i {
+                    0 => IoPriority::VeryLow,
+                    1 => IoPriority::Low,
+                    2 => IoPriority::Normal,
+                    _ => IoPriority::High,
+                })
+            },
         );
         y += 40.0;
 
@@ -2865,31 +2878,26 @@ impl VeltUi {
             widgets::SegmentItem {
                 label: "1",
                 active: cur_mp == Some(1),
-                action: UiAction::SetMemoryPrioritySelected(1),
                 width: None,
             },
             widgets::SegmentItem {
                 label: "2",
                 active: cur_mp == Some(2),
-                action: UiAction::SetMemoryPrioritySelected(2),
                 width: None,
             },
             widgets::SegmentItem {
                 label: "3",
                 active: cur_mp == Some(3),
-                action: UiAction::SetMemoryPrioritySelected(3),
                 width: None,
             },
             widgets::SegmentItem {
                 label: "4",
                 active: cur_mp == Some(4),
-                action: UiAction::SetMemoryPrioritySelected(4),
                 width: None,
             },
             widgets::SegmentItem {
                 label: "5",
                 active: cur_mp == Some(5),
-                action: UiAction::SetMemoryPrioritySelected(5),
                 width: None,
             },
         ];
@@ -2903,6 +2911,7 @@ impl VeltUi {
             &mp_items,
             widgets::SegmentStyle::Compact,
             FontStyle::SmallMono,
+            &mut |i| UiAction::SetMemoryPrioritySelected((i + 1) as u32),
         );
         y += 40.0;
 

@@ -1111,18 +1111,15 @@ impl VeltUi {
                 let active_luid = state
                     .selected_gpu_luid
                     .or_else(|| gpus.first().map(|g| g.luid));
-                let mut gpu_items: [widgets::SegmentItem<'_>; 4] =
-                    std::array::from_fn(|_| widgets::SegmentItem {
-                        label: "",
-                        active: false,
-                        action: UiAction::None,
-                        width: Some(seg_w),
-                    });
+                let mut gpu_items = [widgets::SegmentItem {
+                    label: "",
+                    active: false,
+                    width: Some(seg_w),
+                }; 4];
                 for (idx, gpu) in gpus.iter().take(shown).enumerate() {
                     gpu_items[idx] = widgets::SegmentItem {
                         label: GPU_LABELS[idx],
                         active: Some(gpu.luid) == active_luid,
-                        action: UiAction::SelectGpu(Some(gpu.luid)),
                         width: Some(seg_w),
                     };
                 }
@@ -1136,6 +1133,7 @@ impl VeltUi {
                     &gpu_items[..shown],
                     widgets::SegmentStyle::Subtle,
                     FontStyle::Small,
+                    &mut |i| UiAction::SelectGpu(gpus.get(i).map(|g| g.luid)),
                 );
             } else if disk_count > 1 {
                 let disks = &state.latest.as_ref().unwrap().summary.disks;
@@ -1157,17 +1155,14 @@ impl VeltUi {
                     96.0,
                 );
                 const DISK_LABELS: [&str; 3] = ["磁盘 0", "磁盘 1", "磁盘 2"];
-                let mut disk_items: [widgets::SegmentItem<'_>; 4] =
-                    std::array::from_fn(|_| widgets::SegmentItem {
-                        label: "",
-                        active: false,
-                        action: UiAction::None,
-                        width: Some(seg_w),
-                    });
+                let mut disk_items = [widgets::SegmentItem {
+                    label: "",
+                    active: false,
+                    width: Some(seg_w),
+                }; 4];
                 disk_items[0] = widgets::SegmentItem {
                     label: "全部磁盘",
                     active: state.selected_disk_instance.is_none(),
-                    action: UiAction::SelectDisk(None),
                     width: Some(all_w),
                 };
                 for (idx, disk) in disks.iter().take(shown).enumerate() {
@@ -1175,7 +1170,6 @@ impl VeltUi {
                         label: DISK_LABELS[idx],
                         active: state.selected_disk_instance.as_deref()
                             == Some(disk.instance.as_str()),
-                        action: UiAction::SelectDisk(Some(idx)),
                         width: Some(seg_w),
                     };
                 }
@@ -1189,6 +1183,7 @@ impl VeltUi {
                     &disk_items[..shown + 1],
                     widgets::SegmentStyle::Subtle,
                     FontStyle::Small,
+                    &mut |i| UiAction::SelectDisk(if i == 0 { None } else { Some(i - 1) }),
                 );
             } else {
                 self.draw_perf_heading(

@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 velt-core = { workspace = true }
 velt-state = { workspace = true }
-taffy = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
