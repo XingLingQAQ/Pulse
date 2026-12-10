@@ -328,6 +328,7 @@ fn startup_command_matches(command: &str, exe: &std::path::Path) -> bool {
         &quoted,
         &format!("{quoted} --minimized"),
         &format!("{quoted} --no-elevate"),
+        &format!("{quoted} --no-elevate --minimized"),
     ]
     .iter()
     .any(|expected| command.eq_ignore_ascii_case(expected))
@@ -355,7 +356,7 @@ pub fn set_run_at_startup(enable: bool) -> Result<(), CoreError> {
         let data: Vec<u8> = [b'"' as u16]
             .into_iter()
             .chain(exe.as_os_str().encode_wide())
-            .chain("\" --no-elevate".encode_utf16())
+            .chain("\" --no-elevate --minimized".encode_utf16())
             .chain(Some(0))
             .flat_map(u16::to_le_bytes)
             .collect();

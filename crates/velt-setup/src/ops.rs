@@ -462,6 +462,7 @@ fn startup_value_matches(value: &str, exe_path: &Path) -> bool {
         quoted.as_str(),
         &format!("{quoted} --minimized"),
         &format!("{quoted} --no-elevate"),
+        &format!("{quoted} --no-elevate --minimized"),
     ]
     .iter()
     .any(|expected| value.trim().eq_ignore_ascii_case(expected))
@@ -509,7 +510,10 @@ fn set_autostart(enable: bool, exe_path: &Path) -> Result<(), String> {
         {
             return Err("另一位置的 Velt 正在使用自启动设置，请先在那里关闭".into());
         }
-        let cmd = format!("{} --no-elevate", format_quoted_command(exe_path));
+        let cmd = format!(
+            "{} --no-elevate --minimized",
+            format_quoted_command(exe_path)
+        );
         set_reg_sz(&key, APP_NAME, &cmd)?;
     } else {
         remove_owned_autostart(exe_path, APP_NAME)?;

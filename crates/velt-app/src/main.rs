@@ -894,6 +894,7 @@ struct VeltApp {
     animating: bool,
     caret_timer_on: bool,
     post_first_paint_pending: bool,
+    start_minimized: bool,
     window_spy_active: bool,
     registered_memory_hotkey: Option<velt_core::HotkeyConfig>,
     takeover_pid: Option<u32>,
@@ -1367,6 +1368,7 @@ impl VeltApp {
             animating: false,
             caret_timer_on: false,
             post_first_paint_pending: true,
+            start_minimized: false,
             window_spy_active: false,
             registered_memory_hotkey: None,
             takeover_pid,
@@ -1427,12 +1429,16 @@ impl VeltApp {
     fn request_elevated_takeover(&self, hwnd: Option<HWND>) -> bool {
         let old_pid = std::process::id();
         let bounds = hwnd.and_then(get_window_bounds);
+        let hidden = hwnd.is_some_and(|h| {
+            // SAFETY: h is the live main window handle.
+            unsafe { !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool() }
+        });
         let tab = self
             .ui
             .as_ref()
             .map(|u| u.active_tab.nav_index() as u8)
             .unwrap_or(0);
-        let args = format_takeover_args(old_pid, bounds, tab);
+        let args = format_takeover_args(old_pid, bounds, tab, hidden);
         relaunch_elevated_with_args(&args)
     }
 
@@ -2376,6 +2382,13 @@ impl WindowHandler for VeltApp {
             }
         }) as Box<dyn FnOnce() + Send>);
         self.icon_tx = Some(tx);
+        if self.start_minimized && self.post_first_paint_pending {
+            if self.instance_guard.is_some() {
+                velt_core::signal_update_ready();
+            }
+            self.post_first_paint_pending = false;
+            post_deferred_init(hwnd.0 as isize);
+        }
     }
 
     fn on_paint(&mut self, hwnd: HWND) {
@@ -4256,6 +4269,7 @@ fn resolve_process_path(pid: u32, cached_path: String) -> String {
 struct LaunchArgs {
     recover_taskmgr: bool,
     no_elevate: bool,
+    start_minimized: bool,
     takeover_pid: Option<u32>,
     bounds: Option<WindowBounds>,
     tab: Option<u8>,
@@ -4292,6 +4306,8 @@ fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
             out.recover_taskmgr = true;
         } else if arg.eq_ignore_ascii_case("--no-elevate") {
             out.no_elevate = true;
+        } else if arg.eq_ignore_ascii_case("--minimized") {
+            out.start_minimized = true;
         } else if arg.eq_ignore_ascii_case("--takeover-pid") {
             if let Some(val) = iter.next() {
                 out.takeover_pid = val.trim().parse::<u32>().ok().filter(|&p| p > 0);
@@ -4309,7 +4325,33 @@ fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
     out
 }
 
-fn format_takeover_args(old_pid: u32, bounds: Option<WindowBounds>, tab: u8) -> String {
+fn format_relaunch_args(launch: &LaunchArgs) -> String {
+    let mut parts = Vec::new();
+    if launch.start_minimized {
+        parts.push("--minimized".to_owned());
+    }
+    if let Some(b) = launch.bounds {
+        parts.push(format!(
+            "--bounds {},{},{},{},{}",
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            u8::from(b.maximized)
+        ));
+    }
+    if let Some(tab) = launch.tab {
+        parts.push(format!("--tab {}", tab.min(8)));
+    }
+    parts.join(" ")
+}
+
+fn format_takeover_args(
+    old_pid: u32,
+    bounds: Option<WindowBounds>,
+    tab: u8,
+    minimized: bool,
+) -> String {
     let mut args = format!("--takeover-pid {old_pid}");
     if let Some(b) = bounds {
         let max_flag = u8::from(b.maximized);
@@ -4319,6 +4361,9 @@ fn format_takeover_args(old_pid: u32, bounds: Option<WindowBounds>, tab: u8) -> 
         ));
     }
     args.push_str(&format!(" --tab {}", tab.min(8)));
+    if minimized {
+        args.push_str(" --minimized");
+    }
     args
 }
 
@@ -4351,9 +4396,24 @@ fn main() {
         return;
     }
 
+    let mut start_minimized = launch.start_minimized;
+    if !start_minimized
+        && launch.no_elevate
+        && launch.takeover_pid.is_none()
+        && is_elevated()
+        && let Ok(exe) = std::env::current_exe()
+        && velt_core::autostart_task::query(&exe)
+            == Ok(velt_core::autostart_task::TaskStatus::Enabled)
+    {
+        start_minimized = true;
+        let _ = velt_core::autostart_task::repair_security(&exe);
+    }
+
     let mut instance_guard = if launch.takeover_pid.is_none() {
         let Some(guard) = try_acquire_single_instance() else {
-            let _ = activate_existing_instance();
+            if !start_minimized {
+                let _ = activate_existing_instance();
+            }
             return;
         };
         Some(guard)
@@ -4363,12 +4423,20 @@ fn main() {
 
     if launch.takeover_pid.is_none() && !launch.no_elevate && !is_elevated() {
         drop(instance_guard.take());
-        if relaunch_elevated() {
+        let relaunch_args = format_relaunch_args(&launch);
+        let relaunched = if relaunch_args.is_empty() {
+            relaunch_elevated()
+        } else {
+            relaunch_elevated_with_args(&relaunch_args)
+        };
+        if relaunched {
             return;
         }
         instance_guard = try_acquire_single_instance();
         if instance_guard.is_none() {
-            let _ = activate_existing_instance();
+            if !start_minimized {
+                let _ = activate_existing_instance();
+            }
             return;
         }
     }
@@ -4376,6 +4444,7 @@ fn main() {
     sync_taskmgr_replacement_if_needed();
 
     let mut config = WindowConfig::default();
+    config.start_minimized = start_minimized;
     if let Some(b) = launch.bounds {
         config.x = Some(b.x);
         config.y = Some(b.y);
@@ -4384,7 +4453,8 @@ fn main() {
         config.maximized = b.maximized;
     }
 
-    let app = VeltApp::new(launch.takeover_pid, launch.tab, instance_guard);
+    let mut app = VeltApp::new(launch.takeover_pid, launch.tab, instance_guard);
+    app.start_minimized = start_minimized;
     if run_window(config, app).is_err() && is_taskmgr_replaced() {
         let _ = set_taskmgr_replacement(false);
         let _ = launch_native_taskmgr();
@@ -4643,6 +4713,7 @@ mod tests {
             LaunchArgs {
                 recover_taskmgr: false,
                 no_elevate: false,
+                start_minimized: false,
                 takeover_pid: Some(4242),
                 bounds: Some(WindowBounds {
                     x: 120,
@@ -4652,6 +4723,19 @@ mod tests {
                     maximized: false,
                 }),
                 tab: Some(4),
+            }
+        );
+
+        let autostart = parse_launch_args(["--no-elevate".to_string(), "--minimized".to_string()]);
+        assert_eq!(
+            autostart,
+            LaunchArgs {
+                recover_taskmgr: false,
+                no_elevate: true,
+                start_minimized: true,
+                takeover_pid: None,
+                bounds: None,
+                tab: None,
             }
         );
 
@@ -4693,11 +4777,20 @@ mod tests {
                 maximized: true,
             }),
             5,
+            false,
         );
         assert_eq!(
             formatted,
             "--takeover-pid 4242 --bounds -100,50,1100,700,1 --tab 5"
         );
+
+        let formatted_minimized = format_takeover_args(4242, None, 0, true);
+        assert_eq!(
+            formatted_minimized,
+            "--takeover-pid 4242 --tab 0 --minimized"
+        );
+        assert_eq!(format_relaunch_args(&LaunchArgs::default()), "");
+        assert_eq!(format_relaunch_args(&autostart), "--minimized");
     }
 
     use std::time::{Duration, Instant};

@@ -168,6 +168,7 @@ pub struct WindowConfig {
     pub min_width: i32,
     pub min_height: i32,
     pub maximized: bool,
+    pub start_minimized: bool,
 }
 
 impl Default for WindowConfig {
@@ -181,6 +182,7 @@ impl Default for WindowConfig {
             min_width: 720,
             min_height: 480,
             maximized: false,
+            start_minimized: false,
         }
     }
 }
@@ -1728,14 +1730,17 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             0,
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        let _ = ShowWindow(
-            hwnd,
-            if config.maximized {
-                SW_SHOWMAXIMIZED
-            } else {
-                SW_SHOW
-            },
-        );
+        let tray_ready = (*state_ptr).tray_added.get();
+        if !config.start_minimized || !tray_ready {
+            let _ = ShowWindow(
+                hwnd,
+                if config.maximized {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_SHOW
+                },
+            );
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

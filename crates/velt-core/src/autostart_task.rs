@@ -29,7 +29,17 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BSTR, HRESULT, Interface, PCWSTR, PWSTR, Result};
 
 const TASK_NAME: &str = "VeltElevatedAutostart";
-const ARGUMENTS: &str = "--no-elevate";
+const ARGUMENTS: &str = "--no-elevate --minimized";
+const LEGACY_ARGUMENTS: &str = "--no-elevate";
+
+fn arguments_owned(args: &str) -> bool {
+    let trimmed = args.trim();
+    trimmed.eq_ignore_ascii_case(ARGUMENTS) || trimmed.eq_ignore_ascii_case(LEGACY_ARGUMENTS)
+}
+
+fn arguments_current(args: &str) -> bool {
+    args.trim().eq_ignore_ascii_case(ARGUMENTS)
+}
 
 /// Only Enabled/Disabled refer to a correctly configured task owned by this installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,7 +375,7 @@ fn owns_definition(def: &ITaskDefinition, exe: &Path, sid: &BSTR) -> TaskResult<
             let mut args = BSTR::new();
             exec.Path(&mut path)?;
             exec.Arguments(&mut args)?;
-            if !paths_match(&path.to_string(), exe) || args != ARGUMENTS {
+            if !paths_match(&path.to_string(), exe) || !arguments_owned(&args.to_string()) {
                 return Ok(None);
             }
             let mut user = BSTR::new();
@@ -379,6 +389,31 @@ fn owns_definition(def: &ITaskDefinition, exe: &Path, sid: &BSTR) -> TaskResult<
     };
     identities_match(&user.to_string(), &sid.to_string())
         .map_err(TaskQueryError::at(TaskQueryStage::ResolvePrincipal))
+}
+
+fn has_current_arguments(def: &ITaskDefinition) -> TaskResult<bool> {
+    (|| -> Result<bool> {
+        // SAFETY: Live task interfaces populate typed outputs; action index is checked by Count.
+        unsafe {
+            let actions = def.Actions()?;
+            let mut count = 0;
+            actions.Count(&mut count)?;
+            if count != 1 {
+                return Ok(false);
+            }
+            let action = actions.get_Item(1)?;
+            let mut kind = Default::default();
+            action.Type(&mut kind)?;
+            if kind != TASK_ACTION_EXEC {
+                return Ok(false);
+            }
+            let exec: IExecAction = action.cast()?;
+            let mut args = BSTR::new();
+            exec.Arguments(&mut args)?;
+            Ok(arguments_current(&args.to_string()))
+        }
+    })()
+    .map_err(TaskQueryError::at(TaskQueryStage::ReadBinding))
 }
 
 fn configuration_matches(def: &ITaskDefinition, sid: &BSTR) -> TaskResult<bool> {
@@ -476,16 +511,44 @@ fn set_task_security(task: &IRegisteredTask, sid: &BSTR) -> TaskResult<()> {
         .map_err(TaskQueryError::at(TaskQueryStage::RepairSecurity))
 }
 
-/// Repairs legacy ACLs without enabling disabled tasks or touching another installation.
+/// Repairs legacy ACLs and upgrades legacy autostart arguments without enabling disabled tasks
+/// or touching another installation.
 pub fn repair_security(exe: &Path) -> TaskResult<TaskStatus> {
     let exe = validate_executable(exe).map_err(TaskQueryError::at(TaskQueryStage::ValidatePath))?;
-    with_scheduler(true, |_, folder, sid| {
+    with_scheduler(true, |service, folder, sid| {
         let Some(task) = get_task(folder)? else {
             return Ok(TaskStatus::Missing);
         };
-        let status = definition_status(&task_definition(&task)?, &exe, sid)?;
+        let def = task_definition(&task)?;
+        let status = definition_status(&def, &exe, sid)?;
         if status != TaskStatus::Foreign {
             set_task_security(&task, sid)?;
+            if matches!(status, TaskStatus::Enabled | TaskStatus::Disabled)
+                && !has_current_arguments(&def)?
+            {
+                let updated = new_definition(service, &exe, sid)
+                    .map_err(TaskQueryError::at(TaskQueryStage::WriteDefinition))?;
+                if status == TaskStatus::Disabled {
+                    // SAFETY: Live task settings interface owned by updated definition.
+                    unsafe { updated.Settings().and_then(|s| s.SetEnabled(false.into())) }
+                        .map_err(TaskQueryError::at(TaskQueryStage::WriteDefinition))?;
+                }
+                let empty = VARIANT::default();
+                // SAFETY: Live interfaces and variants; existing owned task is upgraded in place
+                // while preserving its enabled/disabled state and protected SDDL.
+                unsafe {
+                    folder.RegisterTaskDefinition(
+                        &BSTR::from(TASK_NAME),
+                        &updated,
+                        TASK_UPDATE.0 | TASK_DONT_ADD_PRINCIPAL_ACE.0,
+                        &VARIANT::from(sid.clone()),
+                        &empty,
+                        TASK_LOGON_INTERACTIVE_TOKEN,
+                        &VARIANT::from(task_sddl(sid)),
+                    )
+                }
+                .map_err(TaskQueryError::at(TaskQueryStage::RegisterTask))?;
+            }
         }
         Ok(status)
     })
@@ -531,7 +594,7 @@ pub fn enable(exe: &Path) -> TaskResult<()> {
                 });
             }
             set_task_security(&task, sid)?;
-            if configuration_matches(&def, sid)? {
+            if configuration_matches(&def, sid)? && has_current_arguments(&def)? {
                 // SAFETY: Only the task verified for this path and SID is enabled.
                 return unsafe { task.SetEnabled(true.into()) }
                     .map_err(TaskQueryError::at(TaskQueryStage::SetEnabled));
@@ -582,6 +645,20 @@ pub fn remove(exe: &Path) -> TaskResult<RemoveOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autostart_arguments_recognize_legacy_and_current_only() {
+        assert!(arguments_owned("--no-elevate --minimized"));
+        assert!(arguments_owned("--NO-ELEVATE --MINIMIZED"));
+        assert!(arguments_owned("--no-elevate"));
+        assert!(!arguments_owned(""));
+        assert!(!arguments_owned("--minimized"));
+        assert!(!arguments_owned("--no-elevate --minimized --extra"));
+
+        assert!(arguments_current("--no-elevate --minimized"));
+        assert!(arguments_current("  --NO-ELEVATE --MINIMIZED "));
+        assert!(!arguments_current("--no-elevate"));
+    }
 
     #[test]
     fn validates_and_normalizes_portable_paths_without_requiring_a_file() {

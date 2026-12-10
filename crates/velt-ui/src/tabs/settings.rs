@@ -152,14 +152,14 @@ impl VeltUi {
         let (title, desc, state, action) = if elevated {
             (
                 "以管理员身份开机自启",
-                "替代普通自启；登录后不再询问管理员权限",
+                "替代普通自启；登录后自动启动到系统托盘，不再询问管理员权限",
                 &self.elevated_autostart,
                 UiAction::ToggleElevatedAutostart,
             )
         } else {
             (
                 "开机自启动",
-                "登录 Windows 后以普通权限启动",
+                "登录 Windows 后以普通权限启动到系统托盘",
                 &self.launch_at_startup,
                 UiAction::ToggleLaunchAtStartup,
             )

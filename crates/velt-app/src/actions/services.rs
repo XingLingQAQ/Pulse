@@ -29,6 +29,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         .as_ref()
                         .map(|u| u.active_tab.nav_index() as u8)
                         .unwrap_or(0),
+                    false,
                 );
                 let slot = app.pending_services.clone();
                 app.run_task(move || match set_startup_enabled(&item, target) {
@@ -114,6 +115,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             .as_ref()
                             .map(|u| u.active_tab.nav_index() as u8)
                             .unwrap_or(0),
+                        false,
                     );
                     let slot = app.pending_services.clone();
                     app.run_task(move || match remove_startup_item(&item) {
@@ -176,6 +178,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         .as_ref()
                         .map(|u| u.active_tab.nav_index() as u8)
                         .unwrap_or(0),
+                    false,
                 );
                 let slot = app.pending_services.clone();
                 app.run_task(move || match delete_service(&svc.name) {
