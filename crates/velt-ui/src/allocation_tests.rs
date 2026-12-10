@@ -199,9 +199,11 @@ fn settings_pages_reflow_and_scroll_without_allocating_or_overlapping()
                         assert!(!bounds.is_empty());
                         assert!(bounds.iter().any(|row| row.x == left));
                         for row in bounds.iter() {
-                            let indent = row.x - left;
-                            assert!(matches!(indent, 0.0 | 16.0 | 32.0));
-                            assert_eq!(row.w, expected_width - indent);
+                            assert_eq!(row.x, left, "{width}x{height}@{dpi}, page {category}");
+                            assert_eq!(
+                                row.w, expected_width,
+                                "{width}x{height}@{dpi}, page {category}"
+                            );
                             assert_eq!(
                                 row.x + row.w,
                                 right,

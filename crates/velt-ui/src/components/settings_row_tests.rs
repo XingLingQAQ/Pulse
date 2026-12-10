@@ -7,8 +7,9 @@ fn settings_rows_keep_the_right_edge_and_control_inset_across_reflow() {
     for width in [260.0, 456.0, 568.0, 720.0, 820.0] {
         let root = Rect::new(123.5, 40.0, width, 0.0);
         let mut column = root;
-        for depth in 0..=2 {
-            assert_eq!(column.x, root.x + depth as f32 * SettingRow::INSET);
+        for _depth in 0..=2 {
+            assert_eq!(column.x, root.x);
+            assert_eq!(column.w, root.w);
             assert_eq!(column.x + column.w, root.x + root.w);
             for control_width in [32.0, 80.0, 124.0, 128.0, 152.0, 178.0, 288.0, 312.0] {
                 for control_height in [18.0, 26.0, 28.0] {

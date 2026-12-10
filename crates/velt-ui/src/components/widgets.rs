@@ -64,9 +64,7 @@ impl SettingRow {
     pub const GAP: f32 = 4.0;
 
     pub fn child_column(page: Rect) -> Rect {
-        let right = page.x + page.w;
-        let left = page.x + Self::INSET;
-        Rect::new(left, page.y, right - left, 0.0)
+        Rect::new(page.x, page.y, page.w, 0.0)
     }
 
     fn stacked(width: f32, control_width: f32) -> bool {
