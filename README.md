@@ -1,117 +1,104 @@
 <div align="center">
   <img src="assets/velt-icon.svg" width="84" height="84" alt="Velt Icon" />
   <h1>Velt</h1>
-  <p>不到 1 MB 的原生 Windows 任务管理器，Rust + Direct2D 实现，开箱即用。</p>
+  <p>轻快、顺手的原生 Windows 任务管理器，约 1 MB 单文件，开箱即用。</p>
   <p>
-    <img src="https://img.shields.io/badge/version-v0.2.6-111827?style=flat-square" alt="v0.2.6" />
+    <a href="https://github.com/XingLingQAQ/Velt/releases/latest"><img src="https://img.shields.io/github/v/release/XingLingQAQ/Velt?style=flat-square&color=111827&label=release" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/license-MIT-4b5563?style=flat-square" alt="MIT License" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%2F%20Server-1d4ed8?style=flat-square" alt="Windows 10/11 / Server" />
-    <img src="https://img.shields.io/badge/lang-Rust-b45309?style=flat-square" alt="Rust" />
-    <img src="https://img.shields.io/badge/binary-%3C%201%20MB-047857?style=flat-square" alt="< 1 MB" />
+    <img src="https://img.shields.io/badge/size-~1%20MB-047857?style=flat-square" alt="~1 MB" />
   </p>
 </div>
 
-## 为什么选择我们
-
-- **点开就用，不拖系统后腿**：Windows 自带任务管理器越来越重，冷启动常常要等接近两秒；Velt 是不到 1 MB 的单文件程序，无安装向导、零外部运行库依赖，实测冷启动中位数 **146.8 ms**，最小化后总工作集仅 **7.85 MB**。
-- **把常用排障工具收在一个窗口里**：不用再为了查文件被谁锁住、查哪个进程占了 `:3000` 端口、或者顺手清一下内存而反复切多个第三方工具。
-- **日常够简，专业够深**：默认模式按应用聚合展示，界面干净克制；需要深入排查时一键切到专业模式，直接看 PPID 进程树、线程等待链、数字签名、模块与环境变量，也能随时用 `Ctrl+K` 命令面板快速执行操作。
-- **桌面与无显卡服务器通吃**：默认采用 Direct2D 硬件加速，在无独立显卡的 Windows Server 或远程桌面（RDP）环境下会自动回退到 Direct2D 软件光栅渲染，依然保持 ClearType 清晰字体与流畅响应。
-
-## 界面实机截图
+## 界面预览
 
 | 浅色进程页 | 独立内存清理面板 |
 | :---: | :---: |
 | ![进程页](docs/showcase/01-processes-light.png) | ![内存清理](docs/showcase/03-memory-cleaner-light.png) |
 
-| 浅色性能监控（CPU / 内存 / GPU） | 占用与端口速查 |
+| 性能监控（CPU / 内存 / GPU） | 文件占用与端口速查 |
 | :---: | :---: |
 | ![性能页](docs/showcase/02-performance-light.png) | ![占用与端口](docs/showcase/04-hunter-ports-light.png) |
 
-| 暗黑主题（电光蓝强调色） | 桌面悬浮监控条 |
+| 深色主题 | 桌面悬浮监控条 |
 | :---: | :---: |
-| ![暗黑模式](docs/showcase/05-dark-mode.png) | ![桌面浮窗](docs/showcase/06-floating-pill.png) |
+| ![深色模式](docs/showcase/05-dark-mode.png) | ![桌面浮窗](docs/showcase/06-floating-pill.png) |
 
-## 核心功能
+## 下载与安装
 
-- **进程与检查器**：普通模式按应用聚合占用，专业模式展开 PID、主监听端口与 PPID 进程树。右侧检查器支持概览、线程、句柄/端口、模块、环境变量，支持识别 Chromium/Edge/VS Code 子进程角色、校验数字签名、分析线程等待链（Wait Chain）、调节优先级与 CPU 亲和性、开启效率模式（EcoQoS）以及导出 `.dmp` 内存转储。
-- **性能与 7 天历史回溯**：实时查看 CPU（总览与逻辑核心网格）、内存、磁盘、网络与 GPU/显存曲线。后台以轻量二进制环形文件记录最多 7 天历史，支持在 24 小时和 7 天视图中悬停查看当时最忙的前 3 个进程。
-- **内存清理**：独立面板展示物理内存、提交内存和系统缓存占用。支持温和与深度两级清理（工作集、备用列表、物理页合并、系统缓存、已修改页落盘），可按内存阈值或定时自动清理，清理时跳过自身和系统关键进程。
-- **文件/文件夹占用与端口**：支持选择文件、选择目录或直接拖放进来，查清哪个进程锁住了文件或把工作目录停在里面。端口视图支持按 `:80`、`:3000`、`:8080` 等常用端口快速过滤，也支持单独断开某条 TCP 连接而不杀进程，或一键刷新 DNS 缓存。
-- **服务、启动项与用户**：查看和启停 Windows 服务，开关开机启动项，查看当前登录会话并执行断开或注销，查看高密度进程详细信息。
-- **桌面浮窗与任务栏停靠**：独立的置顶监控条，提供极简胶囊、双行卡片（带快捷清理按钮）和 24px 微标条三种样式，可调透明度、自选显示项、全屏自动隐藏，也支持直接停靠到系统托盘左侧。
-- **十字准星与 `Ctrl+K`**：按住标题栏的十字准星拖到任意桌面窗口上松手，就能直接定位对应进程；按 `Ctrl+K` 可直接用命令执行 `kill :port`、`lock <path>`、`svc start|stop|restart`、`clean mem`、`flush dns` 等操作。
-- **关闭询问与三态策略**：点击关闭按钮时默认弹出确认框，可选择最小化到托盘或直接退出，也可勾选记住选择或随时在设置页切换「每次询问 / 最小化到托盘 / 直接退出」。
+前往 **[GitHub Releases](https://github.com/XingLingQAQ/Velt/releases/latest)** 下载最新版本，支持 **Windows 10 / Windows 11（x64 与 ARM64）** 及 Windows Server：
 
-## 与 Windows 原生任务管理器实机对比
+- **安装版（推荐）**：下载 `*-setup.exe`，提供简洁的安装向导、开始菜单快捷方式与标准系统卸载入口，并支持自动检查更新。
+- **绿色免安装版**：下载 `*-x64.exe` 或 `*-arm64.exe`，单文件体积约 **1.0 MB**，无需安装任何运行库，双击即可直接运行。
+- **权限说明**：Velt 默认以**普通用户权限**直接运行，启动不弹管理员提示；仅在需要结束受保护的系统进程或开启「替换系统任务管理器」等操作时，才会按需请求管理员权限。
 
-在 Windows Server 2025 Datacenter（Intel Xeon Gold 6148 16C / 15.62 GB RAM）同机同负载下实测，详细方法见 [实机基准报告](docs/showcase/BENCHMARK.md)：
+## 为什么选择 Velt
 
-| 对比项 | Velt v0.1.0 | Windows 原生 Taskmgr.exe |
+- **打开即用，常驻省心**：原生编译单文件，冷启动快、后台常驻内存低，最小化到托盘后自动收缩界面缓存，日常挂在后台几乎感受不到负担。
+- **常用排障收在一个窗口里**：查进程、看硬件性能、找文件被谁占用、查端口冲突、顺手清内存，不用在多个工具之间来回切换。
+- **日常清爽，排查够细**：默认按应用分组展示，干净直观；需要深入定位时一键展开进程树、线程、句柄、模块与数字签名，也能按 `Ctrl+K` 直接输入命令操作。
+- **兼容桌面与远程服务器**：支持硬件加速渲染，在没有独立显卡的服务器或远程桌面环境下也会自动平滑切换，字体清晰、响应流畅。
+
+## 主要功能
+
+- **进程管理与详情检查**：支持按应用分组与专业列表切换，可查看父子进程层级、浏览器/编辑器子进程用途、数字签名、打开的文件与环境变量；支持**按住 `Ctrl` 暂时冻结列表**方便点选，也支持从标题栏拖出**十字准星**直接定位任意桌面窗口对应的进程。可随时调整优先级、开启省电效率模式或导出转储文件。
+- **性能监控与 7 天历史**：实时查看 CPU（总览与分核曲线）、内存、多块独立 GPU 与显存、多块硬盘的健康状态与温度、多网卡实时速率；后台自动记录最近 7 天趋势，在 24 小时和 7 天视图中悬停即可看到当时占用最高的前 3 个进程。
+- **一键内存清理与全局热键**：直观展示物理内存与缓存占用，提供温和与深度两级清理（自动跳过系统关键进程）；支持**按内存阈值或定时自动清理**，也可在设置中绑定**全局快捷键**（如 `Ctrl+Alt+M`）随时清理。
+- **文件占用与端口释放**：选择或直接拖入文件/文件夹，立刻查出哪个程序锁住了它；端口页支持按 `:80`、`:3000`、`:8080` 等常用端口快速筛选，支持不结束进程直接断开单条网络连接，以及一键刷新 DNS 缓存。
+- **桌面浮窗与任务栏停靠**：提供极简胶囊、双行卡片（带快捷清理按钮）和紧凑微标条三种置顶监控样式，可自选显示指标、调节透明度、开启鼠标穿透或全屏自动隐藏；支持直接停靠到 **Windows 11 任务栏左侧或右侧**。
+- **服务、启动项与用户会话**：直接管理 Windows 服务启停、开关开机自启项、查看当前登录会话，并支持**开机静默自启到托盘**。
+- **个性化主题与异常提醒**：内置浅色、深色与**跟随系统自动切换**三种模式，提供多套预设与**自定义强调色**；内置资源异常监控，进程内存持续异常上涨或触发自定义规则时会及时提醒。
+
+## 性能实测对比
+
+以下单文件体积基于当前版本实测；启动耗时、内存与 CPU 占用数据采集自 Windows Server 2025（Intel Xeon Gold 6148 16 核 / 15.62 GB 内存）同机同负载基准测试，详细测试口径见 [实机基准报告](docs/showcase/BENCHMARK.md)：
+
+| 对比项 | Velt | Windows 原生任务管理器 |
 | :--- | :---: | :---: |
-| **单文件体积** | **905.5 KB**（零外部依赖） | 5.30 MB |
+| **单文件体积** | **约 1.0 MB**（x64 1.00 MB / ARM64 883 KB，无外部依赖） | 5.30 MB |
 | **冷启动耗时（3 次中位数）** | **146.8 ms** | 1935.9 ms |
 | **开窗稳态专用内存 / 总工作集** | **28.25 MB / 61.50 MB** | 53.70 MB / 128.29 MB |
 | **最小化 5 秒后总工作集** | **7.85 MB** | 144.69 MB |
 | **静置 10 秒 CPU 均值** | **1.36%** | 5.14% |
 
-## 常用快捷键与命令行参数
+## 常用快捷键与命令行
 
 | 快捷键 / 参数 | 说明 |
 | :--- | :--- |
-| `Ctrl+K` | 打开或关闭命令面板 |
-| `Ctrl+F` | 聚焦顶部搜索框（支持进程名、`:端口`、路径查占用） |
-| `Up` / `Down` | 上下切换选中行 |
-| `Enter` | 展开或折叠应用组，或打开右侧检查器 |
+| `Ctrl+K` | 打开或关闭命令面板（支持 `kill :端口`、`lock <路径>`、`clean mem`、`flush dns` 等） |
+| `Ctrl+F` | 聚焦顶部搜索框（支持搜进程名、`:端口` 或直接输入路径查占用） |
+| 按住 `Ctrl` | 暂时冻结进程列表刷新，避免列表跳动影响点选 |
+| `Up` / `Down` | 上下切换选中项 |
+| `Enter` | 展开或折叠应用分组，或打开右侧详情检查器 |
 | `Delete` | 结束当前选中的进程 |
+| `Ctrl+C` / `Ctrl+Shift+C` | 复制选中进程名称 / 完整路径 |
 | `F5` | 立即手动刷新当前视图 |
-| `Esc` | 关闭当前弹窗/菜单、清空搜索或收起检查器 |
-| `velt.exe --recover-taskmgr` | 若曾启用接管系统任务管理器（IFEO），运行此命令可一键恢复原生 `taskmgr.exe` |
+| `Esc` | 关闭当前弹窗/菜单、清空搜索或收起详情面板 |
+| 全局内存清理热键 | 可在「设置」中自由绑定（例如 `Ctrl+Alt+M`），在任意界面一键清理内存 |
+| `velt.exe --recover-taskmgr` | 若曾开启替换系统任务管理器，运行此命令可一键恢复 Windows 原生任务管理器 |
 
-更细的设置项和排障说明见 [使用说明](docs/user-guide.md)。
+更多使用技巧、数据存储位置与排障方式，请查阅 **[使用说明](docs/user-guide.md)**。
 
-## 开发与构建指南
+## 参与贡献与源码构建
 
-### 环境要求
-
-- **操作系统**：Windows 10 / Windows 11 / Windows Server（`x86_64-pc-windows-msvc`）
-- **Rust 工具链**：支持 Rust Edition 2024 的较新版本（`rustup update stable`）
-- **Windows SDK**：安装 Visual Studio Build Tools（MSVC C++ 生成工具与 Windows 10/11 SDK，提供 `rc.exe` 用于编译资源与清单）
-
-### Workspace 目录结构
-
-| Crate | 职责说明 |
-| :--- | :--- |
-| `crates/velt-core` | Windows 系统遥测与底层控制（`NtQuerySystemInformation`、CPU/内存/GPU/网络采样、进程与服务控制、内存清理、文件占用与端口查询），纯后端无 UI 依赖 |
-| `crates/velt-state` | 快照状态管理、60 秒固定容量环形缓冲、应用聚合与 PPID 进程树构建、过滤与排序逻辑 |
-| `crates/velt-win32` | 无边框圆角 Win32 主窗口、Per-Monitor V2 DPI 适配、托盘图标与悬浮窗窗口、IME 候选框定位、IFEO 与按需提权 |
-| `crates/velt-ui` | 基于 `taffy` Flexbox 布局与 Direct2D / DirectWrite 绘制管线（硬件优先 + 软件光栅自动回退）、浅/暗双主题、虚拟化列表与图表 |
-| `crates/velt-app` | 二进制入口，负责串联 `velt-win32`、`velt-ui`、`velt-state` 与 `velt-core` |
-
-### 本地开发、测试与发布构建
+如果你希望自行编译、提交改进或了解项目代码规范，请阅读 **[贡献指南](CONTRIBUTING.md)**。
 
 ```bash
-# 本地开发运行（Debug 模式不嵌入 UAC 清单，免弹窗直接调试）
+# 本地开发运行
 cargo run -p velt-app
 
-# 运行全量单元测试（同样无需提权）
+# 运行全量测试
 cargo test --workspace
 
-# 编译 Release 单文件（仅 Release 构建会自动嵌入 velt.manifest 管理员权限清单）
+# 编译发布版本（输出至 target/release/velt.exe）
 cargo build --release
 ```
 
-Release 编译产物位于 `target/release/velt.exe`。
+欢迎通过 GitHub **Issue** 反馈问题与建议，或直接提交 **Pull Request**。
 
-### 参与贡献
+## 社区交流
 
-欢迎通过 GitHub **Issue** 反馈 Bug、兼容性问题或提出功能建议，也欢迎直接提交 **Pull Request**：
-- 提交代码前请先运行 `cargo fmt --all` 与 `cargo test --workspace`，确保格式统一且测试全部通过；
-- 尽量保持核心 Crate 边界清晰，避免引入不必要的第三方依赖，确保单文件体积可控。
-
-## 友链 / 社区交流
-
-- [LINUX DO](https://linux.do) — 欢迎在社区交流反馈与使用心得
+- [LINUX DO](https://linux.do) — 欢迎交流反馈与使用心得
 
 ## 开源协议
 
