@@ -634,8 +634,11 @@ fn query_taskbar_uia_intervals(
             .map(|s| s.to_string())
             .unwrap_or_default();
 
-        let is_notify =
-            cls.starts_with("SystemTray.") || aid == "SystemTrayIcon" || aid == "NotifyItemIcon";
+        let is_notify = cls.starts_with("SystemTray.")
+            || aid == "SystemTrayIcon"
+            || aid == "NotifyItemIcon"
+            || aid == "SystemTrayChevronButton"
+            || aid == "SystemTray.ShowHiddenIconsButton";
         // Win10 task buttons lack Win11 class names and Appid automation IDs.
         controls.push((rect, is_notify));
     }
@@ -648,23 +651,55 @@ fn taskbar_control_intervals(
     controls: &[(RECT, bool)],
 ) -> Option<Vec<Range<i32>>> {
     let vertical = tray.bottom - tray.top > tray.right - tray.left;
-    // Notification descendants need not precede task buttons in the UIA tree.
-    for &(rect, is_notify) in controls {
-        if is_notify && let Some(rect) = intersect_rect(rect, tray) {
-            if vertical {
-                notify.top = notify.top.min(rect.top);
-            } else {
-                notify.left = notify.left.min(rect.left);
-            }
+    let clipped: Vec<(Range<i32>, bool)> = controls
+        .iter()
+        .filter_map(|&(rect, is_notify)| {
+            let rect = intersect_rect(rect, tray)?;
+            let range = taskbar_axis(rect, vertical);
+            (range.start < range.end).then_some((range, is_notify))
+        })
+        .collect();
+
+    // Exclude wide XAML host containers that strictly wrap multiple leaf controls.
+    let leaf_controls: Vec<(Range<i32>, bool)> = clipped
+        .iter()
+        .enumerate()
+        .filter(|&(idx, (outer, _))| {
+            let enclosed = clipped
+                .iter()
+                .enumerate()
+                .filter(|&(j, (inner, _))| {
+                    j != idx
+                        && outer.start <= inner.start
+                        && outer.end >= inner.end
+                        && (outer.end - outer.start) > (inner.end - inner.start)
+                })
+                .count();
+            enclosed < 2
+        })
+        .map(|(_, item)| item.clone())
+        .collect();
+
+    // When UIA reports visible notification controls, trust their actual leading edge
+    // instead of letting a stale/over-wide Win32 TrayNotifyWnd seed swallow free space.
+    let measured_notify_start = leaf_controls
+        .iter()
+        .filter(|(_, is_notify)| *is_notify)
+        .map(|(range, _)| range.start)
+        .min();
+    if let Some(start) = measured_notify_start {
+        if vertical {
+            notify.top = start;
+        } else {
+            notify.left = start;
         }
     }
+
     let boundary = taskbar_axis(*notify, vertical).start;
-    let mut intervals: Vec<_> = controls
-        .iter()
-        .filter(|(_, is_notify)| !is_notify)
-        .filter_map(|&(rect, _)| intersect_rect(rect, tray))
-        .filter_map(|rect| {
-            let mut interval = taskbar_axis(rect, vertical);
+    let mut intervals: Vec<_> = leaf_controls
+        .into_iter()
+        .filter(|(_, is_notify)| !*is_notify)
+        .filter_map(|(mut interval, _)| {
             interval.end = interval.end.min(boundary);
             (interval.start < interval.end).then_some(interval)
         })
@@ -710,7 +745,6 @@ fn cached_taskbar_uia_intervals(
     notify_rc: &mut RECT,
     legacy_task_list: Option<RECT>,
 ) -> Option<Arc<[Range<i32>]>> {
-    let vertical = tray_rect.bottom - tray_rect.top > tray_rect.right - tray_rect.left;
     let tray_raw = tray_hwnd.0 as isize;
     let notify_seed = *notify_rc;
     let now = Instant::now();
@@ -765,11 +799,7 @@ fn cached_taskbar_uia_intervals(
         }
     }
     if let Some((occupied, cached_notify)) = cached {
-        if vertical {
-            notify_rc.top = notify_rc.top.min(cached_notify.top);
-        } else {
-            notify_rc.left = notify_rc.left.min(cached_notify.left);
-        }
+        *notify_rc = cached_notify;
         return Some(occupied);
     }
     None
@@ -807,10 +837,24 @@ pub fn query_taskbar_geometry() -> Option<TaskbarGeometry> {
                 notify_rc = rc;
             }
         }
-        // Win10's task-list HWND spans free space too; use it only as a conservative fallback.
-        let legacy = FindWindowExW(Some(tray), None, w!("ReBarWindow32"), None)
-            .ok()
-            .and_then(|rebar| FindWindowExW(Some(rebar), None, w!("MSTaskSwWClass"), None).ok());
+        // Win11 renders its centered XAML taskbar inside DesktopWindowContentBridge while
+        // keeping a hidden legacy ReBarWindow32/MSTaskSwWClass child. Treat MSTaskSwWClass
+        // as a Win10 task list only when no XAML bridge exists and the child is visible.
+        let has_win11_xaml = FindWindowExW(
+            Some(tray),
+            None,
+            w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+            None,
+        )
+        .is_ok();
+        let legacy = if has_win11_xaml {
+            None
+        } else {
+            FindWindowExW(Some(tray), None, w!("ReBarWindow32"), None)
+                .ok()
+                .and_then(|rebar| FindWindowExW(Some(rebar), None, w!("MSTaskSwWClass"), None).ok())
+                .filter(|&task| IsWindowVisible(task).as_bool())
+        };
         let mut task_rect = RECT::default();
         let fallback =
             legacy.and_then(|task| GetWindowRect(task, &mut task_rect).ok().map(|_| task_rect));
@@ -1999,5 +2043,116 @@ mod tests {
             );
             assert_dock_clear(&geom, plan);
         }
+    }
+
+    #[test]
+    fn win11_centered_taskbar_left_and_right_ignore_wide_seed_and_host_containers() {
+        let tray = RECT {
+            left: 0,
+            top: 1032,
+            right: 1920,
+            bottom: 1080,
+        };
+        // Stale/over-wide Win32 TrayNotifyWnd seed that starts far to the left of the real tray icons.
+        let mut notify = RECT {
+            left: 1250,
+            ..tray
+        };
+        let controls = [
+            // Wide XAML taskbar host wrapping Start + Search + App icons (must be excluded).
+            (
+                RECT {
+                    left: 0,
+                    right: 1200,
+                    ..tray
+                },
+                false,
+            ),
+            // Actual centered Start, Search, and App icons (600..1100).
+            (
+                RECT {
+                    left: 600,
+                    right: 648,
+                    ..tray
+                },
+                false,
+            ),
+            (
+                RECT {
+                    left: 652,
+                    right: 840,
+                    ..tray
+                },
+                false,
+            ),
+            (
+                RECT {
+                    left: 844,
+                    right: 1100,
+                    ..tray
+                },
+                false,
+            ),
+            // Wide XAML notification host container spanning empty space (must be excluded).
+            (
+                RECT {
+                    left: 1250,
+                    right: 1920,
+                    ..tray
+                },
+                true,
+            ),
+            // Actual visible notification controls: chevron `^`, IME, clock (1700..1920).
+            (
+                RECT {
+                    left: 1700,
+                    right: 1732,
+                    ..tray
+                },
+                true,
+            ),
+            (
+                RECT {
+                    left: 1736,
+                    right: 1920,
+                    ..tray
+                },
+                true,
+            ),
+        ];
+
+        let detected = taskbar_control_intervals(tray, &mut notify, &controls);
+        assert_eq!(notify.left, 1700);
+        // Win11 has no legacy Win10 task list (None), so the left free slot (0..600) is preserved.
+        let occupied = occupied_taskbar_intervals(tray, detected, None).unwrap();
+        assert_eq!(&*occupied, std::slice::from_ref(&(600..1100)));
+
+        let geom = TaskbarGeometry {
+            tray_rect: tray,
+            notify_rect: notify,
+            occupied_intervals: occupied,
+        };
+
+        // Left docks at the true left free slot (left of Start button).
+        let left_plan =
+            compute_taskbar_dock_layout(&geom, 320, 38, None, TaskbarDockSide::Left).unwrap();
+        assert_dock_clear(&geom, left_plan);
+        assert_eq!(
+            left_plan,
+            TaskbarDockLayout::Single {
+                rect: (TASKBAR_GAP, 1037, 320, 38)
+            }
+        );
+
+        // Right docks flush against the real system tray chevron (`1700 - 8 - 320 = 1372`).
+        let right_plan =
+            compute_taskbar_dock_layout(&geom, 320, 38, None, TaskbarDockSide::Right).unwrap();
+        assert_dock_clear(&geom, right_plan);
+        assert_eq!(
+            right_plan,
+            TaskbarDockLayout::Single {
+                rect: (1700 - TASKBAR_GAP - 320, 1037, 320, 38)
+            }
+        );
     }
 }
