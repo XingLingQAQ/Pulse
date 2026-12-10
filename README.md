@@ -3,7 +3,7 @@
   <h1>Velt</h1>
   <p>不到 1 MB 的原生 Windows 任务管理器，Rust + Direct2D 实现，开箱即用。</p>
   <p>
-    <img src="https://img.shields.io/badge/version-v0.2.5-111827?style=flat-square" alt="v0.2.5" />
+    <img src="https://img.shields.io/badge/version-v0.2.6-111827?style=flat-square" alt="v0.2.6" />
     <img src="https://img.shields.io/badge/license-MIT-4b5563?style=flat-square" alt="MIT License" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%2F%20Server-1d4ed8?style=flat-square" alt="Windows 10/11 / Server" />
     <img src="https://img.shields.io/badge/lang-Rust-b45309?style=flat-square" alt="Rust" />
