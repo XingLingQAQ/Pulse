@@ -675,43 +675,81 @@ impl VeltUi {
             ),
         ];
 
-        let mut x = r.x + 16.0;
-        let mut target_ul = (x + 8.0, 32.0);
-        for (f, lbl, cnt, w) in filters {
-            let br = Rect::new(x, r.y, w, r.h - 1.0);
-            let active = state.filter == f;
-            let hovered = !self.any_overlay_open()
-                && !self.col_menu_open
-                && br.contains(self.hover_pos.0, self.hover_pos.1);
-            let tab_txt = if show_counts {
-                format_text(&mut self.fmt_buf, format_args!("{lbl} {cnt}"))
-            } else {
-                lbl
-            };
-            self.painter.draw_text(
-                tab_txt,
-                br,
-                if active {
-                    FontStyle::BodyMedium
-                } else {
-                    FontStyle::Small
-                },
-                TextAlign::Center,
-                &if active || hovered {
-                    t.text_1
-                } else {
-                    t.text_2
-                },
-            );
-            if active {
-                target_ul = (br.x + 8.0, (br.w - 16.0).max(12.0));
+        let x = r.x + 16.0;
+        let mut labels_buf = [0u8; 160];
+        let mut label_spans = [(0usize, 0usize); 5];
+        let mut cur = 0usize;
+        if show_counts {
+            for (i, &(_, lbl, cnt, _)) in filters.iter().enumerate() {
+                let s = format_text(&mut self.fmt_buf, format_args!("{lbl} {cnt}"));
+                let n = s.len().min(labels_buf.len() - cur);
+                labels_buf[cur..cur + n].copy_from_slice(&s.as_bytes()[..n]);
+                label_spans[i] = (cur, cur + n);
+                cur += n;
             }
-            self.hit_regions.push(HitRegion {
-                rect: br,
-                action: UiAction::SetFilter(f),
-            });
-            x += w + 4.0;
         }
+        let tab_label = |i: usize, fallback: &'static str| -> &str {
+            if show_counts {
+                let (a, b) = label_spans[i];
+                std::str::from_utf8(&labels_buf[a..b]).unwrap_or(fallback)
+            } else {
+                fallback
+            }
+        };
+        let mut tab_items = [
+            widgets::UnderlineTabItem {
+                label: tab_label(0, filters[0].1),
+                width: filters[0].3,
+                active: state.filter == filters[0].0,
+                action: Some(UiAction::SetFilter(filters[0].0)),
+            },
+            widgets::UnderlineTabItem {
+                label: tab_label(1, filters[1].1),
+                width: filters[1].3,
+                active: state.filter == filters[1].0,
+                action: Some(UiAction::SetFilter(filters[1].0)),
+            },
+            widgets::UnderlineTabItem {
+                label: tab_label(2, filters[2].1),
+                width: filters[2].3,
+                active: state.filter == filters[2].0,
+                action: Some(UiAction::SetFilter(filters[2].0)),
+            },
+            widgets::UnderlineTabItem {
+                label: tab_label(3, filters[3].1),
+                width: filters[3].3,
+                active: state.filter == filters[3].0,
+                action: Some(UiAction::SetFilter(filters[3].0)),
+            },
+            widgets::UnderlineTabItem {
+                label: tab_label(4, filters[4].1),
+                width: filters[4].3,
+                active: state.filter == filters[4].0,
+                action: Some(UiAction::SetFilter(filters[4].0)),
+            },
+        ];
+        let target_ul = widgets::draw_underline_tabs(
+            &self.painter,
+            &t,
+            self.hover_pos,
+            !self.any_overlay_open() && !self.col_menu_open,
+            &mut self.hit_regions,
+            x,
+            r.y,
+            r.h - 1.0,
+            widgets::UnderlineTabsStyle {
+                gap: 4.0,
+                hover_radius: 0.0,
+                active_font: FontStyle::BodyMedium,
+                inactive_font: FontStyle::Small,
+                hover_brighten: true,
+                inactive_muted: false,
+            },
+            &mut tab_items,
+        )
+        .map_or((x + 8.0, 32.0), |(tx, tw)| {
+            (tx + 8.0, (tw - 16.0).max(12.0))
+        });
         self.filter_underline_target = target_ul;
         let ul_x = *self.filter_underline_x.get_or_insert(target_ul.0);
         let ul_w = *self.filter_underline_w.get_or_insert(target_ul.1);
@@ -2224,27 +2262,46 @@ impl VeltUi {
             .draw_line(r.x, tabs_y, r.x + r.w, tabs_y, 1.0, &t.border);
 
         let tabs_h = 34.0;
-        let tabs = [
-            (DrawerTab::Overview, "概览"),
-            (DrawerTab::Modules, "模块"),
-            (DrawerTab::ThreadsHandles, "线程 & 句柄"),
-        ];
         let tab_w = (r.w - 24.0) / 3.0;
-        for (i, (dt, lbl)) in tabs.into_iter().enumerate() {
-            let tr = Rect::new(r.x + 12.0 + i as f32 * tab_w, tabs_y, tab_w, tabs_h);
-            let active = state.drawer_tab == dt;
-            self.painter.draw_text(
-                lbl,
-                tr,
-                FontStyle::Small,
-                TextAlign::Center,
-                &if active { t.text_1 } else { t.text_3 },
-            );
-            self.hit_regions.push(HitRegion {
-                rect: tr,
-                action: UiAction::SetDrawerTab(dt),
-            });
-        }
+        let mut drawer_tabs = [
+            widgets::UnderlineTabItem {
+                label: "概览",
+                width: tab_w,
+                active: state.drawer_tab == DrawerTab::Overview,
+                action: Some(UiAction::SetDrawerTab(DrawerTab::Overview)),
+            },
+            widgets::UnderlineTabItem {
+                label: "模块",
+                width: tab_w,
+                active: state.drawer_tab == DrawerTab::Modules,
+                action: Some(UiAction::SetDrawerTab(DrawerTab::Modules)),
+            },
+            widgets::UnderlineTabItem {
+                label: "线程 & 句柄",
+                width: tab_w,
+                active: state.drawer_tab == DrawerTab::ThreadsHandles,
+                action: Some(UiAction::SetDrawerTab(DrawerTab::ThreadsHandles)),
+            },
+        ];
+        widgets::draw_underline_tabs(
+            &self.painter,
+            &t,
+            self.hover_pos,
+            false,
+            &mut self.hit_regions,
+            r.x + 12.0,
+            tabs_y,
+            tabs_h,
+            widgets::UnderlineTabsStyle {
+                gap: 0.0,
+                hover_radius: 0.0,
+                active_font: FontStyle::Small,
+                inactive_font: FontStyle::Small,
+                hover_brighten: false,
+                inactive_muted: true,
+            },
+            &mut drawer_tabs,
+        );
         // Sliding drawer tab indicator
         let ind_x = r.x + 12.0 + self.dtab_indicator_x * tab_w + 6.0;
         let ind_y = (tabs_y + tabs_h - 1.5).round();

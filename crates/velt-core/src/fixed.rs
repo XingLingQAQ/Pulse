@@ -1,6 +1,8 @@
 //! Stack-only fixed-decimal telemetry formatting without float conversion tables.
 
-use std::fmt;
+use std::fmt::{self, Write};
+
+use crate::ByteUnit;
 
 /// Formats telemetry with 0–2 decimal places, ties to even, and standard numeric padding.
 pub struct Fixed(pub f64);
@@ -77,6 +79,108 @@ impl fmt::Display for Fixed {
         let text = std::str::from_utf8(&digits[start..]).map_err(|_| fmt::Error)?;
         f.pad_integral(positive, "", text)
     }
+}
+
+/// Appends a human-readable byte size (`B` / `KB` / `MB` / `GB`) into `buf` without allocating.
+#[inline(never)]
+pub fn write_bytes_unit(buf: &mut String, bytes: u64, unit: ByteUnit) {
+    let base = unit.base();
+    let kb = base;
+    let mb = kb * base;
+    let gb = mb * base;
+    let units = unit.size_units();
+    let b = bytes as f64;
+    if b >= gb {
+        let _ = write!(buf, "{:.2} {}", Fixed::new(b / gb), units[3]);
+    } else if b >= mb {
+        let _ = write!(buf, "{:.0} {}", Fixed::new(b / mb), units[2]);
+    } else if b >= kb {
+        let _ = write!(buf, "{:.0} {}", Fixed::new(b / kb), units[1]);
+    } else {
+        let _ = write!(buf, "{bytes} {}", units[0]);
+    }
+}
+
+/// Appends a process memory size (`MB`/`GB` scale) into `buf` without allocating.
+#[inline(never)]
+pub fn write_mem_unit(buf: &mut String, bytes: u64, unit: ByteUnit) {
+    let base = unit.base();
+    let units = unit.size_units();
+    let mb = bytes as f64 / (base * base);
+    if mb >= base {
+        let _ = write!(buf, "{:.2} {}", Fixed::new(mb / base), units[3]);
+    } else if mb >= 50.0 {
+        let _ = write!(buf, "{mb:.0} {}", units[2], mb = Fixed::new(mb));
+    } else {
+        let _ = write!(buf, "{mb:.1} {}", units[2], mb = Fixed::new(mb));
+    }
+}
+
+/// Appends a byte-rate (`B/s` / `KB/s` / `MB/s` / `GB/s`) into `buf` without allocating.
+#[inline(never)]
+pub fn write_rate_unit(buf: &mut String, bps: u64, unit: ByteUnit) {
+    let base_f = unit.base();
+    let base = base_f as u64;
+    let units = unit.rate_units();
+    if bps >= base * base * base {
+        let _ = write!(
+            buf,
+            "{:.2} {}",
+            Fixed::new(bps as f64 / (base_f * base_f * base_f)),
+            units[3]
+        );
+    } else if bps >= base * base {
+        let _ = write!(
+            buf,
+            "{:.2} {}",
+            Fixed::new(bps as f64 / (base_f * base_f)),
+            units[2]
+        );
+    } else if bps >= base {
+        let _ = write!(buf, "{:.0} {}", Fixed::new(bps as f64 / base_f), units[1]);
+    } else {
+        let _ = write!(buf, "{bps} {}", units[0]);
+    }
+}
+
+/// Formats a compact floating-pill network rate (`B`, `K`/`Ki`, `M`/`Mi`) directly into `f`.
+#[inline(never)]
+pub fn write_compact_rate(f: &mut fmt::Formatter<'_>, bps: u64, unit: ByteUnit) -> fmt::Result {
+    let kb = unit.base();
+    let mb = kb * kb;
+    let (k, m) = if unit == ByteUnit::BinaryIec {
+        ("Ki", "Mi")
+    } else {
+        ("K", "M")
+    };
+    let b = bps as f64;
+    if b >= mb {
+        write!(f, "{:.1}{m}", Fixed::new(b / mb))
+    } else if b >= kb {
+        write!(f, "{:.0}{k}", Fixed::new(b / kb))
+    } else {
+        write!(f, "{bps}B")
+    }
+}
+
+/// Appends a legacy MiB size with 1 decimal (`"{:.1} MB"`) into `buf`.
+#[inline(never)]
+pub fn write_bytes_mb(buf: &mut String, bytes: u64) {
+    let _ = write!(
+        buf,
+        "{:.1} MB",
+        Fixed::new(bytes as f64 / (1024.0 * 1024.0))
+    );
+}
+
+/// Appends a legacy MiB/s rate with 2 decimals (`"{:.2} MB/s"`) into `buf`.
+#[inline(never)]
+pub fn write_rate_mb_s(buf: &mut String, bps: u64) {
+    let _ = write!(
+        buf,
+        "{:.2} MB/s",
+        Fixed::new(bps as f64 / (1024.0 * 1024.0))
+    );
 }
 
 #[cfg(test)]

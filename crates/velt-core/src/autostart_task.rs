@@ -1,7 +1,7 @@
 //! Current-user, full-path-owned elevated logon task. No shell or stored credentials.
 
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use windows::Win32::Foundation::{
@@ -11,8 +11,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows::Win32::Security::{
-    CopySid, EqualSid, GetLengthSid, LookupAccountNameW, PSID, SID_NAME_USE, TOKEN_ELEVATION,
-    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+    CopySid, EqualSid, GetLengthSid, GetTokenInformation, LookupAccountNameW, PSID, SID_NAME_USE,
+    TOKEN_ACCESS_MASK, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenUser,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -24,7 +25,7 @@ use windows::Win32::System::TaskScheduler::{
     TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST, TASK_TRIGGER_LOGON, TASK_UPDATE,
     TaskScheduler,
 };
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BSTR, HRESULT, Interface, PCWSTR, PWSTR, Result};
 
@@ -174,13 +175,47 @@ impl Drop for ComApartment {
     }
 }
 
+#[inline(never)]
+pub(crate) fn open_process_token(handle: HANDLE, rights: TOKEN_ACCESS_MASK) -> Result<OwnedHandle> {
+    let mut token = HANDLE::default();
+    // SAFETY: handle is live; token receives an owned token handle.
+    unsafe { OpenProcessToken(handle, rights, &mut token) }?;
+    // SAFETY: OpenProcessToken transferred ownership on success.
+    Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
+}
+
+#[inline(never)]
+pub(crate) fn query_token_buffer(
+    token: HANDLE,
+    class: TOKEN_INFORMATION_CLASS,
+) -> Result<Vec<usize>> {
+    let mut needed = 0;
+    // SAFETY: token is live; None queries the required byte count.
+    let _ = unsafe { GetTokenInformation(token, class, None, 0, &mut needed) };
+    if needed == 0 {
+        return Err(windows::core::Error::from_thread());
+    }
+    let mut data = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: data is pointer-aligned and covers needed writable bytes.
+    unsafe {
+        GetTokenInformation(
+            token,
+            class,
+            Some(data.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+    }?;
+    Ok(data)
+}
+
 fn current_user_sid(require_elevated: bool) -> Result<BSTR> {
     // SAFETY: The current process is live.
-    let token = crate::process::open_process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)
+    let token = open_process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)
         .map_err(|_| windows::core::Error::from(ERROR_ACCESS_DENIED))?;
     let raw_token = HANDLE(token.as_raw_handle());
     if require_elevated {
-        let data = crate::process::query_token_buffer(raw_token, TokenElevation)
+        let data = query_token_buffer(raw_token, TokenElevation)
             .map_err(|_| windows::core::Error::from(ERROR_ACCESS_DENIED))?;
         if std::mem::size_of_val(data.as_slice()) < size_of::<TOKEN_ELEVATION>() {
             return Err(ERROR_INVALID_DATA.into());
@@ -191,7 +226,7 @@ fn current_user_sid(require_elevated: bool) -> Result<BSTR> {
             return Err(ERROR_ACCESS_DENIED.into());
         }
     }
-    let buffer = crate::process::query_token_buffer(raw_token, TokenUser)
+    let buffer = query_token_buffer(raw_token, TokenUser)
         .map_err(|_| windows::core::Error::from(ERROR_INVALID_DATA))?;
     if std::mem::size_of_val(buffer.as_slice()) < size_of::<TOKEN_USER>() {
         return Err(ERROR_INVALID_DATA.into());
@@ -214,7 +249,7 @@ fn resolve_sid(identity: &str) -> Result<Vec<u32>> {
     if identity.is_empty() || identity.contains('\0') {
         return Err(ERROR_INVALID_DATA.into());
     }
-    let name = crate::to_wide_null(identity);
+    let name: Vec<u16> = identity.encode_utf16().chain(Some(0)).collect();
     if identity
         .get(..2)
         .is_some_and(|s| s.eq_ignore_ascii_case("S-"))

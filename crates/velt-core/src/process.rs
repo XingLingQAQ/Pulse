@@ -13,9 +13,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{
-    GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
-    LookupAccountSidW, SID_NAME_USE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
-    TokenIntegrityLevel, TokenUser,
+    GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, IsValidSid, LookupAccountSidW,
+    SID_NAME_USE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -38,8 +37,8 @@ use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass,
     GetProcessAffinityMask, GetProcessIdOfThread, GetProcessInformation, GetProcessTimes,
     HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IsProcessCritical, IsWow64Process2,
-    NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken, OpenThread, PROCESS_ACCESS_RIGHTS,
-    PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    NORMAL_PRIORITY_CLASS, OpenProcess, OpenThread, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS,
+    PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
     PROCESS_SET_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
@@ -1086,11 +1085,7 @@ pub(crate) fn open_process_token(
     handle: HANDLE,
     rights: windows::Win32::Security::TOKEN_ACCESS_MASK,
 ) -> Result<OwnedHandle, CoreError> {
-    let mut token = HANDLE::default();
-    // SAFETY: handle is live; token receives an owned token handle.
-    unsafe { OpenProcessToken(handle, rights, &mut token) }.map_err(win32_error)?;
-    // SAFETY: OpenProcessToken transferred ownership on success.
-    Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
+    crate::autostart_task::open_process_token(handle, rights).map_err(win32_error)
 }
 
 #[inline(never)]
@@ -1098,25 +1093,7 @@ pub(crate) fn query_token_buffer(
     token: HANDLE,
     class: windows::Win32::Security::TOKEN_INFORMATION_CLASS,
 ) -> Result<Vec<usize>, CoreError> {
-    let mut needed = 0;
-    // SAFETY: token is live; None queries the required byte count.
-    let _ = unsafe { GetTokenInformation(token, class, None, 0, &mut needed) };
-    if needed == 0 {
-        return Err(win32_error(windows::core::Error::from_thread()));
-    }
-    let mut data = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
-    // SAFETY: data is pointer-aligned and covers needed writable bytes.
-    unsafe {
-        GetTokenInformation(
-            token,
-            class,
-            Some(data.as_mut_ptr().cast()),
-            needed,
-            &mut needed,
-        )
-    }
-    .map_err(win32_error)?;
-    Ok(data)
+    crate::autostart_task::query_token_buffer(token, class).map_err(win32_error)
 }
 
 fn token_user_sid(token: HANDLE) -> Result<Vec<u8>, CoreError> {

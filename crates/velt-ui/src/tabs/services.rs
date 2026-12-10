@@ -3,6 +3,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use crate::components::table::{self, InlineAction};
 use crate::painter::{FontStyle, Rect, TextAlign};
 use crate::*;
 use velt_core::{ServiceStartType, ServiceStatus};
@@ -42,23 +43,22 @@ impl VeltUi {
 
         let running = self.cached_svc_running;
         let body = self.draw_page_header(r, "Windows 服务", "查看与控制本机系统服务（SCM）", "");
-        let export_btn = Rect::new(r.x + r.w - 110.0, r.y + 13.0, 88.0, 28.0);
-        self.painter.draw_text(
-            format_text(
-                &mut label_buf,
-                format_args!("{running} / {} 运行中", matching_indices.len()),
-            ),
-            Rect::new(export_btn.x - 132.0, r.y + 18.0, 120.0, 20.0),
-            FontStyle::SmallMono,
-            TextAlign::Right,
-            &t.text_3,
+        let summary_txt = format_text(
+            &mut label_buf,
+            format_args!("{running} / {} 运行中", matching_indices.len()),
         );
-        self.draw_outline_btn(
-            export_btn,
-            "导出 CSV…",
-            false,
-            false,
-            UiAction::ExportCsv(ActiveTab::Services),
+        self.draw_page_header_actions(
+            r.x + r.w - 22.0,
+            r.y + 13.0,
+            28.0,
+            Some((
+                summary_txt,
+                FontStyle::SmallMono,
+                r.x + r.w - 110.0 - 132.0,
+                r.y + 18.0,
+                20.0,
+            )),
+            &[("导出 CSV…", 88.0, UiAction::ExportCsv(ActiveTab::Services))],
         );
 
         let hdr = Rect::new(
@@ -137,13 +137,7 @@ impl VeltUi {
             &t.text_3,
         );
 
-        let list_y = body.y + COLHDR_H;
-        self.list_scroll.viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
-        let stride = self.row_height() + 1.0;
-        self.list_scroll.content_h = matching_indices.len() as f32 * stride + 8.0;
-        self.clamp_list_scroll(self.list_scroll.viewport.h, self.list_scroll.content_h);
-        let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
-        let visible_cnt = ((self.list_scroll.viewport.h / stride).ceil() as usize) + 2;
+        let vis = self.begin_virtual_table(body, body.y + COLHDR_H, matching_indices.len());
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
@@ -152,25 +146,23 @@ impl VeltUi {
         for (disp_i, &svc_idx) in matching_indices
             .iter()
             .enumerate()
-            .skip(first_idx)
-            .take(visible_cnt)
+            .skip(vis.first)
+            .take(vis.count)
         {
             let s = &self.services[svc_idx];
-            let ry = (list_y + 2.0 + disp_i as f32 * stride - self.list_scroll.offset).round();
-            if ry + self.row_height() < list_y || ry > body.y + body.h {
+            let Some(rr) = vis.row_rect(body, disp_i) else {
                 continue;
-            }
-            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
-            let ctx_selected = self.is_context_service(&s.name);
-            if ctx_selected {
-                self.painter.fill_rounded_rect(rr, 8.0, &t.selected);
-                self.draw_row_accent(rr);
-            } else if !self.run_modal_open
+            };
+            let hovered = !self.run_modal_open
                 && !self.context_menu.open
-                && rr.contains(self.hover_pos.0, self.hover_pos.1)
-            {
-                self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
-            }
+                && rr.contains(self.hover_pos.0, self.hover_pos.1);
+            table::draw_row_shell(
+                &self.painter,
+                &t,
+                rr,
+                self.is_context_service(&s.name),
+                hovered,
+            );
 
             let mut vx = rr.x + 10.0;
             self.painter.draw_text(
@@ -239,37 +231,38 @@ impl VeltUi {
             );
             vx += type_w;
 
-            let act_start = (vx + (act_w - 74.0) * 0.5).round();
-            let toggle_r = Rect::new(act_start, rr.y, 34.0, rr.h);
-            let restart_r = Rect::new(act_start + 40.0, rr.y, 34.0, rr.h);
             let is_running = s.status == ServiceStatus::Running;
-            self.painter.draw_text(
-                if is_running { "停止" } else { "启动" },
-                toggle_r,
-                FontStyle::Small,
-                TextAlign::Center,
-                &t.text_2,
-            );
-            self.painter.draw_text(
-                "重启",
-                restart_r,
-                FontStyle::Small,
-                TextAlign::Center,
-                &t.text_2,
-            );
             let name_key = self
                 .service_name_keys
                 .get(svc_idx)
                 .cloned()
                 .unwrap_or_else(|| Arc::from(s.name.as_str()));
-            self.hit_regions.push(HitRegion {
-                rect: toggle_r,
-                action: UiAction::ToggleService(Arc::clone(&name_key)),
-            });
-            self.hit_regions.push(HitRegion {
-                rect: restart_r,
-                action: UiAction::RestartService(Arc::clone(&name_key)),
-            });
+            let mut actions = [
+                InlineAction {
+                    label: if is_running { "停止" } else { "启动" },
+                    width: 34.0,
+                    danger: false,
+                    enabled: true,
+                    action: Some(UiAction::ToggleService(Arc::clone(&name_key))),
+                },
+                InlineAction {
+                    label: "重启",
+                    width: 34.0,
+                    danger: false,
+                    enabled: true,
+                    action: Some(UiAction::RestartService(Arc::clone(&name_key))),
+                },
+            ];
+            table::draw_inline_actions(
+                &self.painter,
+                &t,
+                &mut self.hit_regions,
+                vx,
+                act_w,
+                rr,
+                6.0,
+                &mut actions,
+            );
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{}", s.name);
             self.rclick_regions.push(RClickRegion {

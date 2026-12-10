@@ -25,23 +25,57 @@ impl VeltUi {
         let indicator_x = *self
             .settings_anchor_x
             .get_or_insert(self.settings_anchor_target);
-        for (idx, label) in SETTINGS_CATEGORIES.iter().enumerate() {
-            let tab = Rect::new(px + idx as f32 * tab_w, ay, tab_w, 32.0);
-            if !self.any_overlay_open() && tab.contains(self.hover_pos.0, self.hover_pos.1) {
-                self.painter.fill_rounded_rect(tab, 6.0, &t.hover);
-            }
-            self.painter.draw_text(
-                label,
-                tab,
-                FontStyle::BodyMedium,
-                TextAlign::Center,
-                &if idx == active { t.text_1 } else { t.text_2 },
-            );
-            self.hit_regions.push(HitRegion {
-                rect: tab,
-                action: UiAction::JumpSettingsSection(idx),
-            });
-        }
+        let mut tabs = [
+            widgets::UnderlineTabItem {
+                label: SETTINGS_CATEGORIES[0],
+                width: tab_w,
+                active: active == 0,
+                action: Some(UiAction::JumpSettingsSection(0)),
+            },
+            widgets::UnderlineTabItem {
+                label: SETTINGS_CATEGORIES[1],
+                width: tab_w,
+                active: active == 1,
+                action: Some(UiAction::JumpSettingsSection(1)),
+            },
+            widgets::UnderlineTabItem {
+                label: SETTINGS_CATEGORIES[2],
+                width: tab_w,
+                active: active == 2,
+                action: Some(UiAction::JumpSettingsSection(2)),
+            },
+            widgets::UnderlineTabItem {
+                label: SETTINGS_CATEGORIES[3],
+                width: tab_w,
+                active: active == 3,
+                action: Some(UiAction::JumpSettingsSection(3)),
+            },
+            widgets::UnderlineTabItem {
+                label: SETTINGS_CATEGORIES[4],
+                width: tab_w,
+                active: active == 4,
+                action: Some(UiAction::JumpSettingsSection(4)),
+            },
+        ];
+        widgets::draw_underline_tabs(
+            &self.painter,
+            &t,
+            self.hover_pos,
+            !self.any_overlay_open(),
+            &mut self.hit_regions,
+            px,
+            ay,
+            32.0,
+            widgets::UnderlineTabsStyle {
+                gap: 0.0,
+                hover_radius: 6.0,
+                active_font: FontStyle::BodyMedium,
+                inactive_font: FontStyle::BodyMedium,
+                hover_brighten: false,
+                inactive_muted: false,
+            },
+            &mut tabs,
+        );
         self.painter.fill_rounded_rect(
             Rect::new(
                 indicator_x.round() + (tab_w - 24.0) * 0.5,

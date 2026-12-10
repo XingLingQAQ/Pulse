@@ -896,21 +896,7 @@ struct PillRate(u64, velt_core::ByteUnit);
 
 impl fmt::Display for PillRate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kb = self.1.base();
-        let mb = kb * kb;
-        let (k, m) = if self.1 == velt_core::ByteUnit::BinaryIec {
-            ("Ki", "Mi")
-        } else {
-            ("K", "M")
-        };
-        let b = self.0 as f64;
-        if b >= mb {
-            write!(f, "{:.1}{m}", Fixed::new(b / mb))
-        } else if b >= kb {
-            write!(f, "{:.0}{k}", Fixed::new(b / kb))
-        } else {
-            write!(f, "{}B", self.0)
-        }
+        velt_core::write_compact_rate(f, self.0, self.1)
     }
 }
 

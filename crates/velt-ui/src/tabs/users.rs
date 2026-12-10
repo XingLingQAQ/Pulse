@@ -2,6 +2,7 @@
 
 use std::fmt::Write;
 
+use crate::components::table::{self, InlineAction, StaticCol};
 use crate::painter::{FontStyle, Rect, TextAlign};
 use crate::*;
 use velt_core::SessionState;
@@ -39,87 +40,70 @@ impl VeltUi {
         let (sess_w, st_w, cpu_w, mem_w, act_w) = (100.0, 86.0, 76.0, 96.0, 104.0);
         let user_w = (hdr.w - sess_w - st_w - cpu_w - mem_w - act_w).max(140.0);
 
-        self.painter.draw_text(
-            "用户",
-            Rect::new(hdr.x + 12.0, hdr.y, (user_w - 12.0).max(20.0), hdr.h),
-            FontStyle::Small,
-            TextAlign::Left,
-            &t.text_3,
-        );
-        let mut cx = hdr.x + user_w;
-        self.draw_static_col_divider(cx, hdr);
-        self.painter.draw_text(
-            "会话",
-            Rect::new(cx, hdr.y, sess_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Center,
-            &t.text_3,
-        );
-        cx += sess_w;
-        self.draw_static_col_divider(cx, hdr);
-        self.painter.draw_text(
-            "状态",
-            Rect::new(cx, hdr.y, st_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Center,
-            &t.text_3,
-        );
-        cx += st_w;
-        self.draw_static_col_divider(cx, hdr);
-        self.painter.draw_text(
-            "CPU",
-            Rect::new(cx, hdr.y, cpu_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Center,
-            &t.text_3,
-        );
-        cx += cpu_w;
-        self.draw_static_col_divider(cx, hdr);
-        self.painter.draw_text(
-            "内存",
-            Rect::new(cx, hdr.y, mem_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Center,
-            &t.text_3,
-        );
-        cx += mem_w;
-        self.draw_static_col_divider(cx, hdr);
-        self.painter.draw_text(
-            "操作",
-            Rect::new(cx, hdr.y, act_w, hdr.h),
-            FontStyle::Small,
-            TextAlign::Center,
-            &t.text_3,
+        table::draw_static_headers(
+            &self.painter,
+            &t,
+            hdr,
+            &[
+                StaticCol {
+                    label: "用户",
+                    width: user_w,
+                    align: TextAlign::Left,
+                    mono: false,
+                },
+                StaticCol {
+                    label: "会话",
+                    width: sess_w,
+                    align: TextAlign::Center,
+                    mono: false,
+                },
+                StaticCol {
+                    label: "状态",
+                    width: st_w,
+                    align: TextAlign::Center,
+                    mono: false,
+                },
+                StaticCol {
+                    label: "CPU",
+                    width: cpu_w,
+                    align: TextAlign::Center,
+                    mono: false,
+                },
+                StaticCol {
+                    label: "内存",
+                    width: mem_w,
+                    align: TextAlign::Center,
+                    mono: false,
+                },
+                StaticCol {
+                    label: "操作",
+                    width: act_w,
+                    align: TextAlign::Center,
+                    mono: false,
+                },
+            ],
         );
 
-        let list_y = body.y + COLHDR_H;
-        self.list_scroll.viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
-        let stride = self.row_height() + 1.0;
-        self.list_scroll.content_h = rows.len() as f32 * stride + 8.0;
-        self.clamp_list_scroll(self.list_scroll.viewport.h, self.list_scroll.content_h);
-        let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
-        let visible_cnt = ((self.list_scroll.viewport.h / stride).ceil() as usize) + 2;
+        let vis = self.begin_virtual_table(body, body.y + COLHDR_H, rows.len());
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
         let _clip = self.painter.push_clip(self.list_scroll.viewport);
 
-        for (idx, u) in rows.iter().enumerate().skip(first_idx).take(visible_cnt) {
-            let ry = (list_y + 2.0 + idx as f32 * stride - self.list_scroll.offset).round();
-            if ry + self.row_height() < list_y || ry > body.y + body.h {
+        for (idx, u) in rows.iter().enumerate().skip(vis.first).take(vis.count) {
+            let Some(rr) = vis.row_rect(body, idx) else {
                 continue;
-            }
-            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
-            let ctx_selected = self.is_context_session(u.session_id);
-            if ctx_selected {
-                self.painter.fill_rounded_rect(rr, 8.0, &t.selected);
-                self.draw_row_accent(rr);
-            } else if !self.run_modal_open
+            };
+            let hovered = !self.run_modal_open
                 && !self.context_menu.open
-                && rr.contains(self.hover_pos.0, self.hover_pos.1)
-            {
-                self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
-            }
+                && rr.contains(self.hover_pos.0, self.hover_pos.1);
+            table::draw_row_shell(
+                &self.painter,
+                &t,
+                rr,
+                self.is_context_session(u.session_id),
+                hovered,
+            );
             self.draw_process_icon("", Rect::new(rr.x + 10.0, rr.y + 9.0, 18.0, 18.0));
             let uname = if u.domain.is_empty() {
                 format_text(
@@ -185,31 +169,32 @@ impl VeltUi {
             );
             vx += mem_w;
 
-            let act_start = (vx + (act_w - 74.0) * 0.5).round();
-            let disc_r = Rect::new(act_start, rr.y, 34.0, rr.h);
-            let logoff_r = Rect::new(act_start + 40.0, rr.y, 34.0, rr.h);
-            self.painter.draw_text(
-                "断开",
-                disc_r,
-                FontStyle::Small,
-                TextAlign::Center,
-                &t.text_2,
+            let mut actions = [
+                InlineAction {
+                    label: "断开",
+                    width: 34.0,
+                    danger: false,
+                    enabled: true,
+                    action: Some(UiAction::DisconnectSession(u.session_id)),
+                },
+                InlineAction {
+                    label: "注销",
+                    width: 34.0,
+                    danger: true,
+                    enabled: true,
+                    action: Some(UiAction::RequestLogoffSession(u.session_id)),
+                },
+            ];
+            table::draw_inline_actions(
+                &self.painter,
+                &t,
+                &mut self.hit_regions,
+                vx,
+                act_w,
+                rr,
+                6.0,
+                &mut actions,
             );
-            self.painter.draw_text(
-                "注销",
-                logoff_r,
-                FontStyle::Small,
-                TextAlign::Center,
-                &t.danger,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: disc_r,
-                action: UiAction::DisconnectSession(u.session_id),
-            });
-            self.hit_regions.push(HitRegion {
-                rect: logoff_r,
-                action: UiAction::RequestLogoffSession(u.session_id),
-            });
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{} · S{}", u.username, u.session_id);
             self.rclick_regions.push(RClickRegion {

@@ -3,6 +3,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use crate::components::table::{self, InlineAction, StaticCol};
 use crate::painter::{FontStyle, Rect, TextAlign};
 use crate::*;
 use velt_core::PortProtocol;
@@ -163,55 +164,42 @@ impl VeltUi {
         );
 
         if self.hunter_mode == HunterMode::File {
-            let folder_r = Rect::new(
-                (card_r.x + card_r.w - 14.0 - 88.0).round(),
+            let right_edge = (card_r.x + card_r.w - 14.0).round();
+            let hint_left = seg_r.x + seg_r.w + 10.0;
+            let show_hint = right_edge - 88.0 - 8.0 - 76.0 - 10.0 - hint_left > 120.0;
+            self.draw_page_header_actions(
+                right_edge,
                 (card_r.y + 13.0).round(),
-                88.0,
                 26.0,
-            );
-            let files_r = Rect::new((folder_r.x - 8.0 - 76.0).round(), folder_r.y, 76.0, 26.0);
-            self.draw_outline_btn(files_r, "选择文件", false, false, UiAction::PickHunterFiles);
-            self.draw_outline_btn(
-                folder_r,
-                "选择文件夹",
-                false,
-                false,
-                UiAction::PickHunterFolder,
-            );
-            let hint_w = (files_r.x - (seg_r.x + seg_r.w + 20.0)).max(0.0);
-            if hint_w > 120.0 {
-                self.painter.draw_text(
+                show_hint.then_some((
                     "支持多文件/目录或拖入",
-                    Rect::new(seg_r.x + seg_r.w + 10.0, seg_r.y, hint_w, 28.0),
                     FontStyle::Small,
-                    TextAlign::Right,
-                    &t.text_3,
-                );
-            }
+                    hint_left,
+                    seg_r.y,
+                    28.0,
+                )),
+                &[
+                    ("选择文件夹", 88.0, UiAction::PickHunterFolder),
+                    ("选择文件", 76.0, UiAction::PickHunterFiles),
+                ],
+            );
         } else {
-            let export_r = Rect::new(
-                (card_r.x + card_r.w - 14.0 - 88.0).round(),
+            let right_edge = (card_r.x + card_r.w - 14.0).round();
+            let hint_left = seg_r.x + seg_r.w + 10.0;
+            let show_hint = right_edge - 88.0 - 10.0 - hint_left > 120.0;
+            self.draw_page_header_actions(
+                right_edge,
                 (card_r.y + 13.0).round(),
-                88.0,
                 26.0,
-            );
-            self.draw_outline_btn(
-                export_r,
-                "导出 CSV…",
-                false,
-                false,
-                UiAction::ExportCsv(ActiveTab::Hunter),
-            );
-            let hint_w = (export_r.x - (seg_r.x + seg_r.w + 20.0)).max(0.0);
-            if hint_w > 120.0 {
-                self.painter.draw_text(
+                show_hint.then_some((
                     "支持 :8080 / 8080 / 协议关键字实时过滤",
-                    Rect::new(seg_r.x + seg_r.w + 10.0, seg_r.y, hint_w, 28.0),
                     FontStyle::Small,
-                    TextAlign::Right,
-                    &t.text_3,
-                );
-            }
+                    hint_left,
+                    seg_r.y,
+                    28.0,
+                )),
+                &[("导出 CSV…", 88.0, UiAction::ExportCsv(ActiveTab::Hunter))],
+            );
         }
 
         let row_y = (card_r.y + 48.0).round();
@@ -429,48 +417,42 @@ impl VeltUi {
                 let proc_w = ((hdr.w - pid_w - type_w - act_w) * 0.36).clamp(130.0, 240.0);
                 let path_w = (hdr.w - proc_w - pid_w - type_w - act_w).max(100.0);
 
-                self.painter.draw_text(
-                    "进程",
-                    Rect::new(hdr.x + 12.0, hdr.y, (proc_w - 12.0).max(20.0), hdr.h),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-                let mut cx = hdr.x + proc_w;
-                self.draw_static_col_divider(cx, hdr);
-                self.painter.draw_text(
-                    "PID",
-                    Rect::new(cx, hdr.y, pid_w, hdr.h),
-                    FontStyle::SmallMono,
-                    TextAlign::Center,
-                    &t.text_3,
-                );
-                cx += pid_w;
-                self.draw_static_col_divider(cx, hdr);
-                self.painter.draw_text(
-                    "类型 / 状态",
-                    Rect::new(cx, hdr.y, type_w, hdr.h),
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &t.text_3,
-                );
-                cx += type_w;
-                self.draw_static_col_divider(cx, hdr);
-                self.painter.draw_text(
-                    "完整路径",
-                    Rect::new(cx + 12.0, hdr.y, (path_w - 12.0).max(20.0), hdr.h),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-                cx += path_w;
-                self.draw_static_col_divider(cx, hdr);
-                self.painter.draw_text(
-                    "操作",
-                    Rect::new(cx, hdr.y, act_w, hdr.h),
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &t.text_3,
+                table::draw_static_headers(
+                    &self.painter,
+                    &t,
+                    hdr,
+                    &[
+                        StaticCol {
+                            label: "进程",
+                            width: proc_w,
+                            align: TextAlign::Left,
+                            mono: false,
+                        },
+                        StaticCol {
+                            label: "PID",
+                            width: pid_w,
+                            align: TextAlign::Center,
+                            mono: true,
+                        },
+                        StaticCol {
+                            label: "类型 / 状态",
+                            width: type_w,
+                            align: TextAlign::Center,
+                            mono: false,
+                        },
+                        StaticCol {
+                            label: "完整路径",
+                            width: path_w,
+                            align: TextAlign::Left,
+                            mono: false,
+                        },
+                        StaticCol {
+                            label: "操作",
+                            width: act_w,
+                            align: TextAlign::Center,
+                            mono: false,
+                        },
+                    ],
                 );
 
                 if let Some(err) = &self.hunter_error {
@@ -509,33 +491,27 @@ impl VeltUi {
                     return;
                 }
 
-                let stride = self.row_height() + 1.0;
-                self.list_scroll.content_h = self.hunter_lockers.len() as f32 * stride + 8.0;
-                self.clamp_list_scroll(self.list_scroll.viewport.h, self.list_scroll.content_h);
-                let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
-                let visible_cnt = ((self.list_scroll.viewport.h / stride).ceil() as usize) + 2;
+                let vis = self.begin_virtual_table(body, list_y, self.hunter_lockers.len());
                 let hit_start = self.hit_regions.len();
                 let dbl_start = self.dbl_regions.len();
                 let rclick_start = self.rclick_regions.len();
                 let _clip = self.painter.push_clip(self.list_scroll.viewport);
                 let lockers = std::mem::take(&mut self.hunter_lockers);
 
-                for (idx, row) in lockers.iter().enumerate().skip(first_idx).take(visible_cnt) {
-                    let ry = (list_y + 2.0 + idx as f32 * stride - self.list_scroll.offset).round();
-                    if ry + self.row_height() < list_y || ry > body.y + body.h {
+                for (idx, row) in lockers.iter().enumerate().skip(vis.first).take(vis.count) {
+                    let Some(rr) = vis.row_rect(body, idx) else {
                         continue;
-                    }
-                    let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
-                    let ctx_selected = self.is_context_pid(row.pid);
-                    if ctx_selected {
-                        self.painter.fill_rounded_rect(rr, 8.0, &t.selected);
-                        self.draw_row_accent(rr);
-                    } else if !self.run_modal_open
+                    };
+                    let hovered = !self.run_modal_open
                         && !self.context_menu.open
-                        && rr.contains(self.hover_pos.0, self.hover_pos.1)
-                    {
-                        self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
-                    }
+                        && rr.contains(self.hover_pos.0, self.hover_pos.1);
+                    table::draw_row_shell(
+                        &self.painter,
+                        &t,
+                        rr,
+                        self.is_context_pid(row.pid),
+                        hovered,
+                    );
 
                     let vx = rr.x + 10.0;
                     self.draw_process_icon(
@@ -595,33 +571,33 @@ impl VeltUi {
                     );
                     rx += path_w;
 
-                    let act_start = (rx + (act_w - 118.0) * 0.5).round();
-                    let detail_r = Rect::new(act_start, rr.y, 56.0, rr.h);
-                    let kill_r = Rect::new(act_start + 62.0, rr.y, 56.0, rr.h);
-                    self.painter.draw_text(
-                        "查看详情",
-                        detail_r,
-                        FontStyle::Small,
-                        TextAlign::Center,
-                        &t.text_2,
+                    let mut actions = [
+                        InlineAction {
+                            label: "查看详情",
+                            width: 56.0,
+                            danger: false,
+                            enabled: true,
+                            action: Some(UiAction::OpenProInspectorPid(row.pid)),
+                        },
+                        InlineAction {
+                            label: "结束任务",
+                            width: 56.0,
+                            danger: true,
+                            enabled: row.pid > 4,
+                            action: (row.pid > 4)
+                                .then_some(UiAction::EndProcessPid(row.pid, row.create_time)),
+                        },
+                    ];
+                    table::draw_inline_actions(
+                        &self.painter,
+                        &t,
+                        &mut self.hit_regions,
+                        rx,
+                        act_w,
+                        rr,
+                        6.0,
+                        &mut actions,
                     );
-                    self.painter.draw_text(
-                        "结束任务",
-                        kill_r,
-                        FontStyle::Small,
-                        TextAlign::Center,
-                        &if row.pid > 4 { t.danger } else { t.text_3 },
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: detail_r,
-                        action: UiAction::OpenProInspectorPid(row.pid),
-                    });
-                    if row.pid > 4 {
-                        self.hit_regions.push(HitRegion {
-                            rect: kill_r,
-                            action: UiAction::EndProcessPid(row.pid, row.create_time),
-                        });
-                    }
                     self.dbl_regions.push(DoubleClickRegion {
                         rect: rr,
                         action: DoubleClickAction::OpenProInspector(row.pid),
@@ -763,11 +739,7 @@ impl VeltUi {
                     return;
                 }
 
-                let stride = self.row_height() + 1.0;
-                self.list_scroll.content_h = port_items.len() as f32 * stride + 8.0;
-                self.clamp_list_scroll(self.list_scroll.viewport.h, self.list_scroll.content_h);
-                let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
-                let visible_cnt = ((self.list_scroll.viewport.h / stride).ceil() as usize) + 2;
+                let vis = self.begin_virtual_table(body, list_y, port_items.len());
                 let hit_start = self.hit_regions.len();
                 let dbl_start = self.dbl_regions.len();
                 let rclick_start = self.rclick_regions.len();
@@ -783,14 +755,12 @@ impl VeltUi {
                     } else {
                         None
                     };
-                    if idx < first_idx || idx >= first_idx + visible_cnt {
+                    if idx < vis.first || idx >= vis.first + vis.count {
                         continue;
                     }
-                    let ry = (list_y + 2.0 + idx as f32 * stride - self.list_scroll.offset).round();
-                    if ry + self.row_height() < list_y || ry > body.y + body.h {
+                    let Some(rr) = vis.row_rect(body, idx) else {
                         continue;
-                    }
-                    let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
+                    };
 
                     if let PortDisplayItem::GroupHeader {
                         process_name,
@@ -855,16 +825,16 @@ impl VeltUi {
                     let Some(p) = state.latest.as_ref().and_then(|s| s.ports.get(index)) else {
                         continue;
                     };
-                    let ctx_selected = self.is_context_hunter_port(p);
-                    if ctx_selected {
-                        self.painter.fill_rounded_rect(rr, 8.0, &t.selected);
-                        self.draw_row_accent(rr);
-                    } else if !self.run_modal_open
+                    let hovered = !self.run_modal_open
                         && !self.context_menu.open
-                        && rr.contains(self.hover_pos.0, self.hover_pos.1)
-                    {
-                        self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
-                    }
+                        && rr.contains(self.hover_pos.0, self.hover_pos.1);
+                    table::draw_row_shell(
+                        &self.painter,
+                        &t,
+                        rr,
+                        self.is_context_hunter_port(p),
+                        hovered,
+                    );
 
                     let mut vx = rr.x + 10.0;
                     let is_v6 = p.local_addr.contains(':');
@@ -938,35 +908,35 @@ impl VeltUi {
                     );
                     vx += pid_w;
 
-                    let act_start = (vx + (act_w - 118.0) * 0.5).round();
-                    let detail_r = Rect::new(act_start, rr.y, 56.0, rr.h);
-                    let release_r = Rect::new(act_start + 62.0, rr.y, 56.0, rr.h);
-                    self.painter.draw_text(
-                        "查看详情",
-                        detail_r,
-                        FontStyle::Small,
-                        TextAlign::Center,
-                        &t.text_2,
+                    let mut actions = [
+                        InlineAction {
+                            label: "查看详情",
+                            width: 56.0,
+                            danger: false,
+                            enabled: true,
+                            action: Some(UiAction::OpenProInspectorPid(p.pid)),
+                        },
+                        InlineAction {
+                            label: "释放端口",
+                            width: 56.0,
+                            danger: true,
+                            enabled: p.pid > 4,
+                            action: (p.pid > 4)
+                                .then_some(create_time)
+                                .flatten()
+                                .map(|created| UiAction::KillPortPid(p.pid, created)),
+                        },
+                    ];
+                    table::draw_inline_actions(
+                        &self.painter,
+                        &t,
+                        &mut self.hit_regions,
+                        vx,
+                        act_w,
+                        rr,
+                        6.0,
+                        &mut actions,
                     );
-                    self.painter.draw_text(
-                        "释放端口",
-                        release_r,
-                        FontStyle::Small,
-                        TextAlign::Center,
-                        &if p.pid > 4 { t.danger } else { t.text_3 },
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: detail_r,
-                        action: UiAction::OpenProInspectorPid(p.pid),
-                    });
-                    if p.pid > 4
-                        && let Some(created) = create_time
-                    {
-                        self.hit_regions.push(HitRegion {
-                            rect: release_r,
-                            action: UiAction::KillPortPid(p.pid, created),
-                        });
-                    }
                     self.dbl_regions.push(DoubleClickRegion {
                         rect: rr,
                         action: DoubleClickAction::OpenProInspector(p.pid),

@@ -3,6 +3,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use crate::components::table;
 use crate::painter::{FontStyle, Rect, TextAlign};
 use crate::*;
 use velt_core::StartupSource;
@@ -21,31 +22,25 @@ impl VeltUi {
             "统一管理注册表 Run 与启动目录（非破坏性开关）",
             "",
         );
-        let add_btn = Rect::new(r.x + r.w - 126.0, r.y + 13.0, 104.0, 28.0);
-        let export_btn = Rect::new(add_btn.x - 96.0, r.y + 13.0, 88.0, 28.0);
-        self.painter.draw_text(
-            format_text(
-                &mut label_buf,
-                format_args!("{enabled_cnt} / {} 已启用", startups.len()),
-            ),
-            Rect::new(export_btn.x - 132.0, r.y + 18.0, 120.0, 20.0),
-            FontStyle::SmallMono,
-            TextAlign::Right,
-            &t.text_3,
+        let summary_txt = format_text(
+            &mut label_buf,
+            format_args!("{enabled_cnt} / {} 已启用", startups.len()),
         );
-        self.draw_outline_btn(
-            export_btn,
-            "导出 CSV…",
-            false,
-            false,
-            UiAction::ExportCsv(ActiveTab::Startup),
-        );
-        self.draw_outline_btn(
-            add_btn,
-            "+ 添加启动项",
-            false,
-            false,
-            UiAction::AddStartupItem,
+        self.draw_page_header_actions(
+            r.x + r.w - 22.0,
+            r.y + 13.0,
+            28.0,
+            Some((
+                summary_txt,
+                FontStyle::SmallMono,
+                r.x + r.w - 126.0 - 96.0 - 132.0,
+                r.y + 18.0,
+                20.0,
+            )),
+            &[
+                ("+ 添加启动项", 104.0, UiAction::AddStartupItem),
+                ("导出 CSV…", 88.0, UiAction::ExportCsv(ActiveTab::Startup)),
+            ],
         );
 
         let hdr = Rect::new(
@@ -108,13 +103,7 @@ impl VeltUi {
             &t.text_3,
         );
 
-        let list_y = body.y + COLHDR_H;
-        self.list_scroll.viewport = Rect::new(body.x, list_y, body.w, (body.h - COLHDR_H).max(1.0));
-        let stride = self.row_height() + 1.0;
-        self.list_scroll.content_h = startups.len() as f32 * stride + 8.0;
-        self.clamp_list_scroll(self.list_scroll.viewport.h, self.list_scroll.content_h);
-        let first_idx = (self.list_scroll.offset / stride).floor().max(0.0) as usize;
-        let visible_cnt = ((self.list_scroll.viewport.h / stride).ceil() as usize) + 2;
+        let vis = self.begin_virtual_table(body, body.y + COLHDR_H, startups.len());
         let hit_start = self.hit_regions.len();
         let dbl_start = self.dbl_regions.len();
         let rclick_start = self.rclick_regions.len();
@@ -123,24 +112,22 @@ impl VeltUi {
         for (idx, item) in startups
             .iter()
             .enumerate()
-            .take((first_idx + visible_cnt).min(startups.len()))
-            .skip(first_idx)
+            .take((vis.first + vis.count).min(startups.len()))
+            .skip(vis.first)
         {
-            let ry = (list_y + 2.0 + idx as f32 * stride - self.list_scroll.offset).round();
-            if ry + self.row_height() < list_y || ry > body.y + body.h {
+            let Some(rr) = vis.row_rect(body, idx) else {
                 continue;
-            }
-            let rr = Rect::new(body.x + 10.0, ry, body.w - 22.0, self.row_height());
-            let ctx_selected = self.is_context_startup(&item.id);
-            if ctx_selected {
-                self.painter.fill_rounded_rect(rr, 8.0, &t.selected);
-                self.draw_row_accent(rr);
-            } else if !self.run_modal_open
+            };
+            let hovered = !self.run_modal_open
                 && !self.context_menu.open
-                && rr.contains(self.hover_pos.0, self.hover_pos.1)
-            {
-                self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
-            }
+                && rr.contains(self.hover_pos.0, self.hover_pos.1);
+            table::draw_row_shell(
+                &self.painter,
+                &t,
+                rr,
+                self.is_context_startup(&item.id),
+                hovered,
+            );
             let exe = exes.get(idx).map_or("", String::as_str);
             self.draw_process_icon(exe, Rect::new(rr.x + 10.0, rr.y + 9.0, 18.0, 18.0));
             self.painter.draw_text(

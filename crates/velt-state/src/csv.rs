@@ -56,11 +56,15 @@ fn push_csv_row(out: &mut String, fields: &[&str]) {
 }
 
 fn format_bytes_mb(bytes: u64) -> String {
-    format!("{:.1} MB", Fixed::new(bytes as f64 / (1024.0 * 1024.0)))
+    let mut s = String::with_capacity(16);
+    velt_core::write_bytes_mb(&mut s, bytes);
+    s
 }
 
 fn format_rate_mb_s(bps: u64) -> String {
-    format!("{:.2} MB/s", Fixed::new(bps as f64 / (1024.0 * 1024.0)))
+    let mut s = String::with_capacity(16);
+    velt_core::write_rate_mb_s(&mut s, bps);
+    s
 }
 
 pub fn format_process_row_detail(row: &ProcessRow) -> String {

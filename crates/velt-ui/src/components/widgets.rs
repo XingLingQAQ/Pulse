@@ -691,6 +691,76 @@ pub(crate) fn draw_stat_tiles(
     }
 }
 
+pub(crate) struct UnderlineTabItem<'a> {
+    pub label: &'a str,
+    pub width: f32,
+    pub active: bool,
+    pub action: Option<UiAction>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnderlineTabsStyle {
+    pub gap: f32,
+    pub hover_radius: f32,
+    pub active_font: FontStyle,
+    pub inactive_font: FontStyle,
+    pub hover_brighten: bool,
+    pub inactive_muted: bool,
+}
+
+/// Draws a horizontal strip of underline-style tabs and registers hit regions.
+/// Returns the `(x, w)` of the active tab if present.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn draw_underline_tabs(
+    painter: &Painter,
+    theme: &Theme,
+    hover_pos: (f32, f32),
+    allow_hover: bool,
+    hit_regions: &mut Vec<HitRegion>,
+    x0: f32,
+    y: f32,
+    h: f32,
+    style: UnderlineTabsStyle,
+    items: &mut [UnderlineTabItem<'_>],
+) -> Option<(f32, f32)> {
+    let mut x = x0;
+    let mut active_span = None;
+    for item in items.iter_mut() {
+        let tr = Rect::new(x, y, item.width, h);
+        let hovered = allow_hover && tr.contains(hover_pos.0, hover_pos.1);
+        if style.hover_radius > 0.0 && hovered {
+            painter.fill_rounded_rect(tr, style.hover_radius, &theme.hover);
+        }
+        let color = if item.active || (style.hover_brighten && hovered) {
+            &theme.text_1
+        } else if style.inactive_muted {
+            &theme.text_3
+        } else {
+            &theme.text_2
+        };
+        painter.draw_text(
+            item.label,
+            tr,
+            if item.active {
+                style.active_font
+            } else {
+                style.inactive_font
+            },
+            TextAlign::Center,
+            color,
+        );
+        if item.active {
+            active_span = Some((tr.x, tr.w));
+        }
+        if let Some(action) = item.action.take() {
+            hit_regions.push(HitRegion { rect: tr, action });
+        }
+        x += item.width + style.gap;
+    }
+    active_span
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn draw_outline_btn(

@@ -2101,6 +2101,69 @@ impl VeltUi {
             .fill_rounded_rect(rr, 6.0, &self.theme.accent_soft);
     }
 
+    #[inline(never)]
+    pub(crate) fn begin_virtual_table(
+        &mut self,
+        body: Rect,
+        list_y: f32,
+        total_rows: usize,
+    ) -> components::table::VisibleRows {
+        let row_h = self.row_height();
+        let stride = row_h + 1.0;
+        let viewport = Rect::new(body.x, list_y, body.w, (body.y + body.h - list_y).max(1.0));
+        self.list_scroll.viewport = viewport;
+        self.list_scroll.content_h = total_rows as f32 * stride + 8.0;
+        self.clamp_list_scroll(viewport.h, self.list_scroll.content_h);
+        components::table::VisibleRows::from_scroll(
+            viewport,
+            body.y + body.h,
+            row_h,
+            self.list_scroll.offset,
+        )
+    }
+
+    /// Draws right-aligned action buttons and an optional trailing summary/hint label
+    /// to their left (shared across Startup, Services, and Hunter header bars).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(crate) fn draw_page_header_actions(
+        &mut self,
+        right_edge_x: f32,
+        btn_y: f32,
+        btn_h: f32,
+        summary: Option<(&str, FontStyle, f32, f32, f32)>,
+        buttons: &[(&str, f32, UiAction)],
+    ) {
+        let mut right = right_edge_x;
+        for (idx, (label, width, action)) in buttons.iter().enumerate() {
+            let x = if idx == 0 {
+                (right - *width).round()
+            } else {
+                (right - 8.0 - *width).round()
+            };
+            self.draw_outline_btn(
+                Rect::new(x, btn_y, *width, btn_h),
+                label,
+                false,
+                false,
+                action.clone(),
+            );
+            right = x;
+        }
+        if let Some((text, font, min_left_x, text_y, text_h)) = summary {
+            let avail_w = (right - 12.0 - min_left_x).max(0.0);
+            if avail_w > 0.0 {
+                self.painter.draw_text(
+                    text,
+                    Rect::new(min_left_x, text_y, avail_w, text_h),
+                    font,
+                    TextAlign::Right,
+                    &self.theme.text_3,
+                );
+            }
+        }
+    }
+
     pub fn reset_scroll(&mut self) {
         self.list_scroll.offset = 0.0;
         self.list_scroll.target = 0.0;
@@ -6628,16 +6691,7 @@ pub(crate) fn format_mem_unit_into(buf: &mut String, bytes: u64, unit: ByteUnit)
 }
 
 pub(crate) fn write_mem_unit(buf: &mut String, bytes: u64, unit: ByteUnit) {
-    let base = unit.base();
-    let units = unit.size_units();
-    let mb = bytes as f64 / (base * base);
-    if mb >= base {
-        let _ = write!(buf, "{:.2} {}", Fixed::new(mb / base), units[3]);
-    } else if mb >= 50.0 {
-        let _ = write!(buf, "{mb:.0} {}", units[2], mb = Fixed::new(mb));
-    } else {
-        let _ = write!(buf, "{mb:.1} {}", units[2], mb = Fixed::new(mb));
-    }
+    velt_core::write_mem_unit(buf, bytes, unit);
 }
 
 pub(crate) fn format_mem_unit(bytes: u64, unit: ByteUnit) -> String {
@@ -6659,32 +6713,7 @@ pub(crate) fn format_rate_unit(bps: u64, unit: ByteUnit) -> String {
 }
 
 pub(crate) fn write_rate_unit(buf: &mut String, bps: u64, unit: ByteUnit) {
-    let base = unit.base() as u64;
-    let units = unit.rate_units();
-    if bps >= base * base * base {
-        let _ = write!(
-            buf,
-            "{:.2} {}",
-            Fixed::new(bps as f64 / (unit.base() * unit.base() * unit.base())),
-            units[3]
-        );
-    } else if bps >= base * base {
-        let _ = write!(
-            buf,
-            "{:.2} {}",
-            Fixed::new(bps as f64 / (unit.base() * unit.base())),
-            units[2]
-        );
-    } else if bps >= base {
-        let _ = write!(
-            buf,
-            "{:.0} {}",
-            Fixed::new(bps as f64 / unit.base()),
-            units[1]
-        );
-    } else {
-        let _ = write!(buf, "{bps} {}", units[0]);
-    }
+    velt_core::write_rate_unit(buf, bps, unit);
 }
 
 pub(crate) fn format_rate_mbps_into(
@@ -6732,20 +6761,6 @@ pub(crate) fn format_link_speed(bps: u64) -> String {
     buf
 }
 
-pub(crate) fn write_net_rate(buf: &mut String, bps: u64) {
-    if bps >= 1024 * 1024 {
-        let _ = write!(
-            buf,
-            "{:.2} MB/s",
-            Fixed::new(bps as f64 / (1024.0 * 1024.0))
-        );
-    } else if bps >= 1024 {
-        let _ = write!(buf, "{:.0} KB/s", Fixed::new(bps as f64 / 1024.0));
-    } else {
-        let _ = write!(buf, "{bps} B/s");
-    }
-}
-
 pub(crate) fn network_chart_max(peak_mb_per_sec: f32) -> f32 {
     (peak_mb_per_sec * 1.2).max(0.5)
 }
@@ -6754,9 +6769,9 @@ pub(crate) fn format_net_pair_into(buf: &mut String, rx_bps: u64, tx_bps: u64) -
     buf.clear();
     buf.push('↓');
     buf.push(' ');
-    write_net_rate(buf, rx_bps);
+    write_rate_unit(buf, rx_bps, ByteUnit::Legacy);
     buf.push_str("  ↑ ");
-    write_net_rate(buf, tx_bps);
+    write_rate_unit(buf, tx_bps, ByteUnit::Legacy);
     buf
 }
 

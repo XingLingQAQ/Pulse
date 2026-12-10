@@ -36,7 +36,10 @@ mod updater;
 mod wait_chain;
 mod window_ops;
 
-pub use fixed::Fixed;
+pub use fixed::{
+    Fixed, write_bytes_mb, write_bytes_unit, write_compact_rate, write_mem_unit, write_rate_mb_s,
+    write_rate_unit,
+};
 pub use history::{
     HISTORY_RETENTION_SECS, HISTORY_SAMPLE_SECS, HistoryPoint, HistoryStore, HistorySummary,
     ONE_DAY_SECS, SEVEN_DAYS_SECS, TopProcessStat, format_filetime_local, format_process_uptime,

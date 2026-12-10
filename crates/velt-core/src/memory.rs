@@ -1,6 +1,5 @@
 //! System memory accounting, cleanup operations, and cleanup history.
 
-use crate::Fixed;
 use std::ffi::c_void;
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -435,20 +434,7 @@ pub fn format_freed_bytes(bytes: u64) -> String {
 
 /// Appends a memory size without allocating an intermediate string.
 pub fn write_freed_bytes(out: &mut String, bytes: u64) {
-    use std::fmt::Write;
-    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const MB: f64 = 1024.0 * 1024.0;
-    const KB: f64 = 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        let _ = write!(out, "{:.2} GB", Fixed::new(b / GB));
-    } else if b >= MB {
-        let _ = write!(out, "{:.0} MB", Fixed::new(b / MB));
-    } else if b >= KB {
-        let _ = write!(out, "{:.0} KB", Fixed::new(b / KB));
-    } else {
-        let _ = write!(out, "{bytes} B");
-    }
+    crate::write_bytes_unit(out, bytes, crate::ByteUnit::Legacy);
 }
 
 pub fn clean_system_memory(mode: MemoryCleanMode) -> MemoryCleanReport {
