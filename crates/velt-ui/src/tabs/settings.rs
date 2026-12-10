@@ -324,8 +324,60 @@ impl VeltUi {
             UiAction::ToggleTrimOnTrayHide,
         );
         page.y += GROUP_GAP;
+        self.settings_heading(page, "快捷键");
+        self.draw_memory_hotkey_setting(page);
+        page.y += GROUP_GAP;
         self.settings_heading(page, "登录后启动");
         self.draw_autostart_setting(page, false);
+    }
+
+    #[inline(never)]
+    fn draw_memory_hotkey_setting(&mut self, page: &mut Rect) {
+        let mut text = std::mem::take(&mut self.fmt_buf);
+        text.clear();
+        if self.hotkey_recording {
+            text.push_str("请按组合键");
+        } else if let Some(hotkey) = self.memory_clean_hotkey {
+            let _ = write!(text, "{hotkey}");
+        } else {
+            text.push_str("点击设置");
+        }
+        let row = self.settings_card(page, 114.0);
+        self.painter.draw_text(
+            "内存清理全局快捷键",
+            Rect::new(row.x + 16.0, row.y + 10.0, row.w - 32.0, 18.0),
+            FontStyle::BodyMedium,
+            TextAlign::Left,
+            &self.theme.text_1,
+        );
+        let desc = self.hotkey_error.unwrap_or(if self.hotkey_recording {
+            "按 Esc 取消；支持字母、数字和 F1–F12"
+        } else {
+            "在后台也可清理，使用内存清理页勾选的项目"
+        });
+        self.painter.draw_text(
+            desc,
+            Rect::new(row.x + 16.0, row.y + 32.0, row.w - 32.0, 28.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &self.theme.text_2,
+        );
+        let button_w = (row.w - 120.0).min(240.0);
+        self.draw_outline_btn(
+            Rect::new(row.x + 16.0, row.y + 72.0, button_w, 28.0),
+            &text,
+            self.hotkey_recording,
+            false,
+            UiAction::RecordMemoryHotkey,
+        );
+        self.draw_outline_btn(
+            Rect::new(row.x + 28.0 + button_w, row.y + 72.0, 64.0, 28.0),
+            "清除",
+            false,
+            false,
+            UiAction::ClearMemoryHotkey,
+        );
+        self.fmt_buf = text;
     }
 
     #[inline(never)]

@@ -90,6 +90,58 @@ fn assert_warmed_no_alloc(mut paint: impl FnMut()) {
 }
 
 #[test]
+fn hotkey_recording_and_settings_frames_do_not_allocate() -> Result<(), Box<dyn std::error::Error>>
+{
+    with_render_window(720, 480, |hwnd| {
+        let mut ui = VeltUi::new(96)?;
+        ui.set_render_preference(RenderPreference::Software);
+        ui.resize(720, 480, 96);
+        let state = AppState::new();
+        for theme in [Theme::light(), Theme::dark()] {
+            ui.theme = theme;
+            for hotkey in [None, velt_core::HotkeyConfig::new(15, 0x7B)] {
+                ui.memory_clean_hotkey = hotkey;
+                ui.set_active_tab(ActiveTab::Settings);
+                ui.paint(hwnd, &state);
+                ui.list_scroll.offset = ui.list_scroll.max_scroll();
+                ui.list_scroll.target = ui.list_scroll.offset;
+                assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                assert!(
+                    ui.hit_regions
+                        .iter()
+                        .any(|r| r.action == UiAction::RecordMemoryHotkey)
+                );
+                assert!(
+                    ui.hit_regions
+                        .iter()
+                        .any(|r| r.action == UiAction::ClearMemoryHotkey)
+                );
+                ui.begin_hotkey_recording();
+                assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                assert!(ui.record_hotkey(0x4D, 0).is_none());
+                assert!(ui.hotkey_recording && ui.hotkey_error.is_some());
+                assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                assert!(ui.record_hotkey(0x10, 4).is_none());
+                assert!(ui.hotkey_recording);
+                assert_eq!(
+                    ui.record_hotkey(0x4D, 3),
+                    velt_core::HotkeyConfig::new(3, 0x4D)
+                );
+                assert!(!ui.hotkey_recording);
+                assert_eq!(ui.memory_clean_hotkey, hotkey);
+                ui.begin_hotkey_recording();
+                assert!(ui.record_hotkey(0x1B, 0).is_none());
+                assert!(!ui.hotkey_recording);
+                assert_eq!(ui.memory_clean_hotkey, hotkey);
+                ui.set_active_tab(ActiveTab::MemoryCleaner);
+                assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn settings_pages_reflow_and_scroll_without_allocating_or_overlapping()
 -> Result<(), Box<dyn std::error::Error>> {
     for (width, height, dpi) in [(720, 480, 96), (992, 624, 144), (1240, 780, 192)] {

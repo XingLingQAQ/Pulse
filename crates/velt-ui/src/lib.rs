@@ -332,6 +332,8 @@ pub enum UiAction {
     SetSampleInterval(u64),
     SetCloseBehavior(CloseBehavior),
     ToggleEscClosesWindow,
+    RecordMemoryHotkey,
+    ClearMemoryHotkey,
     CloseModalCancel,
     CloseModalToggleRemember,
     CloseModalMinimizeToTray,
@@ -814,6 +816,9 @@ pub struct VeltUi {
     pub is_elevated: bool,
     pub close_behavior: CloseBehavior,
     pub esc_closes_window: bool,
+    pub memory_clean_hotkey: Option<velt_core::HotkeyConfig>,
+    pub hotkey_recording: bool,
+    pub hotkey_error: Option<&'static str>,
     pub floating_pill_enabled: bool,
     pub floating_pill_style: u8,
     pub floating_pill_opacity: u8,
@@ -1187,6 +1192,9 @@ impl VeltUi {
             is_elevated: false,
             close_behavior: CloseBehavior::Ask,
             esc_closes_window: true,
+            memory_clean_hotkey: None,
+            hotkey_recording: false,
+            hotkey_error: None,
             floating_pill_enabled: false,
             floating_pill_style: 0,
             floating_pill_opacity: 100,
@@ -1419,6 +1427,7 @@ impl VeltUi {
         }
         self.set_perf_compact(false);
         self.active_tab = tab;
+        self.hotkey_recording = false;
         self.page_generation = self.page_generation.wrapping_add(1);
         self.clear_text_focus();
         self.col_menu_open = false;
@@ -1446,6 +1455,35 @@ impl VeltUi {
         self.layout_cache_key = None;
         self.hit_regions.clear();
         self.dbl_regions.clear();
+    }
+
+    pub fn begin_hotkey_recording(&mut self) {
+        self.clear_text_focus();
+        self.hotkey_recording = true;
+        self.hotkey_error = None;
+    }
+
+    /// Consumes recorder keys; only a valid chord finishes recording.
+    pub fn record_hotkey(&mut self, vk: u16, modifiers: u8) -> Option<velt_core::HotkeyConfig> {
+        if !self.hotkey_recording {
+            return None;
+        }
+        if vk == 0x1B {
+            self.hotkey_recording = false;
+            self.hotkey_error = None;
+            return None;
+        }
+        if matches!(vk, 0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5) {
+            return None;
+        }
+        let hotkey = velt_core::HotkeyConfig::new(modifiers, vk);
+        if hotkey.is_some() {
+            self.hotkey_recording = false;
+            self.hotkey_error = None;
+        } else {
+            self.hotkey_error = Some("请同时按 Ctrl、Alt、Shift 或 Win");
+        }
+        hotkey
     }
 
     pub fn clear_text_focus(&mut self) {
@@ -1989,6 +2027,7 @@ impl VeltUi {
     }
 
     pub fn set_settings_category(&mut self, idx: usize) {
+        self.hotkey_recording = false;
         self.settings_category = idx.min(tabs::settings::SETTINGS_CATEGORIES.len() - 1);
         self.clear_text_focus();
         self.settings_reveal_rules = false;

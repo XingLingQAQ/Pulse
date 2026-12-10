@@ -893,6 +893,7 @@ struct VeltApp {
     caret_timer_on: bool,
     post_first_paint_pending: bool,
     window_spy_active: bool,
+    registered_memory_hotkey: Option<velt_core::HotkeyConfig>,
     takeover_pid: Option<u32>,
     data_dir: Option<std::path::PathBuf>,
     initial_tab: Option<u8>,
@@ -1336,6 +1337,7 @@ impl VeltApp {
             caret_timer_on: false,
             post_first_paint_pending: true,
             window_spy_active: false,
+            registered_memory_hotkey: None,
             takeover_pid,
             data_dir: data_dir.map(std::path::Path::to_owned),
             initial_tab,
@@ -1459,6 +1461,12 @@ impl VeltApp {
     }
 
     fn run_task(&mut self, task: impl FnOnce() -> String + Send + 'static) {
+        self.run_boxed_task(Box::new(task));
+    }
+
+    // Share the completion adapter instead of specializing it for every action.
+    #[inline(never)]
+    fn run_boxed_task(&mut self, task: Box<dyn FnOnce() -> String + Send>) {
         let slot = self.pending_toast.clone();
         let hwnd = self.hwnd.map_or(0, |h| h.0 as isize);
         std::thread::spawn(Box::new(move || {
@@ -1507,6 +1515,35 @@ impl VeltApp {
         }
     }
 
+    #[inline(never)]
+    fn configure_memory_hotkey(
+        &mut self,
+        hwnd: HWND,
+        hotkey: Option<velt_core::HotkeyConfig>,
+        save: bool,
+    ) {
+        let previous = self.registered_memory_hotkey;
+        let result = velt_win32::set_memory_clean_hotkey(hwnd, hotkey);
+        self.registered_memory_hotkey = if result.is_ok() {
+            hotkey
+        } else {
+            previous.filter(|old| velt_win32::set_memory_clean_hotkey(hwnd, Some(*old)).is_ok())
+        };
+        let mut shared = self.pill_shared.borrow_mut();
+        if save {
+            shared.settings.memory_clean_hotkey = self.registered_memory_hotkey;
+            shared.save_settings();
+        }
+        if let Some(ui) = &mut self.ui {
+            ui.memory_clean_hotkey = self.registered_memory_hotkey;
+            ui.hotkey_recording = false;
+            ui.hotkey_error = result.err();
+            if let Some(error) = ui.hotkey_error {
+                ui.show_toast(error);
+            }
+        }
+    }
+
     fn run_memory_clean_targets_with_trigger(
         &mut self,
         mode: MemoryCleanMode,
@@ -1524,7 +1561,15 @@ impl VeltApp {
         let queue = self.pending_clean.clone();
         self.run_task(move || {
             let _guard = guard;
-            let report = clean_system_memory_with_targets(mode, targets);
+            let mut report = clean_system_memory_with_targets(mode, targets);
+            if trigger == "快捷键" {
+                report.message.clear();
+                report.message.push_str("已释放 ");
+                velt_core::write_freed_bytes(&mut report.message, report.freed_bytes);
+                if report.elevated_needed {
+                    report.message.push_str("；部分项目需要管理员权限");
+                }
+            }
             let message = report.message.clone();
             if let Ok(mut queue) = queue.lock() {
                 queue.push((trigger, report));
@@ -2263,6 +2308,7 @@ impl WindowHandler for VeltApp {
                 return;
             }
         }
+        self.configure_memory_hotkey(hwnd, settings_copy.memory_clean_hotkey, false);
         self.start_workers(hwnd.0 as isize);
         self.refresh_tab_data();
         self.restart_collector(settings_copy.sample_interval_ms);
@@ -2453,6 +2499,7 @@ impl WindowHandler for VeltApp {
             ui.window_focused = focused;
             if !focused {
                 ui.close_context_menu();
+                ui.hotkey_recording = false;
             }
         }
         if !focused {
@@ -2491,6 +2538,7 @@ impl WindowHandler for VeltApp {
     fn on_mouse_down(&mut self, hwnd: HWND, x: f32, y: f32) {
         if let Some(ui) = &mut self.ui {
             ui.mouse_down = true;
+            ui.hotkey_recording = false;
             if ui.start_scrollbar_drag(x, y) || ui.start_resize_drag(x, y) {
                 set_capture(hwnd);
                 invalidate(hwnd);
@@ -2663,6 +2711,33 @@ impl WindowHandler for VeltApp {
             self.ensure_animating(hwnd);
             invalidate(hwnd);
         }
+    }
+
+    fn on_shortcut_key(&mut self, hwnd: HWND, vk: u16, modifiers: u8) -> bool {
+        let Some(ui) = &mut self.ui else {
+            return false;
+        };
+        if !ui.hotkey_recording {
+            return false;
+        }
+        if let Some(hotkey) = ui.record_hotkey(vk, modifiers) {
+            self.configure_memory_hotkey(hwnd, Some(hotkey), true);
+        }
+        self.ensure_animating(hwnd);
+        invalidate(hwnd);
+        true
+    }
+
+    fn on_memory_clean_hotkey(&mut self, hwnd: HWND, hotkey: velt_core::HotkeyConfig) {
+        if self.registered_memory_hotkey != Some(hotkey) {
+            return;
+        }
+        if self.on_shortcut_key(hwnd, hotkey.key(), hotkey.modifiers()) {
+            return;
+        }
+        let targets = self.pill_shared.borrow().settings.mem_clean_targets;
+        self.run_memory_clean_targets_with_trigger(MemoryCleanMode::Gentle, targets, "快捷键");
+        self.ensure_animating(hwnd);
     }
 
     #[inline(never)]
@@ -3250,6 +3325,9 @@ impl WindowHandler for VeltApp {
     }
 
     fn on_char(&mut self, hwnd: HWND, ch: char) {
+        if self.ui.as_ref().is_some_and(|ui| ui.hotkey_recording) {
+            return;
+        }
         if ch.is_control() && ch != '\u{8}' {
             return;
         }
@@ -3408,6 +3486,11 @@ impl WindowHandler for VeltApp {
             .unwrap_or_default();
         for (trigger, report) in clean_reports {
             self.record_memory_clean(trigger, &report);
+            // SAFETY: hwnd is the live main window; these queries do not change visibility.
+            let visible = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+            if trigger == "快捷键" && !visible {
+                velt_win32::show_tray_notification(hwnd, &report.message);
+            }
             if trigger == "浮窗"
                 && let Some(ui) = &mut self.ui
             {
@@ -4978,6 +5061,16 @@ mod tests {
             actions::dispatch(&mut app, hwnd, &UiAction::WinClose);
             assert!(pending_close());
         }
+        app.ui.as_mut().unwrap().drawer_open = true;
+        actions::dispatch(&mut app, hwnd, &UiAction::RecordMemoryHotkey);
+        assert!(app.on_shortcut_key(hwnd, 0x1B, 0));
+        assert!(!app.ui.as_ref().unwrap().hotkey_recording);
+        assert!(app.ui.as_ref().unwrap().drawer_open);
+        assert!(!pending_close());
+        app.ui.as_mut().unwrap().begin_hotkey_recording();
+        app.on_focus_changed(hwnd, false);
+        assert!(!app.ui.as_ref().unwrap().hotkey_recording);
+        app.ui.as_mut().unwrap().drawer_open = false;
         for behavior in [
             CloseBehavior::Ask,
             CloseBehavior::MinimizeToTray,

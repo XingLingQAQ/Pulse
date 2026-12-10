@@ -291,6 +291,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             app.restart_collector(ms);
         }
+        UiAction::RecordMemoryHotkey => {
+            if let Some(ui) = &mut app.ui {
+                ui.begin_hotkey_recording();
+            }
+        }
+        UiAction::ClearMemoryHotkey => app.configure_memory_hotkey(hwnd, None, true),
         UiAction::ToggleEscClosesWindow => {
             let mut st = app.pill_shared.borrow_mut();
             st.settings.esc_closes_window = !st.settings.esc_closes_window;

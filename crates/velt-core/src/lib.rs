@@ -11,6 +11,7 @@ mod file_ops;
 mod fixed;
 mod gpu;
 mod history;
+mod hotkey;
 mod icon;
 mod ifeo;
 mod lock;
@@ -42,6 +43,7 @@ pub use history::{
     format_unix_local, format_unix_local_into, local_utc_offset_secs, now_unix_secs,
     round_history_percent, summarize_history, top5_from_processes,
 };
+pub use hotkey::HotkeyConfig;
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{
     is_elevated, is_taskmgr_replaced, set_taskmgr_replacement, sync_taskmgr_replacement_if_needed,

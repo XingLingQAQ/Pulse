@@ -10,11 +10,15 @@ impl VeltUi {
     pub(crate) fn draw_memory_cleaner_tab(&mut self, r: Rect, _state: &AppState) {
         let t = self.theme;
         let mut text = std::mem::take(&mut self.fmt_buf);
+        text.clear();
+        if let Some(hotkey) = self.memory_clean_hotkey {
+            let _ = write!(text, "快捷键 {hotkey}");
+        }
         let body = self.draw_page_header(
             r,
             "内存清理",
             "查看内存分布、选择清理项目并设置自动清理",
-            "",
+            &text,
         );
         self.list_scroll.viewport = body;
         let log_rows = self.mem_clean_logs.len().max(1);

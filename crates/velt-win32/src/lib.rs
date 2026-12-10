@@ -1,6 +1,9 @@
 //! Win32 windowing shell for Velt: borderless rounded main window, Per-Monitor V2 DPI,
 //! Chinese IME candidate positioning, floating pill window, popup menus, and tray lifecycle.
 
+mod hotkey;
+pub use hotkey::set_memory_clean_hotkey;
+use hotkey::{MEMORY_CLEAN_HOTKEY_ID, key_modifiers};
 mod pill;
 mod popup_menu;
 pub use pill::{
@@ -11,7 +14,7 @@ pub use pill::{
     sync_pill_exact_rect, toggle_main_window_visibility,
 };
 pub use popup_menu::{PopupMenuHandler, show_popup_menu};
-use velt_core::Fixed;
+use velt_core::{Fixed, HotkeyConfig};
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -65,8 +68,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
-    FileOpenDialog, HDROP, IFileOpenDialog, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH, Shell_NotifyIconW, ShellExecuteW,
+    FileOpenDialog, HDROP, IFileOpenDialog, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+    NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH,
+    Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -86,11 +90,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW,
-    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON,
+    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -194,6 +199,11 @@ pub trait WindowHandler: 'static {
     fn on_mouse_wheel(&mut self, hwnd: HWND, x: f32, y: f32, delta: f32);
     fn on_capture_lost(&mut self, _hwnd: HWND) {}
     fn on_focus_changed(&mut self, _hwnd: HWND, _focused: bool) {}
+    /// Returns true while shortcut recording owns keyboard input.
+    fn on_shortcut_key(&mut self, _hwnd: HWND, _vk: u16, _modifiers: u8) -> bool {
+        false
+    }
+    fn on_memory_clean_hotkey(&mut self, _hwnd: HWND, _hotkey: HotkeyConfig) {}
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool);
     fn on_key_up(&mut self, _hwnd: HWND, _vk: u16, _ctrl: bool) {}
     fn on_char(&mut self, hwnd: HWND, ch: char);
@@ -470,6 +480,7 @@ struct WindowState<H: WindowHandler> {
     deferred_activate: Cell<bool>,
     deferred_hidden: Cell<Option<bool>>,
     deferred_close: Cell<bool>,
+    deferred_hotkey: Cell<Option<HotkeyConfig>>,
 }
 
 impl<H: WindowHandler> WindowState<H> {
@@ -523,6 +534,11 @@ impl<H: WindowHandler> WindowState<H> {
             && let Ok(mut handler) = self.handler.try_borrow_mut()
         {
             handler.on_tray_recreated(hwnd);
+        }
+        if let Some(hotkey) = self.deferred_hotkey.take()
+            && let Ok(mut handler) = self.handler.try_borrow_mut()
+        {
+            handler.on_memory_clean_hotkey(hwnd, hotkey);
         }
         if self.deferred_snapshot.replace(false)
             && let Ok(mut handler) = self.handler.try_borrow_mut()
@@ -588,6 +604,28 @@ pub fn invalidate(hwnd: HWND) {
     // SAFETY: InvalidateRect marks the client area dirty without erasing background.
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Quiet tray feedback without restoring or activating the main window.
+pub fn show_tray_notification(hwnd: HWND, message: &str) {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
+        ..Default::default()
+    };
+    for (dst, src) in data.szInfoTitle.iter_mut().zip("内存清理".encode_utf16()) {
+        *dst = src;
+    }
+    for (dst, src) in data.szInfo[..255].iter_mut().zip(message.encode_utf16()) {
+        *dst = src;
+    }
+    // SAFETY: The initialized structure owns its terminated buffers for the synchronous shell call.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 }
 
@@ -1557,6 +1595,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
 
         let state = Box::new(WindowState {
             handler: RefCell::new(handler),
+            deferred_hotkey: Cell::new(None),
             deferred_size: Cell::new(None),
             min_width: config.min_width,
             min_height: config.min_height,
@@ -2081,12 +2120,28 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             state.with_handler(hwnd, |handler| handler.on_focus_changed(hwnd, false));
             LRESULT(0)
         }
-        WM_KEYDOWN => {
-            // SAFETY: GetKeyState checks current thread keyboard state for Ctrl.
-            let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+        WM_HOTKEY if wparam.0 == MEMORY_CLEAN_HOTKEY_ID as usize => {
+            if let Some(hotkey) =
+                HotkeyConfig::new((lparam.0 & 0xFFFF) as u8, (lparam.0 >> 16) as u16)
+            {
+                state.deferred_hotkey.set(Some(hotkey));
+                state.flush_deferred(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let modifiers = key_modifiers();
+            let mut consumed = false;
             state.with_handler(hwnd, |handler| {
-                handler.on_key_down(hwnd, wparam.0 as u16, ctrl);
+                consumed = handler.on_shortcut_key(hwnd, wparam.0 as u16, modifiers);
+                if !consumed && msg == WM_KEYDOWN {
+                    handler.on_key_down(hwnd, wparam.0 as u16, modifiers & HotkeyConfig::CTRL != 0);
+                }
             });
+            if msg == WM_SYSKEYDOWN && !consumed {
+                // SAFETY: Preserve native Alt shortcuts when no recorder consumes the key.
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
             LRESULT(0)
         }
         WM_KEYUP | WM_SYSKEYUP => {
@@ -2223,6 +2278,7 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = set_memory_clean_hotkey(hwnd, None);
             LAST_TRAY_ICON.with(|last| last.set(None));
             if ANIM_PERIOD_ACTIVE.swap(false, Ordering::Relaxed) {
                 // SAFETY: Balances the matching timeBeginPeriod(1) call when animation timer started.
@@ -2328,6 +2384,7 @@ mod tests {
     fn reentrant_updates_and_forced_close_defer_until_menu_handler_returns()
     -> windows_core::Result<()> {
         struct ReentrantHandler {
+            hotkeys: usize,
             viewport: (u32, u32),
             viewport_dpi: u32,
             tray_recreated: usize,
@@ -2340,6 +2397,12 @@ mod tests {
             fn on_tray_recreated(&mut self, _: HWND) {
                 assert_eq!(LAST_TRAY_ICON.with(Cell::get), None);
                 self.tray_recreated += 1;
+            }
+            fn on_memory_clean_hotkey(&mut self, hwnd: HWND, hotkey: HotkeyConfig) {
+                // SAFETY: The test window remains live during dispatch.
+                assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
+                assert_eq!(hotkey, HotkeyConfig::new(3, 0x4D).unwrap());
+                self.hotkeys += 1;
             }
             fn on_create(&mut self, _hwnd: HWND, _dpi: u32) {}
             fn on_resize(&mut self, _hwnd: HWND, width: u32, height: u32) {
@@ -2404,6 +2467,13 @@ mod tests {
                 // SAFETY: hwnd is a valid test window with WindowState attached in GWLP_USERDATA.
                 unsafe {
                     SendMessageW(hwnd, taskbar_created_message(), None, None);
+                    SendMessageW(
+                        hwnd,
+                        WM_HOTKEY,
+                        Some(WPARAM(MEMORY_CLEAN_HOTKEY_ID as usize)),
+                        Some(LPARAM((0x4D << 16) | 3)),
+                    );
+                    assert_eq!(self.hotkeys, 0);
                     let _ = SendMessageW(hwnd, WM_APP_SNAPSHOT, Some(WPARAM(0)), Some(LPARAM(0)));
                     let _ =
                         SendMessageW(hwnd, WM_TIMER, Some(WPARAM(ANIM_TIMER_ID)), Some(LPARAM(0)));
@@ -2434,7 +2504,9 @@ mod tests {
         };
         let state = Box::new(WindowState {
             deferred_size: Cell::new(None),
+            deferred_hotkey: Cell::new(None),
             handler: RefCell::new(ReentrantHandler {
+                hotkeys: 0,
                 viewport: (0, 0),
                 viewport_dpi: 0,
                 tray_recreated: 0,
@@ -2533,6 +2605,7 @@ mod tests {
             assert_eq!(h.max_concurrent_borrows, 1, "handler was never called");
             assert_eq!(h.snapshots, 1);
             assert_eq!(h.timers, 1);
+            assert_eq!(h.hotkeys, 1);
             drop(h);
             let _ = SendMessageW(hwnd, WM_RBUTTONUP, Some(WPARAM(0)), Some(LPARAM(0)));
             assert_eq!(st.handler.borrow().snapshots, 2);

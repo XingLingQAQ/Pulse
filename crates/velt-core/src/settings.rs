@@ -9,7 +9,7 @@ use windows::Win32::System::Registry::{
 use windows::core::{PCWSTR, w};
 
 use crate::registry::{self, RegistryKey, decode_string, io_error};
-use crate::{CoreError, MemoryCleanTargets};
+use crate::{CoreError, HotkeyConfig, MemoryCleanTargets};
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
@@ -192,6 +192,7 @@ pub struct VeltSettings {
     pub launch_at_startup: bool,
     pub close_behavior: CloseBehavior,
     pub esc_closes_window: bool,
+    pub memory_clean_hotkey: Option<HotkeyConfig>,
     pub always_on_top: bool,
     pub default_tab: u8,
     pub tray_icon_style: TrayIconStyle,
@@ -243,6 +244,7 @@ impl Default for VeltSettings {
             launch_at_startup: false,
             close_behavior: CloseBehavior::Ask,
             esc_closes_window: true,
+            memory_clean_hotkey: None,
             always_on_top: false,
             default_tab: 0,
             tray_icon_style: TrayIconStyle::Sparkline,
@@ -417,7 +419,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
     let ignored_json = serialize_string_array(&s.leak_ignored_processes);
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"pill_click_through\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"esc_closes_window\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": \"{}\",\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {},\n  \"byte_unit\": \"{}\",\n  \"trim_on_tray_hide\": {},\n  \"hardware_acceleration\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"pill_click_through\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"esc_closes_window\": {},\n  \"memory_clean_hotkey\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": \"{}\",\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {},\n  \"byte_unit\": \"{}\",\n  \"trim_on_tray_hide\": {},\n  \"hardware_acceleration\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -445,6 +447,8 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         s.launch_at_startup,
         s.close_behavior.as_str(),
         s.esc_closes_window,
+        s.memory_clean_hotkey
+            .map_or_else(|| "null".to_owned(), |h| h.encode().to_string()),
         s.always_on_top,
         s.default_tab,
         s.tray_icon_style.as_str(),
@@ -598,6 +602,9 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         .map_or(def.pill_click_through, |v| v == "true");
     let launch_at_startup =
         extract_token(content, "launch_at_startup").map_or(def.launch_at_startup, |v| v == "true");
+    let memory_clean_hotkey = extract_token(content, "memory_clean_hotkey")
+        .and_then(|v| v.parse::<u32>().ok())
+        .and_then(HotkeyConfig::decode);
     let esc_closes_window =
         extract_token(content, "esc_closes_window").map_or(def.esc_closes_window, |v| v == "true");
     let close_behavior = extract_token(content, "close_behavior")
@@ -686,6 +693,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         launch_at_startup,
         close_behavior,
         esc_closes_window,
+        memory_clean_hotkey,
         always_on_top,
         default_tab,
         tray_icon_style,
@@ -790,6 +798,22 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_settings_default_and_invalid_values_are_disabled() {
+        for raw in [
+            "{}",
+            r#"{"memory_clean_hotkey": null}"#,
+            r#"{"memory_clean_hotkey": 77}"#,
+            r#"{"memory_clean_hotkey": -1}"#,
+            r#"{"memory_clean_hotkey": 4294967295}"#,
+        ] {
+            assert_eq!(parse_settings(raw).memory_clean_hotkey, None);
+        }
+        let parsed = parse_settings(r#"{"memory_clean_hotkey": 845}"#);
+        assert_eq!(parsed.memory_clean_hotkey, HotkeyConfig::new(3, 0x4D));
+        assert_eq!(parse_settings(&serialize_settings(&parsed)), parsed);
+    }
+
+    #[test]
     fn escape_close_defaults_and_saved_choices() {
         assert!(parse_settings("{}").esc_closes_window);
         for enabled in [false, true] {
@@ -845,6 +869,7 @@ mod tests {
             launch_at_startup: true,
             close_behavior: CloseBehavior::Exit,
             esc_closes_window: false,
+            memory_clean_hotkey: HotkeyConfig::new(3, 0x4D),
             always_on_top: true,
             default_tab: 7,
             tray_icon_style: TrayIconStyle::Number,
@@ -916,6 +941,7 @@ mod tests {
             launch_at_startup: true,
             close_behavior: CloseBehavior::MinimizeToTray,
             esc_closes_window: false,
+            memory_clean_hotkey: HotkeyConfig::new(6, 0x76),
             always_on_top: true,
             default_tab: 7,
             tray_icon_style: TrayIconStyle::Sparkline,
