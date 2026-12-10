@@ -460,6 +460,7 @@ struct WindowState<H: WindowHandler> {
     pending_surrogate: Cell<Option<u16>>,
     icon_pending: Cell<bool>,
     size: Cell<(u32, u32, u32)>,
+    deferred_size: Cell<Option<(u32, u32, u32)>>,
     deferred_tray_recreated: Cell<bool>,
     deferred_snapshot: Cell<bool>,
     deferred_icon_ready: Cell<bool>,
@@ -493,6 +494,16 @@ impl<H: WindowHandler> WindowState<H> {
         if self.deferred_close.replace(false) {
             force_close_window(hwnd);
             return;
+        }
+        if let Some((width, height, dpi)) = self.deferred_size.take()
+            && let Ok(mut handler) = self.handler.try_borrow_mut()
+            && self.size.get() != (width, height, dpi)
+        {
+            if self.size.get().2 != dpi {
+                handler.on_dpi_changed(hwnd, dpi);
+            }
+            self.size.set((width, height, dpi));
+            handler.on_resize(hwnd, width, height);
         }
         if self.deferred_activate.replace(false) {
             restore_from_tray(hwnd);
@@ -645,7 +656,8 @@ pub fn toggle_maximize_window(hwnd: HWND) {
         } else {
             SC_MAXIMIZE
         };
-        let _ = SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(cmd as usize)), None);
+        // Dispatch after the input handler releases its mutable borrow.
+        let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
     }
 }
 
@@ -1545,6 +1557,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
 
         let state = Box::new(WindowState {
             handler: RefCell::new(handler),
+            deferred_size: Cell::new(None),
             min_width: config.min_width,
             min_height: config.min_height,
             dpi: Cell::new(96),
@@ -1855,13 +1868,10 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 } else {
                     state.dpi.get().max(96)
                 };
-                if resolved_dpi != state.dpi.get() {
-                    state.dpi.set(resolved_dpi);
-                    state.with_handler(hwnd, |handler| handler.on_dpi_changed(hwnd, resolved_dpi));
-                }
-                if width > 0 && height > 0 && state.size.get() != (width, height, resolved_dpi) {
-                    state.size.set((width, height, resolved_dpi));
-                    state.with_handler(hwnd, |handler| handler.on_resize(hwnd, width, height));
+                state.dpi.set(resolved_dpi);
+                if width > 0 && height > 0 {
+                    state.deferred_size.set(Some((width, height, resolved_dpi)));
+                    state.flush_deferred(hwnd);
                 }
             }
             LRESULT(0)
@@ -1897,7 +1907,6 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             let dpi = (wparam.0 & 0xFFFF) as u32;
             let resolved_dpi = if dpi == 0 { 96 } else { dpi };
             state.dpi.set(resolved_dpi);
-            state.with_handler(hwnd, |handler| handler.on_dpi_changed(hwnd, resolved_dpi));
             // SAFETY: Win32 passes a valid suggested RECT pointer in lparam for WM_DPICHANGED.
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
             // SAFETY: hwnd is a valid window handle and suggested bounds are finite screen coordinates.
@@ -1915,12 +1924,12 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 if GetClientRect(hwnd, &mut rc).is_ok() {
                     let cw = (rc.right - rc.left).max(0) as u32;
                     let ch = (rc.bottom - rc.top).max(0) as u32;
-                    if cw > 0 && ch > 0 && state.size.get() != (cw, ch, resolved_dpi) {
-                        state.size.set((cw, ch, resolved_dpi));
-                        state.with_handler(hwnd, |handler| handler.on_resize(hwnd, cw, ch));
+                    if cw > 0 && ch > 0 {
+                        state.deferred_size.set(Some((cw, ch, resolved_dpi)));
                     }
                 }
             }
+            state.flush_deferred(hwnd);
             LRESULT(0)
         }
         WM_IME_STARTCOMPOSITION => {
@@ -2319,6 +2328,8 @@ mod tests {
     fn reentrant_updates_and_forced_close_defer_until_menu_handler_returns()
     -> windows_core::Result<()> {
         struct ReentrantHandler {
+            viewport: (u32, u32),
+            viewport_dpi: u32,
             tray_recreated: usize,
             snapshots: usize,
             timers: usize,
@@ -2331,8 +2342,12 @@ mod tests {
                 self.tray_recreated += 1;
             }
             fn on_create(&mut self, _hwnd: HWND, _dpi: u32) {}
-            fn on_resize(&mut self, _hwnd: HWND, _width: u32, _height: u32) {}
-            fn on_dpi_changed(&mut self, _hwnd: HWND, _dpi: u32) {}
+            fn on_resize(&mut self, _hwnd: HWND, width: u32, height: u32) {
+                self.viewport = (width, height);
+            }
+            fn on_dpi_changed(&mut self, _hwnd: HWND, dpi: u32) {
+                self.viewport_dpi = dpi;
+            }
             fn on_paint(&mut self, _hwnd: HWND) {}
             fn is_drag_region(&self, _x: f32, _y: f32) -> bool {
                 false
@@ -2418,7 +2433,10 @@ mod tests {
             )?
         };
         let state = Box::new(WindowState {
+            deferred_size: Cell::new(None),
             handler: RefCell::new(ReentrantHandler {
+                viewport: (0, 0),
+                viewport_dpi: 0,
                 tray_recreated: 0,
                 snapshots: 0,
                 timers: 0,
@@ -2453,6 +2471,36 @@ mod tests {
             );
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
             let st = &*state_ptr;
+            // WM_SIZE can arrive while a click or a modal handler still owns the app.
+            for (width, height) in [(1920, 1080), (1240, 780), (2560, 1440), (1240, 780)] {
+                st.with_handler(hwnd, |handler| {
+                    let previous = handler.viewport;
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(0)),
+                        Some(LPARAM((height << 16) | width)),
+                    );
+                    assert_eq!(handler.viewport, previous);
+                    assert!(st.deferred_size.get().is_some());
+                });
+                assert_eq!(st.handler.borrow().viewport, (width as u32, height as u32));
+                assert_eq!(st.handler.borrow().viewport_dpi, st.dpi.get());
+                assert!(st.deferred_size.get().is_none());
+            }
+            st.with_handler(hwnd, |_| toggle_maximize_window(hwnd));
+            let mut command = MSG::default();
+            assert!(
+                windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                    &mut command,
+                    Some(hwnd),
+                    WM_SYSCOMMAND,
+                    WM_SYSCOMMAND,
+                    windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                )
+                .as_bool()
+            );
+            assert_eq!(command.wParam.0, SC_MAXIMIZE as usize);
             for _ in 0..2 {
                 remove_tray_icon(hwnd);
                 LAST_TRAY_ICON.with(|last| {

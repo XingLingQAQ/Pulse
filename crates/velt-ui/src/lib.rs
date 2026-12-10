@@ -9453,7 +9453,14 @@ mod tests {
     fn large_and_maximized_viewports_fill_shell_and_process_table_without_right_gap()
     -> windows_core::Result<()> {
         let mut ui = VeltUi::new(96)?;
-        for (phys_w, phys_h, dpi) in [(1920u32, 1080u32, 96u32), (2560, 1440, 144)] {
+        for (phys_w, phys_h, dpi) in [
+            (1240u32, 780u32, 96u32),
+            (1920, 1080, 96),
+            (1240, 780, 96),
+            (2560, 1440, 144),
+            (1860, 1170, 144),
+            (1240, 780, 96),
+        ] {
             ui.resize(phys_w, phys_h, dpi);
             let scale = dpi as f32 / 96.0;
             let expected_w = phys_w as f32 / scale;
