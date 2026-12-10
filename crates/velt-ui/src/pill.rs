@@ -205,14 +205,7 @@ pub fn split_pill_configs(
 }
 
 pub fn status_dot_color(theme: &Theme, cpu_pct: f32, mem_pct: f32) -> D2D1_COLOR_F {
-    let peak = cpu_pct.max(mem_pct);
-    if peak > 90.0 {
-        theme.danger
-    } else if peak > 75.0 {
-        theme.amber
-    } else {
-        theme.accent
-    }
+    crate::components::widgets::threshold_metric_color(theme, cpu_pct.max(mem_pct), theme.accent)
 }
 
 #[derive(Clone, Copy)]
@@ -886,20 +879,16 @@ impl FloatingPillView {
 
     fn draw_mini_bar(&mut self, x: f32, y: f32, w: f32, h: f32, pct: f32, color: D2D1_COLOR_F) {
         let t = self.theme;
-        self.painter
-            .fill_rounded_rect(Rect::new(x, y, w, h), h * 0.5, &t.track);
-        let fill_w = (w * (pct.clamp(0.0, 100.0) / 100.0)).max(if pct > 0.0 { 2.0 } else { 0.0 });
-        if fill_w > 0.0 {
-            let bar_color = if pct > 90.0 {
-                t.danger
-            } else if pct > 75.0 {
-                t.amber
-            } else {
-                color
-            };
-            self.painter
-                .fill_rounded_rect(Rect::new(x, y, fill_w, h), h * 0.5, &bar_color);
-        }
+        let bar_color = crate::components::widgets::threshold_metric_color(&t, pct, color);
+        crate::components::widgets::draw_progress_bar(
+            &self.painter,
+            &t,
+            Rect::new(x, y, w, h),
+            pct,
+            bar_color,
+            2.0,
+            0.0,
+        );
     }
 }
 

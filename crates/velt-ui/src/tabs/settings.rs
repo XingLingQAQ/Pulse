@@ -1450,25 +1450,32 @@ impl VeltUi {
     }
 
     fn draw_setting_segments(&mut self, seg_r: Rect, options: &[(&str, bool, UiAction)]) {
-        let t = self.theme;
-        self.painter.fill_rounded_rect(seg_r, 7.0, &t.track);
-        let btn_w = (seg_r.w - 4.0) / options.len().max(1) as f32;
-        for (i, (lbl, active, action)) in options.iter().enumerate() {
-            let br = Rect::new(seg_r.x + 2.0 + i as f32 * btn_w, seg_r.y + 2.0, btn_w, 22.0);
-            if *active {
-                self.painter.fill_rounded_rect(br, 5.0, &t.surface);
-            }
-            self.painter.draw_text(
-                lbl,
-                br,
-                FontStyle::Small,
-                TextAlign::Center,
-                &if *active { t.text_1 } else { t.text_2 },
-            );
-            self.hit_regions.push(HitRegion {
-                rect: br,
-                action: action.clone(),
+        let mut items: [widgets::SegmentItem<'_>; 6] =
+            std::array::from_fn(|_| widgets::SegmentItem {
+                label: "",
+                active: false,
+                action: UiAction::None,
+                width: None,
             });
+        let count = options.len().min(items.len());
+        for (dst, (lbl, active, action)) in items.iter_mut().zip(options.iter()) {
+            *dst = widgets::SegmentItem {
+                label: lbl,
+                active: *active,
+                action: action.clone(),
+                width: None,
+            };
         }
+        widgets::draw_segmented_control(
+            &self.painter,
+            &self.theme,
+            self.hover_pos,
+            false,
+            &mut self.hit_regions,
+            seg_r,
+            &items[..count],
+            widgets::SegmentStyle::Compact,
+            FontStyle::Small,
+        );
     }
 }

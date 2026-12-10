@@ -65,9 +65,7 @@ impl VeltUi {
         // Top 3-column overview card
         let ov_card_h = 166.0;
         let ov_card = Rect::new(px, y, pw, ov_card_h);
-        self.painter.fill_rounded_rect(ov_card, 10.0, &t.panel);
-        self.painter
-            .stroke_rounded_rect(ov_card, 10.0, 1.0, &t.border);
+        widgets::draw_card_frame(&self.painter, ov_card, 10.0, t.panel, t.border);
 
         let col_w = ((pw - 32.0) / 3.0).max(120.0);
         // Col 1: Physical Memory
@@ -329,47 +327,39 @@ impl VeltUi {
             let cr = Rect::new(cx, cy, cell_w, cell_h);
             let hovered =
                 !self.any_overlay_open() && cr.contains(self.hover_pos.0, self.hover_pos.1);
-            self.painter
-                .fill_rounded_rect(cr, 9.0, &if hovered { t.hover } else { t.panel });
-            self.painter.stroke_rounded_rect(
+            widgets::draw_card_frame(
+                &self.painter,
                 cr,
                 9.0,
-                1.0,
-                &if checked { t.accent } else { t.border },
+                if hovered { t.hover } else { t.panel },
+                if checked { t.accent } else { t.border },
             );
 
             let box_r = Rect::new(cr.x + 14.0, cr.y + 14.0, 16.0, 16.0);
-            if checked {
-                self.painter.fill_rounded_rect(box_r, 4.0, &t.accent);
-                self.painter.draw_text(
-                    "✓",
-                    box_r,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &t.accent_inv,
-                );
-            } else {
-                self.painter.fill_rounded_rect(box_r, 4.0, &t.subtle);
-                self.painter
-                    .stroke_rounded_rect(box_r, 4.0, 1.0, &t.border_strong);
-            }
+            widgets::draw_checkbox(
+                &self.painter,
+                &t,
+                box_r,
+                checked,
+                false,
+                false,
+                t.subtle,
+                1.0,
+            );
 
             let tag_r = Rect::new(cr.x + cr.w - 50.0, cr.y + 12.0, 36.0, 18.0);
-            self.painter.fill_rounded_rect(
+            widgets::draw_pill_badge(
+                &self.painter,
                 tag_r,
-                4.0,
-                &if is_power {
+                tag,
+                if is_power {
                     fade_color(t.amber, 0.16)
                 } else {
                     t.subtle
                 },
-            );
-            self.painter.draw_text(
-                tag,
-                tag_r,
+                if is_power { t.amber } else { t.text_2 },
+                None,
                 FontStyle::Small,
-                TextAlign::Center,
-                &if is_power { t.amber } else { t.text_2 },
             );
 
             self.painter.draw_text(
@@ -406,9 +396,7 @@ impl VeltUi {
 
         let policy_h = 116.0;
         let policy_card = Rect::new(px, y, pw, policy_h);
-        self.painter.fill_rounded_rect(policy_card, 10.0, &t.panel);
-        self.painter
-            .stroke_rounded_rect(policy_card, 10.0, 1.0, &t.border);
+        widgets::draw_card_frame(&self.painter, policy_card, 10.0, t.panel, t.border);
 
         // Row 1: Threshold
         self.painter.draw_text(
@@ -496,9 +484,7 @@ impl VeltUi {
         let log_rows = self.mem_clean_logs.len().max(1);
         let log_card_h = (log_rows as f32 * 40.0 + 8.0).max(56.0);
         let log_card = Rect::new(px, y, pw, log_card_h);
-        self.painter.fill_rounded_rect(log_card, 10.0, &t.panel);
-        self.painter
-            .stroke_rounded_rect(log_card, 10.0, 1.0, &t.border);
+        widgets::draw_card_frame(&self.painter, log_card, 10.0, t.panel, t.border);
 
         if self.mem_clean_logs.is_empty() {
             self.painter.draw_text(
@@ -531,13 +517,14 @@ impl VeltUi {
                     &t.text_3,
                 );
                 let trig_r = Rect::new(px + 96.0, ry + 10.0, 44.0, 20.0);
-                self.painter.fill_rounded_rect(trig_r, 5.0, &t.accent_soft);
-                self.painter.draw_text(
-                    entry.trigger,
+                widgets::draw_pill_badge(
+                    &self.painter,
                     trig_r,
+                    entry.trigger,
+                    t.accent_soft,
+                    t.text_1,
+                    None,
                     FontStyle::Small,
-                    TextAlign::Center,
-                    &t.text_1,
                 );
                 format_text(
                     &mut text,
@@ -566,19 +553,15 @@ impl VeltUi {
 
     pub(crate) fn draw_clean_progress_bar(&self, x: f32, y: f32, w: f32, h: f32, pct: f32) {
         let t = self.theme;
-        self.painter
-            .fill_rounded_rect(Rect::new(x, y, w, h), h * 0.5, &t.track);
-        let fill_w = (w * (pct.clamp(0.0, 100.0) / 100.0)).max(if pct > 0.0 { 3.0 } else { 0.0 });
-        if fill_w > 0.0 {
-            let color = if pct > 90.0 {
-                t.danger
-            } else if pct > 75.0 {
-                t.amber
-            } else {
-                t.accent
-            };
-            self.painter
-                .fill_rounded_rect(Rect::new(x, y, fill_w, h), h * 0.5, &color);
-        }
+        let color = widgets::threshold_metric_color(&t, pct, t.accent);
+        widgets::draw_progress_bar(
+            &self.painter,
+            &t,
+            Rect::new(x, y, w, h),
+            pct,
+            color,
+            3.0,
+            0.0,
+        );
     }
 }

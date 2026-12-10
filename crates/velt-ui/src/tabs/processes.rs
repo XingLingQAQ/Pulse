@@ -507,26 +507,21 @@ impl VeltUi {
                 );
             }
             let bar_y = (cell_r.y + cell_r.h - 10.0).round();
-            self.painter
-                .fill_rounded_rect(Rect::new(inner_x, bar_y, inner_w, 3.5), 1.75, &t.track);
             let anim_pct = self.anim_kpi_pct[i].clamp(0.0, 100.0);
-            let fill_w = (inner_w * (anim_pct / 100.0)).max(if anim_pct > 0.5 { 2.0 } else { 0.0 });
-            if fill_w > 0.0 {
-                let bar_c = if i == 3 {
-                    mcol
-                } else if anim_pct > 90.0 {
-                    t.danger
-                } else if anim_pct > 75.0 {
-                    t.amber
-                } else {
-                    mcol
-                };
-                self.painter.fill_rounded_rect(
-                    Rect::new(inner_x, bar_y, fill_w, 3.5),
-                    1.75,
-                    &bar_c,
-                );
-            }
+            let bar_c = if i == 3 {
+                mcol
+            } else {
+                widgets::threshold_metric_color(&t, anim_pct, mcol)
+            };
+            widgets::draw_progress_bar(
+                &self.painter,
+                &t,
+                Rect::new(inner_x, bar_y, inner_w, 3.5),
+                anim_pct,
+                bar_c,
+                2.0,
+                0.5,
+            );
             self.hit_regions.push(HitRegion {
                 rect: cell_r,
                 action: UiAction::JumpPerfMetric(pmetric),
@@ -895,44 +890,31 @@ impl VeltUi {
                 });
             }
         }
-        self.painter.fill_rounded_rect(seg_r, 7.0, &t.track);
-        let n_r = Rect::new(seg_r.x + 2.0, seg_r.y + 2.0, 45.0, 22.0);
-        let p_r = Rect::new(seg_r.x + 49.0, seg_r.y + 2.0, 45.0, 22.0);
-        if state.mode == ViewMode::Normal {
-            self.painter.fill_rounded_rect(n_r, 5.0, &t.surface);
-        } else {
-            self.painter.fill_rounded_rect(p_r, 5.0, &t.surface);
-        }
-        self.painter.draw_text(
-            "普通",
-            n_r,
-            FontStyle::Small,
-            TextAlign::Center,
-            &if state.mode == ViewMode::Normal {
-                t.text_1
-            } else {
-                t.text_2
+        let mode_items = [
+            widgets::SegmentItem {
+                label: "普通",
+                active: state.mode == ViewMode::Normal,
+                action: UiAction::SetMode(ViewMode::Normal),
+                width: Some(45.0),
             },
-        );
-        self.painter.draw_text(
-            "专业",
-            p_r,
-            FontStyle::Small,
-            TextAlign::Center,
-            &if state.mode == ViewMode::Pro {
-                t.text_1
-            } else {
-                t.text_2
+            widgets::SegmentItem {
+                label: "专业",
+                active: state.mode == ViewMode::Pro,
+                action: UiAction::SetMode(ViewMode::Pro),
+                width: Some(45.0),
             },
+        ];
+        widgets::draw_segmented_control(
+            &self.painter,
+            &t,
+            self.hover_pos,
+            false,
+            &mut self.hit_regions,
+            seg_r,
+            &mode_items,
+            widgets::SegmentStyle::Compact,
+            FontStyle::Small,
         );
-        self.hit_regions.push(HitRegion {
-            rect: n_r,
-            action: UiAction::SetMode(ViewMode::Normal),
-        });
-        self.hit_regions.push(HitRegion {
-            rect: p_r,
-            action: UiAction::SetMode(ViewMode::Pro),
-        });
     }
 
     pub(crate) fn compute_process_column_widths(
@@ -1618,13 +1600,14 @@ impl VeltUi {
                     } else {
                         (t.subtle, t.text_2)
                     };
-                    self.painter.fill_rounded_rect(pill_r, 5.0, &bg);
-                    self.painter.draw_text(
-                        status_txt,
+                    widgets::draw_pill_badge(
+                        &self.painter,
                         pill_r,
+                        status_txt,
+                        bg,
+                        fg,
+                        None,
                         FontStyle::Small,
-                        TextAlign::Center,
-                        &fg,
                     );
                 }
                 vx += status_w;
@@ -2685,33 +2668,49 @@ impl VeltUi {
         y += 22.0;
 
         let p_seg = Rect::new(r.x, y, cw, 26.0);
-        self.painter.fill_rounded_rect(p_seg, 7.0, &t.track);
-        let prios = [
-            (PriorityClass::Idle, "低"),
-            (PriorityClass::BelowNormal, "低于正常"),
-            (PriorityClass::Normal, "正常"),
-            (PriorityClass::AboveNormal, "高于正常"),
-            (PriorityClass::High, "高"),
+        let prio_items = [
+            widgets::SegmentItem {
+                label: "低",
+                active: cur_prio == Some(PriorityClass::Idle),
+                action: UiAction::SetPrioritySelected(PriorityClass::Idle),
+                width: None,
+            },
+            widgets::SegmentItem {
+                label: "低于正常",
+                active: cur_prio == Some(PriorityClass::BelowNormal),
+                action: UiAction::SetPrioritySelected(PriorityClass::BelowNormal),
+                width: None,
+            },
+            widgets::SegmentItem {
+                label: "正常",
+                active: cur_prio == Some(PriorityClass::Normal),
+                action: UiAction::SetPrioritySelected(PriorityClass::Normal),
+                width: None,
+            },
+            widgets::SegmentItem {
+                label: "高于正常",
+                active: cur_prio == Some(PriorityClass::AboveNormal),
+                action: UiAction::SetPrioritySelected(PriorityClass::AboveNormal),
+                width: None,
+            },
+            widgets::SegmentItem {
+                label: "高",
+                active: cur_prio == Some(PriorityClass::High),
+                action: UiAction::SetPrioritySelected(PriorityClass::High),
+                width: None,
+            },
         ];
-        let pw = (cw - 4.0) / 5.0;
-        for (i, (pc, lbl)) in prios.into_iter().enumerate() {
-            let pr = Rect::new(p_seg.x + 2.0 + i as f32 * pw, p_seg.y + 2.0, pw, 22.0);
-            let active = cur_prio == Some(pc);
-            if active {
-                self.painter.fill_rounded_rect(pr, 5.0, &t.surface);
-            }
-            self.painter.draw_text(
-                lbl,
-                pr,
-                FontStyle::Small,
-                TextAlign::Center,
-                &if active { t.text_1 } else { t.text_2 },
-            );
-            self.hit_regions.push(HitRegion {
-                rect: pr,
-                action: UiAction::SetPrioritySelected(pc),
-            });
-        }
+        widgets::draw_segmented_control(
+            &self.painter,
+            &t,
+            self.hover_pos,
+            false,
+            &mut self.hit_regions,
+            p_seg,
+            &prio_items,
+            widgets::SegmentStyle::Compact,
+            FontStyle::Small,
+        );
         y += 40.0;
 
         let cur_io = self
@@ -2736,32 +2735,43 @@ impl VeltUi {
         y += 22.0;
 
         let io_seg = Rect::new(r.x, y, cw, 26.0);
-        self.painter.fill_rounded_rect(io_seg, 7.0, &t.track);
-        let ios = [
-            (IoPriority::VeryLow, "极低"),
-            (IoPriority::Low, "低"),
-            (IoPriority::Normal, "正常"),
-            (IoPriority::High, "高"),
+        let io_items = [
+            widgets::SegmentItem {
+                label: "极低",
+                active: cur_io == Some(IoPriority::VeryLow),
+                action: UiAction::SetIoPrioritySelected(IoPriority::VeryLow),
+                width: None,
+            },
+            widgets::SegmentItem {
+                label: "低",
+                active: cur_io == Some(IoPriority::Low),
+                action: UiAction::SetIoPrioritySelected(IoPriority::Low),
+                width: None,
+            },
+            widgets::SegmentItem {
+                label: "正常",
+                active: cur_io == Some(IoPriority::Normal),
+                action: UiAction::SetIoPrioritySelected(IoPriority::Normal),
+                width: None,
+            },
+            widgets::SegmentItem {
+                label: "高",
+                active: cur_io == Some(IoPriority::High),
+                action: UiAction::SetIoPrioritySelected(IoPriority::High),
+                width: None,
+            },
         ];
-        let iow = (cw - 4.0) / 4.0;
-        for (i, (io, lbl)) in ios.into_iter().enumerate() {
-            let ir = Rect::new(io_seg.x + 2.0 + i as f32 * iow, io_seg.y + 2.0, iow, 22.0);
-            let active = cur_io == Some(io);
-            if active {
-                self.painter.fill_rounded_rect(ir, 5.0, &t.surface);
-            }
-            self.painter.draw_text(
-                lbl,
-                ir,
-                FontStyle::Small,
-                TextAlign::Center,
-                &if active { t.text_1 } else { t.text_2 },
-            );
-            self.hit_regions.push(HitRegion {
-                rect: ir,
-                action: UiAction::SetIoPrioritySelected(io),
-            });
-        }
+        widgets::draw_segmented_control(
+            &self.painter,
+            &t,
+            self.hover_pos,
+            false,
+            &mut self.hit_regions,
+            io_seg,
+            &io_items,
+            widgets::SegmentStyle::Compact,
+            FontStyle::Small,
+        );
         y += 40.0;
 
         let cur_mp = self
@@ -2794,28 +2804,49 @@ impl VeltUi {
         y += 22.0;
 
         let mp_seg = Rect::new(r.x, y, cw, 26.0);
-        self.painter.fill_rounded_rect(mp_seg, 7.0, &t.track);
-        let mpw = (cw - 4.0) / 5.0;
-        let mp_labels = ["1", "2", "3", "4", "5"];
-        for (i, lbl) in mp_labels.into_iter().enumerate() {
-            let level = (i + 1) as u32;
-            let mr = Rect::new(mp_seg.x + 2.0 + i as f32 * mpw, mp_seg.y + 2.0, mpw, 22.0);
-            let active = cur_mp == Some(level);
-            if active {
-                self.painter.fill_rounded_rect(mr, 5.0, &t.surface);
-            }
-            self.painter.draw_text(
-                lbl,
-                mr,
-                FontStyle::SmallMono,
-                TextAlign::Center,
-                &if active { t.text_1 } else { t.text_2 },
-            );
-            self.hit_regions.push(HitRegion {
-                rect: mr,
-                action: UiAction::SetMemoryPrioritySelected(level),
-            });
-        }
+        let mp_items = [
+            widgets::SegmentItem {
+                label: "1",
+                active: cur_mp == Some(1),
+                action: UiAction::SetMemoryPrioritySelected(1),
+                width: None,
+            },
+            widgets::SegmentItem {
+                label: "2",
+                active: cur_mp == Some(2),
+                action: UiAction::SetMemoryPrioritySelected(2),
+                width: None,
+            },
+            widgets::SegmentItem {
+                label: "3",
+                active: cur_mp == Some(3),
+                action: UiAction::SetMemoryPrioritySelected(3),
+                width: None,
+            },
+            widgets::SegmentItem {
+                label: "4",
+                active: cur_mp == Some(4),
+                action: UiAction::SetMemoryPrioritySelected(4),
+                width: None,
+            },
+            widgets::SegmentItem {
+                label: "5",
+                active: cur_mp == Some(5),
+                action: UiAction::SetMemoryPrioritySelected(5),
+                width: None,
+            },
+        ];
+        widgets::draw_segmented_control(
+            &self.painter,
+            &t,
+            self.hover_pos,
+            false,
+            &mut self.hit_regions,
+            mp_seg,
+            &mp_items,
+            widgets::SegmentStyle::Compact,
+            FontStyle::SmallMono,
+        );
         y += 40.0;
 
         let diag_w = ((cw - 8.0) * 0.5).max(88.0);

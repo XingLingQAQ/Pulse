@@ -142,9 +142,7 @@ impl VeltUi {
             126.0
         };
         let card_r = Rect::new(px, body.y + 8.0, pw, card_h);
-        self.painter.fill_rounded_rect(card_r, 10.0, &t.panel);
-        self.painter
-            .stroke_rounded_rect(card_r, 10.0, 1.0, &t.border);
+        widgets::draw_card_frame(&self.painter, card_r, 10.0, t.panel, t.border);
 
         // Top-left segmented switch: 文件占用 | 端口与网络
         let seg_r = Rect::new(
@@ -379,31 +377,19 @@ impl VeltUi {
                     if pr.x + pr.w > dns_r.x - 10.0 {
                         break;
                     }
-                    let active = active_port_num == Some(port);
-                    let hovered = !self.run_modal_open
-                        && !self.context_menu.open
-                        && pr.contains(self.hover_pos.0, self.hover_pos.1);
-                    if active {
-                        self.painter.fill_rounded_rect(pr, 12.0, &t.ink);
-                    } else {
-                        self.painter.fill_rounded_rect(
-                            pr,
-                            12.0,
-                            &if hovered { t.hover } else { t.subtle },
-                        );
-                        self.painter.stroke_rounded_rect(pr, 12.0, 1.0, &t.border);
-                    }
-                    self.painter.draw_text(
-                        format_text(&mut label_buf, format_args!(":{port}")),
+                    widgets::draw_filter_pill(
+                        &self.painter,
+                        &t,
+                        self.hover_pos,
+                        !self.run_modal_open && !self.context_menu.open,
+                        &mut self.hit_regions,
                         pr,
+                        format_text(&mut label_buf, format_args!(":{port}")),
+                        active_port_num == Some(port),
+                        widgets::FilterPillStyle::InkCapsule,
                         FontStyle::SmallMono,
-                        TextAlign::Center,
-                        &if active { t.ink_inv } else { t.text_2 },
+                        UiAction::SelectQuickPort(port),
                     );
-                    self.hit_regions.push(HitRegion {
-                        rect: pr,
-                        action: UiAction::SelectQuickPort(port),
-                    });
                     qx += 60.0;
                 }
                 self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
@@ -437,30 +423,19 @@ impl VeltUi {
                     if pr.x + pr.w > group_r.x - 8.0 {
                         break;
                     }
-                    let active = self.port_proto_filter == pf;
-                    let hovered =
-                        !self.any_overlay_open() && pr.contains(self.hover_pos.0, self.hover_pos.1);
-                    if active {
-                        self.painter.fill_rounded_rect(pr, 12.0, &t.ink);
-                    } else {
-                        self.painter.fill_rounded_rect(
-                            pr,
-                            12.0,
-                            &if hovered { t.hover } else { t.subtle },
-                        );
-                        self.painter.stroke_rounded_rect(pr, 12.0, 1.0, &t.border);
-                    }
-                    self.painter.draw_text(
-                        lbl,
+                    widgets::draw_filter_pill(
+                        &self.painter,
+                        &t,
+                        self.hover_pos,
+                        !self.any_overlay_open(),
+                        &mut self.hit_regions,
                         pr,
+                        lbl,
+                        self.port_proto_filter == pf,
+                        widgets::FilterPillStyle::InkCapsule,
                         FontStyle::Small,
-                        TextAlign::Center,
-                        &if active { t.ink_inv } else { t.text_2 },
+                        UiAction::SetPortProtoFilter(pf),
                     );
-                    self.hit_regions.push(HitRegion {
-                        rect: pr,
-                        action: UiAction::SetPortProtoFilter(pf),
-                    });
                     fx += pw_pill + 6.0;
                 }
 
@@ -474,30 +449,19 @@ impl VeltUi {
                     if sr.x + sr.w > group_r.x - 8.0 {
                         break;
                     }
-                    let active = self.port_state_filter == sf;
-                    let hovered =
-                        !self.any_overlay_open() && sr.contains(self.hover_pos.0, self.hover_pos.1);
-                    if active {
-                        self.painter.fill_rounded_rect(sr, 12.0, &t.accent);
-                    } else {
-                        self.painter.fill_rounded_rect(
-                            sr,
-                            12.0,
-                            &if hovered { t.hover } else { t.subtle },
-                        );
-                        self.painter.stroke_rounded_rect(sr, 12.0, 1.0, &t.border);
-                    }
-                    self.painter.draw_text(
-                        lbl,
+                    widgets::draw_filter_pill(
+                        &self.painter,
+                        &t,
+                        self.hover_pos,
+                        !self.any_overlay_open(),
+                        &mut self.hit_regions,
                         sr,
+                        lbl,
+                        self.port_state_filter == sf,
+                        widgets::FilterPillStyle::AccentCapsule,
                         FontStyle::Small,
-                        TextAlign::Center,
-                        &if active { t.accent_inv } else { t.text_2 },
+                        UiAction::SetPortStateFilter(sf),
                     );
-                    self.hit_regions.push(HitRegion {
-                        rect: sr,
-                        action: UiAction::SetPortStateFilter(sf),
-                    });
                     fx += sw_pill + 6.0;
                 }
             }

@@ -1107,36 +1107,36 @@ impl VeltUi {
                     &big_val,
                     82.0,
                 );
-                self.painter.fill_rounded_rect(track_r, 8.0, &t.subtle);
-                self.painter
-                    .stroke_rounded_rect(track_r, 8.0, 1.0, &t.border);
+                const GPU_LABELS: [&str; 4] = ["GPU 0", "GPU 1", "GPU 2", "GPU 3"];
                 let active_luid = state
                     .selected_gpu_luid
                     .or_else(|| gpus.first().map(|g| g.luid));
-                for (idx, gpu) in gpus.iter().take(shown).enumerate() {
-                    let sr = Rect::new(
-                        track_r.x + 2.0 + idx as f32 * seg_w,
-                        track_r.y + 2.0,
-                        seg_w,
-                        track_r.h - 4.0,
-                    );
-                    let active = Some(gpu.luid) == active_luid;
-                    if active {
-                        self.painter.fill_rounded_rect(sr, 6.0, &t.panel);
-                        self.painter.stroke_rounded_rect(sr, 6.0, 1.0, &t.border);
-                    }
-                    self.painter.draw_text(
-                        format_text(&mut self.fmt_buf, format_args!("GPU {idx}")),
-                        sr,
-                        FontStyle::Small,
-                        TextAlign::Center,
-                        &if active { t.text_1 } else { t.text_3 },
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: sr,
-                        action: UiAction::SelectGpu(Some(gpu.luid)),
+                let mut gpu_items: [widgets::SegmentItem<'_>; 4] =
+                    std::array::from_fn(|_| widgets::SegmentItem {
+                        label: "",
+                        active: false,
+                        action: UiAction::None,
+                        width: Some(seg_w),
                     });
+                for (idx, gpu) in gpus.iter().take(shown).enumerate() {
+                    gpu_items[idx] = widgets::SegmentItem {
+                        label: GPU_LABELS[idx],
+                        active: Some(gpu.luid) == active_luid,
+                        action: UiAction::SelectGpu(Some(gpu.luid)),
+                        width: Some(seg_w),
+                    };
                 }
+                widgets::draw_segmented_control(
+                    &self.painter,
+                    &t,
+                    self.hover_pos,
+                    false,
+                    &mut self.hit_regions,
+                    track_r,
+                    &gpu_items[..shown],
+                    widgets::SegmentStyle::Subtle,
+                    FontStyle::Small,
+                );
             } else if disk_count > 1 {
                 let disks = &state.latest.as_ref().unwrap().summary.disks;
                 let shown = disks.len().min(3);
@@ -1156,50 +1156,40 @@ impl VeltUi {
                     &big_val,
                     96.0,
                 );
-                self.painter.fill_rounded_rect(track_r, 8.0, &t.subtle);
-                self.painter
-                    .stroke_rounded_rect(track_r, 8.0, 1.0, &t.border);
-                let all_r = Rect::new(track_r.x + 2.0, track_r.y + 2.0, all_w, track_r.h - 4.0);
-                let all_active = state.selected_disk_instance.is_none();
-                if all_active {
-                    widgets::draw_card_frame(&self.painter, all_r, 6.0, t.panel, t.border);
-                }
-                self.painter.draw_text(
-                    "全部磁盘",
-                    all_r,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &if all_active { t.text_1 } else { t.text_3 },
-                );
-                self.hit_regions.push(HitRegion {
-                    rect: all_r,
-                    action: UiAction::SelectDisk(None),
-                });
-                for (idx, disk) in disks.iter().take(shown).enumerate() {
-                    let sr = Rect::new(
-                        all_r.x + all_w + idx as f32 * seg_w,
-                        track_r.y + 2.0,
-                        seg_w,
-                        track_r.h - 4.0,
-                    );
-                    let active =
-                        state.selected_disk_instance.as_deref() == Some(disk.instance.as_str());
-                    if active {
-                        self.painter.fill_rounded_rect(sr, 6.0, &t.panel);
-                        self.painter.stroke_rounded_rect(sr, 6.0, 1.0, &t.border);
-                    }
-                    self.painter.draw_text(
-                        format_text(&mut self.fmt_buf, format_args!("磁盘 {idx}")),
-                        sr,
-                        FontStyle::Small,
-                        TextAlign::Center,
-                        &if active { t.text_1 } else { t.text_3 },
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: sr,
-                        action: UiAction::SelectDisk(Some(idx)),
+                const DISK_LABELS: [&str; 3] = ["磁盘 0", "磁盘 1", "磁盘 2"];
+                let mut disk_items: [widgets::SegmentItem<'_>; 4] =
+                    std::array::from_fn(|_| widgets::SegmentItem {
+                        label: "",
+                        active: false,
+                        action: UiAction::None,
+                        width: Some(seg_w),
                     });
+                disk_items[0] = widgets::SegmentItem {
+                    label: "全部磁盘",
+                    active: state.selected_disk_instance.is_none(),
+                    action: UiAction::SelectDisk(None),
+                    width: Some(all_w),
+                };
+                for (idx, disk) in disks.iter().take(shown).enumerate() {
+                    disk_items[idx + 1] = widgets::SegmentItem {
+                        label: DISK_LABELS[idx],
+                        active: state.selected_disk_instance.as_deref()
+                            == Some(disk.instance.as_str()),
+                        action: UiAction::SelectDisk(Some(idx)),
+                        width: Some(seg_w),
+                    };
                 }
+                widgets::draw_segmented_control(
+                    &self.painter,
+                    &t,
+                    self.hover_pos,
+                    false,
+                    &mut self.hit_regions,
+                    track_r,
+                    &disk_items[..shown + 1],
+                    widgets::SegmentStyle::Subtle,
+                    FontStyle::Small,
+                );
             } else {
                 self.draw_perf_heading(
                     Rect::new(px, right_r.y, pw, 64.0),
@@ -1578,19 +1568,7 @@ impl VeltUi {
                     &t.text_1,
                 );
                 let bar_r = Rect::new(er.x + 10.0, er.y + er.h - 11.0, (er.w - 20.0).max(8.0), 5.0);
-                self.painter.fill_rounded_rect(bar_r, 2.5, &t.track);
-                let fill_w = (bar_r.w * (pct / 100.0).clamp(0.0, 1.0)).max(if *pct > 0.5 {
-                    2.0
-                } else {
-                    0.0
-                });
-                if fill_w > 0.0 {
-                    self.painter.fill_rounded_rect(
-                        Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h),
-                        2.5,
-                        &eng_col,
-                    );
-                }
+                widgets::draw_progress_bar(&self.painter, &t, bar_r, *pct, eng_col, 2.0, 0.5);
             }
             gl.stats_y
         } else {
@@ -2050,12 +2028,14 @@ impl VeltUi {
                 (summary_r.w - 32.0).max(20.0),
                 8.0,
             );
-            self.painter.fill_rounded_rect(bar_r, 4.0, &t.track);
-            let fill_w = (bar_r.w * (f32::from(life) / 100.0).clamp(0.0, 1.0)).max(2.0);
-            self.painter.fill_rounded_rect(
-                Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h),
-                4.0,
-                &status_col,
+            widgets::draw_progress_bar(
+                &self.painter,
+                &t,
+                bar_r,
+                f32::from(life),
+                status_col,
+                2.0,
+                -1.0,
             );
         } else {
             self.painter.draw_text(

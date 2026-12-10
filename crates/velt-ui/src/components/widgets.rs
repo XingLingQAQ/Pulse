@@ -235,6 +235,328 @@ pub fn draw_pill_badge(
     painter.draw_text(text, rect, font, TextAlign::Center, &fg);
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SegmentStyle {
+    /// Track `theme.track` (r=7), active `theme.surface` (r=5), pad=2, gap=0.
+    Compact,
+    /// Track `theme.track` + border (r=7), active `theme.panel` + `border_strong` (r=5), hover, pad=3, gap=2.
+    Bordered,
+    /// Track `theme.subtle` + border (r=8), active `theme.panel` + border (r=6), pad=2, gap=0.
+    Subtle,
+}
+
+pub(crate) struct SegmentItem<'a> {
+    pub label: &'a str,
+    pub active: bool,
+    pub action: UiAction,
+    pub width: Option<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn draw_segmented_control(
+    painter: &Painter,
+    theme: &Theme,
+    hover_pos: (f32, f32),
+    allow_hover: bool,
+    hit_regions: &mut Vec<HitRegion>,
+    track_r: Rect,
+    items: &[SegmentItem<'_>],
+    style: SegmentStyle,
+    font: FontStyle,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let (pad, gap, track_r_rad, seg_rad, track_bg, track_border) = match style {
+        SegmentStyle::Compact => (2.0, 0.0, 7.0, 5.0, theme.track, None),
+        SegmentStyle::Bordered => (3.0, 2.0, 7.0, 5.0, theme.track, Some(theme.border)),
+        SegmentStyle::Subtle => (2.0, 0.0, 8.0, 6.0, theme.subtle, Some(theme.border)),
+    };
+    painter.fill_rounded_rect(track_r, track_r_rad, &track_bg);
+    if let Some(b) = track_border {
+        painter.stroke_rounded_rect(track_r, track_r_rad, 1.0, &b);
+    }
+    let mut fixed_sum = 0.0_f32;
+    let mut auto_count = 0usize;
+    for item in items {
+        if let Some(w) = item.width {
+            fixed_sum += w;
+        } else {
+            auto_count += 1;
+        }
+    }
+    let total_gap = gap * items.len().saturating_sub(1) as f32;
+    let avail = (track_r.w - pad * 2.0 - total_gap - fixed_sum).max(0.0);
+    let auto_w = if auto_count > 0 {
+        avail / auto_count as f32
+    } else {
+        0.0
+    };
+    let seg_h = match style {
+        SegmentStyle::Bordered => (track_r.h - pad * 2.0).round(),
+        _ => track_r.h - pad * 2.0,
+    };
+    let mut x = track_r.x + pad;
+    let uniform = fixed_sum == 0.0;
+    for (i, item) in items.iter().enumerate() {
+        let w = item.width.unwrap_or(auto_w);
+        let cur_x = if uniform {
+            track_r.x + pad + i as f32 * (auto_w + gap)
+        } else {
+            x
+        };
+        let sr = match style {
+            SegmentStyle::Bordered => Rect::new(cur_x.round(), (track_r.y + pad).round(), w, seg_h),
+            _ => Rect::new(cur_x, track_r.y + pad, w, seg_h),
+        };
+        let hovered = allow_hover && sr.contains(hover_pos.0, hover_pos.1);
+        match style {
+            SegmentStyle::Compact => {
+                if item.active {
+                    painter.fill_rounded_rect(sr, seg_rad, &theme.surface);
+                }
+            }
+            SegmentStyle::Bordered => {
+                if item.active {
+                    draw_card_frame(painter, sr, seg_rad, theme.panel, theme.border_strong);
+                } else if hovered {
+                    painter.fill_rounded_rect(sr, seg_rad, &theme.hover);
+                }
+            }
+            SegmentStyle::Subtle => {
+                if item.active {
+                    draw_card_frame(painter, sr, seg_rad, theme.panel, theme.border);
+                }
+            }
+        }
+        let fg = match style {
+            SegmentStyle::Compact => {
+                if item.active {
+                    theme.text_1
+                } else {
+                    theme.text_2
+                }
+            }
+            SegmentStyle::Bordered | SegmentStyle::Subtle => {
+                if item.active {
+                    theme.text_1
+                } else {
+                    theme.text_3
+                }
+            }
+        };
+        painter.draw_text(item.label, sr, font, TextAlign::Center, &fg);
+        hit_regions.push(HitRegion {
+            rect: sr,
+            action: item.action.clone(),
+        });
+        x += w + gap;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FilterPillStyle {
+    InkCapsule,
+    AccentCapsule,
+    TrackChip { radius: f32 },
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn draw_filter_pill(
+    painter: &Painter,
+    theme: &Theme,
+    hover_pos: (f32, f32),
+    allow_hover: bool,
+    hit_regions: &mut Vec<HitRegion>,
+    rect: Rect,
+    label: &str,
+    active: bool,
+    style: FilterPillStyle,
+    font: FontStyle,
+    action: UiAction,
+) {
+    let hovered = allow_hover && rect.contains(hover_pos.0, hover_pos.1);
+    match style {
+        FilterPillStyle::InkCapsule | FilterPillStyle::AccentCapsule => {
+            let rad = rect.h * 0.5;
+            let (active_bg, active_fg) = match style {
+                FilterPillStyle::InkCapsule => (theme.ink, theme.ink_inv),
+                FilterPillStyle::AccentCapsule => (theme.accent, theme.accent_inv),
+                FilterPillStyle::TrackChip { .. } => unreachable!(),
+            };
+            if active {
+                painter.fill_rounded_rect(rect, rad, &active_bg);
+            } else {
+                draw_card_frame(
+                    painter,
+                    rect,
+                    rad,
+                    if hovered { theme.hover } else { theme.subtle },
+                    theme.border,
+                );
+            }
+            painter.draw_text(
+                label,
+                rect,
+                font,
+                TextAlign::Center,
+                &if active { active_fg } else { theme.text_2 },
+            );
+        }
+        FilterPillStyle::TrackChip { radius } => {
+            draw_card_frame(
+                painter,
+                rect,
+                radius,
+                if active { theme.panel } else { theme.track },
+                if active {
+                    theme.border_strong
+                } else {
+                    theme.border
+                },
+            );
+            painter.draw_text(
+                label,
+                rect,
+                font,
+                TextAlign::Center,
+                &if active { theme.text_1 } else { theme.text_3 },
+            );
+        }
+    }
+    hit_regions.push(HitRegion { rect, action });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn draw_checkbox(
+    painter: &Painter,
+    theme: &Theme,
+    box_r: Rect,
+    checked: bool,
+    hovered: bool,
+    use_ink: bool,
+    unchecked_bg: D2D1_COLOR_F,
+    alpha: f32,
+) {
+    let active_bg = if use_ink { theme.ink } else { theme.accent };
+    let active_fg = if use_ink {
+        theme.ink_inv
+    } else {
+        theme.accent_inv
+    };
+    painter.fill_rounded_rect(
+        box_r,
+        4.0,
+        &fade_color(if checked { active_bg } else { unchecked_bg }, alpha),
+    );
+    painter.stroke_rounded_rect(
+        box_r,
+        4.0,
+        1.0,
+        &fade_color(
+            if checked || hovered {
+                active_bg
+            } else {
+                theme.border_strong
+            },
+            alpha,
+        ),
+    );
+    if checked {
+        painter.draw_text(
+            "✓",
+            box_r,
+            FontStyle::Small,
+            TextAlign::Center,
+            &fade_color(active_fg, alpha),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn draw_checkbox_row(
+    painter: &Painter,
+    theme: &Theme,
+    hover_pos: (f32, f32),
+    mouse_down: bool,
+    hit_regions: &mut Vec<HitRegion>,
+    row_r: Rect,
+    label: &str,
+    checked: bool,
+    use_ink: bool,
+    alpha: f32,
+    action: UiAction,
+) {
+    let hovered = row_r.contains(hover_pos.0, hover_pos.1);
+    let pressed = hovered && mouse_down;
+    let bg_r = Rect::new(row_r.x - 4.0, row_r.y - 1.0, row_r.w + 8.0, row_r.h + 2.0);
+    if pressed {
+        painter.fill_rounded_rect(bg_r, 6.0, &fade_color(theme.selected, alpha));
+    } else if hovered {
+        painter.fill_rounded_rect(bg_r, 6.0, &fade_color(theme.hover, alpha));
+    }
+    let box_r = Rect::new(row_r.x, row_r.y + (row_r.h - 15.0) * 0.5, 15.0, 15.0);
+    draw_checkbox(
+        painter,
+        theme,
+        box_r,
+        checked,
+        hovered,
+        use_ink,
+        theme.subtle,
+        alpha,
+    );
+    painter.draw_text(
+        label,
+        Rect::new(row_r.x + 22.0, row_r.y, (row_r.w - 22.0).max(0.0), row_r.h),
+        FontStyle::Small,
+        TextAlign::Left,
+        &fade_color(if hovered { theme.text_1 } else { theme.text_2 }, alpha),
+    );
+    hit_regions.push(HitRegion {
+        rect: row_r,
+        action,
+    });
+}
+
+#[inline(never)]
+pub(crate) fn threshold_metric_color(
+    theme: &Theme,
+    pct: f32,
+    normal: D2D1_COLOR_F,
+) -> D2D1_COLOR_F {
+    if pct > 90.0 {
+        theme.danger
+    } else if pct > 75.0 {
+        theme.amber
+    } else {
+        normal
+    }
+}
+
+#[inline(never)]
+pub(crate) fn draw_progress_bar(
+    painter: &Painter,
+    theme: &Theme,
+    rect: Rect,
+    pct: f32,
+    color: D2D1_COLOR_F,
+    min_fill_w: f32,
+    min_pct: f32,
+) {
+    let radius = rect.h * 0.5;
+    painter.fill_rounded_rect(rect, radius, &theme.track);
+    let clamped = pct.clamp(0.0, 100.0);
+    let fill_w = (rect.w * (clamped / 100.0)).max(if clamped > min_pct { min_fill_w } else { 0.0 });
+    if fill_w > 0.0 {
+        painter.fill_rounded_rect(Rect::new(rect.x, rect.y, fill_w, rect.h), radius, &color);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn draw_outline_btn(

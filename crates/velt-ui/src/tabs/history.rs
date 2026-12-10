@@ -108,11 +108,6 @@ impl VeltUi {
         let _clip = self.painter.push_clip(right_r);
         let stacked_header = pw < 360.0;
         // Keep the view switch below the title on narrow panels.
-        let view_items = [
-            ("系统历史", HistoryViewMode::System),
-            ("30 天热力图", HistoryViewMode::Heatmap30d),
-            ("进程观察", HistoryViewMode::ProcessWatch),
-        ];
         let v_pad = 3.0;
         let v_gap = 2.0;
         let v_w = ((pw - 10.0) / 3.0).min(78.0);
@@ -132,38 +127,37 @@ impl VeltUi {
             &t.text_1,
         );
 
-        self.painter.fill_rounded_rect(view_track_r, 7.0, &t.track);
-        self.painter
-            .stroke_rounded_rect(view_track_r, 7.0, 1.0, &t.border);
-        let v_seg_h = (view_track_r.h - v_pad * 2.0).round();
-        for (i, &(label, mode)) in view_items.iter().enumerate() {
-            let sr = Rect::new(
-                (view_track_r.x + v_pad + i as f32 * (v_w + v_gap)).round(),
-                (view_track_r.y + v_pad).round(),
-                v_w,
-                v_seg_h,
-            );
-            let active = self.history_view_mode == mode;
-            let hovered = !overlay_open && sr.contains(self.hover_pos.0, self.hover_pos.1);
-            if active {
-                self.painter.fill_rounded_rect(sr, 5.0, &t.panel);
-                self.painter
-                    .stroke_rounded_rect(sr, 5.0, 1.0, &t.border_strong);
-            } else if hovered {
-                self.painter.fill_rounded_rect(sr, 5.0, &t.hover);
-            }
-            self.painter.draw_text(
-                label,
-                sr,
-                FontStyle::Small,
-                TextAlign::Center,
-                &if active { t.text_1 } else { t.text_3 },
-            );
-            self.hit_regions.push(HitRegion {
-                rect: sr,
-                action: UiAction::SetHistoryViewMode(mode),
-            });
-        }
+        let view_items = [
+            widgets::SegmentItem {
+                label: "系统历史",
+                active: self.history_view_mode == HistoryViewMode::System,
+                action: UiAction::SetHistoryViewMode(HistoryViewMode::System),
+                width: Some(v_w),
+            },
+            widgets::SegmentItem {
+                label: "30 天热力图",
+                active: self.history_view_mode == HistoryViewMode::Heatmap30d,
+                action: UiAction::SetHistoryViewMode(HistoryViewMode::Heatmap30d),
+                width: Some(v_w),
+            },
+            widgets::SegmentItem {
+                label: "进程观察",
+                active: self.history_view_mode == HistoryViewMode::ProcessWatch,
+                action: UiAction::SetHistoryViewMode(HistoryViewMode::ProcessWatch),
+                width: Some(v_w),
+            },
+        ];
+        widgets::draw_segmented_control(
+            &self.painter,
+            &t,
+            self.hover_pos,
+            !overlay_open,
+            &mut self.hit_regions,
+            view_track_r,
+            &view_items,
+            widgets::SegmentStyle::Bordered,
+            FontStyle::Small,
+        );
 
         let right_r = if stacked_header {
             Rect::new(right_r.x, right_r.y + 32.0, right_r.w, right_r.h - 32.0)
@@ -237,12 +231,6 @@ impl VeltUi {
             28.0,
         );
 
-        let metric_items = [
-            ("CPU", HistoryMetric::Cpu),
-            ("内存", HistoryMetric::Memory),
-            ("磁盘", HistoryMetric::Disk),
-            ("网络", HistoryMetric::Network),
-        ];
         let seg_pad = 3.0;
         let seg_gap = 2.0;
         let m_seg_w = 48.0;
@@ -390,39 +378,43 @@ impl VeltUi {
             &t.text_3,
         );
 
-        self.painter
-            .fill_rounded_rect(metric_track_r, 7.0, &t.track);
-        self.painter
-            .stroke_rounded_rect(metric_track_r, 7.0, 1.0, &t.border);
-        let seg_h = (metric_track_r.h - seg_pad * 2.0).round();
-        for (i, &(label, metric)) in metric_items.iter().enumerate() {
-            let sr = Rect::new(
-                (metric_track_r.x + seg_pad + i as f32 * (m_seg_w + seg_gap)).round(),
-                (metric_track_r.y + seg_pad).round(),
-                m_seg_w,
-                seg_h,
-            );
-            let active = self.history_metric == metric;
-            let hovered = !overlay_open && sr.contains(self.hover_pos.0, self.hover_pos.1);
-            if active {
-                self.painter.fill_rounded_rect(sr, 5.0, &t.panel);
-                self.painter
-                    .stroke_rounded_rect(sr, 5.0, 1.0, &t.border_strong);
-            } else if hovered {
-                self.painter.fill_rounded_rect(sr, 5.0, &t.hover);
-            }
-            self.painter.draw_text(
-                label,
-                sr,
-                FontStyle::Small,
-                TextAlign::Center,
-                &if active { t.text_1 } else { t.text_3 },
-            );
-            self.hit_regions.push(HitRegion {
-                rect: sr,
-                action: UiAction::SetHistoryMetric(metric),
-            });
-        }
+        let metric_seg_items = [
+            widgets::SegmentItem {
+                label: "CPU",
+                active: self.history_metric == HistoryMetric::Cpu,
+                action: UiAction::SetHistoryMetric(HistoryMetric::Cpu),
+                width: Some(m_seg_w),
+            },
+            widgets::SegmentItem {
+                label: "内存",
+                active: self.history_metric == HistoryMetric::Memory,
+                action: UiAction::SetHistoryMetric(HistoryMetric::Memory),
+                width: Some(m_seg_w),
+            },
+            widgets::SegmentItem {
+                label: "磁盘",
+                active: self.history_metric == HistoryMetric::Disk,
+                action: UiAction::SetHistoryMetric(HistoryMetric::Disk),
+                width: Some(m_seg_w),
+            },
+            widgets::SegmentItem {
+                label: "网络",
+                active: self.history_metric == HistoryMetric::Network,
+                action: UiAction::SetHistoryMetric(HistoryMetric::Network),
+                width: Some(m_seg_w),
+            },
+        ];
+        widgets::draw_segmented_control(
+            &self.painter,
+            &t,
+            self.hover_pos,
+            !overlay_open,
+            &mut self.hit_regions,
+            metric_track_r,
+            &metric_seg_items,
+            widgets::SegmentStyle::Bordered,
+            FontStyle::Small,
+        );
 
         self.draw_segmented_two(
             track_r,
@@ -439,9 +431,7 @@ impl VeltUi {
         let chart_h = (right_r.h - (chart_y - right_r.y) - 130.0 - top_rows as f32 * 50.0)
             .clamp(120.0, 310.0);
         let chart_r = Rect::new(px, chart_y, pw, chart_h);
-        self.painter.fill_rounded_rect(chart_r, 12.0, &t.panel);
-        self.painter
-            .stroke_rounded_rect(chart_r, 12.0, 1.0, &t.border);
+        widgets::draw_card_frame(&self.painter, chart_r, 12.0, t.panel, t.border);
 
         let axis_w = 48.0;
         let plot_r = Rect::new(
@@ -627,8 +617,7 @@ impl VeltUi {
         {
             let sx = px + i as f32 * (sw + 10.0);
             let tile = Rect::new(sx, stats_y, sw, stat_h);
-            self.painter.fill_rounded_rect(tile, 9.0, &t.panel);
-            self.painter.stroke_rounded_rect(tile, 9.0, 1.0, &t.border);
+            widgets::draw_card_frame(&self.painter, tile, 9.0, t.panel, t.border);
             self.painter.draw_text(
                 k,
                 Rect::new(sx + 12.0, stats_y + 10.0, sw - 24.0, 14.0),
@@ -674,8 +663,7 @@ impl VeltUi {
             {
                 self.history_top_rects[i] = tr;
             }
-            self.painter.fill_rounded_rect(tr, 8.0, &t.panel);
-            self.painter.stroke_rounded_rect(tr, 8.0, 1.0, &t.border);
+            widgets::draw_card_frame(&self.painter, tr, 8.0, t.panel, t.border);
             self.painter.draw_text(
                 title,
                 Rect::new(tr.x + 8.0, tr.y + 4.0, (tr.w - 16.0).max(16.0), 18.0),
@@ -727,9 +715,7 @@ impl VeltUi {
         let card_y = right_r.y + 78.0;
         let card_h = 236.0;
         let card_r = Rect::new(px, card_y, pw, card_h);
-        self.painter.fill_rounded_rect(card_r, 12.0, &t.panel);
-        self.painter
-            .stroke_rounded_rect(card_r, 12.0, 1.0, &t.border);
+        widgets::draw_card_frame(&self.painter, card_r, 12.0, t.panel, t.border);
 
         let grid_x = card_r.x + 36.0;
         let grid_y = card_r.y + 26.0;
@@ -849,9 +835,7 @@ impl VeltUi {
         self.list_scroll.viewport = list_r;
 
         if self.heatmap_anomalies.is_empty() {
-            self.painter.fill_rounded_rect(list_r, 10.0, &t.panel);
-            self.painter
-                .stroke_rounded_rect(list_r, 10.0, 1.0, &t.border);
+            widgets::draw_card_frame(&self.painter, list_r, 10.0, t.panel, t.border);
             self.painter.draw_text(
                 "近期未检测到 CPU ≥ 85% 或内存 ≥ 88% 的持续异常事件",
                 list_r,
@@ -878,9 +862,13 @@ impl VeltUi {
             }
             let rr = Rect::new(list_r.x, ry, list_r.w, row_h);
             let hovered = !overlay_open && rr.contains(self.hover_pos.0, self.hover_pos.1);
-            self.painter
-                .fill_rounded_rect(rr, 8.0, &if hovered { t.hover } else { t.panel });
-            self.painter.stroke_rounded_rect(rr, 8.0, 1.0, &t.border);
+            widgets::draw_card_frame(
+                &self.painter,
+                rr,
+                8.0,
+                if hovered { t.hover } else { t.panel },
+                t.border,
+            );
             let badge_col = match ev.kind {
                 AnomalyKind::CpuHigh => t.danger,
                 AnomalyKind::MemoryTight => t.amber,
@@ -954,9 +942,7 @@ impl VeltUi {
         let programs = &state.process_watch.programs;
         if programs.is_empty() {
             let empty_r = Rect::new(px, right_r.y + 68.0, pw, (right_r.h - 90.0).max(120.0));
-            self.painter.fill_rounded_rect(empty_r, 12.0, &t.panel);
-            self.painter
-                .stroke_rounded_rect(empty_r, 12.0, 1.0, &t.border);
+            widgets::draw_card_frame(&self.painter, empty_r, 12.0, t.panel, t.border);
             self.painter.draw_text(
                 "尚未观察任何进程 · 在进程列表右键菜单或详情「概览」中点击「观察进程」即可跨次运行记录指标",
                 empty_r,
@@ -1006,13 +992,12 @@ impl VeltUi {
             }
             let pr = Rect::new(cx, py, pill_w, 26.0);
             let active = i == prog_idx;
-            self.painter
-                .fill_rounded_rect(pr, 6.0, &if active { t.panel } else { t.track });
-            self.painter.stroke_rounded_rect(
+            widgets::draw_card_frame(
+                &self.painter,
                 pr,
                 6.0,
-                1.0,
-                &if active { t.border_strong } else { t.border },
+                if active { t.panel } else { t.track },
+                if active { t.border_strong } else { t.border },
             );
             self.painter.fill_circle(
                 pr.x + 10.0,
@@ -1056,9 +1041,7 @@ impl VeltUi {
         let runs = &prog.runs;
         if runs.is_empty() {
             let empty_r = Rect::new(px, py + 40.0, pw, (right_r.h - 120.0).max(120.0));
-            self.painter.fill_rounded_rect(empty_r, 12.0, &t.panel);
-            self.painter
-                .stroke_rounded_rect(empty_r, 12.0, 1.0, &t.border);
+            widgets::draw_card_frame(&self.painter, empty_r, 12.0, t.panel, t.border);
             self.painter.draw_text(
                 if prog.watching {
                     "等待进程启动后记录"
@@ -1089,26 +1072,19 @@ impl VeltUi {
         let mw = ((pw - (m_items.len() - 1) as f32 * 4.0) / m_items.len() as f32).min(46.0);
         for (i, &(lbl, m)) in m_items.iter().enumerate() {
             let mr = Rect::new(px + i as f32 * (mw + 4.0), my, mw, 24.0);
-            let active = self.watch_metric == m;
-            self.painter
-                .fill_rounded_rect(mr, 5.0, &if active { t.panel } else { t.track });
-            self.painter.stroke_rounded_rect(
+            widgets::draw_filter_pill(
+                &self.painter,
+                &t,
+                self.hover_pos,
+                false,
+                &mut self.hit_regions,
                 mr,
-                5.0,
-                1.0,
-                &if active { t.border_strong } else { t.border },
-            );
-            self.painter.draw_text(
                 lbl,
-                mr,
+                self.watch_metric == m,
+                widgets::FilterPillStyle::TrackChip { radius: 5.0 },
                 FontStyle::Small,
-                TextAlign::Center,
-                &if active { t.text_1 } else { t.text_3 },
+                UiAction::SetWatchMetric(m),
             );
-            self.hit_regions.push(HitRegion {
-                rect: mr,
-                action: UiAction::SetWatchMetric(m),
-            });
         }
 
         let watch_key = (
@@ -1147,9 +1123,7 @@ impl VeltUi {
         let chart_y = my + 32.0;
         let chart_h = 150.0;
         let chart_r = Rect::new(px, chart_y, pw, chart_h);
-        self.painter.fill_rounded_rect(chart_r, 10.0, &t.panel);
-        self.painter
-            .stroke_rounded_rect(chart_r, 10.0, 1.0, &t.border);
+        widgets::draw_card_frame(&self.painter, chart_r, 10.0, t.panel, t.border);
         if !self.watch_series.is_empty() {
             let plot_r = Rect::new(
                 chart_r.x + 12.0,
@@ -1189,8 +1163,7 @@ impl VeltUi {
         let cmp_y = chart_r.y + chart_r.h + 10.0;
         let cmp_h = 56.0;
         let cmp_r = Rect::new(px, cmp_y, pw, cmp_h);
-        self.painter.fill_rounded_rect(cmp_r, 9.0, &t.panel);
-        self.painter.stroke_rounded_rect(cmp_r, 9.0, 1.0, &t.border);
+        widgets::draw_card_frame(&self.painter, cmp_r, 9.0, t.panel, t.border);
 
         let mut cbuf = std::mem::take(&mut self.label_buf);
         let line1 = format_text(

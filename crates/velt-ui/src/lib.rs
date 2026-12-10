@@ -5543,70 +5543,19 @@ impl VeltUi {
         self.text_input_rects.push(inp);
 
         let chk_row = Rect::new(px, card.y + 114.0, 200.0, 22.0);
-        let chk_hovered = chk_row.contains(self.hover_pos.0, self.hover_pos.1);
-        let chk_pressed = chk_hovered && self.mouse_down;
-        if chk_pressed {
-            self.painter.fill_rounded_rect(
-                Rect::new(
-                    chk_row.x - 4.0,
-                    chk_row.y - 1.0,
-                    chk_row.w + 8.0,
-                    chk_row.h + 2.0,
-                ),
-                6.0,
-                &fade_color(t.selected, alpha),
-            );
-        } else if chk_hovered {
-            self.painter.fill_rounded_rect(
-                Rect::new(
-                    chk_row.x - 4.0,
-                    chk_row.y - 1.0,
-                    chk_row.w + 8.0,
-                    chk_row.h + 2.0,
-                ),
-                6.0,
-                &fade_color(t.hover, alpha),
-            );
-        }
-        let chk_box = Rect::new(px, card.y + 117.0, 15.0, 15.0);
-        self.painter.fill_rounded_rect(
-            chk_box,
-            4.0,
-            &fade_color(if self.run_as_admin { t.ink } else { t.subtle }, alpha),
-        );
-        self.painter.stroke_rounded_rect(
-            chk_box,
-            4.0,
-            1.0,
-            &fade_color(
-                if chk_hovered || self.run_as_admin {
-                    t.ink
-                } else {
-                    t.border_strong
-                },
-                alpha,
-            ),
-        );
-        if self.run_as_admin {
-            self.painter.draw_text(
-                "✓",
-                chk_box,
-                FontStyle::Small,
-                TextAlign::Center,
-                &fade_color(t.ink_inv, alpha),
-            );
-        }
-        self.painter.draw_text(
+        widgets::draw_checkbox_row(
+            &self.painter,
+            &t,
+            self.hover_pos,
+            self.mouse_down,
+            &mut self.hit_regions,
+            chk_row,
             "以管理员权限运行此任务",
-            Rect::new(px + 22.0, card.y + 114.0, 178.0, 22.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            &fade_color(if chk_hovered { t.text_1 } else { t.text_2 }, alpha),
+            self.run_as_admin,
+            true,
+            alpha,
+            UiAction::ToggleRunAsAdmin,
         );
-        self.hit_regions.push(HitRegion {
-            rect: chk_row,
-            action: UiAction::ToggleRunAsAdmin,
-        });
 
         let cancel_r = Rect::new(card.x + card.w - 18.0 - 132.0, card.y + 148.0, 62.0, 30.0);
         let ok_r = Rect::new(card.x + card.w - 18.0 - 62.0, card.y + 148.0, 62.0, 30.0);
@@ -5756,18 +5705,16 @@ impl VeltUi {
                 self.painter.fill_rounded_rect(ir, 6.0, &t.hover);
             }
             let box_r = Rect::new(ir.x + 8.0, ir.y + (ir.h - 14.0) * 0.5, 14.0, 14.0);
-            self.painter
-                .fill_rounded_rect(box_r, 4.0, &if checked { t.accent } else { t.panel });
-            self.painter.stroke_rounded_rect(
+            widgets::draw_checkbox(
+                &self.painter,
+                &t,
                 box_r,
-                4.0,
+                checked,
+                false,
+                false,
+                t.panel,
                 1.0,
-                &if checked { t.accent } else { t.border_strong },
             );
-            if checked {
-                self.painter
-                    .draw_text("✓", box_r, FontStyle::Small, TextAlign::Center, &t.ink_inv);
-            }
             self.painter.draw_text(
                 label,
                 Rect::new(ir.x + 28.0, ir.y, ir.w - 32.0, ir.h),
@@ -6021,71 +5968,19 @@ impl VeltUi {
         );
 
         let chk_row = Rect::new(px, card.y + 80.0, 232.0, 24.0);
-        let chk_hovered = chk_row.contains(self.hover_pos.0, self.hover_pos.1);
-        let chk_pressed = chk_hovered && self.mouse_down;
-        if chk_pressed {
-            self.painter.fill_rounded_rect(
-                Rect::new(
-                    chk_row.x - 4.0,
-                    chk_row.y - 1.0,
-                    chk_row.w + 8.0,
-                    chk_row.h + 2.0,
-                ),
-                6.0,
-                &t.selected,
-            );
-        } else if chk_hovered {
-            self.painter.fill_rounded_rect(
-                Rect::new(
-                    chk_row.x - 4.0,
-                    chk_row.y - 1.0,
-                    chk_row.w + 8.0,
-                    chk_row.h + 2.0,
-                ),
-                6.0,
-                &t.hover,
-            );
-        }
-        let chk_box = Rect::new(px, card.y + 84.5, 15.0, 15.0);
-        self.painter.fill_rounded_rect(
-            chk_box,
-            4.0,
-            &if self.close_modal_remember {
-                t.accent
-            } else {
-                t.subtle
-            },
-        );
-        self.painter.stroke_rounded_rect(
-            chk_box,
-            4.0,
-            1.0,
-            &if chk_hovered || self.close_modal_remember {
-                t.accent
-            } else {
-                t.border_strong
-            },
-        );
-        if self.close_modal_remember {
-            self.painter.draw_text(
-                "✓",
-                chk_box,
-                FontStyle::Small,
-                TextAlign::Center,
-                &t.accent_inv,
-            );
-        }
-        self.painter.draw_text(
+        widgets::draw_checkbox_row(
+            &self.painter,
+            &t,
+            self.hover_pos,
+            self.mouse_down,
+            &mut self.hit_regions,
+            chk_row,
             "记住我的选择，之后不再询问",
-            Rect::new(px + 22.0, card.y + 80.0, 208.0, 24.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            &if chk_hovered { t.text_1 } else { t.text_2 },
+            self.close_modal_remember,
+            false,
+            1.0,
+            UiAction::CloseModalToggleRemember,
         );
-        self.hit_regions.push(HitRegion {
-            rect: chk_row,
-            action: UiAction::CloseModalToggleRemember,
-        });
 
         let btn_y = card.y + card.h - 18.0 - 32.0;
         let cancel_r = Rect::new(card.x + card.w - 20.0 - 68.0, btn_y, 68.0, 32.0);
