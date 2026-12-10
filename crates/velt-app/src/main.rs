@@ -2211,6 +2211,7 @@ impl WindowHandler for VeltApp {
                 self.state
                     .select_net_adapter(settings_copy.selected_net_adapter_luid);
                 ui.close_behavior = settings_copy.close_behavior;
+                ui.esc_closes_window = settings_copy.esc_closes_window;
                 ui.always_on_top = settings_copy.always_on_top;
                 ui.trim_on_tray_hide = settings_copy.trim_on_tray_hide;
                 if !settings_copy.hardware_acceleration {
@@ -2667,6 +2668,11 @@ impl WindowHandler for VeltApp {
     #[inline(never)]
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool) {
         self.sync_ctrl_freeze(hwnd, ctrl);
+        if vk == 0x1B && self.window_spy_active {
+            self.on_capture_lost(hwnd);
+            release_capture();
+            return;
+        }
         if ctrl && (vk == b'A' as u16) {
             if self.ui.as_ref().is_some_and(VeltUi::has_focused_text_input) {
                 if !self.focused_text_is_empty()
@@ -2738,6 +2744,16 @@ impl WindowHandler for VeltApp {
                 self.sync_caret_timer(hwnd, true);
                 invalidate(hwnd);
             }
+            return;
+        }
+
+        if self
+            .ui
+            .as_mut()
+            .is_some_and(|ui| ui.cancel_confirmation_on_escape(vk))
+        {
+            self.ensure_animating(hwnd);
+            invalidate(hwnd);
             return;
         }
 
@@ -2869,14 +2885,8 @@ impl WindowHandler for VeltApp {
             match vk {
                 0x1B => {
                     if let Some(ui) = &mut self.ui {
-                        if !ui.palette_input.is_empty() {
-                            ui.palette_input.clear();
-                            ui.palette_selected = 0;
-                            ui.text_selected_all = false;
-                        } else {
-                            ui.palette_open = false;
-                            ui.text_selected_all = false;
-                        }
+                        ui.palette_open = false;
+                        ui.text_selected_all = false;
                     }
                 }
                 0x26 => {
@@ -2943,7 +2953,7 @@ impl WindowHandler for VeltApp {
             return;
         }
 
-        // Esc: close wait chain -> close context menu -> clear/unfocus text input -> exit Pro drawer
+        // Overlays above consume Esc before the drawer, compact view, and text inputs.
         if vk == 0x1B {
             let mut handled = false;
             if let Some(ui) = &mut self.ui {
@@ -2952,6 +2962,10 @@ impl WindowHandler for VeltApp {
                     handled = true;
                 } else if ui.is_context_menu_open() {
                     ui.close_context_menu();
+                    handled = true;
+                } else if ui.drawer_open {
+                    ui.drawer_open = false;
+                    self.detail_request = None;
                     handled = true;
                 } else if ui.perf_compact() {
                     ui.set_perf_compact(false);
@@ -2999,15 +3013,13 @@ impl WindowHandler for VeltApp {
                     ui.text_selected_all = false;
                     ui.reset_scroll();
                     handled = true;
-                } else if ui.drawer_open {
-                    ui.drawer_open = false;
-                    self.detail_request = None;
+                } else if ui.any_input_focused() {
+                    ui.clear_text_focus();
                     handled = true;
                 }
             }
-            if !handled && self.state.mode == ViewMode::Pro {
-                self.state.mode = ViewMode::Normal;
-                self.detail_request = None;
+            if !handled && self.pill_shared.borrow().settings.esc_closes_window {
+                close_window(hwnd);
             }
             let keep_caret = self.ui.as_ref().is_some_and(VeltUi::has_focused_text_input);
             self.sync_caret_timer(hwnd, keep_caret);
@@ -4883,6 +4895,112 @@ mod tests {
             DestroyWindow(hwnd)?;
         }
         result
+    }
+
+    #[test]
+    fn escape_layers_precede_the_configurable_window_close()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, WM_CLOSE, WS_POPUP,
+        };
+        // SAFETY: STATIC is built in; only this test owns and destroys the hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                1240,
+                780,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let pending_close = || {
+            let mut msg = MSG::default();
+            // SAFETY: Reads only WM_CLOSE messages for the test-owned window.
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool() }
+        };
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
+        app.ui = Some(VeltUi::new(96)?);
+        for enabled in [false, true] {
+            app.pill_shared.borrow_mut().settings.esc_closes_window = enabled;
+            for overlay in 0..7 {
+                let ui = app.ui.as_mut().unwrap();
+                ui.drawer_open = true;
+                app.state.search_query = "node".into();
+                match overlay {
+                    0 => ui.run_modal_open = true,
+                    1 => ui.restart_explorer_modal_open = true,
+                    2 => ui.col_picker_open = true,
+                    3 => ui.open_close_modal(),
+                    4 => {
+                        ui.palette_open = true;
+                        ui.palette_input = "node".into();
+                    }
+                    5 => ui.open_delete_service_confirm("test".into()),
+                    _ => ui.col_menu_open = true,
+                }
+                app.on_key_down(hwnd, 0x1B, false);
+                let ui = app.ui.as_ref().unwrap();
+                assert!(!ui.any_overlay_open() && !ui.col_menu_open);
+                assert!(ui.drawer_open);
+                assert_eq!(app.state.search_query, "node");
+                assert!(!pending_close());
+            }
+            let ui = app.ui.as_mut().unwrap();
+            ui.set_active_tab(ActiveTab::Performance);
+            ui.set_perf_compact(true);
+            ui.drawer_open = true;
+            app.on_key_down(hwnd, 0x1B, false);
+            assert!(!app.ui.as_ref().unwrap().drawer_open);
+            assert!(app.ui.as_ref().unwrap().perf_compact());
+            assert_eq!(app.state.search_query, "node");
+            app.on_key_down(hwnd, 0x1B, false);
+            assert!(!app.ui.as_ref().unwrap().perf_compact());
+            assert_eq!(app.state.search_query, "node");
+            app.ui
+                .as_mut()
+                .unwrap()
+                .set_focused_input(FocusedInput::Search);
+            app.on_key_down(hwnd, 0x1B, false);
+            assert!(app.state.search_query.is_empty());
+            assert!(app.ui.as_ref().unwrap().any_input_focused());
+            app.on_key_down(hwnd, 0x1B, false);
+            assert!(!app.ui.as_ref().unwrap().any_input_focused());
+            assert!(!pending_close());
+            app.on_key_down(hwnd, 0x1B, false);
+            assert_eq!(pending_close(), enabled);
+            actions::dispatch(&mut app, hwnd, &UiAction::WinClose);
+            assert!(pending_close());
+        }
+        for behavior in [
+            CloseBehavior::Ask,
+            CloseBehavior::MinimizeToTray,
+            CloseBehavior::Exit,
+        ] {
+            app.pill_shared.borrow_mut().settings.close_behavior = behavior;
+            assert_eq!(
+                app.on_close_requested(hwnd),
+                behavior == CloseBehavior::Exit
+            );
+            assert_eq!(
+                app.ui.as_ref().unwrap().close_modal_open,
+                behavior == CloseBehavior::Ask
+            );
+            app.ui.as_mut().unwrap().dismiss_close_modal();
+        }
+        set_animation_timer(hwnd, false);
+        set_caret_timer(hwnd, false);
+        // SAFETY: Event dispatch has finished using the owned window.
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
     }
 
     #[test]

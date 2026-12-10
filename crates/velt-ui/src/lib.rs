@@ -331,6 +331,7 @@ pub enum UiAction {
     SetFontScalePct(u8),
     SetSampleInterval(u64),
     SetCloseBehavior(CloseBehavior),
+    ToggleEscClosesWindow,
     CloseModalCancel,
     CloseModalToggleRemember,
     CloseModalMinimizeToTray,
@@ -812,6 +813,7 @@ pub struct VeltUi {
     pub ifeo_enabled: bool,
     pub is_elevated: bool,
     pub close_behavior: CloseBehavior,
+    pub esc_closes_window: bool,
     pub floating_pill_enabled: bool,
     pub floating_pill_style: u8,
     pub floating_pill_opacity: u8,
@@ -1184,6 +1186,7 @@ impl VeltUi {
             ifeo_enabled: false,
             is_elevated: false,
             close_behavior: CloseBehavior::Ask,
+            esc_closes_window: true,
             floating_pill_enabled: false,
             floating_pill_style: 0,
             floating_pill_opacity: 100,
@@ -2511,6 +2514,17 @@ impl VeltUi {
             self.delete_confirm = None;
         }
         matches
+    }
+
+    /// Keeps keyboard dismissal inside the active confirmation.
+    pub fn cancel_confirmation_on_escape(&mut self, vk: u16) -> bool {
+        if self.delete_confirm.is_none() {
+            return false;
+        }
+        if vk == 0x1B {
+            self.cancel_delete_confirm();
+        }
+        true
     }
 
     pub fn cancel_delete_confirm(&mut self) {

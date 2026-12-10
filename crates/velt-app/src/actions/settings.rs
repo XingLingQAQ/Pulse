@@ -291,6 +291,14 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             app.restart_collector(ms);
         }
+        UiAction::ToggleEscClosesWindow => {
+            let mut st = app.pill_shared.borrow_mut();
+            st.settings.esc_closes_window = !st.settings.esc_closes_window;
+            if let Some(ui) = &mut app.ui {
+                ui.esc_closes_window = st.settings.esc_closes_window;
+            }
+            st.save_settings();
+        }
         UiAction::SetCloseBehavior(behavior) => {
             {
                 let mut st = app.pill_shared.borrow_mut();

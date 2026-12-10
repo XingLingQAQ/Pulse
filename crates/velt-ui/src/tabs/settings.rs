@@ -304,6 +304,13 @@ impl VeltUi {
         );
         self.settings_switch(
             page,
+            "按 Esc 键关闭窗口",
+            "与关闭按钮相同；优先关闭弹窗和面板",
+            self.esc_closes_window,
+            UiAction::ToggleEscClosesWindow,
+        );
+        self.settings_switch(
+            page,
             "窗口置顶",
             "将主窗口保持在其他窗口上方",
             self.always_on_top,
