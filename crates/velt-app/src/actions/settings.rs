@@ -3,7 +3,7 @@ use velt_core::{
     CloseBehavior, CoreError, TaskbarDockSide, WatchdogRule, is_run_at_startup,
     is_taskmgr_replaced, set_run_at_startup, set_taskmgr_replacement,
 };
-use velt_ui::theme::{AccentColor, Theme, ThemeMode};
+use velt_ui::theme::AccentColor;
 use velt_ui::{AutostartState, UiAction, UpdateStatus};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
@@ -184,80 +184,50 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if raw.len() == 6
                 && let Ok(hex) = u32::from_str_radix(&raw, 16)
             {
-                let dark = app.pill_shared.borrow().settings.theme_dark;
-                let mode = if dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                };
-                let theme = Theme::with_custom_accent(mode, AccentColor::Custom, Some(hex));
                 {
                     let mut st = app.pill_shared.borrow_mut();
-                    st.theme = theme;
                     st.settings.accent_color = AccentColor::Custom as u8;
                     st.settings.custom_accent_hex = Some(hex);
                     st.save_settings();
-                }
-                if let Some(ph) = app.pill_shared.borrow().pill_hwnd {
-                    invalidate(ph);
-                }
-                if let Some(sh) = app.pill_shared.borrow().pill_hwnd_secondary {
-                    invalidate(sh);
                 }
                 if let Some(ui) = &mut app.ui {
                     ui.set_custom_accent(AccentColor::Custom, Some(hex));
                     ui.clear_text_focus();
                     ui.show_toast(format!("已应用自定义主题色 #{hex:06X}"));
                 }
+                app.sync_theme(hwnd);
             } else if let Some(ui) = &mut app.ui {
                 ui.show_toast("请输入 6 位十六进制色值，例如 #3B82F6");
             }
         }
         UiAction::SetThemeDark(dark) => {
-            let accent = AccentColor::from_u8(app.pill_shared.borrow().settings.accent_color);
-            let mode = if dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            };
-            let theme = Theme::with_accent(mode, accent);
             {
                 let mut st = app.pill_shared.borrow_mut();
-                st.theme = theme;
+                st.settings.theme_follow_system = false;
                 st.settings.theme_dark = dark;
                 st.save_settings();
             }
-            if let Some(ph) = app.pill_shared.borrow().pill_hwnd {
-                invalidate(ph);
+            app.sync_theme(hwnd);
+        }
+        UiAction::SetThemeFollowSystem => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.theme_follow_system = true;
+                st.save_settings();
             }
-            if let Some(ui) = &mut app.ui {
-                ui.theme = theme;
-            }
+            app.sync_theme(hwnd);
         }
         UiAction::SetAccentColor(v) => {
             let accent = AccentColor::from_u8(v);
-            let dark = app.pill_shared.borrow().settings.theme_dark;
-            let mode = if dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            };
-            let theme = Theme::with_accent(mode, accent);
             {
                 let mut st = app.pill_shared.borrow_mut();
-                st.theme = theme;
                 st.settings.accent_color = v;
                 st.save_settings();
-            }
-            if let Some(ph) = app.pill_shared.borrow().pill_hwnd {
-                invalidate(ph);
-            }
-            if let Some(sh) = app.pill_shared.borrow().pill_hwnd_secondary {
-                invalidate(sh);
             }
             if let Some(ui) = &mut app.ui {
                 ui.set_accent_color(accent);
             }
+            app.sync_theme(hwnd);
         }
         UiAction::SetRowDensity(v) => {
             {

@@ -27,11 +27,12 @@ use velt_core::{
     inspect_process_threads_for_instance, is_elevated, is_taskmgr_replaced, list_listening_ports,
     list_services, list_startup_items, list_user_sessions, load_clean_history, load_rules,
     normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
-    parse_physical_drive_index, query_disk_smart_health, query_memory_overview, restart_service,
-    resume_process_for_instance, save_clean_history, save_rules, save_settings,
-    set_taskmgr_replacement, start_service, stop_service, suspend_process_for_instance,
-    sync_taskmgr_replacement_if_needed, terminate_process_for_instance, top5_from_processes,
-    trim_current_working_set, verify_process_trust,
+    parse_physical_drive_index, query_disk_smart_health, query_memory_overview,
+    query_system_dark_mode, restart_service, resume_process_for_instance, save_clean_history,
+    save_rules, save_settings, set_taskmgr_replacement, start_service, stop_service,
+    suspend_process_for_instance, sync_taskmgr_replacement_if_needed,
+    terminate_process_for_instance, top5_from_processes, trim_current_working_set,
+    verify_process_trust,
 };
 use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, ViewMode};
 use velt_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
@@ -56,10 +57,10 @@ use velt_win32::{
     post_icon_ready, post_snapshot_ready, query_taskbar_edge, read_from_clipboard,
     relaunch_elevated, relaunch_elevated_with_args, release_capture, resize_pill_window,
     restore_and_focus_window, run_window, set_animation_timer, set_capture, set_caret_timer,
-    set_pill_click_through, set_pill_opacity, set_pill_visible, set_window_topmost,
-    show_message_box, show_popup_menu, sync_floating_pill_position, sync_pill_exact_rect,
-    toggle_main_window_visibility, toggle_maximize_window, try_acquire_single_instance,
-    update_tray_icon_metrics,
+    set_pill_click_through, set_pill_opacity, set_pill_visible, set_window_dark_mode,
+    set_window_topmost, show_message_box, show_popup_menu, sync_floating_pill_position,
+    sync_pill_exact_rect, toggle_main_window_visibility, toggle_maximize_window,
+    try_acquire_single_instance, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -850,6 +851,7 @@ type HandlesWorker = QueryWorker<
 >;
 type LockerWorker =
     QueryWorker<(Vec<String>, Option<Arc<velt_core::SystemSnapshot>>, u64), PendingHunterLockers>;
+type SmartQueryWorker = QueryWorker<(u64, Vec<u32>), (u64, Vec<DiskSmartHealth>)>;
 type IconReadyQueue = Arc<Mutex<Vec<(String, Option<IconPixels>)>>>;
 
 struct VeltApp {
@@ -869,7 +871,7 @@ struct VeltApp {
     maintenance_output: Option<mpsc::Sender<MaintenanceResult>>,
     rules: Arc<[WatchdogRule]>,
     wait_worker: Option<QueryWorker<velt_core::ProcessKey, Result<WaitChainReport, String>>>,
-    smart_worker: Option<QueryWorker<(u64, Vec<u32>), (u64, Vec<DiskSmartHealth>)>>,
+    smart_worker: Option<SmartQueryWorker>,
     smart_request_seq: u64,
     smart_request_page_gen: u64,
     pending_toast: Arc<Mutex<Option<String>>>,
@@ -2014,6 +2016,67 @@ impl VeltApp {
             .unwrap_or_default()
     }
 
+    pub(crate) fn sync_theme(&mut self, hwnd: HWND) {
+        self.sync_theme_with_system_override(hwnd, None);
+    }
+
+    pub(crate) fn sync_theme_with_system_override(
+        &mut self,
+        hwnd: HWND,
+        system_dark_override: Option<Option<bool>>,
+    ) {
+        let (
+            effective_dark,
+            follow_system,
+            accent,
+            custom_hex,
+            theme,
+            pill_hwnd,
+            pill_hwnd_secondary,
+        ) = {
+            let mut st = self.pill_shared.borrow_mut();
+            let follow_system = st.settings.theme_follow_system;
+            let system_dark = if follow_system {
+                system_dark_override.unwrap_or_else(query_system_dark_mode)
+            } else {
+                None
+            };
+            let effective_dark = st.settings.effective_theme_dark(system_dark);
+            let accent = AccentColor::from_u8(st.settings.accent_color);
+            let custom_hex = st.settings.custom_accent_hex;
+            let mode = if effective_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            let theme = Theme::with_custom_accent(mode, accent, custom_hex);
+            st.theme = theme;
+            (
+                effective_dark,
+                follow_system,
+                accent,
+                custom_hex,
+                theme,
+                st.pill_hwnd,
+                st.pill_hwnd_secondary,
+            )
+        };
+        if let Some(ph) = pill_hwnd {
+            invalidate(ph);
+        }
+        if let Some(sh) = pill_hwnd_secondary {
+            invalidate(sh);
+        }
+        if let Some(ui) = &mut self.ui {
+            ui.apply_theme(effective_dark, follow_system, accent, custom_hex);
+            debug_assert_eq!(ui.theme.accent.r, theme.accent.r);
+        }
+        if !hwnd.0.is_null() {
+            set_window_dark_mode(hwnd, effective_dark);
+            invalidate(hwnd);
+        }
+    }
+
     fn execute_palette_command(&mut self, raw: &str) {
         let cmd = parse_palette_command(raw);
         match cmd {
@@ -2121,24 +2184,14 @@ impl VeltApp {
                 self.run_flush_dns();
             }
             PaletteCommand::SetThemeDark(dark) => {
-                let accent = AccentColor::from_u8(self.pill_shared.borrow().settings.accent_color);
-                let mode = if dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                };
-                let theme = Theme::with_accent(mode, accent);
                 {
                     let mut st = self.pill_shared.borrow_mut();
-                    st.theme = theme;
+                    st.settings.theme_follow_system = false;
                     st.settings.theme_dark = dark;
                     st.save_settings();
                 }
-                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
-                    invalidate(ph);
-                }
+                self.sync_theme(self.hwnd.unwrap_or_default());
                 if let Some(ui) = &mut self.ui {
-                    ui.theme = theme;
                     ui.show_toast(if dark {
                         "已切换深色主题"
                     } else {
@@ -2258,12 +2311,20 @@ impl WindowHandler for VeltApp {
         let settings_copy = {
             let mut st = self.pill_shared.borrow_mut();
             let accent = AccentColor::from_u8(st.settings.accent_color);
-            let mode = if st.settings.theme_dark {
+            let effective_dark =
+                st.settings
+                    .effective_theme_dark(if st.settings.theme_follow_system {
+                        query_system_dark_mode()
+                    } else {
+                        None
+                    });
+            let mode = if effective_dark {
                 ThemeMode::Dark
             } else {
                 ThemeMode::Light
             };
             st.theme = Theme::with_custom_accent(mode, accent, st.settings.custom_accent_hex);
+            set_window_dark_mode(hwnd, effective_dark);
             st.settings.clone()
         };
         if settings_copy.always_on_top {
@@ -2272,13 +2333,10 @@ impl WindowHandler for VeltApp {
         match VeltUi::new_with_font_scale(dpi, settings_copy.font_scale_pct) {
             Ok(mut ui) => {
                 let accent = AccentColor::from_u8(settings_copy.accent_color);
-                let mode = if settings_copy.theme_dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                };
+                let initial_theme = self.pill_shared.borrow().theme;
                 ui.set_custom_accent(accent, settings_copy.custom_accent_hex);
-                ui.theme = Theme::with_custom_accent(mode, accent, settings_copy.custom_accent_hex);
+                ui.theme_follow_system = settings_copy.theme_follow_system;
+                ui.theme = initial_theme;
                 ui.row_density = settings_copy.row_density;
                 ui.sample_interval_ms = settings_copy.sample_interval_ms;
                 ui.cpu_use_utility = settings_copy.cpu_use_utility;
@@ -2562,6 +2620,12 @@ impl WindowHandler for VeltApp {
         }
         self.sync_caret_timer(hwnd, focused);
         invalidate(hwnd);
+    }
+
+    fn on_system_theme_changed(&mut self, hwnd: HWND) {
+        if self.pill_shared.borrow().settings.theme_follow_system {
+            self.sync_theme(hwnd);
+        }
     }
 
     fn on_key_up(&mut self, hwnd: HWND, _vk: u16, ctrl: bool) {
@@ -4198,36 +4262,14 @@ impl WindowHandler for VeltApp {
             }
             TrayMenuCmd::FlushDns => self.run_flush_dns(),
             TrayMenuCmd::ToggleTheme => {
-                let (dark, accent) = {
-                    let st = self.pill_shared.borrow();
-                    (
-                        !st.settings.theme_dark,
-                        AccentColor::from_u8(st.settings.accent_color),
-                    )
-                };
-                let mode = if dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                };
-                let custom_hex = self.pill_shared.borrow().settings.custom_accent_hex;
-                let theme = Theme::with_custom_accent(mode, accent, custom_hex);
                 {
                     let mut st = self.pill_shared.borrow_mut();
-                    st.theme = theme;
-                    st.settings.theme_dark = dark;
+                    let next_dark = st.theme.mode != ThemeMode::Dark;
+                    st.settings.theme_follow_system = false;
+                    st.settings.theme_dark = next_dark;
                     st.save_settings();
                 }
-                if let Some(ph) = self.pill_shared.borrow().pill_hwnd {
-                    invalidate(ph);
-                }
-                if let Some(sh) = self.pill_shared.borrow().pill_hwnd_secondary {
-                    invalidate(sh);
-                }
-                if let Some(ui) = &mut self.ui {
-                    ui.theme = theme;
-                }
-                invalidate(hwnd);
+                self.sync_theme(hwnd);
             }
             TrayMenuCmd::ToggleAlwaysOnTop => {
                 let next = {
@@ -4443,8 +4485,10 @@ fn main() {
 
     sync_taskmgr_replacement_if_needed();
 
-    let mut config = WindowConfig::default();
-    config.start_minimized = start_minimized;
+    let mut config = WindowConfig {
+        start_minimized,
+        ..WindowConfig::default()
+    };
     if let Some(b) = launch.bounds {
         config.x = Some(b.x);
         config.y = Some(b.y);
@@ -4885,29 +4929,31 @@ mod tests {
         let mut state = AppState::new();
         assert!(collect_smart_drive_indices(&state).is_empty());
 
-        let mut summary = velt_core::SystemSummary::default();
-        summary.disks = vec![
-            velt_core::DiskSample {
-                instance: "1 D:".into(),
-                ..Default::default()
-            },
-            velt_core::DiskSample {
-                instance: "0 C:".into(),
-                ..Default::default()
-            },
-            velt_core::DiskSample {
-                instance: "0 E:".into(),
-                ..Default::default()
-            },
-            velt_core::DiskSample {
-                instance: "_Total".into(),
-                ..Default::default()
-            },
-            velt_core::DiskSample {
-                instance: "99999999999999999999 X:".into(),
-                ..Default::default()
-            },
-        ];
+        let summary = velt_core::SystemSummary {
+            disks: vec![
+                velt_core::DiskSample {
+                    instance: "1 D:".into(),
+                    ..Default::default()
+                },
+                velt_core::DiskSample {
+                    instance: "0 C:".into(),
+                    ..Default::default()
+                },
+                velt_core::DiskSample {
+                    instance: "0 E:".into(),
+                    ..Default::default()
+                },
+                velt_core::DiskSample {
+                    instance: "_Total".into(),
+                    ..Default::default()
+                },
+                velt_core::DiskSample {
+                    instance: "99999999999999999999 X:".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
         state.latest = Some(Arc::new(velt_core::SystemSnapshot {
             timestamp_ms: 1,
             summary,
@@ -5503,5 +5549,58 @@ mod tests {
         assert!(gentle.working_sets);
         assert!(!gentle.modified_page_list);
         assert!(!gentle.standby_list);
+    }
+
+    #[test]
+    fn custom_accent_persists_across_theme_toggles_and_follow_system() -> windows::core::Result<()>
+    {
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
+        app.ui = Some(VeltUi::new(96)?);
+        let hwnd = HWND::default();
+        let hex = 0xE11D48u32;
+        {
+            let mut st = app.pill_shared.borrow_mut();
+            st.settings.accent_color = AccentColor::Custom as u8;
+            st.settings.custom_accent_hex = Some(hex);
+            st.settings.theme_dark = false;
+            st.settings.theme_follow_system = false;
+        }
+        app.sync_theme(hwnd);
+        let expected_light =
+            Theme::with_custom_accent(ThemeMode::Light, AccentColor::Custom, Some(hex));
+        let expected_dark =
+            Theme::with_custom_accent(ThemeMode::Dark, AccentColor::Custom, Some(hex));
+        assert_eq!(
+            app.ui.as_ref().unwrap().theme.accent.r,
+            expected_light.accent.r
+        );
+
+        actions::dispatch(&mut app, hwnd, &UiAction::SetThemeDark(true));
+        let ui = app.ui.as_ref().unwrap();
+        assert_eq!(ui.theme.mode, ThemeMode::Dark);
+        assert!(!ui.theme_follow_system);
+        assert_eq!(ui.theme.accent.r, expected_dark.accent.r);
+        assert_eq!(ui.theme.accent.g, expected_dark.accent.g);
+        assert_eq!(ui.theme.accent.b, expected_dark.accent.b);
+
+        app.execute_palette_command("theme light");
+        let ui = app.ui.as_ref().unwrap();
+        assert_eq!(ui.theme.mode, ThemeMode::Light);
+        assert_eq!(ui.theme.accent.r, expected_light.accent.r);
+
+        actions::dispatch(&mut app, hwnd, &UiAction::SetThemeFollowSystem);
+        app.sync_theme_with_system_override(hwnd, Some(Some(true)));
+        let ui = app.ui.as_ref().unwrap();
+        assert!(ui.theme_follow_system);
+        assert_eq!(ui.theme.mode, ThemeMode::Dark);
+        assert_eq!(ui.theme.accent.r, expected_dark.accent.r);
+        assert!(!app.pill_shared.borrow().settings.theme_dark);
+
+        app.sync_theme_with_system_override(hwnd, Some(Some(false)));
+        let ui = app.ui.as_ref().unwrap();
+        assert!(ui.theme_follow_system);
+        assert_eq!(ui.theme.mode, ThemeMode::Light);
+        assert_eq!(ui.theme.accent.r, expected_light.accent.r);
+        Ok(())
     }
 }

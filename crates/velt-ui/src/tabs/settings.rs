@@ -353,20 +353,25 @@ impl VeltUi {
         self.settings_segment(
             page,
             "主题",
-            "选择浅色或深色外观",
+            "选择浅色、深色或跟随系统外观",
             &[
                 (
                     "浅色",
-                    self.theme.mode == ThemeMode::Light,
+                    !self.theme_follow_system && self.theme.mode == ThemeMode::Light,
                     UiAction::SetThemeDark(false),
                 ),
                 (
                     "深色",
-                    self.theme.mode == ThemeMode::Dark,
+                    !self.theme_follow_system && self.theme.mode == ThemeMode::Dark,
                     UiAction::SetThemeDark(true),
                 ),
+                (
+                    "跟随系统",
+                    self.theme_follow_system,
+                    UiAction::SetThemeFollowSystem,
+                ),
             ],
-            152.0,
+            228.0,
         );
         let row = self.settings_card(page, Self::accent_pills_row_h(page.w));
         self.draw_accent_pills_row(row);

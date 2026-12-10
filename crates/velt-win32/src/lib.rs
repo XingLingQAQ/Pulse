@@ -24,8 +24,8 @@ use windows::Win32::Foundation::{
     LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateBitmap, CreateDIBSection, DEVMODEW,
@@ -93,9 +93,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON,
-    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-    WindowFromPoint,
+    WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WindowFromPoint,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -201,6 +201,7 @@ pub trait WindowHandler: 'static {
     fn on_mouse_wheel(&mut self, hwnd: HWND, x: f32, y: f32, delta: f32);
     fn on_capture_lost(&mut self, _hwnd: HWND) {}
     fn on_focus_changed(&mut self, _hwnd: HWND, _focused: bool) {}
+    fn on_system_theme_changed(&mut self, _hwnd: HWND) {}
     /// Returns true while shortcut recording owns keyboard input.
     fn on_shortcut_key(&mut self, _hwnd: HWND, _vk: u16, _modifiers: u8) -> bool {
         false
@@ -1947,6 +1948,13 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             }
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            if lparam.0 == 0 || is_immersive_color_set_lparam(lparam) {
+                state.with_handler(hwnd, |handler| handler.on_system_theme_changed(hwnd));
+            }
+            // SAFETY: Allow default Win32 processing for setting changes.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xFFFF) as u32;
             let resolved_dpi = if dpi == 0 { 96 } else { dpi };
@@ -2305,9 +2313,79 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
+/// Applies or clears the DWM immersive dark mode attribute for the window frame.
+pub fn set_window_dark_mode(hwnd: HWND, dark: bool) {
+    let val: i32 = i32::from(dark);
+    // SAFETY: hwnd is a valid window handle; val is a 4-byte BOOL/i32 matching DWMWA_USE_IMMERSIVE_DARK_MODE.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &val as *const i32 as *const c_void,
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
+/// Returns true when a `WM_SETTINGCHANGE` `lparam` points to `"ImmersiveColorSet"` (zero allocations).
+fn is_immersive_color_set_lparam(lparam: LPARAM) -> bool {
+    const TARGET: &[u16] = &[
+        b'I' as u16,
+        b'm' as u16,
+        b'm' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b's' as u16,
+        b'i' as u16,
+        b'v' as u16,
+        b'e' as u16,
+        b'C' as u16,
+        b'o' as u16,
+        b'l' as u16,
+        b'o' as u16,
+        b'r' as u16,
+        b'S' as u16,
+        b'e' as u16,
+        b't' as u16,
+    ];
+    if lparam.0 == 0 {
+        return false;
+    }
+    let ptr = lparam.0 as *const u16;
+    for (idx, &expected) in TARGET.iter().enumerate() {
+        // SAFETY: Win32 passes a NUL-terminated UTF-16 string pointer in WM_SETTINGCHANGE lparam.
+        let ch = unsafe { *ptr.add(idx) };
+        if ch != expected {
+            return false;
+        }
+    }
+    // SAFETY: All 17 preceding code units matched non-NUL characters, so the next code unit is in-bounds.
+    unsafe { *ptr.add(TARGET.len()) == 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immersive_color_set_lparam_matches_exact_utf16_only() {
+        let mut exact: Vec<u16> = "ImmersiveColorSet".encode_utf16().collect();
+        exact.push(0);
+        assert!(is_immersive_color_set_lparam(LPARAM(
+            exact.as_ptr() as isize
+        )));
+        let mut prefix: Vec<u16> = "ImmersiveColorSetExtra".encode_utf16().collect();
+        prefix.push(0);
+        assert!(!is_immersive_color_set_lparam(LPARAM(
+            prefix.as_ptr() as isize
+        )));
+        let mut other: Vec<u16> = "Environment".encode_utf16().collect();
+        other.push(0);
+        assert!(!is_immersive_color_set_lparam(LPARAM(
+            other.as_ptr() as isize
+        )));
+        assert!(!is_immersive_color_set_lparam(LPARAM(0)));
+    }
 
     #[test]
     fn explorer_restart_clears_tray_render_cache() -> windows_core::Result<()> {

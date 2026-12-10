@@ -4,7 +4,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegDeleteValueW,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+    RegDeleteValueW, RegQueryValueExW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -12,6 +13,9 @@ use crate::registry::{self, RegistryKey, decode_string, io_error};
 use crate::{CoreError, HotkeyConfig, MemoryCleanTargets};
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const PERSONALIZE_KEY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+const APPS_USE_LIGHT_THEME_VALUE: PCWSTR = w!("AppsUseLightTheme");
 
 pub const EXTRA_COL_RUNTIME: u32 = 1 << 0;
 pub const EXTRA_COL_KERNEL_USER_CPU: u32 = 1 << 1;
@@ -197,6 +201,7 @@ pub struct VeltSettings {
     pub default_tab: u8,
     pub tray_icon_style: TrayIconStyle,
     pub theme_dark: bool,
+    pub theme_follow_system: bool,
     pub accent_color: u8,
     pub custom_accent_hex: Option<u32>,
     pub row_density: u8,
@@ -249,6 +254,7 @@ impl Default for VeltSettings {
             default_tab: 0,
             tray_icon_style: TrayIconStyle::Sparkline,
             theme_dark: false,
+            theme_follow_system: false,
             accent_color: 0,
             custom_accent_hex: None,
             row_density: 1,
@@ -420,7 +426,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
     let ignored_json = serialize_string_array(&s.leak_ignored_processes);
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"pill_click_through\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"esc_closes_window\": {},\n  \"memory_clean_hotkey\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": \"{}\",\n  \"theme_dark\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {},\n  \"byte_unit\": \"{}\",\n  \"trim_on_tray_hide\": {},\n  \"hardware_acceleration\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"pill_click_through\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"esc_closes_window\": {},\n  \"memory_clean_hotkey\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": \"{}\",\n  \"theme_dark\": {},\n  \"theme_follow_system\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {},\n  \"byte_unit\": \"{}\",\n  \"trim_on_tray_hide\": {},\n  \"hardware_acceleration\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -454,6 +460,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         s.default_tab,
         s.tray_icon_style.as_str(),
         s.theme_dark,
+        s.theme_follow_system,
         s.accent_color,
         custom_hex,
         s.row_density,
@@ -620,6 +627,8 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
     let tray_icon_style =
         extract_token(content, "tray_icon_style").map_or(def.tray_icon_style, TrayIconStyle::parse);
     let theme_dark = extract_token(content, "theme_dark").map_or(def.theme_dark, |v| v == "true");
+    let theme_follow_system = extract_token(content, "theme_follow_system")
+        .map_or(def.theme_follow_system, |v| v == "true");
     let accent_color = extract_token(content, "accent_color")
         .and_then(|v| v.parse::<u8>().ok())
         .filter(|&v| v <= 6)
@@ -699,6 +708,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         default_tab,
         tray_icon_style,
         theme_dark,
+        theme_follow_system,
         accent_color,
         custom_accent_hex,
         row_density,
@@ -721,6 +731,54 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         trim_on_tray_hide,
         hardware_acceleration,
     }
+}
+
+impl VeltSettings {
+    /// Resolves whether the UI should render in dark mode given the optional system preference.
+    pub const fn effective_theme_dark(&self, system_dark: Option<bool>) -> bool {
+        if self.theme_follow_system {
+            match system_dark {
+                Some(dark) => dark,
+                None => self.theme_dark,
+            }
+        } else {
+            self.theme_dark
+        }
+    }
+}
+
+/// Converts Windows `AppsUseLightTheme` DWORD (`0` = dark, `1` = light) into `Some(is_dark)`.
+pub const fn parse_apps_use_light_theme(raw: u32) -> Option<bool> {
+    match raw {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
+/// Queries the current Windows app light/dark preference without heap allocations.
+pub fn query_system_dark_mode() -> Option<bool> {
+    let key = RegistryKey::open(HKEY_CURRENT_USER, PERSONALIZE_KEY, KEY_QUERY_VALUE)
+        .ok()
+        .flatten()?;
+    let mut buf = [0u8; 4];
+    let mut len = buf.len() as u32;
+    let mut kind = REG_VALUE_TYPE::default();
+    // SAFETY: key.0 is an open HKEY, APPS_USE_LIGHT_THEME_VALUE is NUL-terminated, and buf has 4 writable bytes.
+    let status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            APPS_USE_LIGHT_THEME_VALUE,
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    };
+    if status.is_err() || kind != REG_DWORD || len != 4 {
+        return None;
+    }
+    parse_apps_use_light_theme(u32::from_le_bytes(buf))
 }
 
 /// Loads settings without resolving or migrating the user's data directory.
@@ -768,7 +826,9 @@ mod tests {
         assert!(!s.launch_at_startup && !s.auto_update);
         assert!(!s.floating_pill_enabled && !s.dock_to_taskbar && !s.always_on_top);
         assert!(!s.floating_pill_locked && !s.pill_click_through);
-        assert!(!s.cpu_use_utility && !s.proc_col_threads && !s.theme_dark);
+        assert!(
+            !s.cpu_use_utility && !s.proc_col_threads && !s.theme_dark && !s.theme_follow_system
+        );
         assert_eq!(s.proc_extra_cols, 0);
         assert_eq!(s.auto_clean_mem_threshold, None);
         assert_eq!(s.auto_clean_interval_mins, None);
@@ -783,6 +843,16 @@ mod tests {
         assert_eq!(parse_settings("{}"), defaults);
         let legacy = parse_settings(r#"{"theme_dark": true}"#);
         assert!(legacy.proc_col_gpu && legacy.proc_col_net && legacy.theme_dark);
+        assert!(!legacy.theme_follow_system);
+        assert_eq!(parse_apps_use_light_theme(0), Some(true));
+        assert_eq!(parse_apps_use_light_theme(1), Some(false));
+        assert_eq!(parse_apps_use_light_theme(2), None);
+        assert!(legacy.effective_theme_dark(Some(false)));
+        let follow = parse_settings(r#"{"theme_dark": false, "theme_follow_system": true}"#);
+        assert!(follow.theme_follow_system);
+        assert!(follow.effective_theme_dark(Some(true)));
+        assert!(!follow.effective_theme_dark(Some(false)));
+        assert!(!follow.effective_theme_dark(None));
         assert_eq!(legacy.tray_icon_style, defaults.tray_icon_style);
 
         for raw in [
@@ -875,6 +945,7 @@ mod tests {
             default_tab: 7,
             tray_icon_style: TrayIconStyle::Number,
             theme_dark: true,
+            theme_follow_system: true,
             accent_color: 6,
             custom_accent_hex: Some(0x3B82F6),
             row_density: 0,
@@ -947,6 +1018,7 @@ mod tests {
             default_tab: 7,
             tray_icon_style: TrayIconStyle::Sparkline,
             theme_dark: true,
+            theme_follow_system: false,
             accent_color: 2,
             custom_accent_hex: None,
             row_density: 2,

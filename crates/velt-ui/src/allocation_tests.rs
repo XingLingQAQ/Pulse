@@ -258,7 +258,7 @@ fn settings_trailing_controls_align_in_wide_and_stacked_rows()
                     }
                     let inset = match hit.action {
                         UiAction::SetCloseBehavior(CloseBehavior::Exit)
-                        | UiAction::SetThemeDark(true)
+                        | UiAction::SetThemeFollowSystem
                         | UiAction::SetFontScalePct(110)
                         | UiAction::SetRowDensity(2)
                         | UiAction::SetByteUnit(ByteUnit::DecimalSi)

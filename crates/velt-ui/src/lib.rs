@@ -34,7 +34,7 @@ pub use components::text_input::{
 use components::widgets;
 use painter::{FontStyle, Painter, Rect, RenderPreference, SidebarIcon, TextAlign};
 use shell_layout::ShellLayout;
-use theme::{AccentColor, Theme};
+use theme::{AccentColor, Theme, ThemeMode};
 use velt_core::{
     ByteUnit, CloseBehavior, DiskSmartHealth, HistoryPoint, IconCache, IoPriority, ListeningPort,
     MemoryCleanLogEntry, MemoryCleanTargets, MemoryOverview, ModuleInfo, ONE_DAY_SECS,
@@ -326,6 +326,7 @@ pub enum UiAction {
     CopyHunterPortRow(PortKey),
     ExportCsv(ActiveTab),
     SetThemeDark(bool),
+    SetThemeFollowSystem,
     SetAccentColor(u8),
     SetRowDensity(u8),
     SetFontScalePct(u8),
@@ -839,6 +840,7 @@ pub struct VeltUi {
     pub trim_on_tray_hide: bool,
     pub default_tab: u8,
     pub tray_icon_style: velt_core::TrayIconStyle,
+    pub theme_follow_system: bool,
     pub accent_color: AccentColor,
     pub custom_accent_hex: Option<u32>,
     pub custom_accent_input: String,
@@ -1217,6 +1219,7 @@ impl VeltUi {
             trim_on_tray_hide: true,
             default_tab: 0,
             tray_icon_style: defaults.tray_icon_style,
+            theme_follow_system: defaults.theme_follow_system,
             accent_color: AccentColor::Mono,
             custom_accent_hex: None,
             custom_accent_input: "#2563EB".to_owned(),
@@ -1825,6 +1828,24 @@ impl VeltUi {
             2 => 40.0,
             _ => 34.0,
         }
+    }
+
+    pub fn apply_theme(
+        &mut self,
+        dark: bool,
+        follow_system: bool,
+        accent: AccentColor,
+        custom_hex: Option<u32>,
+    ) {
+        self.theme_follow_system = follow_system;
+        self.accent_color = accent;
+        self.custom_accent_hex = custom_hex;
+        let mode = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        self.theme = Theme::with_custom_accent(mode, accent, custom_hex);
     }
 
     pub fn set_accent_color(&mut self, accent: AccentColor) {
