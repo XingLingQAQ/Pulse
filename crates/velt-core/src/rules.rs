@@ -18,10 +18,16 @@ pub fn allocate_rule_id(rules: &[WatchdogRule]) -> Option<u64> {
         rules.iter().map(|r| r.id).max().unwrap_or(0),
         Ordering::Relaxed,
     );
-    LAST_RULE_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .ok()
-        .and_then(|id| id.checked_add(1))
+    loop {
+        let current = LAST_RULE_ID.load(Ordering::Relaxed);
+        let next = current.checked_add(1)?;
+        if LAST_RULE_ID
+            .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Some(next);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

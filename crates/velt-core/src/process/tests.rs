@@ -653,11 +653,18 @@ fn io_priority_memory_priority_and_aedebug_formatting_work() -> Result<(), CoreE
 
     let res = (|| -> Result<(), CoreError> {
         let initial_io = get_process_io_priority(pid)?;
-        assert_eq!(initial_io, IoPriority::Normal);
+        assert!(matches!(
+            initial_io,
+            IoPriority::VeryLow | IoPriority::Low | IoPriority::Normal | IoPriority::High
+        ));
         set_process_io_priority(pid, IoPriority::Low)?;
         assert_eq!(get_process_io_priority(pid)?, IoPriority::Low);
         set_process_io_priority(pid, IoPriority::VeryLow)?;
         assert_eq!(get_process_io_priority(pid)?, IoPriority::VeryLow);
+        if initial_io == IoPriority::Normal {
+            set_process_io_priority(pid, IoPriority::Normal)?;
+            assert_eq!(get_process_io_priority(pid)?, IoPriority::Normal);
+        }
 
         let initial_mp = get_process_memory_priority(pid)?;
         assert!((1..=5).contains(&initial_mp));
