@@ -66,6 +66,17 @@ impl IconCache {
         self.insert_entry(exe_path.to_lowercase(), pixels.map(Arc::new));
     }
 
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn insert_entry(&mut self, key: String, pixels: Option<Arc<IconPixels>>) {
         if !self.entries.contains_key(&key) {
             if self.entries.len() == ICON_CACHE_LIMIT

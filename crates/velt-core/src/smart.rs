@@ -163,10 +163,7 @@ impl Drop for OwnedHandle {
 /// Extracts the leading physical drive number from a PDH instance name (e.g. `"0 C:" -> Some(0)`).
 pub fn parse_physical_drive_index(instance: &str) -> Option<u32> {
     let trimmed = instance.trim_start();
-    let digit_end = trimmed
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .count();
+    let digit_end = trimmed.bytes().take_while(u8::is_ascii_digit).count();
     if digit_end == 0 {
         return None;
     }

@@ -461,7 +461,20 @@ impl ProcessWatchStore {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256);
+        let mut estimated = 12usize;
+        for prog in &self.programs {
+            estimated = estimated
+                .saturating_add(25)
+                .saturating_add(prog.key.len())
+                .saturating_add(prog.name.len())
+                .saturating_add(prog.exe_path.len());
+            for run in &prog.runs {
+                estimated = estimated
+                    .saturating_add(41)
+                    .saturating_add(run.samples.len().saturating_mul(40));
+            }
+        }
+        let mut out = Vec::with_capacity(estimated);
         out.extend_from_slice(WATCH_MAGIC);
         out.extend_from_slice(&WATCH_VERSION.to_le_bytes());
         out.extend_from_slice(&(self.programs.len() as u32).to_le_bytes());
@@ -510,6 +523,7 @@ impl ProcessWatchStore {
             if prog_count as usize > MAX_WATCHED_PROGRAMS {
                 return None;
             }
+            store.programs.reserve_exact(prog_count as usize);
             for _ in 0..prog_count {
                 let key = r.read_str()?;
                 let name = r.read_str()?;
@@ -517,10 +531,10 @@ impl ProcessWatchStore {
                 let watching = r.read_u8().map(|v| v != 0)?;
                 let next_run_id = r.read_u64()?;
                 let run_count = r.read_u32()?;
-                let mut runs = VecDeque::new();
                 if run_count as usize > MAX_RUNS_PER_PROGRAM {
                     return None;
                 }
+                let mut runs = VecDeque::with_capacity(run_count as usize);
                 for _ in 0..run_count {
                     let run_id = r.read_u64()?;
                     let pid = r.read_u32()?;
@@ -529,10 +543,10 @@ impl ProcessWatchStore {
                     let last_seen_secs = r.read_u64()?;
                     let ended = r.read_u8().map(|v| v != 0)?;
                     let sample_count = r.read_u32()?;
-                    let mut samples = VecDeque::new();
                     if sample_count as usize > MAX_SAMPLES_PER_RUN {
                         return None;
                     }
+                    let mut samples = VecDeque::with_capacity(sample_count as usize);
                     for _ in 0..sample_count {
                         let timestamp_secs = r.read_u64()?;
                         let cpu_percent = r.read_f32()?;

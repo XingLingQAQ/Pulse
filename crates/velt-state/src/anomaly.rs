@@ -280,11 +280,11 @@ impl AnomalyDetector {
         Self {
             enabled: true,
             ignored_names: Vec::new(),
-            trackers: HashMap::with_capacity(1024),
-            identities: HashMap::with_capacity(1024),
-            muted: HashSet::with_capacity(64),
-            alerts: Vec::with_capacity(1024),
-            events: VecDeque::with_capacity(EVENT_CAPACITY),
+            trackers: HashMap::new(),
+            identities: HashMap::new(),
+            muted: HashSet::new(),
+            alerts: Vec::with_capacity(16),
+            events: VecDeque::with_capacity(16),
             rules: Vec::new(),
             memory_rules: Vec::new(),
             last_timestamp: None,
@@ -295,8 +295,15 @@ impl AnomalyDetector {
         self.enabled = enabled;
         if !enabled {
             self.trackers.clear();
+            self.trackers.shrink_to_fit();
+            self.identities.clear();
+            self.identities.shrink_to_fit();
+            self.muted.clear();
+            self.muted.shrink_to_fit();
             self.alerts.clear();
+            self.alerts.shrink_to_fit();
             self.events.clear();
+            self.events.shrink_to_fit();
             self.last_timestamp = None;
         }
     }
@@ -600,4 +607,33 @@ fn push_event(events: &mut VecDeque<AnomalyEvent>, event: AnomalyEvent) {
         events.pop_front();
     }
     events.push_back(event);
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn new_detector_avoids_over_preallocation_and_disable_releases_tables() {
+        let mut detector = AnomalyDetector::new();
+        assert_eq!(detector.trackers.capacity(), 0);
+        assert_eq!(detector.identities.capacity(), 0);
+        assert_eq!(detector.muted.capacity(), 0);
+        assert!(detector.alerts.capacity() <= 32);
+
+        let proc_sample = crate::tests::process(42, "demo.exe", 1024, 95.0);
+        detector.update(std::slice::from_ref(&proc_sample), 1_000);
+        assert_eq!(detector.trackers.len(), 1);
+        assert_eq!(detector.identities.len(), 1);
+
+        detector.set_enabled(false);
+        assert!(detector.trackers.is_empty());
+        assert_eq!(detector.trackers.capacity(), 0);
+        assert!(detector.identities.is_empty());
+        assert_eq!(detector.identities.capacity(), 0);
+        assert!(detector.alerts.is_empty());
+        assert_eq!(detector.alerts.capacity(), 0);
+        assert!(detector.events.is_empty());
+        assert_eq!(detector.events.capacity(), 0);
+    }
 }

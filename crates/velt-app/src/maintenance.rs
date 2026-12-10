@@ -11,7 +11,7 @@ type SnapshotWork = (Arc<SystemSnapshot>, Arc<[WatchdogRule]>);
 #[derive(Default)]
 struct Pending {
     snapshot: Option<SnapshotWork>,
-    history: Option<u64>,
+    history: Option<Option<u64>>,
     rules: Option<Arc<[WatchdogRule]>>,
     stopping: bool,
 }
@@ -107,15 +107,18 @@ mod tests {
         let rules: Arc<[WatchdogRule]> = Arc::from([]);
         for page in 0..1000 {
             queue.send(Maintenance::Snapshot(snapshot.clone(), rules.clone()));
-            queue.send(Maintenance::History(page));
+            queue.send(Maintenance::History(Some(page)));
             queue.send(Maintenance::Rules(rules.clone()));
         }
         assert_eq!(Arc::strong_count(&snapshot), 2);
         let edited: Arc<[WatchdogRule]> = Vec::new().into();
         queue.send(Maintenance::Rules(edited.clone()));
         assert!(matches!(queue.recv(), Maintenance::Rules(r) if Arc::ptr_eq(&r, &edited)));
-        assert!(matches!(queue.recv(), Maintenance::History(999)));
+        assert!(matches!(queue.recv(), Maintenance::History(Some(999))));
         assert!(matches!(queue.recv(), Maintenance::Snapshot(_, r) if Arc::ptr_eq(&r, &edited)));
+        queue.send(Maintenance::History(Some(1000)));
+        queue.send(Maintenance::History(None));
+        assert!(matches!(queue.recv(), Maintenance::History(None)));
         queue.send(Maintenance::Rules(rules.clone()));
         queue.send(Maintenance::Shutdown);
         assert!(matches!(queue.recv(), Maintenance::Rules(r) if Arc::ptr_eq(&r, &rules)));

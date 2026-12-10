@@ -221,6 +221,7 @@ pub trait WindowHandler: 'static {
         let _ = hwnd;
     }
     fn on_hidden_to_tray(&mut self);
+    fn on_shown_from_tray(&mut self, _hwnd: HWND) {}
     fn on_close_requested(&mut self, _hwnd: HWND) -> bool {
         true
     }
@@ -1941,7 +1942,9 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 return LRESULT(0);
             }
             if !hidden {
-                state.resources_released.set(false);
+                if state.resources_released.replace(false) {
+                    state.with_handler(hwnd, |handler| handler.on_shown_from_tray(hwnd));
+                }
             } else if !state.resources_released.get() {
                 state.resources_released.set(true);
                 state.with_handler(hwnd, |handler| handler.on_hidden_to_tray());

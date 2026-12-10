@@ -1555,15 +1555,28 @@ impl VeltUi {
             self.port_cache_key = None;
         }
         if self.active_tab != ActiveTab::Performance {
-            if !self.history_points.is_empty() {
-                self.history_points = Arc::from([]);
-                self.history_cache_key = None;
-                self.history_cpu = Vec::new();
-                self.history_x = Vec::new();
-                self.history_display_range = None;
-            }
-            self.history_pinned_idx = None;
+            self.clear_history();
         }
+    }
+
+    /// Releases on-demand history and heatmap buffers when leaving the history view or hiding.
+    pub fn clear_history(&mut self) {
+        if !self.history_points.is_empty() {
+            self.history_points = Arc::from([]);
+        }
+        self.history_cpu.clear();
+        self.history_cpu.shrink_to_fit();
+        self.history_x.clear();
+        self.history_x.shrink_to_fit();
+        self.heatmap_anomalies.clear();
+        self.heatmap_anomalies.shrink_to_fit();
+        self.heatmap_data = velt_state::HourlyHeatmap30d::default();
+        self.history_display_range = None;
+        self.history_pinned_idx = None;
+        self.history_cache_key = None;
+        self.history_point_key = None;
+        self.heatmap_cache_key = None;
+        self.perf_text_key = None;
     }
 
     pub fn set_history(&mut self, points: Arc<[HistoryPoint]>) {
@@ -1801,6 +1814,32 @@ impl VeltUi {
         self.history_cache_key = None;
         self.history_point_key = None;
         self.heatmap_cache_key = None;
+    }
+
+    /// Cold-path cleanup when hiding the window to the tray: releases GPU resources and
+    /// rebuildable UI caches so background resident memory stays minimal.
+    pub fn trim_for_tray_hide(&mut self) {
+        self.painter.trim_caches();
+        self.icon_cache.clear();
+        self.clear_history();
+        self.fmt_buf.clear();
+        self.fmt_buf.shrink_to(256);
+        self.label_buf.clear();
+        self.label_buf.shrink_to(256);
+        self.context_titles.clear();
+        self.context_titles.shrink_to(2048);
+        self.hit_regions.clear();
+        self.hit_regions.shrink_to_fit();
+        self.dbl_regions.clear();
+        self.dbl_regions.shrink_to_fit();
+        self.rclick_regions.clear();
+        self.rclick_regions.shrink_to_fit();
+        self.text_input_rects.clear();
+        self.text_input_rects.shrink_to_fit();
+        self.cached_proc_items.clear();
+        self.cached_proc_items.shrink_to_fit();
+        self.proc_cache_key = None;
+        self.perf_text_key = None;
     }
 
     pub fn discard_resources(&mut self) {
@@ -9983,6 +10022,43 @@ mod tests {
         assert!(sub_r.y >= MENU_MARGIN);
         assert!(sub_r.x + sub_r.w <= ui.width - MENU_MARGIN + 0.5);
         assert!(sub_r.y + sub_r.h <= ui.height - MENU_MARGIN + 0.5);
+        Ok(())
+    }
+
+    #[test]
+    fn trim_for_tray_hide_releases_icon_and_history_caches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut ui = VeltUi::new(96)?;
+        ui.icon_cache.insert(
+            "C:\\Windows\\System32\\notepad.exe",
+            Some(velt_core::IconPixels {
+                width: 16,
+                height: 16,
+                rgba: vec![255; 16 * 16 * 4],
+            }),
+        );
+        ui.set_history(Arc::from([HistoryPoint {
+            timestamp_secs: 1_700_000_000,
+            cpu_percent: 25.0,
+            memory_percent: 50.0,
+            disk_kbps: 0,
+            net_kbps: 0,
+            top_processes: Default::default(),
+        }]));
+        ui.history_cpu.extend_from_slice(&[10.0, 20.0, 30.0]);
+        ui.history_x.extend_from_slice(&[0.0, 0.5, 1.0]);
+        assert!(!ui.icon_cache.is_empty());
+        assert!(!ui.history_points.is_empty());
+
+        ui.trim_for_tray_hide();
+        assert!(ui.icon_cache.is_empty());
+        assert!(ui.history_points.is_empty());
+        assert!(ui.history_cpu.is_empty());
+        assert_eq!(ui.history_cpu.capacity(), 0);
+        assert!(ui.history_x.is_empty());
+        assert_eq!(ui.history_x.capacity(), 0);
+        assert!(ui.cached_proc_items.is_empty());
+        assert_eq!(ui.cached_proc_items.capacity(), 0);
         Ok(())
     }
 }

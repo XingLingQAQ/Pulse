@@ -70,16 +70,16 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.active_metric = *metric;
                 ui.reset_scroll();
             }
+            app.sync_history_subscription();
         }
         UiAction::JumpPerfMetric(metric) => {
             app.select_tab(ActiveTab::Performance);
             if let Some(ui) = &mut app.ui {
                 ui.set_perf_compact(false);
-            }
-            if let Some(ui) = &mut app.ui {
                 ui.active_metric = *metric;
                 ui.reset_scroll();
             }
+            app.sync_history_subscription();
         }
         UiAction::SetMode(mode) => {
             app.state.mode = *mode;

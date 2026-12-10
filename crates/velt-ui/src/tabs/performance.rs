@@ -1918,8 +1918,8 @@ impl VeltUi {
         const BLOCK_H: f32 = SUMMARY_H + 12.0 + CARD_H * 2.0 + ROW_GAP;
         const BLOCK_GAP: f32 = 16.0;
 
-        let total_h = matching_count as f32 * BLOCK_H
-            + matching_count.saturating_sub(1) as f32 * BLOCK_GAP;
+        let total_h =
+            matching_count as f32 * BLOCK_H + matching_count.saturating_sub(1) as f32 * BLOCK_GAP;
         self.list_scroll.viewport = r;
         self.list_scroll.content_h = total_h;
         self.list_scroll.clamp(r.h, total_h);

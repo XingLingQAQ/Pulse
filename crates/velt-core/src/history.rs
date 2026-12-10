@@ -1,7 +1,7 @@
 //! Bounded 30-day history storage and local-time formatting.
 
 use std::collections::VecDeque;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -264,18 +264,24 @@ impl HistoryStore {
         if point.timestamp_secs < cutoff {
             return;
         }
-        let index = self
-            .entries
-            .partition_point(|p| p.timestamp_secs <= point.timestamp_secs);
-        self.entries.insert(index, point);
         while self
             .entries
             .front()
             .is_some_and(|p| p.timestamp_secs < cutoff)
-            || self.entries.len() > MAX_HISTORY_ENTRIES
         {
             self.entries.pop_front();
         }
+        let mut index = self
+            .entries
+            .partition_point(|p| p.timestamp_secs <= point.timestamp_secs);
+        if self.entries.len() >= MAX_HISTORY_ENTRIES {
+            if index == 0 {
+                return;
+            }
+            self.entries.pop_front();
+            index -= 1;
+        }
+        self.entries.insert(index, point);
     }
 
     pub fn query_window(&self, now_secs: u64, window_secs: u64) -> Vec<&HistoryPoint> {
@@ -310,18 +316,32 @@ impl HistoryStore {
         out
     }
 
+    #[cfg(test)]
     pub(crate) fn decode(bytes: &[u8]) -> Self {
-        let mut store = Self::new();
-        if bytes.len() < 8 || &bytes[0..4] != MAGIC {
-            return store;
+        Self::decode_reader(bytes, Some(bytes.len() as u64))
+    }
+
+    pub(crate) fn decode_reader(mut reader: impl Read, file_len: Option<u64>) -> Self {
+        let mut header = [0u8; 8];
+        if reader.read_exact(&mut header).is_err() || &header[0..4] != MAGIC {
+            return Self::new();
         }
-        let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let ver = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
         let (record_bytes, top_count) = match ver {
             VERSION_V1 => (RECORD_BYTES_V1, 3usize),
             VERSION_V2 => (RECORD_BYTES_V2, 5usize),
-            _ => return store,
+            _ => return Self::new(),
         };
-        for chunk in bytes[8..].chunks_exact(record_bytes) {
+        let expected = file_len
+            .and_then(|len| len.checked_sub(8))
+            .map_or(0, |body| {
+                ((body as usize) / record_bytes).min(MAX_HISTORY_ENTRIES)
+            });
+        let mut store = Self {
+            entries: VecDeque::with_capacity(expected),
+        };
+        let mut chunk = [0u8; RECORD_BYTES_V2];
+        while reader.read_exact(&mut chunk[..record_bytes]).is_ok() {
             let timestamp_secs = u64::from_le_bytes(chunk[0..8].try_into().unwrap_or([0; 8]));
             let cpu_x10 = u16::from_le_bytes([chunk[8], chunk[9]]);
             let mem_x10 = u16::from_le_bytes([chunk[10], chunk[11]]);
@@ -337,7 +357,11 @@ impl HistoryStore {
             let mut off = 20;
             for tp in top_processes.iter_mut().take(top_count) {
                 let nlen = (chunk[off] as usize).min(23);
-                let name = String::from_utf8_lossy(&chunk[off + 1..off + 1 + nlen]).into_owned();
+                let name = if nlen == 0 {
+                    String::new()
+                } else {
+                    String::from_utf8_lossy(&chunk[off + 1..off + 1 + nlen]).into_owned()
+                };
                 let p_cpu = u16::from_le_bytes([chunk[off + 24], chunk[off + 25]]) as f32 / 10.0;
                 let mem_mb = u32::from_le_bytes([
                     chunk[off + 26],
@@ -361,6 +385,9 @@ impl HistoryStore {
                 top_processes,
             });
         }
+        if store.entries.capacity() > store.entries.len().saturating_add(256) {
+            store.entries.shrink_to_fit();
+        }
         store
     }
 
@@ -375,22 +402,15 @@ impl HistoryStore {
         let Ok(file) = std::fs::File::open(path) else {
             return Self::new();
         };
-        if file
-            .metadata()
-            .map_or(true, |m| m.len() > MAX_HISTORY_FILE_BYTES)
-        {
+        let Ok(meta) = file.metadata() else {
+            return Self::new();
+        };
+        let file_len = meta.len();
+        if file_len > MAX_HISTORY_FILE_BYTES {
             return Self::new();
         }
-        let mut bytes = Vec::new();
-        if file
-            .take(MAX_HISTORY_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-            || bytes.len() as u64 > MAX_HISTORY_FILE_BYTES
-        {
-            return Self::new();
-        }
-        Self::decode(&bytes)
+        let reader = BufReader::new(file.take(file_len));
+        Self::decode_reader(reader, Some(file_len))
     }
 
     pub fn save_async(&self) {
@@ -626,5 +646,32 @@ mod tests {
         store.push(sample_point(now, 30.0, 60.0));
         assert_eq!(store.query_window(now, ONE_DAY_SECS).len(), 2);
         assert_eq!(store.query_window(now, SEVEN_DAYS_SECS).len(), 3);
+    }
+
+    #[test]
+    fn streaming_decode_uses_exact_capacity_and_evicts_before_insert() {
+        let base = 2_000_000_000_u64;
+        let mut full = HistoryStore {
+            entries: VecDeque::with_capacity(MAX_HISTORY_ENTRIES),
+        };
+        for i in 0..MAX_HISTORY_ENTRIES as u64 {
+            full.push(sample_point(base + i * 10, 20.0, 40.0));
+        }
+        let cap_at_full = full.entries().capacity();
+        // Pushing beyond MAX_HISTORY_ENTRIES must evict first without doubling capacity.
+        for i in 0..16u64 {
+            full.push(sample_point(
+                base + (MAX_HISTORY_ENTRIES as u64 + i) * 10,
+                25.0,
+                45.0,
+            ));
+        }
+        assert_eq!(full.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(full.entries().capacity(), cap_at_full);
+
+        let encoded = full.encode();
+        let decoded = HistoryStore::decode_reader(encoded.as_slice(), Some(encoded.len() as u64));
+        assert_eq!(decoded.len(), MAX_HISTORY_ENTRIES);
+        assert!(decoded.entries().capacity() <= MAX_HISTORY_ENTRIES + 64);
     }
 }

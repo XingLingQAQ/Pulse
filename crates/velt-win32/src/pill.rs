@@ -2054,10 +2054,7 @@ mod tests {
             bottom: 1080,
         };
         // Stale/over-wide Win32 TrayNotifyWnd seed that starts far to the left of the real tray icons.
-        let mut notify = RECT {
-            left: 1250,
-            ..tray
-        };
+        let mut notify = RECT { left: 1250, ..tray };
         let controls = [
             // Wide XAML taskbar host wrapping Start + Search + App icons (must be excluded).
             (

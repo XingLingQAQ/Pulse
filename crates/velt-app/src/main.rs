@@ -818,7 +818,7 @@ struct DetailData {
 
 enum Maintenance {
     Snapshot(Arc<velt_core::SystemSnapshot>, Arc<[WatchdogRule]>),
-    History(u64),
+    History(Option<u64>),
     Rules(Arc<[WatchdogRule]>),
     Shutdown,
 }
@@ -1197,8 +1197,7 @@ impl VeltApp {
             .name("velt-maintenance".into())
             .spawn(Box::new(move || {
                 let mut history = HistoryStore::load();
-                let mut published_history: Arc<[HistoryPoint]> =
-                    history.entries().iter().cloned().collect::<Vec<_>>().into();
+                let mut published_history: Option<Arc<[HistoryPoint]>> = None;
                 let mut evaluator = RuleEvaluator::new();
                 let mut rule_alerts = Vec::with_capacity(64);
                 let mut last_history_sample = None;
@@ -1215,11 +1214,18 @@ impl VeltApp {
                             let _ = output.send(MaintenanceResult::RulesSaved(rules, result));
                             post_snapshot_ready(raw_hwnd);
                         }
-                        Maintenance::History(page) => {
+                        Maintenance::History(Some(page)) => {
                             history_page = Some(page);
+                            let published = published_history.get_or_insert_with(|| {
+                                history.entries().iter().cloned().collect::<Vec<_>>().into()
+                            });
                             let _ = output
-                                .send(MaintenanceResult::History(page, published_history.clone()));
+                                .send(MaintenanceResult::History(page, Arc::clone(published)));
                             post_snapshot_ready(raw_hwnd);
+                        }
+                        Maintenance::History(None) => {
+                            history_page = None;
+                            published_history = None;
                         }
                         Maintenance::Snapshot(snap, rules) => {
                             evaluator.evaluate_into(&rules, &snap.processes, &mut rule_alerts);
@@ -1256,14 +1262,15 @@ impl VeltApp {
                                 top_processes: top5_from_processes(&snap.processes),
                             });
                             history.save();
-                            published_history =
-                                history.entries().iter().cloned().collect::<Vec<_>>().into();
                             if let Some(page) = history_page {
-                                let _ = output.send(MaintenanceResult::History(
-                                    page,
-                                    published_history.clone(),
-                                ));
+                                let published: Arc<[HistoryPoint]> =
+                                    history.entries().iter().cloned().collect::<Vec<_>>().into();
+                                let _ = output
+                                    .send(MaintenanceResult::History(page, Arc::clone(&published)));
+                                published_history = Some(published);
                                 post_snapshot_ready(raw_hwnd);
+                            } else {
+                                published_history = None;
                             }
                         }
                     }
@@ -1759,25 +1766,40 @@ impl VeltApp {
         }
     }
 
-    fn refresh_tab_data(&mut self) {
+    pub(crate) fn sync_history_subscription(&mut self) {
         let Some(ui) = &mut self.ui else { return };
-        match ui.active_tab {
-            ActiveTab::Startup | ActiveTab::Users | ActiveTab::Services => {
-                if let Some(worker) = &self.tab_worker {
-                    worker.request((ui.active_tab, ui.page_generation));
-                }
+        let wants_history = ui.active_tab == ActiveTab::Performance
+            && ui.active_metric == velt_ui::PerfMetric::History;
+        if wants_history {
+            if let Some(tx) = &self.maintenance {
+                tx.send(Maintenance::History(Some(ui.page_generation)));
             }
-            ActiveTab::Performance => {
-                refresh_memory_overview(ui, &self.state);
-                if let Some(tx) = &self.maintenance {
-                    tx.send(Maintenance::History(ui.page_generation));
-                }
+        } else {
+            ui.clear_history();
+            if let Some(tx) = &self.maintenance {
+                tx.send(Maintenance::History(None));
             }
-            ActiveTab::MemoryCleaner => {
-                refresh_memory_overview(ui, &self.state);
-            }
-            _ => {}
         }
+    }
+
+    fn refresh_tab_data(&mut self) {
+        if let Some(ui) = &mut self.ui {
+            match ui.active_tab {
+                ActiveTab::Startup | ActiveTab::Users | ActiveTab::Services => {
+                    if let Some(worker) = &self.tab_worker {
+                        worker.request((ui.active_tab, ui.page_generation));
+                    }
+                }
+                ActiveTab::Performance => {
+                    refresh_memory_overview(ui, &self.state);
+                }
+                ActiveTab::MemoryCleaner => {
+                    refresh_memory_overview(ui, &self.state);
+                }
+                _ => {}
+            }
+        }
+        self.sync_history_subscription();
     }
 
     pub(crate) fn invalidate_disk_smart_request(&mut self) {
@@ -3812,6 +3834,7 @@ impl WindowHandler for VeltApp {
                     }
                     MaintenanceResult::History(page, points)
                         if ui.active_tab == ActiveTab::Performance
+                            && ui.active_metric == velt_ui::PerfMetric::History
                             && page == ui.page_generation =>
                     {
                         dirty = true;
@@ -4022,14 +4045,23 @@ impl WindowHandler for VeltApp {
             set_animation_timer(hwnd, false);
             set_caret_timer(hwnd, false);
         }
+        if let Some(tx) = &self.maintenance {
+            tx.send(Maintenance::History(None));
+        }
         if self.pill_shared.borrow().settings.trim_on_tray_hide {
             if let Some(ui) = &mut self.ui {
-                ui.release_gpu_resources();
+                ui.trim_for_tray_hide();
             }
             std::thread::spawn(Box::new(|| {
                 let _ = trim_current_working_set();
             }) as Box<dyn FnOnce() + Send>);
+        } else if let Some(ui) = &mut self.ui {
+            ui.clear_history();
         }
+    }
+
+    fn on_shown_from_tray(&mut self, _hwnd: HWND) {
+        self.sync_history_subscription();
     }
 
     fn on_close_requested(&mut self, hwnd: HWND) -> bool {
@@ -5601,6 +5633,58 @@ mod tests {
         assert!(ui.theme_follow_system);
         assert_eq!(ui.theme.mode, ThemeMode::Light);
         assert_eq!(ui.theme.accent.r, expected_light.accent.r);
+        Ok(())
+    }
+
+    #[test]
+    fn history_subscription_publishes_only_when_history_view_is_visible()
+    -> windows::core::Result<()> {
+        let mut app = VeltApp::new_with_data_dir(None, None, None, None);
+        app.ui = Some(VeltUi::new(96)?);
+        let queue = Arc::new(MaintenanceQueue::default());
+        app.maintenance = Some(queue.clone());
+        let hwnd = HWND::default();
+
+        // Switching to Performance (default CPU sub-view) must not request history.
+        app.select_tab(ActiveTab::Performance);
+        assert!(matches!(queue.recv(), Maintenance::History(None)));
+
+        // Switching to Performance -> History subscribes for the current page generation.
+        actions::dispatch(
+            &mut app,
+            hwnd,
+            &UiAction::SelectMetric(velt_ui::PerfMetric::History),
+        );
+        let page = app.ui.as_ref().unwrap().page_generation;
+        assert!(matches!(queue.recv(), Maintenance::History(Some(p)) if p == page));
+
+        // Hiding to tray unsubscribes and clears UI history points.
+        app.ui
+            .as_mut()
+            .unwrap()
+            .set_history(Arc::from([HistoryPoint {
+                timestamp_secs: 1_700_000_000,
+                cpu_percent: 12.0,
+                memory_percent: 34.0,
+                disk_kbps: 0,
+                net_kbps: 0,
+                top_processes: Default::default(),
+            }]));
+        app.on_hidden_to_tray();
+        assert!(matches!(queue.recv(), Maintenance::History(None)));
+        assert!(app.ui.as_ref().unwrap().history_points.is_empty());
+
+        // Restoring from tray re-subscribes because Performance -> History is still selected.
+        app.on_shown_from_tray(hwnd);
+        assert!(matches!(queue.recv(), Maintenance::History(Some(p)) if p == page));
+
+        // Leaving History sub-view unsubscribes again.
+        actions::dispatch(
+            &mut app,
+            hwnd,
+            &UiAction::SelectMetric(velt_ui::PerfMetric::Cpu),
+        );
+        assert!(matches!(queue.recv(), Maintenance::History(None)));
         Ok(())
     }
 }

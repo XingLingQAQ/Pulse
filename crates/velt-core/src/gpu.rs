@@ -49,8 +49,7 @@ impl GpuAdapterInfo {
     }
 
     pub fn matches_luid(&self, high: u32, low: u32) -> bool {
-        (self.luid_high == high && self.luid_low == low)
-            || self.alias_luids.contains(&(high, low))
+        (self.luid_high == high && self.luid_low == low) || self.alias_luids.contains(&(high, low))
     }
 }
 
@@ -443,8 +442,7 @@ struct D3dkmtCloseAdapter {
     h_adapter: u32,
 }
 
-type D3dkmtOpenAdapterFromLuidFn =
-    unsafe extern "system" fn(*mut D3dkmtOpenAdapterFromLuid) -> i32;
+type D3dkmtOpenAdapterFromLuidFn = unsafe extern "system" fn(*mut D3dkmtOpenAdapterFromLuid) -> i32;
 type D3dkmtQueryAdapterInfoFn = unsafe extern "system" fn(*const D3dkmtQueryAdapterInfo) -> i32;
 type D3dkmtCloseAdapterFn = unsafe extern "system" fn(*const D3dkmtCloseAdapter) -> i32;
 
@@ -483,9 +481,18 @@ impl D3dkmtAddressProber {
             };
             Some(Self {
                 lib,
-                open_fn: std::mem::transmute::<_, D3dkmtOpenAdapterFromLuidFn>(open),
-                query_fn: std::mem::transmute::<_, D3dkmtQueryAdapterInfoFn>(query),
-                close_fn: std::mem::transmute::<_, D3dkmtCloseAdapterFn>(close),
+                open_fn: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    D3dkmtOpenAdapterFromLuidFn,
+                >(open),
+                query_fn: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    D3dkmtQueryAdapterInfoFn,
+                >(query),
+                close_fn: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    D3dkmtCloseAdapterFn,
+                >(close),
             })
         }
     }
@@ -880,14 +887,16 @@ fn assign_nvml_devices(adapters: &[GpuAdapterInfo], devices: &[NvmlDevice]) -> V
         }
         let matching_adapters = (0..adapters.len())
             .filter(|&i| {
-                adapters[i].vendor_id == 0x10DE && assigned[i].is_none() && norm_adapters[i] == *target
+                adapters[i].vendor_id == 0x10DE
+                    && assigned[i].is_none()
+                    && norm_adapters[i] == *target
             })
             .count();
         if matching_adapters != 1 {
             continue;
         }
-        let mut matching_devices = (0..devices.len())
-            .filter(|&di| !used[di] && norm_devices[di] == *target);
+        let mut matching_devices =
+            (0..devices.len()).filter(|&di| !used[di] && norm_devices[di] == *target);
         if let (Some(di), None) = (matching_devices.next(), matching_devices.next()) {
             assigned[ai] = Some(di);
             used[di] = true;
@@ -986,9 +995,10 @@ impl GpuCollector {
         } else {
             None
         };
-        let nvml_indices = nvml
-            .as_ref()
-            .map_or_else(|| vec![None; adapters.len()], |n| assign_nvml_devices(&adapters, &n.devices));
+        let nvml_indices = nvml.as_ref().map_or_else(
+            || vec![None; adapters.len()],
+            |n| assign_nvml_devices(&adapters, &n.devices),
+        );
         let mut collector = Self {
             name,
             dedicated_vram_bytes,
@@ -1965,7 +1975,10 @@ mod tests {
             }),
             alias_luids: Vec::new(),
         }];
-        assert_eq!(assign_nvml_devices(&single_adapter, &devices), vec![Some(0)]);
+        assert_eq!(
+            assign_nvml_devices(&single_adapter, &devices),
+            vec![Some(0)]
+        );
 
         // Two same-named NVIDIA adapters with different PCI addresses and only one NVML device
         // must never bind the same NVML device twice or guess when PCI is absent.

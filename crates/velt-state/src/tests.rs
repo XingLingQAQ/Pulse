@@ -517,7 +517,7 @@ fn process_rows_preserve_sorting_filtering_and_shared_row_strings() {
     assert_eq!(pids(&app), vec![2]);
 }
 
-fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSample {
+pub(crate) fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSample {
     ProcessSample {
         pid,
         ppid: pid / 2,
@@ -2165,4 +2165,14 @@ fn npu_history_tracks_sixty_seconds_and_switches_adapters() {
     let vals_second = app.active_npu_history().copy_values(&mut buf);
     assert_eq!(vals_second.len(), 60);
     assert_eq!(vals_second[59], 30.0);
+
+    // Hot-unplugging GPU/NPU devices prunes stale per-device histories.
+    app.apply_snapshot(Arc::new(SystemSnapshot {
+        timestamp_ms: 66_000,
+        summary: SystemSummary::default(),
+        processes: Vec::new(),
+        ports: Vec::new(),
+    }));
+    assert!(app.gpu_histories.is_empty());
+    assert!(app.npu_histories.is_empty());
 }

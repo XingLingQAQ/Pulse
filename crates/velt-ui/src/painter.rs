@@ -198,6 +198,13 @@ impl TextLayoutCache {
         self.lookup.text.clear();
     }
 
+    fn clear_and_shrink(&mut self) {
+        self.clear();
+        self.index.shrink_to_fit();
+        self.nodes.shrink_to_fit();
+        self.lookup.text.shrink_to(512);
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.nodes.len()
@@ -609,6 +616,14 @@ impl Painter {
 
     pub fn release_gpu_resources(&mut self) {
         self.discard_resources();
+    }
+
+    /// Cold-path cache trim invoked when the main window hides to the system tray.
+    pub fn trim_caches(&mut self) {
+        self.discard_resources();
+        self.vector_icons.get_mut().shrink_to_fit();
+        self.vector_icon_order.get_mut().shrink_to_fit();
+        self.text_layout_cache.get_mut().clear_and_shrink();
     }
 
     pub fn discard_resources(&mut self) {

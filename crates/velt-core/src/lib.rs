@@ -579,6 +579,7 @@ impl SystemCollector {
         }
         if (masked & EXTRA_COL_FILE_VERSION) == 0 && !self.ver_cache.is_empty() {
             self.ver_cache.clear();
+            self.ver_cache.shrink_to_fit();
         }
         self.extra_cols_mask = masked;
     }
@@ -954,6 +955,9 @@ impl SystemCollector {
         }
         self.desc_cache
             .retain(|path, _| Arc::strong_count(path) > 1);
+        if !self.ver_cache.is_empty() {
+            self.ver_cache.retain(|path, _| Arc::strong_count(path) > 1);
+        }
         self.sid_cache.retain(|_, user| Arc::strong_count(user) > 1);
         self.user_cache.retain(|user| Arc::strong_count(user) > 1);
         let ports = if include_ports {

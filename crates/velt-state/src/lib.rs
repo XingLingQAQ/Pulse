@@ -1144,6 +1144,8 @@ impl AppState {
                 }
             }
             self.net_all_history.push(snapshot.timestamp_ms, rx, tx);
+            self.gpu_histories
+                .retain(|luid, _| summary.gpus.iter().any(|g| g.luid == *luid));
             for gpu in &summary.gpus {
                 self.gpu_histories
                     .entry(gpu.luid)
@@ -1152,6 +1154,8 @@ impl AppState {
             }
             let primary_npu_util = summary.npus.first().map_or(0.0, |n| n.utilization_percent);
             self.npu_history.push(primary_npu_util);
+            self.npu_histories
+                .retain(|luid, _| summary.npus.iter().any(|n| n.luid == *luid));
             for npu in &summary.npus {
                 self.npu_histories
                     .entry(npu.luid)
