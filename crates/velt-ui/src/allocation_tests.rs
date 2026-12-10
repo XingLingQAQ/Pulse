@@ -156,6 +156,7 @@ fn settings_pages_reflow_and_scroll_without_allocating_or_overlapping()
             ui.resize(w as u32, h as u32, dpi);
             ui.set_active_tab(ActiveTab::Settings);
             ui.floating_pill_enabled = true;
+            ui.dock_to_taskbar = true;
             ui.accent_color = AccentColor::Custom;
             ui.leak_ignored_processes = vec!["程序名称很长的示例.exe".into(), "example.exe".into()];
             ui.rules = (0..12)
@@ -191,6 +192,22 @@ fn settings_pages_reflow_and_scroll_without_allocating_or_overlapping()
                             }
                         }
                         let viewport = ui.list_scroll.viewport;
+                        let expected_width = (viewport.w - 48.0).clamp(260.0, 820.0);
+                        let left = (viewport.x + (viewport.w - expected_width) * 0.5).floor();
+                        let right = left + expected_width;
+                        let bounds = ui.settings_row_bounds.borrow();
+                        assert!(!bounds.is_empty());
+                        assert!(bounds.iter().any(|row| row.x == left));
+                        for row in bounds.iter() {
+                            let indent = row.x - left;
+                            assert!(matches!(indent, 0.0 | 16.0 | 32.0));
+                            assert_eq!(row.w, expected_width - indent);
+                            assert_eq!(
+                                row.x + row.w,
+                                right,
+                                "{width}x{height}@{dpi}, page {category}"
+                            );
+                        }
                         for hit in &ui.hit_regions {
                             if hit.rect.y >= viewport.y {
                                 assert!(hit.rect.y + hit.rect.h <= viewport.y + viewport.h + 0.01);
@@ -198,6 +215,88 @@ fn settings_pages_reflow_and_scroll_without_allocating_or_overlapping()
                         }
                     }
                 }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_trailing_controls_align_in_wide_and_stacked_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    for width in [720, 992, 1240] {
+        with_render_window(width, 2400, |hwnd| {
+            let mut ui = VeltUi::new_with_font_scale(96, 110)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize(width as u32, 2400, 96);
+            ui.set_active_tab(ActiveTab::Settings);
+            ui.floating_pill_enabled = true;
+            ui.dock_to_taskbar = true;
+            ui.accent_color = AccentColor::Custom;
+            ui.rule_action_idx = 2;
+            ui.leak_ignored_processes = vec!["example.exe".into()];
+            ui.launch_at_startup = AutostartState::Enabled;
+            ui.elevated_autostart = AutostartState::Enabled;
+            ui.update_status = UpdateStatus::Available {
+                latest_tag: "v0.2.6".into(),
+                html_url: String::new(),
+                download_url: None,
+                summary: "更新说明".into(),
+            };
+            let state = AppState::new();
+            for category in 0..tabs::settings::SETTINGS_CATEGORIES.len() {
+                ui.set_settings_category(category);
+                assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
+                let bounds = ui.settings_row_bounds.borrow();
+                let mut checked = 0;
+                for hit in &ui.hit_regions {
+                    if hit.rect.y < ui.list_scroll.viewport.y {
+                        continue;
+                    }
+                    let inset = match hit.action {
+                        UiAction::SetCloseBehavior(CloseBehavior::Exit)
+                        | UiAction::SetThemeDark(true)
+                        | UiAction::SetFontScalePct(110)
+                        | UiAction::SetRowDensity(2)
+                        | UiAction::SetByteUnit(ByteUnit::DecimalSi)
+                        | UiAction::SetPillTaskbarSide(1)
+                        | UiAction::SetFloatingPillStyle(2)
+                        | UiAction::SetFloatingPillOpacity(72)
+                        | UiAction::SetTrayIconStyle(velt_core::TrayIconStyle::Number)
+                        | UiAction::SetSampleInterval(2000) => 18.0,
+                        UiAction::ToggleEscClosesWindow
+                        | UiAction::ClearMemoryHotkey
+                        | UiAction::ToggleAlwaysOnTop
+                        | UiAction::ToggleLaunchAtStartup
+                        | UiAction::ApplyCustomAccent
+                        | UiAction::AddRule
+                        | UiAction::FocusRuleMemory
+                        | UiAction::CheckForUpdates
+                        | UiAction::ToggleHardwareAcceleration
+                        | UiAction::RestoreAllLeakIgnored
+                        | UiAction::RestoreLeakIgnored(_)
+                        | UiAction::ToggleElevatedAutostart
+                        | UiAction::OpenColPicker
+                        | UiAction::CycleDefaultTab => 16.0,
+                        _ => continue,
+                    };
+                    let row = bounds
+                        .iter()
+                        .find(|row| hit.rect.y >= row.y && hit.rect.y + hit.rect.h <= row.y + row.h)
+                        .expect("settings control inside a card");
+                    assert_eq!(
+                        hit.rect.x + hit.rect.w,
+                        row.x + row.w - inset,
+                        "width {width}, category {category}, {:?}",
+                        hit.action
+                    );
+                    checked += 1;
+                }
+                assert!(
+                    checked >= 2,
+                    "category {category} must exercise trailing controls"
+                );
             }
             Ok(())
         })?;

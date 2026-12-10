@@ -2,6 +2,10 @@
 
 use std::cell::Cell;
 
+#[cfg(test)]
+#[path = "settings_row_tests.rs"]
+mod settings_row_tests;
+
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::painter::{FontStyle, Painter, Rect, TextAlign};
@@ -46,6 +50,120 @@ pub(crate) fn draw_card_frame(
 ) {
     painter.fill_rounded_rect(rect, radius, &bg);
     painter.stroke_rounded_rect(rect, radius, 1.0, &border);
+}
+
+/// Shared settings geometry, including right-aligned controls after narrow-window reflow.
+pub(crate) struct SettingRow {
+    pub title: Rect,
+    pub description: Rect,
+    pub control: Rect,
+}
+
+impl SettingRow {
+    pub const INSET: f32 = 16.0;
+    pub const GAP: f32 = 4.0;
+
+    pub fn child_column(page: Rect) -> Rect {
+        let right = page.x + page.w;
+        let left = page.x + Self::INSET;
+        Rect::new(left, page.y, right - left, 0.0)
+    }
+
+    fn stacked(width: f32, control_width: f32) -> bool {
+        control_width > 0.0 && width - 3.0 * Self::INSET - control_width < 240.0
+    }
+
+    pub fn height(width: f32, control_width: f32) -> f32 {
+        if Self::stacked(width, control_width) {
+            88.0
+        } else {
+            58.0
+        }
+    }
+
+    pub fn layout(row: Rect, control_size: (f32, f32)) -> Self {
+        let stacked = Self::stacked(row.w, control_size.0);
+        let width = control_size.0.min((row.w - 2.0 * Self::INSET).max(0.0));
+        let text_width = row.w
+            - 2.0 * Self::INSET
+            - if stacked || width == 0.0 {
+                0.0
+            } else {
+                width + Self::INSET
+            };
+        Self {
+            title: Rect::new(row.x + Self::INSET, row.y + 10.0, text_width, 18.0),
+            description: Rect::new(row.x + Self::INSET, row.y + 30.0, text_width, 18.0),
+            control: Rect::new(
+                row.x + row.w - Self::INSET - width,
+                row.y
+                    + if stacked {
+                        50.0
+                    } else {
+                        (row.h - control_size.1) * 0.5
+                    },
+                width,
+                control_size.1,
+            ),
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn draw_setting_card(
+    painter: &Painter,
+    theme: &Theme,
+    page: &mut Rect,
+    height: f32,
+    hovered: bool,
+) -> Rect {
+    let row = Rect::new(page.x, page.y, page.w, height);
+    draw_card_frame(
+        painter,
+        row,
+        8.0,
+        theme.panel,
+        if hovered {
+            theme.border_strong
+        } else {
+            theme.border
+        },
+    );
+    page.y += height + SettingRow::GAP;
+    row
+}
+
+/// Draws the common labels and returns the trailing control area.
+#[inline(never)]
+pub(crate) fn draw_setting_content(
+    painter: &Painter,
+    theme: &Theme,
+    row: Rect,
+    title: &str,
+    description: &str,
+    control_size: (f32, f32),
+) -> Rect {
+    let layout = SettingRow::layout(row, control_size);
+    let title_rect = if description.is_empty() && row.h <= 60.0 {
+        Rect::new(layout.title.x, row.y, layout.title.w, row.h)
+    } else {
+        layout.title
+    };
+    painter.draw_text(
+        title,
+        title_rect,
+        FontStyle::BodyMedium,
+        TextAlign::Left,
+        &theme.text_1,
+    );
+    painter.draw_text(
+        description,
+        layout.description,
+        FontStyle::Small,
+        TextAlign::Left,
+        &theme.text_2,
+    );
+    layout.control
 }
 
 #[inline(never)]

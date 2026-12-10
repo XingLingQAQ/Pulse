@@ -843,6 +843,8 @@ pub struct VeltUi {
     pub custom_accent_hex: Option<u32>,
     pub custom_accent_input: String,
     pub settings_category: usize,
+    #[cfg(test)]
+    pub(crate) settings_row_bounds: std::cell::RefCell<Vec<Rect>>,
     pub(crate) settings_reveal_rules: bool,
     pub row_density: u8,
     pub font_scale_pct: u8,
@@ -1219,6 +1221,8 @@ impl VeltUi {
             custom_accent_hex: None,
             custom_accent_input: "#2563EB".to_owned(),
             settings_category: 0,
+            #[cfg(test)]
+            settings_row_bounds: Default::default(),
             settings_reveal_rules: false,
             row_density: 1,
             font_scale_pct: clamped_scale,
