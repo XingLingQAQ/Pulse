@@ -469,7 +469,9 @@ pub fn compute_taskbar_dock_layout(
         }
     };
 
-    if let Some(slot) = select_taskbar_slot(slots.clone(), full_len, preferred_side) {
+    // Choose the side before sizing; a wider gap must not pull the pill across task buttons.
+    let slot = select_taskbar_slot(slots.clone(), full_len.min(min_len), preferred_side)?;
+    if select_taskbar_slot(slots.clone(), full_len, preferred_side).is_some() {
         return Some(TaskbarDockLayout::Single {
             rect: place(slot, full_w, full_h, preferred_side),
         });
@@ -492,7 +494,6 @@ pub fn compute_taskbar_dock_layout(
         }
     }
 
-    let slot = select_taskbar_slot(slots, min_len, preferred_side)?;
     Some(TaskbarDockLayout::Single {
         rect: place(slot, full_w, full_h, preferred_side),
     })
@@ -1676,7 +1677,7 @@ mod tests {
     }
 
     #[test]
-    fn win11_centered_icons_and_widgets_keep_the_left_slot_at_multiple_dpis() {
+    fn win11_centered_icons_select_opposite_slots_at_multiple_dpis() {
         for dpi in [96, 120, 144, 192, 288] {
             for origin in [0, -2340] {
                 let scale = |v: i32| v * dpi / 96;
@@ -1741,6 +1742,70 @@ mod tests {
     }
 
     #[test]
+    fn centered_taskbar_keeps_the_selected_side_when_only_the_other_side_fits_full_width() {
+        for dpi in [96, 120, 144, 192, 288] {
+            let scale = |v: i32| v * dpi / 96;
+            for origin in [0, -1920] {
+                let x = |v| scale(v + origin);
+                for (icons_left, icons_right) in [(750, 1700), (300, 1200)] {
+                    let geom = TaskbarGeometry {
+                        tray_rect: RECT {
+                            left: x(0),
+                            right: x(1920),
+                            top: 0,
+                            bottom: scale(48),
+                        },
+                        notify_rect: RECT {
+                            left: x(1850),
+                            right: x(1920),
+                            top: 0,
+                            bottom: scale(48),
+                        },
+                        occupied_intervals: Arc::from([
+                            x(0)..x(160),
+                            x(icons_left)..x(icons_right),
+                        ]),
+                    };
+                    for split in [
+                        None,
+                        Some(((scale(160), scale(38)), (scale(180), scale(38)))),
+                    ] {
+                        for side in [TaskbarDockSide::Left, TaskbarDockSide::Right] {
+                            let plan = compute_taskbar_dock_layout(
+                                &geom,
+                                scale(320),
+                                scale(38),
+                                split,
+                                side,
+                            )
+                            .unwrap();
+                            let TaskbarDockLayout::Single {
+                                rect: (px, _, width, _),
+                            } = plan
+                            else {
+                                panic!(
+                                    "a usable preferred slot must not move across the task buttons"
+                                );
+                            };
+                            match side {
+                                TaskbarDockSide::Left => {
+                                    assert_eq!(px, x(160) + TASKBAR_GAP);
+                                    assert!(px + width <= x(icons_left) - TASKBAR_GAP);
+                                }
+                                TaskbarDockSide::Right => {
+                                    assert!(px >= x(icons_right) + TASKBAR_GAP);
+                                    assert_eq!(px + width, x(1850) - TASKBAR_GAP);
+                                }
+                            }
+                            assert_dock_clear(&geom, plan);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn win11_left_aligned_icons_respect_slot_alignment_for_both_preferences() {
         let geom = horizontal_geometry(1920, 1680, std::slice::from_ref(&(8..920)));
         for (side, expected_x) in [(TaskbarDockSide::Left, 928), (TaskbarDockSide::Right, 1352)] {
@@ -1758,16 +1823,19 @@ mod tests {
     }
 
     #[test]
-    fn full_slots_take_priority_over_split_or_narrowed_slots() {
+    fn preferred_outer_slots_take_priority_over_a_wider_middle_slot() {
         let geom = horizontal_geometry(2000, 1900, &[0..160, 250..500, 900..1700]);
-        for (side, expected_x) in [(TaskbarDockSide::Left, 508), (TaskbarDockSide::Right, 572)] {
+        for (side, expected_x, expected_w) in [
+            (TaskbarDockSide::Left, 168, 74),
+            (TaskbarDockSide::Right, 1708, 184),
+        ] {
             let plan =
                 compute_taskbar_dock_layout(&geom, 320, 38, Some(((160, 38), (180, 38))), side)
                     .unwrap();
             assert_eq!(
                 plan,
                 TaskbarDockLayout::Single {
-                    rect: (expected_x, 1037, 320, 38)
+                    rect: (expected_x, 1037, expected_w, 38)
                 }
             );
             assert_dock_clear(&geom, plan);
