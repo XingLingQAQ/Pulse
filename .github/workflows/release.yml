@@ -15,8 +15,13 @@ permissions:
   contents: write
 
 jobs:
+  ci:
+    name: CI Gate
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build (${{ matrix.arch }})
+    needs: ci
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -81,7 +86,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [ci, build]
     runs-on: ubuntu-latest
 
     steps:

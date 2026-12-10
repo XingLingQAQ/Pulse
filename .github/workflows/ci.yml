@@ -5,10 +5,15 @@ on:
     branches:
       - master
   pull_request:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
-    name: Format & Test (Windows x64)
+    name: Format, Lint & Test (Windows x64)
     runs-on: windows-latest
 
     steps:
@@ -16,15 +21,26 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.97.1
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-1.97.1
 
       - name: Check formatting
         run: cargo fmt --all --check
 
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -W clippy::undocumented_unsafe_blocks -D warnings
+
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace -- --test-threads=1
+
+      - name: Check slim-errors configuration
+        shell: bash
+        env:
+          RUSTFLAGS: "--cfg windows_slim_errors"
+        run: cargo check --workspace --all-targets
