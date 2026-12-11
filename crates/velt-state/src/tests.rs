@@ -525,6 +525,7 @@ pub(crate) fn process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessSam
         group: ProcessGroup::App,
         cpu_percent: cpu,
         private_working_set: memory,
+        working_set_size: 0,
         disk_bytes_per_sec: 10,
         net_bps: 0,
         threads: 2,

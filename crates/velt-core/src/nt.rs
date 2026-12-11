@@ -21,6 +21,29 @@ use crate::{
 };
 
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xc0000004_u32 as i32;
+const SYSTEM_STORE_INFORMATION: u32 = 109;
+const SYSTEM_STORE_INFORMATION_VERSION: u32 = 1;
+const MEM_COMPRESSION_INFO_REQUEST: u32 = 20;
+const SM_MEM_COMPRESSION_INFO_VERSION: u32 = 3;
+
+#[repr(C)]
+struct SystemStoreInformation {
+    version: u32,
+    information_class: u32,
+    data: *mut c_void,
+    length: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SmStoreCompressionInformation {
+    version: u32,
+    compression_pid: u32,
+    working_set_size: u64,
+    total_data_compressed: u64,
+    total_compressed_size: u64,
+    total_unique_data_compressed: u64,
+}
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -218,6 +241,58 @@ fn parse_command_line(buffer: &[u8]) -> Result<String, CoreError> {
     decode_name(buffer, &name, size_of::<UnicodeString>())
 }
 
+pub(crate) fn query_memory_compression_store_bytes() -> Result<u64, CoreError> {
+    static COMPRESSION_PRIV_INIT: std::sync::Once = std::sync::Once::new();
+    if crate::is_elevated() {
+        COMPRESSION_PRIV_INIT.call_once(|| {
+            let _ = crate::memory::enable_privilege(
+                windows::Win32::Security::SE_PROF_SINGLE_PROCESS_NAME,
+            );
+        });
+    }
+
+    let mut info = SmStoreCompressionInformation {
+        version: SM_MEM_COMPRESSION_INFO_VERSION,
+        ..Default::default()
+    };
+    let mut store = SystemStoreInformation {
+        version: SYSTEM_STORE_INFORMATION_VERSION,
+        information_class: MEM_COMPRESSION_INFO_REQUEST,
+        data: (&raw mut info).cast::<c_void>(),
+        length: size_of::<SmStoreCompressionInformation>() as u32,
+    };
+    let mut returned = 0u32;
+    // SAFETY: store points to a valid SystemStoreInformation header whose data pointer
+    // references the live SmStoreCompressionInformation struct for the duration of the call.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_STORE_INFORMATION,
+            (&raw mut store).cast::<c_void>(),
+            size_of::<SystemStoreInformation>() as u32,
+            &mut returned,
+        )
+    };
+    parse_memory_compression_store_result(status, &info, returned, SM_MEM_COMPRESSION_INFO_VERSION)
+}
+
+fn parse_memory_compression_store_result(
+    status: i32,
+    info: &SmStoreCompressionInformation,
+    returned: u32,
+    expected_version: u32,
+) -> Result<u64, CoreError> {
+    process_status(status)?;
+    let store_len = size_of::<SystemStoreInformation>() as u32;
+    let info_len = size_of::<SmStoreCompressionInformation>() as u32;
+    if returned != 0 && returned < store_len && returned < info_len {
+        return Err(invalid_data());
+    }
+    if info.version != expected_version {
+        return Err(invalid_data());
+    }
+    Ok(info.working_set_size)
+}
+
 pub(super) fn query_processes(buffer: &mut Vec<u8>) -> Result<usize, CoreError> {
     loop {
         let length =
@@ -343,6 +418,7 @@ pub(super) fn parse_processes_with_options(
                 group,
                 cpu_percent: 0.0,
                 private_working_set: info.working_set_private_size,
+                working_set_size: info.working_set_size as u64,
                 disk_bytes_per_sec: 0,
                 net_bps: 0,
                 threads: info.number_of_threads,

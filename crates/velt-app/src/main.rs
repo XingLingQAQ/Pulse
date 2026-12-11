@@ -5576,6 +5576,7 @@ mod tests {
             group: ProcessGroup::Background,
             cpu_percent: 1.0,
             private_working_set: 1024,
+            working_set_size: 0,
             disk_bytes_per_sec: 0,
             net_bps: 0,
             threads: 1,

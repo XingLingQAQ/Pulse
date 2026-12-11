@@ -1329,6 +1329,7 @@ mod tests {
             group: ProcessGroup::App,
             cpu_percent: cpu,
             private_working_set: mem_mb * 1024 * 1024,
+            working_set_size: 0,
             disk_bytes_per_sec: 4096,
             net_bps: 0,
             threads: 8,

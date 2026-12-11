@@ -108,6 +108,7 @@ fn process(pid: u32, ppid: u32) -> ProcessSample {
         group: ProcessGroup::App,
         cpu_percent: 0.0,
         private_working_set: 0,
+        working_set_size: 0,
         disk_bytes_per_sec: 0,
         net_bps: 0,
         threads: 1,

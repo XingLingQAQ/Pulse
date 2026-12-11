@@ -265,6 +265,7 @@ pub struct ProcessSample {
     pub group: ProcessGroup,
     pub cpu_percent: f32,
     pub private_working_set: u64,
+    pub working_set_size: u64,
     pub disk_bytes_per_sec: u64,
     pub net_bps: u64,
     pub threads: u32,
@@ -366,7 +367,7 @@ pub struct SystemSummary {
     pub memory_total_bytes: u64,
     pub memory_committed_bytes: u64,
     pub memory_commit_limit_bytes: u64,
-    pub memory_compressed_bytes: u64,
+    pub memory_compressed_bytes: Option<u64>,
     pub disk_active_available: bool,
     pub disk_throughput_available: bool,
     pub disk_active_percent: f32,
@@ -646,9 +647,6 @@ impl SystemCollector {
             );
             summary.thread_count = summary.thread_count.saturating_add(process.threads);
             summary.handle_count = summary.handle_count.saturating_add(process.handles);
-            if process.name.eq_ignore_ascii_case("MemCompression") {
-                summary.memory_compressed_bytes = process.private_working_set;
-            }
             if process.pid == std::process::id() {
                 summary.self_private_bytes = process.private_working_set;
             }
@@ -657,6 +655,7 @@ impl SystemCollector {
             process.window_title.shrink_to_fit();
             processes.push(process);
         }
+        summary.memory_compressed_bytes = collect_memory_compressed_bytes(&processes);
         std::mem::swap(&mut self.previous, &mut self.current);
         self.last_sample = Some(sampled_at);
         Ok(SystemSnapshot {
@@ -937,9 +936,6 @@ impl SystemCollector {
 
             summary.thread_count = summary.thread_count.saturating_add(process.threads);
             summary.handle_count = summary.handle_count.saturating_add(process.handles);
-            if process.name.eq_ignore_ascii_case("MemCompression") {
-                summary.memory_compressed_bytes = process.private_working_set;
-            }
             if process.pid == std::process::id() {
                 summary.self_private_bytes = process.private_working_set;
             }
@@ -948,6 +944,7 @@ impl SystemCollector {
             process.window_title.shrink_to_fit();
             processes.push(process);
         }
+        summary.memory_compressed_bytes = collect_memory_compressed_bytes(&processes);
         self.meta_cache.retain(|&(pid, created), _| {
             self.current
                 .get(&pid)
@@ -982,6 +979,12 @@ impl SystemCollector {
             ports,
         })
     }
+}
+
+fn collect_memory_compressed_bytes(processes: &[ProcessSample]) -> Option<u64> {
+    let store_bytes = nt::query_memory_compression_store_bytes().ok();
+    let process_bytes = memory::compressed_from_processes(processes);
+    memory::choose_compressed_bytes(store_bytes, process_bytes)
 }
 
 fn select_network_summary(

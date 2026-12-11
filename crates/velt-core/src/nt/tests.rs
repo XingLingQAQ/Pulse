@@ -117,6 +117,64 @@ fn process_status_preserves_nt_errors_and_maps_access_and_exit() {
     assert!(command_line(HANDLE::default()).is_err());
 }
 
+#[test]
+fn memory_compression_store_result_validates_status_length_and_version() {
+    let valid = SmStoreCompressionInformation {
+        version: SM_MEM_COMPRESSION_INFO_VERSION,
+        compression_pid: 4,
+        working_set_size: 640 << 20,
+        ..Default::default()
+    };
+    let info_len = size_of::<SmStoreCompressionInformation>() as u32;
+    let store_len = size_of::<SystemStoreInformation>() as u32;
+    assert_eq!(
+        parse_memory_compression_store_result(0, &valid, info_len, SM_MEM_COMPRESSION_INFO_VERSION)
+            .unwrap(),
+        640 << 20
+    );
+    assert_eq!(
+        parse_memory_compression_store_result(
+            0,
+            &valid,
+            store_len,
+            SM_MEM_COMPRESSION_INFO_VERSION
+        )
+        .unwrap(),
+        640 << 20
+    );
+    assert_eq!(
+        parse_memory_compression_store_result(0, &valid, 0, SM_MEM_COMPRESSION_INFO_VERSION)
+            .unwrap(),
+        640 << 20
+    );
+    assert!(
+        parse_memory_compression_store_result(0, &valid, 4, SM_MEM_COMPRESSION_INFO_VERSION)
+            .is_err()
+    );
+    let wrong_version = SmStoreCompressionInformation {
+        version: 99,
+        ..valid
+    };
+    assert!(
+        parse_memory_compression_store_result(
+            0,
+            &wrong_version,
+            info_len,
+            SM_MEM_COMPRESSION_INFO_VERSION
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        parse_memory_compression_store_result(
+            0xc0000022u32 as i32,
+            &valid,
+            info_len,
+            SM_MEM_COMPRESSION_INFO_VERSION
+        ),
+        Err(CoreError::AccessDenied)
+    ));
+}
+
 fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }

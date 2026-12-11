@@ -914,6 +914,7 @@ fn watch_process() -> velt_core::ProcessSample {
         group: velt_core::ProcessGroup::App,
         cpu_percent: 25.0,
         private_working_set: 64 * 1024 * 1024,
+        working_set_size: 0,
         disk_bytes_per_sec: 4096,
         net_bps: 0,
         threads: 4,
@@ -1282,7 +1283,7 @@ fn memory_tooltips_and_smart_transfer_totals_reuse_format_buffers()
             summary: velt_core::SystemSummary {
                 memory_total_bytes: 16 << 30,
                 memory_used_bytes: 10 << 30,
-                memory_compressed_bytes: 0,
+                memory_compressed_bytes: Some(0),
                 ..Default::default()
             },
             processes: Vec::new(),
@@ -1292,7 +1293,7 @@ fn memory_tooltips_and_smart_transfer_totals_reuse_format_buffers()
             phys_total_bytes: 16 << 30,
             phys_used_bytes: 10 << 30,
             system_cache_bytes: 3 << 30,
-            compressed_bytes: 2 << 30,
+            compressed_bytes: Some(2 << 30),
             ..Default::default()
         };
         ui.set_active_tab(ActiveTab::Performance);
@@ -1314,7 +1315,7 @@ fn memory_tooltips_and_smart_transfer_totals_reuse_format_buffers()
         }
         let mut pending = (**state.latest.as_ref().unwrap()).clone();
         pending.summary.telemetry_pending = true;
-        pending.summary.memory_compressed_bytes = 2 << 30;
+        pending.summary.memory_compressed_bytes = Some(2 << 30);
         state.apply_snapshot(Arc::new(pending));
         assert_warmed_no_alloc(|| {
             ui.painter.begin(hwnd, ui.theme.panel).unwrap();
@@ -1323,7 +1324,7 @@ fn memory_tooltips_and_smart_transfer_totals_reuse_format_buffers()
             ui.painter.end();
         });
         assert_eq!(ui.mem_comp_targets[1], 0.0);
-        assert!(ui.fmt_buf.contains("已压缩内存: 待采样"));
+        assert!(ui.fmt_buf.contains("已压缩内存: —"));
         ui.hover_pos = (-1.0, -1.0);
         ui.active_metric = PerfMetric::Disk;
         ui.disk_smart_view = true;
@@ -1788,6 +1789,7 @@ fn scrolled_grouped_process_list_frames_do_not_allocate() -> Result<(), Box<dyn 
                 group,
                 cpu_percent: (i % 15) as f32 * 0.5,
                 private_working_set: (300 - i) as u64 * 1024 * 1024,
+                working_set_size: 0,
                 disk_bytes_per_sec: (i as u64) * 1024,
                 net_bps: 0,
                 threads: 4,
@@ -1901,6 +1903,7 @@ fn extra_process_columns_warmed_frames_do_not_allocate() -> Result<(), Box<dyn s
                 group: velt_core::ProcessGroup::App,
                 cpu_percent: 2.5,
                 private_working_set: 64 * 1024 * 1024,
+                working_set_size: 0,
                 disk_bytes_per_sec: 1024 * 1024,
                 net_bps: 4096,
                 threads: 4,

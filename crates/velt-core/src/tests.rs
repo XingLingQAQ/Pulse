@@ -624,6 +624,7 @@ fn explorer_pids_matches_case_insensitively_and_skips_system_pids() {
         group: ProcessGroup::System,
         cpu_percent: 0.0,
         private_working_set: 0,
+        working_set_size: 0,
         disk_bytes_per_sec: 0,
         net_bps: 0,
         threads: 0,

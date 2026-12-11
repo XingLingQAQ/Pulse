@@ -5,6 +5,21 @@ use crate::theme::{MetricKind, ThemeMode};
 use crate::*;
 use velt_state::AppState;
 
+fn write_compressed_memory_value(
+    out: &mut String,
+    telemetry_pending: bool,
+    compressed_bytes: Option<u64>,
+    byte_unit: velt_core::ByteUnit,
+) {
+    if telemetry_pending {
+        out.push('—');
+    } else if let Some(bytes) = compressed_bytes {
+        write_mem_unit(out, bytes, byte_unit);
+    } else {
+        out.push_str("未启用");
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MemoryCompositionLayout {
     pub(crate) active_used_bytes: u64,
@@ -1623,11 +1638,15 @@ impl VeltUi {
             } else {
                 (0, 0, 0)
             };
+            let telemetry_pending = state
+                .latest
+                .as_ref()
+                .is_none_or(|s| s.summary.telemetry_pending);
             let compressed_b = state
                 .latest
                 .as_ref()
                 .filter(|s| !s.summary.telemetry_pending)
-                .map(|s| s.summary.memory_compressed_bytes);
+                .and_then(|s| s.summary.memory_compressed_bytes);
             let comp =
                 compute_memory_composition(total_b, used_b, compressed_b.unwrap_or(0), cache_b);
             self.painter.draw_text(
@@ -1700,17 +1719,31 @@ impl VeltUi {
             // Legend row below bar
             let free_b = comp.avail_bytes.saturating_sub(comp.cache_bytes);
             let legend_items = [
-                ("活跃使用", comp.active_used_bytes, mem_col),
-                ("已压缩", comp.compressed_bytes, t.amber),
-                ("备用列表缓存", comp.cache_bytes, cache_col),
-                ("完全空闲", free_b, t.border_strong),
+                ("活跃使用", Some(comp.active_used_bytes), false, mem_col),
+                (
+                    "已压缩",
+                    compressed_b.map(|_| comp.compressed_bytes),
+                    true,
+                    t.amber,
+                ),
+                ("备用列表缓存", Some(comp.cache_bytes), false, cache_col),
+                ("完全空闲", Some(free_b), false, t.border_strong),
             ];
             let mut lx = comp_r.x + 14.0;
             let ly = comp_r.y + 52.0;
-            for (lbl, bytes, col) in legend_items {
+            for (lbl, bytes, is_compressed, col) in legend_items {
                 self.fmt_buf.clear();
                 let _ = write!(self.fmt_buf, "{lbl} (");
-                write_mem_unit(&mut self.fmt_buf, bytes, self.byte_unit);
+                if is_compressed {
+                    write_compressed_memory_value(
+                        &mut self.fmt_buf,
+                        telemetry_pending,
+                        bytes,
+                        self.byte_unit,
+                    );
+                } else if let Some(b) = bytes {
+                    write_mem_unit(&mut self.fmt_buf, b, self.byte_unit);
+                }
                 self.fmt_buf.push(')');
                 let tw = self
                     .painter
@@ -1732,7 +1765,7 @@ impl VeltUi {
                 && !self.any_overlay_open()
                 && comp_r.contains(self.hover_pos.0, self.hover_pos.1)
             {
-                memory_tooltip = Some((comp_r, comp, compressed_b));
+                memory_tooltip = Some((comp_r, comp, telemetry_pending, compressed_b));
             }
             comp_r.y + comp_r.h + 12.0
         } else {
@@ -1794,7 +1827,7 @@ impl VeltUi {
                 self.net_adapter_panel_y = stats_y + stat_h + 14.0;
             }
         }
-        if let Some((comp_r, comp, compressed_b)) = memory_tooltip {
+        if let Some((comp_r, comp, telemetry_pending, compressed_b)) = memory_tooltip {
             let tip_w = (comp_r.w).min(360.0);
             let tip_h = 84.0;
             let tip_r = Rect::new(
@@ -1821,11 +1854,12 @@ impl VeltUi {
             );
             self.fmt_buf.clear();
             self.fmt_buf.push_str("已压缩内存: ");
-            if compressed_b.is_some() {
-                write_mem_unit(&mut self.fmt_buf, comp.compressed_bytes, self.byte_unit);
-            } else {
-                self.fmt_buf.push_str("待采样");
-            }
+            write_compressed_memory_value(
+                &mut self.fmt_buf,
+                telemetry_pending,
+                compressed_b.map(|_| comp.compressed_bytes),
+                self.byte_unit,
+            );
             self.fmt_buf.push_str(" · 系统缓存: ");
             write_mem_unit(&mut self.fmt_buf, comp.cache_bytes, self.byte_unit);
             self.fmt_buf.push_str(" · 可用: ");
@@ -2262,5 +2296,34 @@ mod tests {
         assert_eq!(zero.active_used_ratio, 0.0);
         assert_eq!(zero.compressed_ratio, 0.0);
         assert_eq!(zero.cache_ratio, 0.0);
+    }
+
+    #[test]
+    fn compressed_memory_label_distinguishes_pending_disabled_and_sampled() {
+        let mut buf = String::new();
+        super::write_compressed_memory_value(
+            &mut buf,
+            true,
+            Some(512 << 20),
+            velt_core::ByteUnit::Legacy,
+        );
+        assert_eq!(buf, "—");
+
+        buf.clear();
+        super::write_compressed_memory_value(&mut buf, false, None, velt_core::ByteUnit::Legacy);
+        assert_eq!(buf, "未启用");
+
+        buf.clear();
+        super::write_compressed_memory_value(&mut buf, false, Some(0), velt_core::ByteUnit::Legacy);
+        assert_eq!(buf, "0.0 MB");
+
+        buf.clear();
+        super::write_compressed_memory_value(
+            &mut buf,
+            false,
+            Some(512 << 20),
+            velt_core::ByteUnit::Legacy,
+        );
+        assert_eq!(buf, "512 MB");
     }
 }

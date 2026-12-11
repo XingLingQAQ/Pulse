@@ -114,7 +114,34 @@ pub struct MemoryOverview {
     pub system_cache_bytes: u64,
     pub kernel_paged_bytes: u64,
     pub kernel_nonpaged_bytes: u64,
-    pub compressed_bytes: u64,
+    pub compressed_bytes: Option<u64>,
+}
+
+/// Extracts compressed memory bytes from the `MemCompression` pseudo-process,
+/// falling back to `working_set_size` when `private_working_set` reports 0.
+pub fn compressed_from_processes(processes: &[crate::ProcessSample]) -> Option<u64> {
+    processes
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case("MemCompression"))
+        .map(|p| {
+            if p.private_working_set > 0 {
+                p.private_working_set
+            } else {
+                p.working_set_size
+            }
+        })
+}
+
+/// Arbitrates kernel store compression size over the `MemCompression` process fallback.
+/// Preserves an explicit `Some(0)` from the kernel store without falling back.
+pub const fn choose_compressed_bytes(
+    store_bytes: Option<u64>,
+    process_bytes: Option<u64>,
+) -> Option<u64> {
+    match store_bytes {
+        Some(v) => Some(v),
+        None => process_bytes,
+    }
 }
 
 pub const MAX_CLEAN_LOG_ENTRIES: usize = 30;
@@ -271,7 +298,7 @@ fn overview_from_performance_info(pi: &PERFORMANCE_INFORMATION) -> MemoryOvervie
         system_cache_bytes: (pi.SystemCache as u64).saturating_mul(page),
         kernel_paged_bytes: (pi.KernelPaged as u64).saturating_mul(page),
         kernel_nonpaged_bytes: (pi.KernelNonpaged as u64).saturating_mul(page),
-        compressed_bytes: 0,
+        compressed_bytes: None,
     }
 }
 
@@ -302,7 +329,7 @@ fn query_memory_usage() -> (u64, u64) {
     }
 }
 
-fn enable_privilege(name: PCWSTR) -> bool {
+pub(crate) fn enable_privilege(name: PCWSTR) -> bool {
     // SAFETY: current process pseudo-handle is valid.
     let Ok(token) = crate::process::open_process_token(
         unsafe { GetCurrentProcess() },
@@ -700,5 +727,79 @@ mod tests {
         assert!(!should_clean_working_set_pid(0, self_pid));
         assert!(!should_clean_working_set_pid(4, self_pid));
         assert!(should_clean_working_set_pid(self_pid + 4, self_pid));
+    }
+
+    #[test]
+    fn choose_compressed_bytes_preserves_explicit_zero_store() {
+        assert_eq!(choose_compressed_bytes(Some(0), Some(512 << 20)), Some(0));
+        assert_eq!(
+            choose_compressed_bytes(Some(128 << 20), Some(512 << 20)),
+            Some(128 << 20)
+        );
+        assert_eq!(
+            choose_compressed_bytes(None, Some(512 << 20)),
+            Some(512 << 20)
+        );
+        assert_eq!(choose_compressed_bytes(None, None), None);
+    }
+
+    #[test]
+    fn compressed_from_processes_falls_back_to_working_set_when_private_zero() {
+        let make_proc = |name: &str, private_ws: u64, ws: u64| crate::ProcessSample {
+            pid: 42,
+            ppid: 4,
+            name: name.to_owned(),
+            group: crate::ProcessGroup::System,
+            cpu_percent: 0.0,
+            private_working_set: private_ws,
+            working_set_size: ws,
+            disk_bytes_per_sec: 0,
+            net_bps: 0,
+            threads: 1,
+            handles: 1,
+            priority_base: 8,
+            is_suspended: false,
+            session_id: 0,
+            commit_bytes: 0,
+            kernel_percent: 0.0,
+            user_percent: 0.0,
+            read_total_bytes: 0,
+            write_total_bytes: 0,
+            create_time: 0,
+            exe_path: Default::default(),
+            file_description: Default::default(),
+            window_title: String::new(),
+            subprocess_role: String::new(),
+            semantic_tag: String::new(),
+            user: Default::default(),
+            arch: String::new(),
+            integrity: String::new(),
+            is_efficiency_mode: false,
+            is_hung: false,
+            has_visible_window: false,
+            category: crate::ProcessCategory::Windows,
+            gpu_percent: 0.0,
+            context_switches: 0,
+            hard_faults: 0,
+            paged_pool_bytes: 0,
+            non_paged_pool_bytes: 0,
+            gpu_dedicated_bytes: 0,
+            gpu_shared_bytes: 0,
+            command_line: Default::default(),
+            file_version: Default::default(),
+        };
+
+        assert_eq!(
+            compressed_from_processes(&[make_proc("svchost.exe", 10, 20)]),
+            None
+        );
+        assert_eq!(
+            compressed_from_processes(&[make_proc("MemCompression", 0, 256 << 20)]),
+            Some(256 << 20)
+        );
+        assert_eq!(
+            compressed_from_processes(&[make_proc("memcompression", 128 << 20, 256 << 20)]),
+            Some(128 << 20)
+        );
     }
 }
