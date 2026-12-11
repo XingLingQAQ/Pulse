@@ -8160,13 +8160,8 @@ mod tests {
                 ui.hit_test(pin.x + pin.w * 0.5, pin.y + pin.h * 0.5),
                 UiAction::ToggleAlwaysOnTop
             );
-            assert!(
-                ui.hit_regions
-                    .iter()
-                    .any(|h| h.action == UiAction::ToggleTrimOnTrayHide)
-            );
 
-            ui.set_settings_category(3);
+            ui.set_settings_category(5);
             ui.paint(hwnd, &state);
             assert!(
                 ui.hit_regions
@@ -8225,11 +8220,12 @@ mod tests {
             assert!(ui.list_scroll.offset > 0.0);
 
             for (idx, expected_action) in [
-                (4usize, UiAction::CheckForUpdates),
-                (2, UiAction::ToggleFloatingPill),
+                (5usize, UiAction::SetAutostartStrategy(0)),
+                (4, UiAction::RecordGlobalHotkey(0)),
                 (3, UiAction::SetSampleInterval(1000)),
-                (1, UiAction::SetThemeDark(true)),
-                (0, UiAction::CycleDefaultTab),
+                (2, UiAction::ToggleTaskbarDisplay),
+                (1, UiAction::ToggleFloatingPill),
+                (0, UiAction::SetThemeDark(true)),
             ] {
                 let hr = ui
                     .hit_regions

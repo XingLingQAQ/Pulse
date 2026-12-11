@@ -58,15 +58,16 @@ pub(crate) fn draw_card_frame(
 }
 
 /// Shared settings geometry, including right-aligned controls after narrow-window reflow.
+#[cfg(test)]
 pub(crate) struct SettingRow {
     pub title: Rect,
     pub description: Rect,
     pub control: Rect,
 }
 
+#[cfg(test)]
 impl SettingRow {
     pub const INSET: f32 = 16.0;
-    pub const GAP: f32 = 4.0;
 
     pub fn child_column(page: Rect) -> Rect {
         Rect::new(page.x, page.y, page.w, 0.0)
@@ -110,63 +111,6 @@ impl SettingRow {
             ),
         }
     }
-}
-
-#[inline(never)]
-pub(crate) fn draw_setting_card(
-    painter: &Painter,
-    theme: &Theme,
-    page: &mut Rect,
-    height: f32,
-    hovered: bool,
-) -> Rect {
-    let row = Rect::new(page.x, page.y, page.w, height);
-    draw_card_frame(
-        painter,
-        row,
-        8.0,
-        theme.panel,
-        if hovered {
-            theme.border_strong
-        } else {
-            theme.border
-        },
-    );
-    page.y += height + SettingRow::GAP;
-    row
-}
-
-/// Draws the common labels and returns the trailing control area.
-#[inline(never)]
-pub(crate) fn draw_setting_content(
-    painter: &Painter,
-    theme: &Theme,
-    row: Rect,
-    title: &str,
-    description: &str,
-    control_size: (f32, f32),
-) -> Rect {
-    let layout = SettingRow::layout(row, control_size);
-    let title_rect = if description.is_empty() && row.h <= 60.0 {
-        Rect::new(layout.title.x, row.y, layout.title.w, row.h)
-    } else {
-        layout.title
-    };
-    painter.draw_text(
-        title,
-        title_rect,
-        FontStyle::BodyMedium,
-        TextAlign::Left,
-        &theme.text_1,
-    );
-    painter.draw_text(
-        description,
-        layout.description,
-        FontStyle::Small,
-        TextAlign::Left,
-        &theme.text_2,
-    );
-    layout.control
 }
 
 #[inline(never)]
