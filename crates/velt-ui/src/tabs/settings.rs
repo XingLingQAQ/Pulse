@@ -84,53 +84,12 @@ impl VeltUi {
         let px = (content_area.x + (content_area.w - pw) * 0.5).floor();
         let searching = !self.settings_search.trim().is_empty();
 
-        // Top page header inside right pane
-        let hdr_h = 68.0;
-        let hdr = Rect::new(px, content_area.y + 14.0, pw, hdr_h - 14.0);
-        if searching {
-            let mut buf = std::mem::take(&mut self.label_buf);
-            buf.clear();
-            let _ = write!(&mut buf, "搜索结果 · \"{}\"", self.settings_search.trim());
-            self.painter.draw_text(
-                &buf,
-                Rect::new(hdr.x, hdr.y, hdr.w, 26.0),
-                FontStyle::Brand,
-                TextAlign::Left,
-                &t.text_1,
-            );
-            self.label_buf = buf;
-            self.painter.draw_text(
-                "实时过滤全部 6 个设置分类中的匹配分组",
-                Rect::new(hdr.x, hdr.y + 28.0, hdr.w, 18.0),
-                FontStyle::Small,
-                TextAlign::Left,
-                &t.text_3,
-            );
-        } else {
-            self.painter.draw_text(
-                SETTINGS_CATEGORIES[active],
-                Rect::new(hdr.x, hdr.y, hdr.w, 26.0),
-                FontStyle::Brand,
-                TextAlign::Left,
-                &t.text_1,
-            );
-            self.painter.draw_text(
-                CATEGORY_SUBTITLES[active],
-                Rect::new(hdr.x, hdr.y + 28.0, hdr.w, 18.0),
-                FontStyle::Small,
-                TextAlign::Left,
-                &t.text_3,
-            );
-        }
-        let div_y = content_area.y + hdr_h + 4.0;
-        self.painter
-            .draw_line(px, div_y + 0.5, px + pw, div_y + 0.5, 1.0, &t.border);
-
+        // Full right pane is scrollable so the page title scrolls cleanly with content.
         let viewport = Rect::new(
             content_area.x,
-            div_y + 1.0,
+            content_area.y,
             content_area.w,
-            (content_area.h - (hdr_h + 5.0)).max(1.0),
+            content_area.h.max(1.0),
         );
         self.list_scroll.viewport = viewport;
         let hit_start = self.hit_regions.len();
@@ -144,8 +103,49 @@ impl VeltUi {
             #[cfg(test)]
             self.settings_row_bounds.borrow_mut().clear();
             let offset = self.list_scroll.offset;
-            let mut page = Rect::new(px, viewport.y + 16.0 - offset, pw, 0.0);
+            let mut page = Rect::new(px, viewport.y + 18.0 - offset, pw, 0.0);
             self.painter.fill_rect(viewport, &t.surface);
+
+            // Scrollable page header (title + subtitle + divider)
+            if searching {
+                let mut buf = std::mem::take(&mut self.label_buf);
+                buf.clear();
+                let _ = write!(&mut buf, "搜索结果 · \"{}\"", self.settings_search.trim());
+                self.painter.draw_text(
+                    &buf,
+                    Rect::new(page.x, page.y, page.w, 26.0),
+                    FontStyle::Brand,
+                    TextAlign::Left,
+                    &t.text_1,
+                );
+                self.label_buf = buf;
+                self.painter.draw_text(
+                    "实时过滤全部 6 个设置分类中的匹配分组",
+                    Rect::new(page.x, page.y + 28.0, page.w, 18.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+            } else {
+                self.painter.draw_text(
+                    SETTINGS_CATEGORIES[active],
+                    Rect::new(page.x, page.y, page.w, 26.0),
+                    FontStyle::Brand,
+                    TextAlign::Left,
+                    &t.text_1,
+                );
+                self.painter.draw_text(
+                    CATEGORY_SUBTITLES[active],
+                    Rect::new(page.x, page.y + 28.0, page.w, 18.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+            }
+            let div_y = page.y + 56.0;
+            self.painter
+                .draw_line(px, div_y + 0.5, px + pw, div_y + 0.5, 1.0, &t.border);
+            page.y = div_y + 18.0;
 
             if searching {
                 self.draw_settings_search_results(&mut page, state);
@@ -1681,19 +1681,19 @@ impl VeltUi {
                     r.x + w * 0.30,
                     cy + 1.0,
                     9.0,
-                    2.0,
-                    0.55,
+                    2.2,
+                    58.0,
                     t.border,
-                    t.accent,
+                    t.ink,
                 );
                 self.painter.draw_arc_gauge(
                     r.x + w * 0.70,
                     cy + 1.0,
                     9.0,
-                    2.0,
-                    0.72,
+                    2.2,
+                    74.0,
                     t.border,
-                    t.success,
+                    t.text_2,
                 );
             }
         }
@@ -1980,19 +1980,34 @@ impl VeltUi {
             let hovered =
                 !self.any_overlay_open() && r.contains(self.hover_pos.0, self.hover_pos.1);
             let bg = if *active {
-                t.ink
+                t.panel
             } else if hovered {
                 t.nav_active
             } else {
                 t.subtle
             };
-            let fg = if *active { t.panel } else { t.text_2 };
+            let border = if *active {
+                t.ink
+            } else if hovered {
+                t.border_strong
+            } else {
+                t.border
+            };
+            let fg = if *active { t.text_1 } else { t.text_3 };
             self.painter.fill_rounded_rect(r, 14.0, &bg);
-            if !*active {
-                self.painter.stroke_rounded_rect(r, 14.0, 1.0, &t.border);
-            }
             self.painter
-                .draw_text(label, r, FontStyle::Small, TextAlign::Center, &fg);
+                .stroke_rounded_rect(r, 14.0, if *active { 1.25 } else { 1.0 }, &border);
+            self.painter.draw_text(
+                label,
+                r,
+                if *active {
+                    FontStyle::BodyMedium
+                } else {
+                    FontStyle::Small
+                },
+                TextAlign::Center,
+                &fg,
+            );
             self.push_hit(r, action.clone());
             x += cw + gap;
         }
@@ -2234,8 +2249,14 @@ impl VeltUi {
             self.settings_row_bounds.borrow_mut().push(cr);
 
             let icon_box = Rect::new(cr.x + 12.0, cr.y + 12.0, 26.0, 26.0);
-            self.painter
-                .fill_rounded_rect(icon_box, 6.0, &rgb(0x18, 0x18, 0x1B));
+            if *style == TrayIconStyle::Number {
+                self.painter
+                    .fill_rounded_rect(icon_box, 6.0, &rgb(0x18, 0x18, 0x1B));
+            } else {
+                self.painter.fill_rounded_rect(icon_box, 6.0, &t.subtle);
+                self.painter
+                    .stroke_rounded_rect(icon_box, 6.0, 1.0, &t.border);
+            }
             self.draw_tray_style_mini_icon(icon_box, *style);
 
             if selected {
@@ -2262,35 +2283,42 @@ impl VeltUi {
     }
 
     fn draw_tray_style_mini_icon(&self, r: Rect, style: TrayIconStyle) {
+        let t = self.theme;
         let white = rgb(0xF8, 0xFA, 0xFC);
-        let accent = rgb(0x38, 0xBD, 0xF8);
-        let green = rgb(0x34, 0xD3, 0x99);
+        let dark = t.ink;
+        let muted = t.text_2;
         match style {
             TrayIconStyle::AppIcon => {
-                let cx = r.x + r.w * 0.5;
-                self.painter
-                    .draw_line(cx - 5.0, r.y + 7.0, cx, r.y + 19.0, 1.8, &white);
-                self.painter
-                    .draw_line(cx, r.y + 19.0, cx + 5.0, r.y + 7.0, 1.8, &white);
+                // Classic Velt four-bar pulse wave mark
+                let heights = [5.0, 12.0, 8.0, 4.0];
+                let x0 = r.x + 6.5;
+                let cy = r.y + r.h * 0.5;
+                for (i, h) in heights.into_iter().enumerate() {
+                    self.painter.fill_rounded_rect(
+                        Rect::new(x0 + i as f32 * 3.6, cy - h * 0.5, 2.2, h),
+                        1.1,
+                        &dark,
+                    );
+                }
             }
             TrayIconStyle::Sparkline => {
                 self.painter
-                    .draw_line(r.x + 4.0, r.y + 18.0, r.x + 9.0, r.y + 12.0, 1.5, &accent);
+                    .draw_line(r.x + 4.5, r.y + 18.0, r.x + 9.5, r.y + 12.0, 1.6, &dark);
                 self.painter
-                    .draw_line(r.x + 9.0, r.y + 12.0, r.x + 14.0, r.y + 16.0, 1.5, &accent);
+                    .draw_line(r.x + 9.5, r.y + 12.0, r.x + 14.5, r.y + 15.5, 1.6, &dark);
                 self.painter
-                    .draw_line(r.x + 14.0, r.y + 16.0, r.x + 21.0, r.y + 8.0, 1.5, &accent);
+                    .draw_line(r.x + 14.5, r.y + 15.5, r.x + 21.0, r.y + 8.0, 1.6, &dark);
             }
             TrayIconStyle::Bar => {
                 self.painter.fill_rounded_rect(
-                    Rect::new(r.x + 6.0, r.y + 11.0, 5.0, 10.0),
+                    Rect::new(r.x + 6.5, r.y + 11.0, 5.0, 10.0),
                     1.5,
-                    &accent,
+                    &dark,
                 );
                 self.painter.fill_rounded_rect(
-                    Rect::new(r.x + 14.0, r.y + 7.0, 5.0, 14.0),
+                    Rect::new(r.x + 14.5, r.y + 7.0, 5.0, 14.0),
                     1.5,
-                    &green,
+                    &muted,
                 );
             }
             TrayIconStyle::Number => {
@@ -2375,9 +2403,10 @@ impl VeltUi {
             #[cfg(test)]
             self.settings_row_bounds.borrow_mut().push(cr);
 
+            self.draw_preset_icon(cr.x + 14.0, cr.y + 17.0, *id, &t.text_1);
             self.painter.draw_text(
                 title,
-                Rect::new(cr.x + 14.0, cr.y + 14.0, cr.w - 36.0, 20.0),
+                Rect::new(cr.x + 33.0, cr.y + 14.0, cr.w - 54.0, 20.0),
                 FontStyle::BodyMedium,
                 TextAlign::Left,
                 &t.text_1,
@@ -2400,6 +2429,50 @@ impl VeltUi {
         } else {
             3.0 * card_h + 16.0 + GROUP_GAP
         };
+    }
+
+    fn draw_preset_icon(&self, x: f32, y: f32, preset_id: u8, color: &D2D1_COLOR_F) {
+        match preset_id {
+            0 => {
+                // Lightning bolt (平衡办公)
+                self.painter
+                    .draw_line(x + 8.0, y + 1.0, x + 3.0, y + 7.5, 1.35, color);
+                self.painter
+                    .draw_line(x + 3.0, y + 7.5, x + 7.5, y + 7.5, 1.35, color);
+                self.painter
+                    .draw_line(x + 7.5, y + 7.5, x + 5.0, y + 13.5, 1.35, color);
+                self.painter
+                    .draw_line(x + 5.0, y + 13.5, x + 11.0, y + 6.5, 1.35, color);
+                self.painter
+                    .draw_line(x + 11.0, y + 6.5, x + 6.8, y + 6.5, 1.35, color);
+            }
+            1 => {
+                // Terminal prompt >_ (开发者深度监控)
+                self.painter
+                    .draw_line(x + 2.0, y + 3.5, x + 6.0, y + 7.0, 1.4, color);
+                self.painter
+                    .draw_line(x + 6.0, y + 7.0, x + 2.0, y + 10.5, 1.4, color);
+                self.painter
+                    .draw_line(x + 7.5, y + 11.0, x + 12.5, y + 11.0, 1.4, color);
+            }
+            _ => {
+                // Gamepad (游戏免打扰)
+                self.painter.stroke_rounded_rect(
+                    Rect::new(x + 1.0, y + 3.0, 12.0, 8.0),
+                    3.0,
+                    1.25,
+                    color,
+                );
+                // D-pad on left
+                self.painter
+                    .draw_line(x + 3.5, y + 7.0, x + 6.5, y + 7.0, 1.2, color);
+                self.painter
+                    .draw_line(x + 5.0, y + 5.5, x + 5.0, y + 8.5, 1.2, color);
+                // Action buttons on right
+                self.painter.fill_circle(x + 9.2, y + 6.2, 0.9, color);
+                self.painter.fill_circle(x + 10.8, y + 7.8, 0.9, color);
+            }
+        }
     }
 
     fn draw_monitoring_sampling_card(&mut self, page: &mut Rect) {
@@ -2682,7 +2755,34 @@ impl VeltUi {
             let db = Rect::new(ab.x + ab.w + 8.0, add_bar.y + 14.0, add_w, 30.0);
             (ab, db)
         };
-        self.draw_outline_btn(act_btn, act_label, false, false, UiAction::CycleRuleAction);
+        let act_hov =
+            !self.any_overlay_open() && act_btn.contains(self.hover_pos.0, self.hover_pos.1);
+        self.painter.fill_rounded_rect(
+            act_btn,
+            7.0,
+            if act_hov { &t.nav_active } else { &t.panel },
+        );
+        self.painter.stroke_rounded_rect(
+            act_btn,
+            7.0,
+            1.0,
+            if act_hov { &t.border_strong } else { &t.border },
+        );
+        self.painter.draw_text(
+            act_label,
+            Rect::new(act_btn.x + 10.0, act_btn.y, act_btn.w - 28.0, act_btn.h),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_1,
+        );
+        // Downward dropdown chevron
+        let chx = act_btn.x + act_btn.w - 14.0;
+        let chy = act_btn.y + act_btn.h * 0.5 - 1.5;
+        self.painter
+            .draw_line(chx - 3.5, chy, chx, chy + 3.5, 1.3, &t.text_3);
+        self.painter
+            .draw_line(chx, chy + 3.5, chx + 3.5, chy, 1.3, &t.text_3);
+        self.push_hit(act_btn, UiAction::CycleRuleAction);
         // Solid dark "+ 添加规则" button
         self.painter.fill_rounded_rect(add_btn, 7.0, &t.ink);
         self.painter.draw_text(
@@ -3164,8 +3264,8 @@ impl VeltUi {
 
         // Group 2: Backup, migration & reset
         self.draw_group_header(page, "配置备份、迁移与重置", None);
-        let b1 = Self::grouped_row_height(page.w, 184.0);
-        let b2 = Self::grouped_row_height(page.w, 88.0);
+        let b1 = Self::grouped_row_height(page.w, 200.0);
+        let b2 = Self::grouped_row_height(page.w, 96.0);
         let card2 = self.draw_grouped_card_shell(page.x, page.y, page.w, b1 + b2);
 
         let mut ry2 = card2.y;
@@ -3177,19 +3277,19 @@ impl VeltUi {
             false,
             "导出与导入配置",
             "将全部偏好、浮窗形态与状态栏设置备份为 JSON 文件",
-            (184.0, 30.0),
+            (200.0, 30.0),
         );
-        self.draw_outline_btn(
-            Rect::new(bc1.x, bc1.y, 88.0, 30.0),
+        self.draw_system_icon_btn(
+            Rect::new(bc1.x, bc1.y, 96.0, 30.0),
             "导出 JSON",
-            false,
+            0,
             false,
             UiAction::ExportSettingsJson,
         );
-        self.draw_outline_btn(
-            Rect::new(bc1.x + 96.0, bc1.y, 88.0, 30.0),
+        self.draw_system_icon_btn(
+            Rect::new(bc1.x + 104.0, bc1.y, 96.0, 30.0),
             "导入配置",
-            false,
+            1,
             false,
             UiAction::ImportSettingsJson,
         );
@@ -3203,28 +3303,9 @@ impl VeltUi {
             true,
             "恢复出厂默认设置",
             "重置全部偏好、浮窗形态与状态栏配置，不影响已创建的看门狗规则",
-            (88.0, 30.0),
+            (96.0, 30.0),
         );
-        let reset_hov =
-            !self.any_overlay_open() && bc2.contains(self.hover_pos.0, self.hover_pos.1);
-        self.painter.fill_rounded_rect(
-            bc2,
-            7.0,
-            &(if reset_hov {
-                rgba(0xEF, 0x44, 0x44, 0.12)
-            } else {
-                t.panel
-            }),
-        );
-        self.painter.stroke_rounded_rect(bc2, 7.0, 1.0, &t.danger);
-        self.painter.draw_text(
-            "恢复默认",
-            bc2,
-            FontStyle::Small,
-            TextAlign::Center,
-            &t.danger,
-        );
-        self.push_hit(bc2, UiAction::ResetSettingsDefault);
+        self.draw_system_icon_btn(bc2, "恢复默认", 2, true, UiAction::ResetSettingsDefault);
         page.y += b1 + b2 + GROUP_GAP;
 
         // Group 3: Version & Update
@@ -3397,16 +3478,103 @@ impl VeltUi {
                 );
             }
             _ => {
-                self.draw_outline_btn(
-                    Rect::new(uc2.x + uc2.w - 88.0, uc2.y, 88.0, 30.0),
+                self.draw_system_icon_btn(
+                    Rect::new(uc2.x + uc2.w - 96.0, uc2.y, 96.0, 30.0),
                     "检查更新",
-                    false,
+                    3,
                     false,
                     UiAction::CheckForUpdates,
                 );
             }
         }
         page.y += u1 + u2 + GROUP_GAP;
+    }
+
+    fn draw_system_icon_btn(
+        &mut self,
+        r: Rect,
+        label: &str,
+        icon_kind: u8,
+        danger: bool,
+        action: UiAction,
+    ) {
+        let t = self.theme;
+        let hov = !self.any_overlay_open() && r.contains(self.hover_pos.0, self.hover_pos.1);
+        let bg = if danger {
+            if hov {
+                rgba(0xEF, 0x44, 0x44, 0.12)
+            } else {
+                t.panel
+            }
+        } else if hov {
+            t.nav_active
+        } else {
+            t.panel
+        };
+        let border = if danger {
+            t.danger
+        } else if hov {
+            t.border_strong
+        } else {
+            t.border
+        };
+        let fg = if danger { t.danger } else { t.text_1 };
+        self.painter.fill_rounded_rect(r, 7.0, &bg);
+        self.painter.stroke_rounded_rect(r, 7.0, 1.0, &border);
+
+        let ix = r.x + 11.0;
+        let cy = r.y + r.h * 0.5;
+        match icon_kind {
+            0 => {
+                // Download arrow into tray (导出 JSON)
+                self.painter
+                    .draw_line(ix + 5.0, cy - 4.5, ix + 5.0, cy + 2.0, 1.25, &fg);
+                self.painter
+                    .draw_line(ix + 2.5, cy - 0.5, ix + 5.0, cy + 2.2, 1.25, &fg);
+                self.painter
+                    .draw_line(ix + 7.5, cy - 0.5, ix + 5.0, cy + 2.2, 1.25, &fg);
+                self.painter
+                    .draw_line(ix + 1.5, cy + 4.2, ix + 8.5, cy + 4.2, 1.25, &fg);
+            }
+            1 => {
+                // Upload arrow from tray (导入配置)
+                self.painter
+                    .draw_line(ix + 5.0, cy + 2.2, ix + 5.0, cy - 4.2, 1.25, &fg);
+                self.painter
+                    .draw_line(ix + 2.5, cy - 1.5, ix + 5.0, cy - 4.2, 1.25, &fg);
+                self.painter
+                    .draw_line(ix + 7.5, cy - 1.5, ix + 5.0, cy - 4.2, 1.25, &fg);
+                self.painter
+                    .draw_line(ix + 1.5, cy + 4.2, ix + 8.5, cy + 4.2, 1.25, &fg);
+            }
+            2 => {
+                // Circular reset arrow (恢复默认)
+                self.painter
+                    .draw_arc_gauge(ix + 5.2, cy + 0.2, 4.3, 1.25, 100.0, fg, fg);
+                self.painter
+                    .draw_line(ix + 1.2, cy - 3.6, ix + 1.2, cy - 0.6, 1.25, &fg);
+                self.painter
+                    .draw_line(ix + 1.2, cy - 0.6, ix + 4.2, cy - 0.6, 1.25, &fg);
+            }
+            _ => {
+                // Sparkle / update star (检查更新)
+                self.painter
+                    .draw_line(ix + 5.0, cy - 4.5, ix + 5.0, cy + 4.5, 1.2, &fg);
+                self.painter.draw_line(ix + 0.8, cy, ix + 9.2, cy, 1.2, &fg);
+                self.painter
+                    .draw_line(ix + 2.4, cy - 2.6, ix + 7.6, cy + 2.6, 1.0, &fg);
+                self.painter
+                    .draw_line(ix + 7.6, cy - 2.6, ix + 2.4, cy + 2.6, 1.0, &fg);
+            }
+        }
+        self.painter.draw_text(
+            label,
+            Rect::new(r.x + 24.0, r.y, r.w - 30.0, r.h),
+            FontStyle::Small,
+            TextAlign::Center,
+            &fg,
+        );
+        self.push_hit(r, action);
     }
 
     pub fn rule_memory_threshold(&self) -> Option<u64> {

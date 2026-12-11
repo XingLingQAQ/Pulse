@@ -14,6 +14,8 @@ mod tabs;
 
 #[cfg(test)]
 mod allocation_tests;
+#[cfg(test)]
+mod settings_audit_screenshots;
 use velt_core::Fixed;
 #[cfg(test)]
 use velt_core::{SessionState, StartupSource, now_unix_secs};
@@ -4596,6 +4598,29 @@ impl VeltUi {
         if self.painter.begin(hwnd, t.surface).is_err() {
             return;
         }
+        self.paint_body(state);
+        self.painter.end();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paint_offscreen(
+        &mut self,
+        target: windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        width: u32,
+        height: u32,
+        state: &AppState,
+    ) -> windows_core::Result<()> {
+        self.resize(width, height, 96);
+        self.release_inactive_tab_data();
+        let t = self.theme;
+        self.painter
+            .begin_offscreen(target, width, height, t.surface)?;
+        self.paint_body(state);
+        self.painter.end_offscreen()
+    }
+
+    fn paint_body(&mut self, state: &AppState) {
+        let t = self.theme;
 
         self.hit_regions.clear();
         self.dbl_regions.clear();
@@ -4738,8 +4763,6 @@ impl VeltUi {
         if self.close_modal_open {
             self.draw_close_modal();
         }
-
-        self.painter.end();
     }
 
     #[inline(never)]

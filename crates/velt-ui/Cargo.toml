@@ -22,3 +22,4 @@ windows-numerics = { workspace = true }
 
 [dev-dependencies]
 taffy = { workspace = true, features = ["taffy_tree"] }
+windows = { workspace = true, features = ["Win32_Graphics_Imaging", "Win32_System_Com_StructuredStorage"] }

@@ -322,7 +322,7 @@ struct IconBitmap {
 
 #[must_use = "ClipGuard pops the clip when dropped"]
 pub struct ClipGuard {
-    target: Option<ID2D1HwndRenderTarget>,
+    target: Option<ID2D1RenderTarget>,
     clip_depth: Rc<Cell<u32>>,
 }
 
@@ -352,6 +352,8 @@ pub struct Painter {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
+    #[cfg(test)]
+    offscreen_target: Option<ID2D1RenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     dashed_style: Option<ID2D1StrokeStyle>,
     round_style: Option<ID2D1StrokeStyle>,
@@ -521,6 +523,8 @@ impl Painter {
                 factory,
                 dwrite,
                 target: None,
+                #[cfg(test)]
+                offscreen_target: None,
                 brush: None,
                 dashed_style,
                 round_style,
@@ -676,6 +680,10 @@ impl Painter {
         self.clip_depth.set(0);
         self.brush = None;
         self.target = None;
+        #[cfg(test)]
+        {
+            self.offscreen_target = None;
+        }
     }
 
     pub fn set_dpi(&mut self, dpi: u32) {
@@ -841,11 +849,78 @@ impl Painter {
         }
     }
 
+    #[cfg(test)]
+    fn active_target(&self) -> Option<&ID2D1RenderTarget> {
+        self.offscreen_target.as_ref().or(self.target.as_deref())
+    }
+
+    #[cfg(not(test))]
+    fn active_target(&self) -> Option<&ID2D1RenderTarget> {
+        self.target.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn d2d_factory(&self) -> &ID2D1Factory {
+        &self.factory
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_offscreen(
+        &mut self,
+        target: ID2D1RenderTarget,
+        width: u32,
+        height: u32,
+        clear_color: D2D1_COLOR_F,
+    ) -> windows_core::Result<()> {
+        self.discard_resources();
+        // SAFETY: target is a freshly created offscreen Direct2D render target on this thread.
+        let brush = unsafe {
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            let dpi = self.dpi.max(96) as f32;
+            target.SetDpi(dpi, dpi);
+            let brush = target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            target.BeginDraw();
+            target.Clear(Some(&clear_color));
+            brush
+        };
+        self.pixel_size = (width, height);
+        self.aa_mode.set(None);
+        self.clip_depth.set(0);
+        self.offscreen_target = Some(target);
+        self.brush = Some(brush);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn end_offscreen(&mut self) -> windows_core::Result<()> {
+        debug_assert_eq!(
+            self.clip_depth.get(),
+            0,
+            "unbalanced D2D clip stack at end_offscreen()"
+        );
+        let res = if let Some(target) = &self.offscreen_target {
+            // SAFETY: offscreen_target has an active BeginDraw frame started by begin_offscreen().
+            unsafe { target.EndDraw(None, None) }
+        } else {
+            Ok(())
+        };
+        self.discard_resources();
+        res
+    }
+
     fn set_color(
         &self,
         color: &D2D1_COLOR_F,
-    ) -> Option<(&ID2D1HwndRenderTarget, &ID2D1SolidColorBrush)> {
-        let target = self.target.as_ref()?;
+    ) -> Option<(&ID2D1RenderTarget, &ID2D1SolidColorBrush)> {
+        let target = self.active_target()?;
         let brush = self.brush.as_ref()?;
         // SAFETY: brush is a live ID2D1SolidColorBrush owned by self.
         unsafe {
@@ -854,10 +929,10 @@ impl Painter {
         Some((target, brush))
     }
 
-    fn set_aa_mode(&self, target: &ID2D1HwndRenderTarget, mode: D2D1_ANTIALIAS_MODE) {
+    fn set_aa_mode(&self, target: &ID2D1RenderTarget, mode: D2D1_ANTIALIAS_MODE) {
         if self.aa_mode.get() != Some(mode) {
             self.aa_mode.set(Some(mode));
-            // SAFETY: target is a live ID2D1HwndRenderTarget owned by self.
+            // SAFETY: target is a live ID2D1RenderTarget owned by self.
             unsafe {
                 target.SetAntialiasMode(mode);
             }
@@ -1131,7 +1206,7 @@ impl Painter {
 
     #[inline(never)]
     pub fn push_clip(&self, rect: Rect) -> ClipGuard {
-        let target = if let Some(target) = &self.target {
+        let target = if let Some(target) = self.active_target() {
             self.clip_depth.set(self.clip_depth.get() + 1);
             // SAFETY: target is active between begin() and end(); popped by ClipGuard::drop().
             unsafe {
@@ -1174,7 +1249,7 @@ impl Painter {
     }
 
     fn vector_canvas(&self) -> Option<VectorCanvas<'_>> {
-        let target = self.target.as_ref()?;
+        let target = self.active_target()?;
         let brush = self.brush.as_ref()?;
         self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         Some(VectorCanvas {
@@ -1195,7 +1270,7 @@ impl Painter {
     }
 
     fn draw_vector_icon(&self, icon: VectorIcon, rect: Rect, colors: [D2D1_COLOR_F; 3]) {
-        let Some(target) = &self.target else {
+        let Some(target) = self.active_target() else {
             return;
         };
         // Integer DIP translations must also land on integer device pixels.
@@ -1267,7 +1342,7 @@ impl Painter {
         rect: Rect,
         colors: [D2D1_COLOR_F; 3],
     ) -> windows_core::Result<IconBitmap> {
-        let Some(target) = &self.target else {
+        let Some(target) = self.active_target() else {
             return Err(windows_core::Error::from_hresult(
                 windows::Win32::Foundation::E_FAIL,
             ));
@@ -1358,7 +1433,9 @@ impl Painter {
         if scale <= 0.0 {
             return;
         }
-        let Some(target) = &self.target else { return };
+        let Some(target) = self.active_target() else {
+            return;
+        };
         let mut original = Matrix3x2::default();
         // SAFETY: target is live; the temporary text transform is restored before returning.
         unsafe {
@@ -1457,7 +1534,7 @@ impl Painter {
         let ChartColors { stroke, fill, grid } = colors;
         if !dashed_only
             && grid.a > 0.0
-            && let (Some(target), Some(brush)) = (self.target.as_ref(), self.brush.as_ref())
+            && let (Some(target), Some(brush)) = (self.active_target(), self.brush.as_ref())
         {
             self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_ALIASED);
             // SAFETY: target, brush, and dashed_style belong to this painter.
@@ -1501,7 +1578,7 @@ impl Painter {
         if values.len() < 2 || max_val <= 0.0 || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
         }
-        let Some(target) = self.target.as_ref() else {
+        let Some(target) = self.active_target() else {
             return;
         };
         let Some(brush) = self.brush.as_ref() else {
@@ -1737,7 +1814,9 @@ impl Painter {
             self.bitmap_cache.insert(cache_key.to_owned(), bmp);
         }
 
-        if let (Some(target), Some(Some(bmp))) = (&self.target, self.bitmap_cache.get(cache_key)) {
+        if let (Some(target), Some(Some(bmp))) =
+            (self.active_target(), self.bitmap_cache.get(cache_key))
+        {
             let dest = Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, rect.h - 2.0).to_d2d();
             // SAFETY: bmp was created by this render target; dest is a valid D2D rect.
             unsafe {
@@ -1760,7 +1839,7 @@ impl Painter {
     }
 
     fn upload_rgba_bitmap(&self, px: &IconPixels) -> Option<ID2D1Bitmap> {
-        let target = self.target.as_ref()?;
+        let target = self.active_target()?;
         let expected = px.width.checked_mul(px.height)?.checked_mul(4)? as usize;
         if px.width == 0 || px.height == 0 || px.rgba.len() < expected {
             return None;

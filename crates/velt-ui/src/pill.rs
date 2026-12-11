@@ -351,6 +351,29 @@ fn draw_grip_dots(painter: &Painter, x: f32, cy: f32, color: &D2D1_COLOR_F) {
     }
 }
 
+fn draw_clean_sparkle(painter: &Painter, cx: f32, cy: f32, color: &D2D1_COLOR_F) {
+    // 4-point sparkle star (diamond contour + axis rays) plus a small companion glint.
+    let r = 4.6;
+    let m = 1.45;
+    let pts = [
+        (cx, cy - r),
+        (cx + m, cy - m),
+        (cx + r, cy),
+        (cx + m, cy + m),
+        (cx, cy + r),
+        (cx - m, cy + m),
+        (cx - r, cy),
+        (cx - m, cy - m),
+    ];
+    for i in 0..pts.len() {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % pts.len()];
+        painter.draw_line(x0, y0, x1, y1, 1.15, color);
+    }
+    painter.fill_circle(cx, cy, 1.25, color);
+    painter.fill_circle(cx + 3.8, cy - 3.6, 0.9, color);
+}
+
 /// Renders any of the 4 floating widget styles into `rect` without heap allocation.
 /// Shared by both the real floating window and the live preview stage in Settings.
 #[allow(clippy::too_many_arguments)]
@@ -400,8 +423,23 @@ pub fn draw_floating_pill_widget(
             let mut x = ox + 43.0;
             let mut first = true;
             let draw_sep = |sx: f32| {
-                painter.draw_line(sx + 4.5, oy + 11.0, sx + 4.5, oy + h - 11.0, 1.0, &t.border);
+                painter.draw_line(
+                    sx + 4.5,
+                    oy + 9.0,
+                    sx + 4.5,
+                    oy + h - 9.0,
+                    1.0,
+                    &t.border_strong,
+                );
             };
+            painter.draw_line(
+                ox + 39.5,
+                oy + 9.0,
+                ox + 39.5,
+                oy + h - 9.0,
+                1.0,
+                &t.border_strong,
+            );
             if cfg.metrics.has(METRIC_CPU) {
                 let bw = 66.0;
                 painter.draw_text(
@@ -594,11 +632,10 @@ pub fn draw_floating_pill_widget(
             let btn_hover = hover.is_some_and(|(hx, hy)| btn_r.contains(hx, hy));
             painter.fill_rounded_rect(btn_r, 11.0, &if btn_hover { t.accent } else { t.subtle });
             painter.stroke_rounded_rect(btn_r, 11.0, 1.0, &t.border);
-            painter.draw_text(
-                "✦",
-                btn_r,
-                FontStyle::Small,
-                TextAlign::Center,
+            draw_clean_sparkle(
+                painter,
+                btn_r.x + btn_r.w * 0.5,
+                btn_r.y + btn_r.h * 0.5,
                 &if btn_hover { t.accent_inv } else { t.text_2 },
             );
         }
@@ -912,11 +949,10 @@ pub fn draw_floating_pill_widget(
             let btn_hover = hover.is_some_and(|(hx, hy)| btn_r.contains(hx, hy));
             painter.fill_rounded_rect(btn_r, 5.0, &if btn_hover { t.accent } else { t.subtle });
             painter.stroke_rounded_rect(btn_r, 5.0, 1.0, &t.border);
-            painter.draw_text(
-                "✦",
-                btn_r,
-                FontStyle::Small,
-                TextAlign::Center,
+            draw_clean_sparkle(
+                painter,
+                btn_r.x + btn_r.w * 0.5,
+                btn_r.y + btn_r.h * 0.5,
                 &if btn_hover { t.accent_inv } else { t.text_2 },
             );
 

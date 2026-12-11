@@ -1,0 +1,293 @@
+//! Offscreen Direct2D + WIC screenshot generator for visual verification of the
+//! redesigned 6-section Settings page (`#[ignore]`d by default).
+//!
+//! Run manually with:
+//! `cargo test -p velt-ui --lib render_settings_audit_screenshots -- --ignored --nocapture`
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use velt_core::{
+    GpuAdapterSample, PriorityClass, RuleAction, SystemSnapshot, SystemSummary, WatchdogRule,
+};
+use velt_state::AppState;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA,
+    IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
+};
+use windows_core::PCWSTR;
+
+use crate::pill::PillStyle;
+use crate::{ActiveTab, VeltUi};
+
+const WIDTH: u32 = 1440;
+const HEIGHT: u32 = 860;
+const GENERIC_WRITE_ACCESS: u32 = 0x4000_0000;
+
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Paired with a successful CoInitializeEx call on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn build_realistic_state() -> AppState {
+    let mut state = AppState::default();
+    let cpu_series = [
+        15.0, 17.0, 18.5, 21.0, 19.0, 16.5, 17.5, 20.0, 22.0, 18.0, 17.0, 19.5, 21.5, 19.0, 18.0,
+        17.5, 19.0, 20.5, 18.5, 17.0,
+    ];
+    let total_mem: u64 = 32 * 1024 * 1024 * 1024;
+    let used_mem: u64 = 15_215_000_000; // ~14.17 GiB / 44.3%
+    for (idx, &cpu) in cpu_series.iter().enumerate() {
+        let snap = SystemSnapshot {
+            timestamp_ms: 1_765_000_000_000 + (idx as u64) * 1000,
+            summary: SystemSummary {
+                total_cpu_percent: cpu,
+                memory_used_bytes: used_mem,
+                memory_total_bytes: total_mem,
+                memory_committed_bytes: 18_400_000_000,
+                memory_commit_limit_bytes: 36_800_000_000,
+                memory_compressed_bytes: Some(1_120_000_000),
+                disk_active_available: true,
+                disk_throughput_available: true,
+                disk_active_percent: 4.5,
+                disk_total_bytes_per_sec: 12_400_000,
+                disks: Vec::new(),
+                net_rx_bytes_per_sec: 1_887_436, // ~1.8 MB/s
+                net_tx_bytes_per_sec: 241_664,   // ~236 KB/s
+                cpu_name: "AMD Ryzen 9 9950X 16-Core Processor".to_owned(),
+                cpu_mhz: 4300,
+                net_adapter_name: "Intel(R) Ethernet Controller I226-V".to_owned(),
+                net_adapters: Vec::new(),
+                active_net_adapter_luid: None,
+                net_link_speed_bps: 2_500_000_000,
+                process_net_access_denied: false,
+                process_count: 186,
+                thread_count: 2940,
+                handle_count: 118_420,
+                logical_cpus: 32,
+                per_core_cpu: vec![cpu; 32],
+                gpu_name: "NVIDIA GeForce RTX 4080 SUPER".to_owned(),
+                gpu_vram_total_bytes: 16 * 1024 * 1024 * 1024,
+                gpu_vram_used_bytes: 3_600_000_000,
+                gpu_shared_vram_used_bytes: 420_000_000,
+                gpu_utilization_percent: 14.0,
+                gpus: vec![GpuAdapterSample {
+                    luid: 1,
+                    name: "NVIDIA GeForce RTX 4080 SUPER".to_owned(),
+                    vendor_id: 0x10DE,
+                    utilization_percent: 14.0,
+                    vram_used_bytes: 3_600_000_000,
+                    vram_total_bytes: 16 * 1024 * 1024 * 1024,
+                    shared_vram_used_bytes: 420_000_000,
+                    engine_3d: 14.0,
+                    engine_copy: 2.0,
+                    engine_video_encode: 0.0,
+                    engine_video_decode: 3.0,
+                    temp_celsius: Some(51),
+                    power_watts: Some(46.0),
+                }],
+                gpu_process_engines: Vec::new(),
+                npus: Vec::new(),
+                self_private_bytes: 28 * 1024 * 1024,
+                uptime_secs: 18_540,
+                telemetry_pending: false,
+            },
+            processes: Vec::new(),
+            ports: Vec::new(),
+        };
+        state.apply_snapshot(Arc::new(snap));
+    }
+    state
+}
+
+fn build_sample_rules() -> Vec<WatchdogRule> {
+    vec![
+        WatchdogRule {
+            id: 1,
+            process_pattern: "chrome.exe".to_owned(),
+            action: RuleAction::EcoQoS(true),
+            enabled: true,
+        },
+        WatchdogRule {
+            id: 2,
+            process_pattern: "Code.exe".to_owned(),
+            action: RuleAction::Priority(PriorityClass::AboveNormal),
+            enabled: true,
+        },
+        WatchdogRule {
+            id: 3,
+            process_pattern: "rust-analyzer.exe".to_owned(),
+            action: RuleAction::MemoryAlertMb(4096),
+            enabled: true,
+        },
+    ]
+}
+
+fn render_frame_to_png(
+    wic: &IWICImagingFactory,
+    ui: &mut VeltUi,
+    state: &AppState,
+    path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        ..Default::default()
+    };
+    // SAFETY: WIC factory and D2D factory are initialized on this STA thread and live for this call.
+    let (wic_bmp, rt) = unsafe {
+        let wic_bmp = wic.CreateBitmap(
+            WIDTH,
+            HEIGHT,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad,
+        )?;
+        let rt = ui
+            .painter
+            .d2d_factory()
+            .CreateWicBitmapRenderTarget(&wic_bmp, &props)?;
+        (wic_bmp, rt)
+    };
+
+    ui.paint_offscreen(rt, WIDTH, HEIGHT, state)?;
+
+    let mut wide_path: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: WIC stream, encoder, frame, and bitmap are created on this STA thread and committed in order.
+    unsafe {
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromFilename(PCWSTR(wide_path.as_mut_ptr()), GENERIC_WRITE_ACCESS)?;
+        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.expect("WIC PNG encoder frame");
+        frame.Initialize(None)?;
+        frame.SetSize(WIDTH, HEIGHT)?;
+        let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+        frame.SetPixelFormat(&mut fmt)?;
+        frame.WriteSource(&wic_bmp, std::ptr::null())?;
+        frame.Commit()?;
+        encoder.Commit()?;
+    }
+    Ok(())
+}
+
+fn output_dir() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(&manifest_dir)
+        .join("target")
+        .join("settings_audit")
+}
+
+#[test]
+#[ignore = "Manual offscreen Direct2D+WIC visual audit screenshot generator"]
+fn render_settings_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: STA COM initialization paired with ComGuard drop on this test thread.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com = ComGuard(hr.is_ok());
+
+    // SAFETY: COM is initialized on this thread; CLSID_WICImagingFactory is a standard system class.
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+
+    let out_dir = output_dir();
+    std::fs::create_dir_all(&out_dir)?;
+
+    let state = build_realistic_state();
+    let mut ui = VeltUi::new(96)?;
+    ui.active_tab = ActiveTab::Settings;
+    ui.tab_fade = 1.0;
+    ui.floating_pill_enabled = true;
+    ui.rules = build_sample_rules();
+
+    // 01: 外观与排版
+    ui.settings_category = 0;
+    ui.list_scroll.reset();
+    render_frame_to_png(&wic, &mut ui, &state, &out_dir.join("01_appearance.png"))?;
+
+    // 02-05: 桌面浮窗 (4 styles at top)
+    ui.settings_category = 1;
+    for (style, filename) in [
+        (PillStyle::Compact, "02_float_capsule.png"),
+        (PillStyle::Card, "03_float_panel.png"),
+        (PillStyle::Micro, "04_float_bar.png"),
+        (PillStyle::Ring, "05_float_ring.png"),
+    ] {
+        ui.floating_pill_style = style as u8;
+        ui.list_scroll.reset();
+        render_frame_to_png(&wic, &mut ui, &state, &out_dir.join(filename))?;
+    }
+
+    // 06: 桌面浮窗 (scrolled down to bottom: 4 cards + surface + metrics + interactions)
+    ui.floating_pill_style = PillStyle::Ring as u8;
+    let max_scroll = ui.list_scroll.max_scroll();
+    ui.list_scroll.offset = max_scroll;
+    ui.list_scroll.target = max_scroll;
+    render_frame_to_png(&wic, &mut ui, &state, &out_dir.join("06_float_bottom.png"))?;
+
+    // 07: 状态栏与托盘
+    ui.settings_category = 2;
+    ui.list_scroll.reset();
+    render_frame_to_png(&wic, &mut ui, &state, &out_dir.join("07_taskbar_tray.png"))?;
+
+    // 08: 监控与自动化 (top)
+    ui.settings_category = 3;
+    ui.list_scroll.reset();
+    render_frame_to_png(&wic, &mut ui, &state, &out_dir.join("08_monitor_top.png"))?;
+
+    // 09: 监控与自动化 (bottom with Watchdog rules)
+    let monitor_max = ui.list_scroll.max_scroll();
+    ui.list_scroll.offset = monitor_max;
+    ui.list_scroll.target = monitor_max;
+    render_frame_to_png(
+        &wic,
+        &mut ui,
+        &state,
+        &out_dir.join("09_monitor_bottom.png"),
+    )?;
+
+    // 10: 快捷键与交互
+    ui.settings_category = 4;
+    ui.list_scroll.reset();
+    render_frame_to_png(&wic, &mut ui, &state, &out_dir.join("10_hotkeys.png"))?;
+
+    // 11: 系统与配置
+    ui.settings_category = 5;
+    ui.list_scroll.reset();
+    render_frame_to_png(&wic, &mut ui, &state, &out_dir.join("11_system.png"))?;
+
+    println!("Rendered 11 screenshots to {}", out_dir.display());
+    Ok(())
+}
