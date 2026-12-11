@@ -1,7 +1,7 @@
 use velt_core::autostart_task::{RemoveOutcome, TaskStatus};
 use velt_core::{
-    CloseBehavior, CoreError, TaskbarDockSide, WatchdogRule, is_run_at_startup,
-    is_taskmgr_replaced, set_run_at_startup, set_taskmgr_replacement,
+    CloseBehavior, CoreError, IfeoRemoveOutcome, TaskbarDockSide, WatchdogRule, is_run_at_startup,
+    is_taskmgr_replaced, remove_taskmgr_replacement, set_run_at_startup, set_taskmgr_replacement,
 };
 use velt_ui::theme::AccentColor;
 use velt_ui::{AutostartState, UiAction, UpdateStatus};
@@ -665,13 +665,20 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::ToggleIfeo => {
             let target = app.ui.as_ref().is_some_and(|u| !u.ifeo_enabled);
-            let msg = match set_taskmgr_replacement(target) {
-                Ok(()) => {
+            let res = if target {
+                set_taskmgr_replacement(true).map(|()| IfeoRemoveOutcome::Removed)
+            } else {
+                remove_taskmgr_replacement()
+            };
+            let msg = match res {
+                Ok(outcome) => {
                     if let Some(ui) = &mut app.ui {
                         ui.ifeo_enabled = is_taskmgr_replaced();
                     }
                     if target {
                         "已设为系统默认任务管理器".to_string()
+                    } else if outcome == IfeoRemoveOutcome::Foreign {
+                        "任务管理器已由其他程序接管，未作更改".to_string()
                     } else {
                         "已关闭此程序的任务管理器替换".to_string()
                     }

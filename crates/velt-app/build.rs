@@ -39,13 +39,23 @@ fn main() {
     println!("cargo:rerun-if-changed={}", ico_path.display());
     println!("cargo:rerun-if-changed={}", manifest_path.display());
 
+    let is_release = env::var("PROFILE").as_deref() == Ok("release");
     let has_ico = ico_path.is_file();
-    let has_manifest = manifest_path.is_file() && env::var("PROFILE").as_deref() == Ok("release");
+    let has_manifest = manifest_path.is_file() && is_release;
+    if is_release && !has_manifest {
+        panic!(
+            "release build requires application manifest at {}",
+            manifest_path.display()
+        );
+    }
     if !has_ico && !has_manifest {
         return;
     }
 
     let Some(rc_exe) = find_rc_exe() else {
+        if is_release {
+            panic!("rc.exe not found; release build must embed RT_MANIFEST");
+        }
         println!("cargo:warning=rc.exe not found; skipping Windows resource embedding");
         return;
     };

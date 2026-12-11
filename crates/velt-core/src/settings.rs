@@ -371,6 +371,34 @@ fn startup_command_matches(command: &str, exe: &std::path::Path) -> bool {
     .any(|expected| command.eq_ignore_ascii_case(expected))
 }
 
+fn startup_command_is_current(command: &str, exe: &std::path::Path) -> bool {
+    let expected = format!("\"{}\" --no-elevate --minimized", exe.to_string_lossy());
+    command.trim().eq_ignore_ascii_case(&expected)
+}
+
+fn needs_run_at_startup_sync(value_name: &str, command: &str, exe: &std::path::Path) -> bool {
+    startup_command_matches(command, exe)
+        && (value_name != "Velt" || !startup_command_is_current(command, exe))
+}
+
+/// Migrates legacy `Run` autostart entries for this executable so logon starts minimized.
+pub fn sync_run_at_startup_if_needed() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(Some(key)) = RegistryKey::open(HKEY_CURRENT_USER, RUN_KEY, KEY_QUERY_VALUE) else {
+        return;
+    };
+    for value_name in ["Velt", "Pulse"] {
+        if let Ok(Some((REG_SZ, data))) = key.value(value_name)
+            && needs_run_at_startup_sync(value_name, &decode_string(&data), &exe)
+        {
+            let _ = set_run_at_startup(true);
+            return;
+        }
+    }
+}
+
 /// Missing entries are off; registry and executable-path failures remain errors.
 pub fn is_run_at_startup() -> Result<bool, CoreError> {
     let exe = std::env::current_exe().map_err(io_error)?;
@@ -995,6 +1023,31 @@ mod tests {
         ));
         assert!(startup_command_matches(
             r#""c:\apps\velt\VELT.EXE" --minimized"#,
+            exe
+        ));
+        assert!(needs_run_at_startup_sync(
+            "Velt",
+            r#""C:\Apps\Velt\velt.exe" --no-elevate"#,
+            exe
+        ));
+        assert!(needs_run_at_startup_sync(
+            "Velt",
+            r#""C:\Apps\Velt\velt.exe""#,
+            exe
+        ));
+        assert!(needs_run_at_startup_sync(
+            "Pulse",
+            r#""C:\Apps\Velt\velt.exe" --no-elevate --minimized"#,
+            exe
+        ));
+        assert!(!needs_run_at_startup_sync(
+            "Velt",
+            r#""C:\Apps\Velt\velt.exe" --no-elevate --minimized"#,
+            exe
+        ));
+        assert!(!needs_run_at_startup_sync(
+            "Velt",
+            r#""D:\Other\velt.exe""#,
             exe
         ));
         for command in [

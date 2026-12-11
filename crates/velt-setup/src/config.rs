@@ -118,8 +118,22 @@ pub fn format_quoted_command(exe_path: &Path) -> String {
     format!("\"{}\"", exe_path.display())
 }
 
+pub fn format_ifeo_debugger_command(exe_path: &Path) -> String {
+    format!("\"{}\" --ifeo-taskmgr", exe_path.display())
+}
+
 pub fn unquote_command_path(raw: &str) -> &str {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
+    const IFE_ARG: &str = "--ifeo-taskmgr";
+    if trimmed.len() > IFE_ARG.len() {
+        let split = trimmed.len() - IFE_ARG.len();
+        if trimmed.is_char_boundary(split)
+            && trimmed[split..].eq_ignore_ascii_case(IFE_ARG)
+            && trimmed[..split].ends_with(char::is_whitespace)
+        {
+            trimmed = trimmed[..split].trim_end();
+        }
+    }
     trimmed
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
@@ -211,6 +225,14 @@ mod tests {
             r#""C:\Program Files\Velt\velt.exe""#,
             r"C:\Program Files\Velt"
         ));
+        assert!(is_velt_ifeo_debugger(
+            r#""C:\Program Files\Velt\velt.exe" --ifeo-taskmgr"#,
+            r"C:\Program Files\Velt"
+        ));
+        assert_eq!(
+            format_ifeo_debugger_command(Path::new(r"C:\Program Files\Velt\velt.exe")),
+            r#""C:\Program Files\Velt\velt.exe" --ifeo-taskmgr"#
+        );
         assert!(!is_velt_ifeo_debugger(
             r"D:\Custom\velt.exe",
             r"C:\Program Files\Velt"

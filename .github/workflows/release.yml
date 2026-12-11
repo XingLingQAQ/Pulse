@@ -63,6 +63,18 @@ jobs:
         run: |
           cargo build --release --target ${{ matrix.target }} -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -p velt-app
 
+      - name: Verify embedded RT_MANIFEST (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $exe = "target/${{ matrix.target }}/release/velt.exe"
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if ($text -notmatch 'requestedExecutionLevel\s+level="asInvoker"') {
+            Write-Error "Missing embedded asInvoker RT_MANIFEST in $exe"
+            exit 1
+          }
+          Write-Host "Verified embedded asInvoker RT_MANIFEST in $exe ($($bytes.Length) bytes)"
+
       - name: Build custom installer (${{ matrix.arch }})
         shell: bash
         env:

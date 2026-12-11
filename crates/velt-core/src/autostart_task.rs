@@ -579,6 +579,7 @@ fn new_definition(service: &ITaskService, exe: &Path, sid: &BSTR) -> Result<ITas
         trigger.SetEnabled(true.into())?;
         let logon: ILogonTrigger = trigger.cast()?;
         logon.SetUserId(sid)?;
+        logon.SetDelay(&BSTR::from("PT2S"))?;
         let settings = def.Settings()?;
         settings.SetEnabled(true.into())?;
         settings.SetDisallowStartIfOnBatteries(false.into())?;

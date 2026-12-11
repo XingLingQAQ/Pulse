@@ -110,6 +110,9 @@ pub const WM_APP_DEFERRED_INIT: u32 = WM_APP + 6;
 const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 const ICON_TIMER_ID: usize = 3;
+const TRAY_RETRY_TIMER_ID: usize = 4;
+const TRAY_RETRY_INTERVAL_MS: u32 = 500;
+const TRAY_RETRY_MAX_ATTEMPTS: u8 = 120;
 const TRAY_ICON_ID: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,6 +473,7 @@ struct WindowState<H: WindowHandler> {
     min_height: i32,
     dpi: Cell<u32>,
     tray_added: Cell<bool>,
+    tray_retry_attempts: Cell<u8>,
     resources_released: Cell<bool>,
     pending_surrogate: Cell<Option<u16>>,
     icon_pending: Cell<bool>,
@@ -997,7 +1001,8 @@ fn add_tray_icon(hwnd: HWND) -> bool {
             hIcon: icon,
             ..Default::default()
         };
-        let tip: Vec<u16> = "Velt 任务管理器".encode_utf16().collect();
+        let tip_w = w!("Velt 任务管理器");
+        let tip = tip_w.as_wide();
         let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
         Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
@@ -1592,6 +1597,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             min_height: config.min_height,
             dpi: Cell::new(96),
             tray_added: Cell::new(false),
+            tray_retry_attempts: Cell::new(0),
             resources_released: Cell::new(true),
             deferred_tray_recreated: Cell::new(false),
             pending_surrogate: Cell::new(None),
@@ -1719,8 +1725,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             0,
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        let tray_ready = (*state_ptr).tray_added.get();
-        if !config.start_minimized || !tray_ready {
+        if !config.start_minimized {
             let _ = ShowWindow(
                 hwnd,
                 if config.maximized {
@@ -1757,7 +1762,17 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                 let dpi = GetDpiForWindow(hwnd);
                 let resolved_dpi = if dpi == 0 { 96 } else { dpi };
                 state.dpi.set(resolved_dpi);
-                state.tray_added.set(recover_tray_icon(hwnd));
+                let tray_ok = recover_tray_icon(hwnd);
+                state.tray_added.set(tray_ok);
+                if !tray_ok {
+                    state.tray_retry_attempts.set(0);
+                    let _ = SetTimer(
+                        Some(hwnd),
+                        TRAY_RETRY_TIMER_ID,
+                        TRAY_RETRY_INTERVAL_MS,
+                        None,
+                    );
+                }
                 let message = taskbar_created_message();
                 if message != 0 {
                     let _ = ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, None);
@@ -1779,7 +1794,14 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
     };
 
     if msg != 0 && msg == taskbar_created_message() {
-        state.tray_added.set(recover_tray_icon(hwnd));
+        let tray_ok = recover_tray_icon(hwnd);
+        state.tray_added.set(tray_ok);
+        if tray_ok {
+            // SAFETY: this window owns the tray retry timer if active.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER_ID);
+            }
+        }
         state.deferred_tray_recreated.set(true);
         state.flush_deferred(hwnd);
         return LRESULT(0);
@@ -2068,6 +2090,22 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
                     .is_none()
                 {
                     state.deferred_icon_ready.set(true);
+                }
+            } else if wparam.0 == TRAY_RETRY_TIMER_ID {
+                let attempts = state.tray_retry_attempts.get().saturating_add(1);
+                state.tray_retry_attempts.set(attempts);
+                if state.tray_added.get() || recover_tray_icon(hwnd) {
+                    state.tray_added.set(true);
+                    // SAFETY: this window owns the tray retry timer.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER_ID);
+                    }
+                    state.deferred_tray_recreated.set(true);
+                } else if attempts >= TRAY_RETRY_MAX_ATTEMPTS {
+                    // SAFETY: this window owns the tray retry timer.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER_ID);
+                    }
                 }
             }
             state.flush_deferred(hwnd);
@@ -2592,6 +2630,7 @@ mod tests {
             min_height: 100,
             dpi: Cell::new(96),
             tray_added: Cell::new(false),
+            tray_retry_attempts: Cell::new(0),
             resources_released: Cell::new(false),
             deferred_tray_recreated: Cell::new(false),
             pending_surrogate: Cell::new(None),

@@ -17,9 +17,9 @@ use worker::QueryWorker;
 
 use velt_core::{
     CloseBehavior, CoreError, DiskSmartHealth, HistoryPoint, HistoryStore, IconPixels,
-    MAX_CLEAN_LOG_ENTRIES, MemoryCleanLogEntry, MemoryCleanMode, MemoryCleanReport,
-    MemoryCleanTargets, PaletteCommand, ReleaseInfo, RuleEvaluator, ServiceInfo, ServiceOp,
-    TaskbarDockSide, TrustReport, VeltSettings, WaitChainReport, WatchdogRule,
+    IfeoRemoveOutcome, MAX_CLEAN_LOG_ENTRIES, MemoryCleanLogEntry, MemoryCleanMode,
+    MemoryCleanReport, MemoryCleanTargets, PaletteCommand, ReleaseInfo, RuleEvaluator, ServiceInfo,
+    ServiceOp, TaskbarDockSide, TrustReport, VeltSettings, WaitChainReport, WatchdogRule,
     analyze_process_wait_chain, check_latest_release, clean_system_memory,
     clean_system_memory_with_targets, download_and_apply_update, extract_exe_icon,
     find_lockers_for_paths, flush_dns_cache, inspect_process, inspect_process_for_instance,
@@ -28,11 +28,12 @@ use velt_core::{
     list_services, list_startup_items, list_user_sessions, load_clean_history, load_rules,
     normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
     parse_physical_drive_index, query_disk_smart_health, query_memory_overview,
-    query_system_dark_mode, query_system_taskbar_dark_mode, restart_service,
-    resume_process_for_instance, save_clean_history, save_rules, save_settings,
+    query_system_dark_mode, query_system_taskbar_dark_mode, remove_taskmgr_replacement,
+    restart_service, resume_process_for_instance, save_clean_history, save_rules, save_settings,
     set_taskmgr_replacement, start_service, stop_service, suspend_process_for_instance,
-    sync_taskmgr_replacement_if_needed, terminate_process_for_instance, top5_from_processes,
-    trim_current_working_set, verify_process_trust,
+    sync_run_at_startup_if_needed, sync_taskmgr_replacement_if_needed,
+    terminate_process_for_instance, top5_from_processes, trim_current_working_set,
+    verify_process_trust,
 };
 use velt_state::{AppState, CollectorLoop, DrawerTab, SharedSnapshot, ViewMode};
 use velt_ui::menu::{POPUP_MENU_WIDTH, PopupMenuEntry, PopupMenuView};
@@ -4355,6 +4356,7 @@ fn resolve_process_path(pid: u32, cached_path: String) -> String {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LaunchArgs {
     recover_taskmgr: bool,
+    ifeo_taskmgr: bool,
     no_elevate: bool,
     start_minimized: bool,
     takeover_pid: Option<u32>,
@@ -4391,6 +4393,8 @@ fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
     while let Some(arg) = iter.next() {
         if arg.eq_ignore_ascii_case("--recover-taskmgr") {
             out.recover_taskmgr = true;
+        } else if arg.eq_ignore_ascii_case("--ifeo-taskmgr") {
+            out.ifeo_taskmgr = true;
         } else if arg.eq_ignore_ascii_case("--no-elevate") {
             out.no_elevate = true;
         } else if arg.eq_ignore_ascii_case("--minimized") {
@@ -4414,6 +4418,9 @@ fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
 
 fn format_relaunch_args(launch: &LaunchArgs) -> String {
     let mut parts = Vec::new();
+    if launch.ifeo_taskmgr {
+        parts.push("--ifeo-taskmgr".to_owned());
+    }
     if launch.start_minimized {
         parts.push("--minimized".to_owned());
     }
@@ -4468,9 +4475,23 @@ fn main() {
     init_dpi_awareness();
     let launch = parse_launch_args(std::env::args().skip(1));
     if launch.recover_taskmgr {
-        match set_taskmgr_replacement(false) {
-            Ok(()) => {
+        match remove_taskmgr_replacement() {
+            Ok(IfeoRemoveOutcome::Removed) => {
                 show_message_box("Velt 安全恢复", "已恢复 Windows 默认任务管理器。", false);
+            }
+            Ok(IfeoRemoveOutcome::Missing) => {
+                show_message_box(
+                    "Velt 安全恢复",
+                    "当前未检测到任务管理器替换项，无需恢复。",
+                    false,
+                );
+            }
+            Ok(IfeoRemoveOutcome::Foreign) => {
+                show_message_box(
+                    "Velt 安全恢复",
+                    "当前任务管理器由其他位置或外部程序接管，未作更改，请从原程序关闭。",
+                    true,
+                );
             }
             Err(e) => {
                 show_message_box(
@@ -4483,8 +4504,9 @@ fn main() {
         return;
     }
 
-    let mut start_minimized = launch.start_minimized;
+    let mut start_minimized = launch.start_minimized && !launch.ifeo_taskmgr;
     if !start_minimized
+        && !launch.ifeo_taskmgr
         && launch.no_elevate
         && launch.takeover_pid.is_none()
         && is_elevated()
@@ -4529,6 +4551,7 @@ fn main() {
     }
 
     sync_taskmgr_replacement_if_needed();
+    sync_run_at_startup_if_needed();
 
     let mut config = WindowConfig {
         start_minimized,
@@ -4795,6 +4818,7 @@ mod tests {
             parsed,
             LaunchArgs {
                 recover_taskmgr: false,
+                ifeo_taskmgr: false,
                 no_elevate: false,
                 start_minimized: false,
                 takeover_pid: Some(4242),
@@ -4814,6 +4838,7 @@ mod tests {
             autostart,
             LaunchArgs {
                 recover_taskmgr: false,
+                ifeo_taskmgr: false,
                 no_elevate: true,
                 start_minimized: true,
                 takeover_pid: None,
@@ -4821,6 +4846,14 @@ mod tests {
                 tab: None,
             }
         );
+
+        let ifeo = parse_launch_args([
+            "--ifeo-taskmgr".to_string(),
+            r"C:\Windows\system32\taskmgr.exe".to_string(),
+        ]);
+        assert!(ifeo.ifeo_taskmgr);
+        assert!(!ifeo.start_minimized);
+        assert_eq!(format_relaunch_args(&ifeo), "--ifeo-taskmgr");
 
         let max_multi_mon = parse_launch_args([
             "--bounds".to_string(),

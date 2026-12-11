@@ -49,7 +49,8 @@ pub use history::{
 pub use hotkey::HotkeyConfig;
 pub use icon::{IconCache, IconPixels, extract_exe_icon};
 pub use ifeo::{
-    is_elevated, is_taskmgr_replaced, set_taskmgr_replacement, sync_taskmgr_replacement_if_needed,
+    IfeoRemoveOutcome, is_elevated, is_taskmgr_replaced, remove_taskmgr_replacement,
+    set_taskmgr_replacement, sync_taskmgr_replacement_if_needed,
 };
 pub use lock::{
     FileLockerInfo, find_file_lockers, find_file_lockers_with_processes, find_lockers_for_paths,
@@ -103,6 +104,7 @@ pub use settings::{
     METRIC_MEM, METRIC_NET, MonitorMetrics, TaskbarDockSide, TrayIconStyle, VeltSettings,
     app_data_dir, is_run_at_startup, load_settings, load_settings_from, parse_apps_use_light_theme,
     query_system_dark_mode, query_system_taskbar_dark_mode, save_settings, set_run_at_startup,
+    sync_run_at_startup_if_needed,
 };
 pub use smart::{
     DiskBusProtocol, DiskSmartHealth, SmartHealthStatus, parse_physical_drive_index,

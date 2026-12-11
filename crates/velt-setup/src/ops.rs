@@ -36,8 +36,8 @@ use windows_core::{BOOL, GUID, Interface, PCWSTR, PWSTR, w};
 
 use crate::config::{
     APP_NAME, DEFAULT_INSTALL_DIR, RUN_REG_SUBKEY, TASKMGR_IFEO_SUBKEY, UNINSTALL_REG_SUBKEY,
-    UninstallEntry, build_uninstall_entry, format_quoted_command, is_velt_ifeo_debugger,
-    normalize_install_dir, validate_install_dir,
+    UninstallEntry, build_uninstall_entry, format_ifeo_debugger_command, format_quoted_command,
+    is_velt_ifeo_debugger, normalize_install_dir, validate_install_dir,
 };
 use crate::payload;
 
@@ -556,7 +556,7 @@ fn set_ifeo(enable: bool, exe_path: &Path) -> Result<(), String> {
         {
             return Err("任务管理器已由其他程序接管，请先关闭原设置".into());
         }
-        set_reg_sz(&key, "Debugger", &format_quoted_command(exe_path))
+        set_reg_sz(&key, "Debugger", &format_ifeo_debugger_command(exe_path))
     } else {
         let Some(key) = open_reg_key(
             HKEY_LOCAL_MACHINE,
