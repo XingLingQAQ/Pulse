@@ -1753,32 +1753,16 @@ impl VeltUi {
                         &t.amber,
                     );
                 } else if row.is_efficiency_mode {
-                    let pill_w = 50.0_f32.min((status_w - 8.0).max(24.0));
-                    let pill_r = Rect::new(
-                        (vx + (status_w - pill_w) * 0.5).round(),
-                        (rr.y + (rr.h - 20.0) * 0.5).round(),
-                        pill_w,
-                        20.0,
-                    );
-                    let eco_bg = D2D1_COLOR_F {
-                        r: t.success.r,
-                        g: t.success.g,
-                        b: t.success.b,
-                        a: if t.mode == ThemeMode::Dark {
-                            0.14
-                        } else {
-                            0.10
-                        },
-                    };
-                    self.painter.fill_rounded_rect(pill_r, 5.0, &eco_bg);
+                    let content_w = 40.0_f32.min((status_w - 4.0).max(24.0));
+                    let content_x = (vx + (status_w - content_w) * 0.5).round();
                     self.painter.draw_ui_glyph(
                         UiGlyph::Leaf,
-                        Rect::new(pill_r.x + 6.0, pill_r.y + 4.5, 11.0, 11.0),
+                        Rect::new(content_x, (rr.y + (rr.h - 11.0) * 0.5).round(), 11.0, 11.0),
                         t.success,
                     );
                     self.painter.draw_text(
                         "效率",
-                        Rect::new(pill_r.x + 18.0, pill_r.y, pill_r.w - 20.0, pill_r.h),
+                        Rect::new(content_x + 13.0, rr.y, (content_w - 13.0).max(12.0), rr.h),
                         FontStyle::Small,
                         TextAlign::Left,
                         &t.success,

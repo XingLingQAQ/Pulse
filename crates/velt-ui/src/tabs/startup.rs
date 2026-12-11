@@ -43,8 +43,9 @@ impl VeltUi {
     pub(crate) fn draw_startup_tab(&mut self, r: Rect) {
         let mut label_buf = std::mem::take(&mut self.label_buf);
         let t = self.theme;
-        let enabled_cnt = self.startup_enabled;
         let startups = std::mem::take(&mut self.startups);
+        let enabled_cnt = startups.iter().filter(|item| item.enabled).count();
+        self.startup_enabled = enabled_cnt;
         let exes = std::mem::take(&mut self.startup_exes);
         let body = self.draw_page_header(
             r,

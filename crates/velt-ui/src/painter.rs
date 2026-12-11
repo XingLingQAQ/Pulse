@@ -1988,22 +1988,22 @@ impl VectorCanvas<'_> {
             }
             SidebarIcon::MemoryCleaner => {
                 self.stroke_rounded_rect(
-                    Rect::new(px(4.2), py(4.2), 7.6 * s, 7.6 * s),
-                    1.4 * s,
+                    Rect::new(px(3.6), py(3.6), 8.8 * s, 8.8 * s),
+                    1.5 * s,
                     stroke,
                     &color,
                 );
                 self.stroke_rounded_rect(
-                    Rect::new(px(6.4), py(6.4), 3.2 * s, 3.2 * s),
-                    0.6 * s,
+                    Rect::new(px(6.2), py(6.2), 3.6 * s, 3.6 * s),
+                    0.7 * s,
                     stroke * 0.85,
                     &color,
                 );
-                for pos in [6.0, 8.0, 10.0] {
-                    self.draw_round_line(px(pos), py(1.8), px(pos), py(4.0), stroke * 0.9, color);
-                    self.draw_round_line(px(pos), py(12.0), px(pos), py(14.2), stroke * 0.9, color);
-                    self.draw_round_line(px(1.8), py(pos), px(4.0), py(pos), stroke * 0.9, color);
-                    self.draw_round_line(px(12.0), py(pos), px(14.2), py(pos), stroke * 0.9, color);
+                for pos in [6.0, 10.0] {
+                    self.draw_round_line(px(pos), py(1.4), px(pos), py(3.4), stroke * 0.9, color);
+                    self.draw_round_line(px(pos), py(12.6), px(pos), py(14.6), stroke * 0.9, color);
+                    self.draw_round_line(px(1.4), py(pos), px(3.4), py(pos), stroke * 0.9, color);
+                    self.draw_round_line(px(12.6), py(pos), px(14.6), py(pos), stroke * 0.9, color);
                 }
             }
             SidebarIcon::Settings => {

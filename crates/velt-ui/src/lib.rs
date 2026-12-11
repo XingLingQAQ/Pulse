@@ -1080,6 +1080,7 @@ pub struct VeltUi {
     pub(crate) kpi_pct_targets: [f32; 4],
     pub(crate) anim_mem_comp: [f32; 3],
     pub(crate) mem_comp_targets: [f32; 3],
+    pub(crate) mem_comp_initialized: bool,
     pub(crate) mem_comp_rect: Rect,
     pub(crate) heatmap_cells: Vec<Rect>,
     pub(crate) switch_anims: HashMap<u64, SwitchAnimState>,
@@ -1462,6 +1463,7 @@ impl VeltUi {
             kpi_pct_targets: [0.0; 4],
             anim_mem_comp: [0.0; 3],
             mem_comp_targets: [0.0; 3],
+            mem_comp_initialized: false,
             mem_comp_rect: Rect::default(),
             heatmap_cells: Vec::new(),
             switch_anims: HashMap::with_capacity(64),
@@ -1593,6 +1595,7 @@ impl VeltUi {
             self.startups = Vec::new();
             self.startup_id_keys = Vec::new();
             self.startup_exes = Vec::new();
+            self.startup_enabled = 0;
         }
         if self.active_tab != ActiveTab::Hunter {
             self.hunter_lockers = Vec::new();

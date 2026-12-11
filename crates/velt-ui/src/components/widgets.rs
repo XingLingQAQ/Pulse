@@ -783,42 +783,68 @@ pub(crate) fn draw_outline_btn(
 ) {
     let hovered = allow_hover && rect.contains(hover_pos.0, hover_pos.1);
     let pressed = hovered && mouse_down;
-    if pressed {
-        painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.selected, alpha));
-    } else if active {
-        painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.accent_soft, alpha));
-    } else if hovered {
-        painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.hover, alpha));
+    if danger {
+        if pressed {
+            painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.danger, 0.16 * alpha));
+        } else if hovered {
+            painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.danger, 0.08 * alpha));
+        }
+        let border_alpha = if pressed || hovered {
+            0.85
+        } else if theme.mode == ThemeMode::Dark {
+            0.55
+        } else {
+            0.38
+        };
+        painter.stroke_rounded_rect(
+            rect,
+            6.0,
+            1.0,
+            &fade_color(theme.danger, border_alpha * alpha),
+        );
+        painter.draw_text(
+            label,
+            rect,
+            font,
+            TextAlign::Center,
+            &fade_color(theme.danger, alpha),
+        );
+    } else {
+        if pressed {
+            painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.selected, alpha));
+        } else if active {
+            painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.accent_soft, alpha));
+        } else if hovered {
+            painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.hover, alpha));
+        }
+        painter.stroke_rounded_rect(
+            rect,
+            6.0,
+            1.0,
+            &fade_color(
+                if active || hovered {
+                    theme.accent
+                } else {
+                    theme.border_strong
+                },
+                alpha,
+            ),
+        );
+        painter.draw_text(
+            label,
+            rect,
+            font,
+            TextAlign::Center,
+            &fade_color(
+                if active || hovered {
+                    theme.text_1
+                } else {
+                    theme.text_2
+                },
+                alpha,
+            ),
+        );
     }
-    painter.stroke_rounded_rect(
-        rect,
-        6.0,
-        1.0,
-        &fade_color(
-            if active || hovered {
-                theme.accent
-            } else {
-                theme.border_strong
-            },
-            alpha,
-        ),
-    );
-    painter.draw_text(
-        label,
-        rect,
-        font,
-        TextAlign::Center,
-        &fade_color(
-            if danger && hovered {
-                theme.danger
-            } else if active || hovered {
-                theme.text_1
-            } else {
-                theme.text_2
-            },
-            alpha,
-        ),
-    );
     hit_regions.push(HitRegion { rect, action });
 }
 

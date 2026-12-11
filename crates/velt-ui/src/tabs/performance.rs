@@ -37,12 +37,14 @@ pub(crate) fn compute_memory_composition(
     let compressed = compressed_bytes.min(used);
     let active_used = used.saturating_sub(compressed);
     let avail = total_bytes.saturating_sub(used);
-    // SystemCache overlaps used and available pages; it is informational, not a segment.
+    // Clamp standby/system cache to available bytes so segments never exceed total memory.
     let cache = cache_bytes.min(total_bytes);
+    let cache_in_avail = cache.min(avail);
     let total_f = total_bytes as f32;
     let active_used_ratio = (active_used as f32 / total_f).clamp(0.0, 1.0);
     let compressed_ratio = (compressed as f32 / total_f).clamp(0.0, 1.0 - active_used_ratio);
-    let cache_ratio = 0.0;
+    let cache_ratio = (cache_in_avail as f32 / total_f)
+        .clamp(0.0, (1.0 - active_used_ratio - compressed_ratio).max(0.0));
     MemoryCompositionLayout {
         active_used_bytes: active_used,
         compressed_bytes: compressed,
@@ -57,21 +59,22 @@ pub(crate) fn compute_memory_composition(
 fn memory_bar_segments(bar: Rect, ratios: [f32; 3]) -> [Rect; 3] {
     let mut ratio = 0.0_f32;
     let mut end = 0.0_f32;
+    let mut has_prev = false;
     ratios.map(|part| {
         let start = end;
         ratio = (ratio + part.max(0.0)).min(1.0);
         end = (bar.w * ratio).round().min(bar.w);
-        let gap = if start > 0.0 {
-            (end - start).min(1.0)
+        let raw_w = (end - start).max(0.0);
+        let gap = if has_prev && raw_w > 0.0 {
+            raw_w.min(2.0)
         } else {
             0.0
         };
-        Rect::new(
-            bar.x + start + gap,
-            bar.y,
-            (end - start - gap).max(0.0),
-            bar.h,
-        )
+        let w = (raw_w - gap).max(0.0);
+        if raw_w > 0.0 {
+            has_prev = true;
+        }
+        Rect::new(bar.x + start + gap, bar.y, w, bar.h)
     })
 }
 
@@ -88,7 +91,12 @@ impl CpuGrid {
     fn new(rect: Rect, count: usize) -> Self {
         let mut cols = 1;
         let mut best = f32::MAX;
-        for candidate in 1..=count {
+        let max_cols = if rect.w >= rect.h && count <= 16 {
+            count.min(4)
+        } else {
+            count
+        };
+        for candidate in 1..=max_cols {
             let rows = count.div_ceil(candidate);
             let aspect = rect.w.max(1.0) * rows as f32 / (rect.h.max(1.0) * candidate as f32 * 1.6);
             let score = aspect + aspect.recip() - 2.0
@@ -290,7 +298,12 @@ impl VeltUi {
             } else {
                 t.border
             };
-            widgets::draw_card_frame(&self.painter, cell, 7.0, bg, border);
+            if is_sel {
+                self.painter.fill_rounded_rect(cell, 7.0, &bg);
+                self.painter.stroke_rounded_rect(cell, 7.0, 1.5, &border);
+            } else {
+                widgets::draw_card_frame(&self.painter, cell, 7.0, bg, border);
+            }
             let lbl = format_text(&mut self.fmt_buf, format_args!("CPU {index}"));
             self.painter.draw_text(
                 lbl,
@@ -809,10 +822,6 @@ impl VeltUi {
                     };
                     let title = if let Some(d) = active_disk {
                         format!("物理磁盘 · {}", d.instance)
-                    } else if let Some(x) = s
-                        && x.disks.len() == 1
-                    {
-                        format!("物理磁盘 · {}", x.disks[0].instance)
                     } else {
                         "物理磁盘 · 全部磁盘总吞吐".to_owned()
                     };
@@ -1643,13 +1652,24 @@ impl VeltUi {
             );
             self.painter.fill_rounded_rect(bar_r, 4.5, &t.track);
             let mem_col = t.metric_color(MetricKind::Memory);
-            let cache_col = fade_color(t.text_3, 0.35);
+            let cache_col = fade_color(
+                t.text_3,
+                if t.mode == ThemeMode::Dark {
+                    0.55
+                } else {
+                    0.50
+                },
+            );
             if total_b > 0 {
                 self.mem_comp_targets = [
                     comp.active_used_ratio,
                     comp.compressed_ratio,
                     comp.cache_ratio,
                 ];
+                if !self.mem_comp_initialized {
+                    self.anim_mem_comp = self.mem_comp_targets;
+                    self.mem_comp_initialized = true;
+                }
                 let anim_active = self.anim_mem_comp[0].clamp(0.0, 1.0);
                 let anim_comp = self.anim_mem_comp[1].clamp(0.0, 1.0 - anim_active);
                 let anim_cache =
@@ -2211,7 +2231,10 @@ mod tests {
         assert_eq!(layout.avail_bytes, 6 * gib);
         assert!((layout.active_used_ratio - 0.5).abs() < 1e-5);
         assert!((layout.compressed_ratio - 0.125).abs() < 1e-5);
-        assert_eq!(layout.cache_ratio, 0.0);
+        assert!((layout.cache_ratio - 0.25).abs() < 1e-5);
+        assert!(
+            layout.active_used_ratio + layout.compressed_ratio + layout.cache_ratio <= 1.0 + 1e-5
+        );
         assert_eq!(
             layout.active_used_bytes + layout.compressed_bytes + layout.avail_bytes,
             16 * gib
@@ -2222,6 +2245,7 @@ mod tests {
         assert_eq!(clamped.compressed_bytes, 3 * gib);
         assert_eq!(clamped.avail_bytes, 5 * gib);
         assert_eq!(clamped.cache_bytes, 8 * gib);
+        assert!((clamped.cache_ratio - 0.625).abs() < 1e-5);
 
         let zero = compute_memory_composition(0, 100, 50, 20);
         assert_eq!(zero.active_used_ratio, 0.0);
