@@ -9,6 +9,7 @@ pub enum FocusedInput {
     RuleInput,
     RuleMemory,
     CustomAccent,
+    SettingsSearch,
     HunterFile,
     HunterPort,
     RunInput,

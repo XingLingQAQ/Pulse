@@ -55,14 +55,14 @@ use velt_win32::{
     create_pill_window, end_window_spy_at_cursor, force_close_window, get_window_bounds,
     hide_to_tray, init_dpi_awareness, invalidate, is_foreground_fullscreen, is_shift_down,
     is_window_maximized, launch_native_taskmgr, open_file_location, pick_files_dialog,
-    pick_folder_dialog, pick_save_csv_dialog, pick_startup_file_dialog, post_deferred_init,
-    post_icon_ready, post_snapshot_ready, query_taskbar_edge, read_from_clipboard,
-    relaunch_elevated, relaunch_elevated_with_args, release_capture, resize_pill_window,
-    restore_and_focus_window, run_window, set_animation_timer, set_capture, set_caret_timer,
-    set_pill_click_through, set_pill_opacity, set_pill_visible, set_window_dark_mode,
-    set_window_topmost, show_message_box, show_popup_menu, sync_floating_pill_position,
-    sync_pill_exact_rect, toggle_main_window_visibility, toggle_maximize_window,
-    try_acquire_single_instance, update_tray_icon_metrics,
+    pick_folder_dialog, pick_open_json_dialog, pick_save_csv_dialog, pick_save_json_dialog,
+    pick_startup_file_dialog, post_deferred_init, post_icon_ready, post_snapshot_ready,
+    query_taskbar_edge, read_from_clipboard, relaunch_elevated, relaunch_elevated_with_args,
+    release_capture, resize_pill_window, restore_and_focus_window, run_window, set_animation_timer,
+    set_capture, set_caret_timer, set_pill_click_through, set_pill_opacity, set_pill_visible,
+    set_window_dark_mode, set_window_topmost, show_message_box, show_popup_menu,
+    sync_floating_pill_position, sync_pill_exact_rect, toggle_main_window_visibility,
+    toggle_maximize_window, try_acquire_single_instance, update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -105,6 +105,7 @@ pub(crate) fn to_win32_tray_style(style: velt_core::TrayIconStyle) -> TrayIconSt
 fn pill_cfg_from_settings(s: &VeltSettings) -> PillDisplayConfig {
     PillDisplayConfig {
         style: PillStyle::from_u8(s.floating_pill_style),
+        surface: s.floating_pill_surface,
         byte_unit: s.byte_unit,
         metrics: s.floating_pill_metrics,
         show_bars: s.floating_pill_show_bars,
@@ -119,6 +120,8 @@ fn taskbar_cfg_from_settings(
     TaskbarDisplayConfig {
         byte_unit: s.byte_unit,
         metrics: s.taskbar_display_metrics,
+        layout_mode: s.taskbar_layout_mode,
+        show_tray_preview: s.taskbar_show_tray_preview,
         vertical,
         dark_taskbar,
     }
@@ -158,10 +161,13 @@ struct PillShared {
     theme: Theme,
     cpu_pct: f32,
     mem_pct: f32,
+    mem_used_bytes: u64,
     rx_bps: u64,
     tx_bps: u64,
     gpu_pct: Option<f32>,
+    npu_pct: Option<f32>,
     disk_pct: Option<f32>,
+    temp_celsius: Option<u32>,
     cpu_spark: [f32; 16],
     pill_hwnd: Option<HWND>,
     taskbar_hwnd: Option<HWND>,
@@ -314,6 +320,7 @@ fn sync_taskbar_display_layout(shared: &Rc<RefCell<PillShared>>) {
     let th_px = (th_f * scale).round() as i32;
     let win32_side = match dock_side {
         TaskbarDockSide::Left => Win32DockSide::Left,
+        TaskbarDockSide::Center => Win32DockSide::Center,
         TaskbarDockSide::Right => Win32DockSide::Right,
     };
     let plan = compute_taskbar_dock_plan(tw, th_px, None, win32_side);
@@ -349,8 +356,8 @@ fn sync_taskbar_rect(
 fn pill_radius_px(cfg: &PillDisplayConfig, ph: i32, scale: f32) -> i32 {
     match cfg.style {
         PillStyle::Compact => ph / 2,
-        PillStyle::Card => (13.0 * scale).round() as i32,
-        PillStyle::Micro => (7.0 * scale).round() as i32,
+        PillStyle::Card | PillStyle::Ring => (14.0 * scale).round() as i32,
+        PillStyle::Micro => (8.0 * scale).round() as i32,
     }
 }
 
@@ -372,10 +379,13 @@ impl PillHandler for AppPillHandler {
                 velt_ui::pill::PillMetrics {
                     cpu_pct: st.cpu_pct,
                     mem_pct: st.mem_pct,
+                    mem_used_bytes: st.mem_used_bytes,
                     rx_bps: st.rx_bps,
                     tx_bps: st.tx_bps,
                     gpu_pct: st.gpu_pct,
+                    npu_pct: st.npu_pct,
                     disk_pct: st.disk_pct,
+                    temp_celsius: st.temp_celsius,
                     cpu_spark: st.cpu_spark,
                 },
             )
@@ -416,10 +426,30 @@ impl PillHandler for AppPillHandler {
     }
 
     fn on_pill_double_click(&mut self) {
-        if self.role == PillRole::Floating
-            && let Some(main_hwnd) = self.shared.borrow().main_hwnd
-        {
-            toggle_main_window_visibility(main_hwnd);
+        if self.role != PillRole::Floating {
+            return;
+        }
+        let (action, main_hwnd) = {
+            let st = self.shared.borrow();
+            (st.settings.floating_pill_dblclick, st.main_hwnd)
+        };
+        match action {
+            velt_core::PillDoubleClickAction::OpenMain => {
+                if let Some(main_hwnd) = main_hwnd {
+                    toggle_main_window_visibility(main_hwnd);
+                }
+            }
+            velt_core::PillDoubleClickAction::CleanMemory => {
+                spawn_pill_clean(&self.shared, "浮窗");
+            }
+            velt_core::PillDoubleClickAction::CycleStyle => {
+                {
+                    let mut st = self.shared.borrow_mut();
+                    st.settings.floating_pill_style = (st.settings.floating_pill_style + 1) % 4;
+                    st.save_settings();
+                }
+                sync_floating_pill_layout(&self.shared);
+            }
         }
     }
 
@@ -471,8 +501,8 @@ impl PillHandler for AppPillHandler {
             }
             return true;
         }
-        let is_card = self.shared.borrow().settings.floating_pill_style == 1;
-        if is_card
+        let has_clean_btn = matches!(self.shared.borrow().settings.floating_pill_style, 0 | 1 | 3);
+        if has_clean_btn
             && self
                 .view
                 .as_ref()
@@ -840,6 +870,7 @@ struct VeltApp {
     last_watch_save: Option<std::time::Instant>,
     watch_writer: Option<velt_state::ProcessWatchWriter>,
     last_interval_clean: Option<std::time::Instant>,
+    fullscreen_throttled: bool,
     collector: Option<CollectorLoop>,
     ui: Option<VeltUi>,
     hwnd: Option<HWND>,
@@ -1319,10 +1350,13 @@ impl VeltApp {
                     theme: Theme::light(),
                     cpu_pct: 0.0,
                     mem_pct: 0.0,
+                    mem_used_bytes: 0,
                     rx_bps: 0,
                     tx_bps: 0,
                     gpu_pct: None,
+                    npu_pct: None,
                     disk_pct: None,
+                    temp_celsius: None,
                     cpu_spark: [0.0; 16],
                     pill_hwnd: None,
                     taskbar_hwnd: None,
@@ -1337,6 +1371,7 @@ impl VeltApp {
             last_watch_save: None,
             watch_writer: None,
             last_interval_clean: None,
+            fullscreen_throttled: false,
             collector: None,
             ui: None,
             hwnd: None,
@@ -1588,6 +1623,51 @@ impl VeltApp {
     }
 
     #[inline(never)]
+    fn configure_global_hotkey(
+        &mut self,
+        hwnd: HWND,
+        slot: u8,
+        hotkey: Option<velt_core::HotkeyConfig>,
+        save: bool,
+    ) {
+        if slot == 2 {
+            self.configure_memory_hotkey(hwnd, hotkey, save);
+            return;
+        }
+        let id = match slot {
+            0 => velt_win32::HOTKEY_ID_TOGGLE_WINDOW,
+            1 => velt_win32::HOTKEY_ID_TOGGLE_PILL,
+            _ => velt_win32::HOTKEY_ID_HUNTER,
+        };
+        let result = velt_win32::set_global_hotkey(hwnd, id, hotkey);
+        let applied = if result.is_ok() { hotkey } else { None };
+        let mut shared = self.pill_shared.borrow_mut();
+        if save && result.is_ok() {
+            match slot {
+                0 => shared.settings.toggle_window_hotkey = applied,
+                1 => shared.settings.toggle_pill_hotkey = applied,
+                _ => shared.settings.hunter_hotkey = applied,
+            }
+            shared.save_settings();
+        }
+        if let Some(ui) = &mut self.ui {
+            if result.is_ok() {
+                match slot {
+                    0 => ui.toggle_window_hotkey = applied,
+                    1 => ui.toggle_pill_hotkey = applied,
+                    _ => ui.hunter_hotkey = applied,
+                }
+            }
+            ui.hotkey_recording = false;
+            ui.hotkey_recording_slot = None;
+            ui.hotkey_error = result.err();
+            if let Some(error) = ui.hotkey_error {
+                ui.show_toast(error);
+            }
+        }
+    }
+
+    #[inline(never)]
     fn configure_memory_hotkey(
         &mut self,
         hwnd: HWND,
@@ -1609,6 +1689,7 @@ impl VeltApp {
         if let Some(ui) = &mut self.ui {
             ui.memory_clean_hotkey = self.registered_memory_hotkey;
             ui.hotkey_recording = false;
+            ui.hotkey_recording_slot = None;
             ui.hotkey_error = result.err();
             if let Some(error) = ui.hotkey_error {
                 ui.show_toast(error);
@@ -2423,8 +2504,10 @@ impl WindowHandler for VeltApp {
                 ui.floating_pill_enabled = settings_copy.floating_pill_enabled;
                 ui.floating_pill_metrics = settings_copy.floating_pill_metrics;
                 ui.floating_pill_style = settings_copy.floating_pill_style;
+                ui.floating_pill_surface = settings_copy.floating_pill_surface;
                 ui.floating_pill_opacity = settings_copy.floating_pill_opacity;
                 ui.floating_pill_show_bars = settings_copy.floating_pill_show_bars;
+                ui.floating_pill_dblclick = settings_copy.floating_pill_dblclick;
                 ui.floating_pill_locked = settings_copy.floating_pill_locked;
                 ui.floating_pill_snap_edge = settings_copy.floating_pill_snap_edge;
                 ui.floating_pill_auto_hide_fullscreen =
@@ -2432,10 +2515,22 @@ impl WindowHandler for VeltApp {
                 ui.pill_click_through = settings_copy.pill_click_through;
                 ui.taskbar_display_enabled = settings_copy.taskbar_display_enabled;
                 ui.taskbar_display_metrics = settings_copy.taskbar_display_metrics;
-                ui.taskbar_display_side =
-                    u8::from(settings_copy.taskbar_display_side == TaskbarDockSide::Right);
+                ui.taskbar_layout_mode = settings_copy.taskbar_layout_mode;
+                ui.taskbar_display_side = match settings_copy.taskbar_display_side {
+                    TaskbarDockSide::Left => 0,
+                    TaskbarDockSide::Center => 1,
+                    TaskbarDockSide::Right => 2,
+                };
+                ui.taskbar_show_tray_preview = settings_copy.taskbar_show_tray_preview;
                 ui.taskbar_display_auto_hide_fullscreen =
                     settings_copy.taskbar_display_auto_hide_fullscreen;
+                ui.cpu_alert_threshold = settings_copy.cpu_alert_threshold;
+                ui.mem_alert_threshold = settings_copy.mem_alert_threshold;
+                ui.fullscreen_throttle_sampling = settings_copy.fullscreen_throttle_sampling;
+                ui.fullscreen_silence_alerts = settings_copy.fullscreen_silence_alerts;
+                ui.toggle_window_hotkey = settings_copy.toggle_window_hotkey;
+                ui.toggle_pill_hotkey = settings_copy.toggle_pill_hotkey;
+                ui.hunter_hotkey = settings_copy.hunter_hotkey;
                 ui.mem_targets = settings_copy.mem_clean_targets;
                 ui.auto_clean_mem_threshold = settings_copy.auto_clean_mem_threshold;
                 ui.auto_clean_interval_mins = settings_copy.auto_clean_interval_mins;
@@ -2461,7 +2556,10 @@ impl WindowHandler for VeltApp {
                 return;
             }
         }
+        self.configure_global_hotkey(hwnd, 0, settings_copy.toggle_window_hotkey, false);
+        self.configure_global_hotkey(hwnd, 1, settings_copy.toggle_pill_hotkey, false);
         self.configure_memory_hotkey(hwnd, settings_copy.memory_clean_hotkey, false);
+        self.configure_global_hotkey(hwnd, 3, settings_copy.hunter_hotkey, false);
         self.start_workers(hwnd.0 as isize);
         self.refresh_tab_data();
         self.restart_collector(settings_copy.sample_interval_ms);
@@ -2503,12 +2601,19 @@ impl WindowHandler for VeltApp {
             ui.floating_pill_enabled = pill_settings.floating_pill_enabled;
             ui.floating_pill_metrics = pill_settings.floating_pill_metrics;
             ui.floating_pill_style = pill_settings.floating_pill_style;
+            ui.floating_pill_surface = pill_settings.floating_pill_surface;
             ui.floating_pill_opacity = pill_settings.floating_pill_opacity;
+            ui.floating_pill_dblclick = pill_settings.floating_pill_dblclick;
             ui.floating_pill_locked = pill_settings.floating_pill_locked;
             ui.taskbar_display_enabled = pill_settings.taskbar_display_enabled;
             ui.taskbar_display_metrics = pill_settings.taskbar_display_metrics;
-            ui.taskbar_display_side =
-                u8::from(pill_settings.taskbar_display_side == TaskbarDockSide::Right);
+            ui.taskbar_layout_mode = pill_settings.taskbar_layout_mode;
+            ui.taskbar_show_tray_preview = pill_settings.taskbar_show_tray_preview;
+            ui.taskbar_display_side = match pill_settings.taskbar_display_side {
+                TaskbarDockSide::Left => 0,
+                TaskbarDockSide::Center => 1,
+                TaskbarDockSide::Right => 2,
+            };
         }
         self.sync_port_collection();
         self.sync_caret_timer(hwnd, false);
@@ -2787,6 +2892,9 @@ impl WindowHandler for VeltApp {
                 UiAction::FocusRuleInput => FocusedInput::RuleInput,
                 UiAction::FocusRuleMemory => FocusedInput::RuleMemory,
                 UiAction::FocusCustomAccentInput => FocusedInput::CustomAccent,
+                UiAction::FocusSettingsSearch | UiAction::ClearSettingsSearch => {
+                    FocusedInput::SettingsSearch
+                }
                 UiAction::FocusHunterInput => ui.focused_input,
                 UiAction::FocusRunInput if ui.run_modal_open => FocusedInput::RunInput,
                 _ => FocusedInput::None,
@@ -2901,12 +3009,38 @@ impl WindowHandler for VeltApp {
         if !ui.hotkey_recording {
             return false;
         }
+        let slot = ui.hotkey_recording_slot.unwrap_or(2);
         if let Some(hotkey) = ui.record_hotkey(vk, modifiers) {
-            self.configure_memory_hotkey(hwnd, Some(hotkey), true);
+            self.configure_global_hotkey(hwnd, slot, Some(hotkey), true);
         }
         self.ensure_animating(hwnd);
         invalidate(hwnd);
         true
+    }
+
+    fn on_global_hotkey(&mut self, hwnd: HWND, id: i32, hotkey: velt_core::HotkeyConfig) {
+        if self.on_shortcut_key(hwnd, hotkey.key(), hotkey.modifiers()) {
+            return;
+        }
+        match id {
+            velt_win32::HOTKEY_ID_TOGGLE_WINDOW => toggle_main_window_visibility(hwnd),
+            velt_win32::HOTKEY_ID_TOGGLE_PILL => {
+                let next = !self.pill_shared.borrow().settings.floating_pill_enabled;
+                self.set_floating_pill_enabled(next);
+            }
+            velt_win32::HOTKEY_ID_HUNTER => {
+                self.window_spy_active = true;
+                if let Some(ui) = &mut self.ui {
+                    ui.window_spy_active = true;
+                    ui.close_context_menu();
+                    ui.show_toast("按住准星拖拽到目标桌面窗口后松手...");
+                }
+                begin_window_spy(hwnd);
+            }
+            _ => {}
+        }
+        self.ensure_animating(hwnd);
+        invalidate(hwnd);
     }
 
     fn on_memory_clean_hotkey(&mut self, hwnd: HWND, hotkey: velt_core::HotkeyConfig) {
@@ -4006,6 +4140,7 @@ impl WindowHandler for VeltApp {
                 let mut st = self.pill_shared.borrow_mut();
                 st.cpu_pct = cpu;
                 st.mem_pct = mem_pct;
+                st.mem_used_bytes = snap.summary.memory_used_bytes;
                 st.rx_bps = snap.summary.net_rx_bytes_per_sec;
                 st.tx_bps = snap.summary.net_tx_bytes_per_sec;
                 st.cpu_spark = cpu_spark;
@@ -4014,6 +4149,8 @@ impl WindowHandler for VeltApp {
                 } else {
                     Some(snap.summary.gpu_utilization_percent)
                 };
+                st.npu_pct = snap.summary.npus.first().map(|n| n.utilization_percent);
+                st.temp_celsius = snap.summary.gpus.first().and_then(|g| g.temp_celsius);
                 st.disk_pct =
                     if snap.summary.telemetry_pending || !snap.summary.disk_active_available {
                         None
@@ -4037,7 +4174,11 @@ impl WindowHandler for VeltApp {
             if let Some(ui) = &mut self.ui {
                 ui.floating_pill_enabled = pill_enabled;
                 ui.taskbar_display_enabled = taskbar_enabled;
-                ui.taskbar_display_side = u8::from(taskbar_side == TaskbarDockSide::Right);
+                ui.taskbar_display_side = match taskbar_side {
+                    TaskbarDockSide::Left => 0,
+                    TaskbarDockSide::Center => 1,
+                    TaskbarDockSide::Right => 2,
+                };
             }
             if (pill_enabled && pill_hwnd.is_some()) || (taskbar_enabled && taskbar_hwnd.is_some())
             {
@@ -4063,12 +4204,33 @@ impl WindowHandler for VeltApp {
                 Err(e) => ui.show_toast(actions::fmt_err("等待链分析失败", &e)),
             }
         }
+        let (fs_throttle, fs_silence, base_interval_ms, fs_active) = {
+            let st = self.pill_shared.borrow();
+            let peer = st.pill_hwnd.unwrap_or(hwnd);
+            let fs = (st.settings.fullscreen_throttle_sampling
+                || st.settings.fullscreen_silence_alerts)
+                && is_foreground_fullscreen(hwnd, peer);
+            (
+                st.settings.fullscreen_throttle_sampling,
+                st.settings.fullscreen_silence_alerts,
+                st.settings.sample_interval_ms,
+                fs,
+            )
+        };
+        if fs_throttle && fs_active && !self.fullscreen_throttled {
+            self.fullscreen_throttled = true;
+            self.restart_collector(base_interval_ms.max(2000));
+        } else if self.fullscreen_throttled && (!fs_throttle || !fs_active) {
+            self.fullscreen_throttled = false;
+            self.restart_collector(base_interval_ms);
+        }
         if let Some(ui) = &mut self.ui {
             ui.sync_anomaly_notifications(&self.state.leak_detector);
         }
         while let Some(event) = self.state.leak_detector.pop_event() {
             if let Some(ui) = &mut self.ui {
                 if event.transition == velt_state::AnomalyTransition::Activated
+                    && !(fs_silence && fs_active)
                     && self
                         .state
                         .leak_detector

@@ -2,8 +2,15 @@
 //! Chinese IME candidate positioning, floating pill window, popup menus, and tray lifecycle.
 
 mod hotkey;
-pub use hotkey::set_memory_clean_hotkey;
-use hotkey::{MEMORY_CLEAN_HOTKEY_ID, key_modifiers};
+use hotkey::{
+    HUNTER_HOTKEY_ID, MEMORY_CLEAN_HOTKEY_ID, TOGGLE_PILL_HOTKEY_ID, TOGGLE_WINDOW_HOTKEY_ID,
+    key_modifiers,
+};
+pub use hotkey::{
+    HUNTER_HOTKEY_ID as HOTKEY_ID_HUNTER, MEMORY_CLEAN_HOTKEY_ID as HOTKEY_ID_MEMORY_CLEAN,
+    TOGGLE_PILL_HOTKEY_ID as HOTKEY_ID_TOGGLE_PILL,
+    TOGGLE_WINDOW_HOTKEY_ID as HOTKEY_ID_TOGGLE_WINDOW, set_global_hotkey, set_memory_clean_hotkey,
+};
 mod pill;
 mod popup_menu;
 pub use pill::{
@@ -212,6 +219,7 @@ pub trait WindowHandler: 'static {
         false
     }
     fn on_memory_clean_hotkey(&mut self, _hwnd: HWND, _hotkey: HotkeyConfig) {}
+    fn on_global_hotkey(&mut self, _hwnd: HWND, _id: i32, _hotkey: HotkeyConfig) {}
     fn on_key_down(&mut self, hwnd: HWND, vk: u16, ctrl: bool);
     fn on_key_up(&mut self, _hwnd: HWND, _vk: u16, _ctrl: bool) {}
     fn on_char(&mut self, hwnd: HWND, ch: char);
@@ -399,6 +407,57 @@ pub fn pick_save_csv_dialog(hwnd: HWND, default_name: &str) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
+pub fn pick_save_json_dialog(hwnd: HWND, default_name: &str) -> Option<String> {
+    let mut buf = vec![0u16; 32768];
+    for (dst, src) in buf.iter_mut().zip(default_name.encode_utf16()) {
+        *dst = src;
+    }
+    let filter = to_wide("JSON 配置文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0");
+    let title = to_wide("导出 Velt 配置文件");
+    let def_ext = to_wide("json");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: ofn points to valid NUL-terminated strings and a writable 32K UTF-16 buffer.
+    let ok = unsafe { GetSaveFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let path = decode_utf16_nul(&buf);
+    (!path.is_empty()).then_some(path)
+}
+
+pub fn pick_open_json_dialog(hwnd: HWND) -> Option<String> {
+    let mut buf = vec![0u16; 32768];
+    let filter = to_wide("JSON 配置文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0");
+    let title = to_wide("导入 Velt 配置文件");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: ofn points to valid NUL-terminated strings and a writable 32K UTF-16 buffer.
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let path = decode_utf16_nul(&buf);
+    (!path.is_empty()).then_some(path)
+}
+
 pub fn pick_folder_dialog(hwnd: HWND) -> Option<String> {
     // SAFETY: Standard STA COM FileOpenDialog with FOS_PICKFOLDERS; paired CoUninitialize on exit.
     unsafe {
@@ -488,7 +547,7 @@ struct WindowState<H: WindowHandler> {
     deferred_activate: Cell<bool>,
     deferred_hidden: Cell<Option<bool>>,
     deferred_close: Cell<bool>,
-    deferred_hotkey: Cell<Option<HotkeyConfig>>,
+    deferred_hotkey: Cell<Option<(i32, HotkeyConfig)>>,
 }
 
 impl<H: WindowHandler> WindowState<H> {
@@ -543,10 +602,14 @@ impl<H: WindowHandler> WindowState<H> {
         {
             handler.on_tray_recreated(hwnd);
         }
-        if let Some(hotkey) = self.deferred_hotkey.take()
+        if let Some((id, hotkey)) = self.deferred_hotkey.take()
             && let Ok(mut handler) = self.handler.try_borrow_mut()
         {
-            handler.on_memory_clean_hotkey(hwnd, hotkey);
+            if id == MEMORY_CLEAN_HOTKEY_ID {
+                handler.on_memory_clean_hotkey(hwnd, hotkey);
+            } else {
+                handler.on_global_hotkey(hwnd, id, hotkey);
+            }
         }
         if self.deferred_snapshot.replace(false)
             && let Ok(mut handler) = self.handler.try_borrow_mut()
@@ -2161,11 +2224,19 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             state.with_handler(hwnd, |handler| handler.on_focus_changed(hwnd, false));
             LRESULT(0)
         }
-        WM_HOTKEY if wparam.0 == MEMORY_CLEAN_HOTKEY_ID as usize => {
+        WM_HOTKEY
+            if matches!(
+                wparam.0 as i32,
+                TOGGLE_WINDOW_HOTKEY_ID
+                    | TOGGLE_PILL_HOTKEY_ID
+                    | MEMORY_CLEAN_HOTKEY_ID
+                    | HUNTER_HOTKEY_ID
+            ) =>
+        {
             if let Some(hotkey) =
                 HotkeyConfig::new((lparam.0 & 0xFFFF) as u8, (lparam.0 >> 16) as u16)
             {
-                state.deferred_hotkey.set(Some(hotkey));
+                state.deferred_hotkey.set(Some((wparam.0 as i32, hotkey)));
                 state.flush_deferred(hwnd);
             }
             LRESULT(0)

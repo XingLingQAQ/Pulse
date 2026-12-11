@@ -1,7 +1,8 @@
 use velt_core::autostart_task::{RemoveOutcome, TaskStatus};
 use velt_core::{
-    CloseBehavior, CoreError, IfeoRemoveOutcome, TaskbarDockSide, WatchdogRule, is_run_at_startup,
-    is_taskmgr_replaced, remove_taskmgr_replacement, set_run_at_startup, set_taskmgr_replacement,
+    CloseBehavior, CoreError, IfeoRemoveOutcome, TaskbarDockSide, VeltSettings, WatchdogRule,
+    is_run_at_startup, is_taskmgr_replaced, parse_settings_json, remove_taskmgr_replacement,
+    serialize_settings_json, set_run_at_startup, set_taskmgr_replacement,
 };
 use velt_ui::theme::AccentColor;
 use velt_ui::{AutostartState, UiAction, UpdateStatus};
@@ -11,8 +12,9 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
 use super::DispatchFlow;
 use crate::{
     Maintenance, VeltApp, close_window, force_close_window, hide_to_tray, invalidate,
-    set_pill_opacity, set_window_topmost, sync_floating_pill_layout, sync_taskbar_display_layout,
-    to_win32_tray_style, toggle_maximize_window, update_tray_icon_metrics,
+    pick_open_json_dialog, pick_save_json_dialog, set_pill_opacity, set_window_topmost,
+    sync_floating_pill_layout, sync_taskbar_display_layout, to_win32_tray_style,
+    toggle_maximize_window, update_tray_icon_metrics,
 };
 
 fn apply_autostart_toggle<E>(
@@ -170,6 +172,95 @@ fn change_autostart(app: &mut VeltApp, elevated: bool) {
     }
 }
 
+fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_msg: &'static str) {
+    {
+        let mut st = app.pill_shared.borrow_mut();
+        st.settings = next.clone();
+        st.save_settings();
+    }
+    app.sync_theme(hwnd);
+    set_window_topmost(hwnd, next.always_on_top);
+    app.restart_collector(next.sample_interval_ms);
+    if let Some(collector) = &app.collector {
+        collector.set_cpu_use_utility(next.cpu_use_utility);
+        collector.set_extra_cols_mask(next.proc_extra_cols);
+    }
+    app.state
+        .leak_detector
+        .set_enabled(next.leak_detection_enabled);
+    app.state
+        .leak_detector
+        .set_ignored_names(next.leak_ignored_processes.clone());
+    app.configure_global_hotkey(hwnd, 0, next.toggle_window_hotkey, false);
+    app.configure_global_hotkey(hwnd, 1, next.toggle_pill_hotkey, false);
+    app.configure_memory_hotkey(hwnd, next.memory_clean_hotkey, false);
+    app.configure_global_hotkey(hwnd, 3, next.hunter_hotkey, false);
+    app.set_floating_pill_enabled(next.floating_pill_enabled);
+    app.set_taskbar_display_enabled(next.taskbar_display_enabled);
+    sync_floating_pill_layout(&app.pill_shared);
+    sync_taskbar_display_layout(&app.pill_shared);
+    if let Some(p) = app.pill_shared.borrow().pill_hwnd {
+        set_pill_opacity(p, next.floating_pill_opacity);
+    }
+    if let Some(ui) = &mut app.ui {
+        ui.set_custom_accent(
+            AccentColor::from_u8(next.accent_color),
+            next.custom_accent_hex,
+        );
+        ui.row_density = next.row_density;
+        ui.set_font_scale_pct(next.font_scale_pct);
+        ui.byte_unit = next.byte_unit;
+        ui.sample_interval_ms = next.sample_interval_ms;
+        ui.cpu_use_utility = next.cpu_use_utility;
+        ui.leak_detection_enabled = next.leak_detection_enabled;
+        ui.cpu_alert_threshold = next.cpu_alert_threshold;
+        ui.mem_alert_threshold = next.mem_alert_threshold;
+        ui.fullscreen_throttle_sampling = next.fullscreen_throttle_sampling;
+        ui.fullscreen_silence_alerts = next.fullscreen_silence_alerts;
+        ui.hover_pause_sort = next.hover_pause_sort;
+        ui.close_behavior = next.close_behavior;
+        ui.esc_closes_window = next.esc_closes_window;
+        ui.always_on_top = next.always_on_top;
+        ui.trim_on_tray_hide = next.trim_on_tray_hide;
+        ui.set_render_preference(if next.hardware_acceleration {
+            velt_ui::painter::RenderPreference::Auto
+        } else {
+            velt_ui::painter::RenderPreference::Software
+        });
+        ui.auto_check_update = next.auto_check_update;
+        ui.auto_update = next.auto_update;
+        ui.default_tab = next.default_tab;
+        ui.tray_icon_style = next.tray_icon_style;
+        ui.floating_pill_enabled = next.floating_pill_enabled;
+        ui.floating_pill_metrics = next.floating_pill_metrics;
+        ui.floating_pill_style = next.floating_pill_style;
+        ui.floating_pill_surface = next.floating_pill_surface;
+        ui.floating_pill_opacity = next.floating_pill_opacity;
+        ui.floating_pill_show_bars = next.floating_pill_show_bars;
+        ui.floating_pill_dblclick = next.floating_pill_dblclick;
+        ui.floating_pill_locked = next.floating_pill_locked;
+        ui.floating_pill_snap_edge = next.floating_pill_snap_edge;
+        ui.floating_pill_auto_hide_fullscreen = next.floating_pill_auto_hide_fullscreen;
+        ui.pill_click_through = next.pill_click_through;
+        ui.taskbar_display_enabled = next.taskbar_display_enabled;
+        ui.taskbar_display_metrics = next.taskbar_display_metrics;
+        ui.taskbar_layout_mode = next.taskbar_layout_mode;
+        ui.taskbar_display_side = match next.taskbar_display_side {
+            TaskbarDockSide::Left => 0,
+            TaskbarDockSide::Center => 1,
+            TaskbarDockSide::Right => 2,
+        };
+        ui.taskbar_show_tray_preview = next.taskbar_show_tray_preview;
+        ui.taskbar_display_auto_hide_fullscreen = next.taskbar_display_auto_hide_fullscreen;
+        ui.toggle_window_hotkey = next.toggle_window_hotkey;
+        ui.toggle_pill_hotkey = next.toggle_pill_hotkey;
+        ui.memory_clean_hotkey = next.memory_clean_hotkey;
+        ui.hunter_hotkey = next.hunter_hotkey;
+        ui.sync_anomaly_notifications(&app.state.leak_detector);
+        ui.show_toast(toast_msg);
+    }
+}
+
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
     match *action {
         UiAction::FocusCustomAccentInput => {}
@@ -270,6 +361,24 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::ClearMemoryHotkey => app.configure_memory_hotkey(hwnd, None, true),
+        UiAction::RecordGlobalHotkey(slot) => {
+            if let Some(ui) = &mut app.ui {
+                ui.begin_hotkey_recording_slot(slot);
+            }
+        }
+        UiAction::ClearGlobalHotkey(slot) => {
+            if slot == 2 {
+                app.configure_memory_hotkey(hwnd, None, true);
+            } else {
+                app.configure_global_hotkey(hwnd, slot, None, true);
+            }
+        }
+        UiAction::FocusSettingsSearch => {}
+        UiAction::ClearSettingsSearch => {
+            if let Some(ui) = &mut app.ui {
+                ui.settings_search.clear();
+            }
+        }
         UiAction::ToggleEscClosesWindow => {
             let mut st = app.pill_shared.borrow_mut();
             st.settings.esc_closes_window = !st.settings.esc_closes_window;
@@ -486,13 +595,41 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::SetFloatingPillStyle(style) => {
             {
                 let mut st = app.pill_shared.borrow_mut();
-                st.settings.floating_pill_style = style;
+                st.settings.floating_pill_style = style.min(3);
                 st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
-                ui.floating_pill_style = style;
+                ui.floating_pill_style = style.min(3);
             }
             sync_floating_pill_layout(&app.pill_shared);
+        }
+        UiAction::SetFloatingPillSurface(surface) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.floating_pill_surface = surface;
+                st.save_settings();
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.floating_pill_surface = surface;
+            }
+            if let Some(p) = app.pill_shared.borrow().pill_hwnd {
+                invalidate(p);
+            }
+        }
+        UiAction::SetFloatingPillDblClick(action_cfg) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.floating_pill_dblclick = action_cfg;
+                st.save_settings();
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.floating_pill_dblclick = action_cfg;
+            }
+        }
+        UiAction::SetPillPreviewDark(dark) => {
+            if let Some(ui) = &mut app.ui {
+                ui.pill_preview_dark = dark;
+            }
         }
         UiAction::SetFloatingPillOpacity(op) => {
             {
@@ -584,11 +721,34 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             sync_taskbar_display_layout(&app.pill_shared);
         }
+        UiAction::SetTaskbarLayoutMode(layout_mode) => {
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.taskbar_layout_mode = layout_mode;
+                st.save_settings();
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.taskbar_layout_mode = layout_mode;
+            }
+            sync_taskbar_display_layout(&app.pill_shared);
+        }
+        UiAction::ToggleTaskbarShowTrayPreview => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.taskbar_show_tray_preview = !st.settings.taskbar_show_tray_preview;
+                st.save_settings();
+                st.settings.taskbar_show_tray_preview
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.taskbar_show_tray_preview = next;
+            }
+            sync_taskbar_display_layout(&app.pill_shared);
+        }
         UiAction::SetTaskbarDisplaySide(side) => {
-            let next_side = if side == 1 {
-                TaskbarDockSide::Right
-            } else {
-                TaskbarDockSide::Left
+            let next_side = match side {
+                1 => TaskbarDockSide::Center,
+                2 => TaskbarDockSide::Right,
+                _ => TaskbarDockSide::Left,
             };
             {
                 let mut st = app.pill_shared.borrow_mut();
@@ -596,11 +756,15 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
-                ui.taskbar_display_side = u8::from(next_side == TaskbarDockSide::Right);
-                ui.show_toast(if next_side == TaskbarDockSide::Left {
-                    "已设为优先靠左，空间不足时自动避让"
-                } else {
-                    "已设为优先靠右，空间不足时自动避让"
+                ui.taskbar_display_side = match next_side {
+                    TaskbarDockSide::Left => 0,
+                    TaskbarDockSide::Center => 1,
+                    TaskbarDockSide::Right => 2,
+                };
+                ui.show_toast(match next_side {
+                    TaskbarDockSide::Left => "已设为优先靠左，空间不足时自动避让",
+                    TaskbarDockSide::Center => "已设为优先居中，空间不足时自动避让",
+                    TaskbarDockSide::Right => "已设为优先靠右，空间不足时自动避让",
                 });
             }
             sync_taskbar_display_layout(&app.pill_shared);
@@ -625,6 +789,173 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::ToggleLaunchAtStartup | UiAction::ToggleElevatedAutostart => {
             change_autostart(app, matches!(action, UiAction::ToggleElevatedAutostart));
+        }
+        UiAction::SetAutostartStrategy(strategy) => {
+            let normal_on = is_run_at_startup().unwrap_or(false);
+            let high_on = matches!(query_elevated_startup(), Ok(TaskStatus::Enabled));
+            match strategy {
+                0 => {
+                    if normal_on {
+                        change_autostart(app, false);
+                    }
+                    if high_on {
+                        change_autostart(app, true);
+                    }
+                    if !normal_on && !high_on {
+                        app.refresh_autostart_settings();
+                    }
+                }
+                1 if !normal_on => change_autostart(app, false),
+                2 if !high_on => change_autostart(app, true),
+                _ => {}
+            }
+        }
+        UiAction::ApplyMonitorPreset(preset) => {
+            let (ms, cpu_th, mem_th, leak, fs_hide, fs_throttle, fs_silence, label) = match preset {
+                1 => (
+                    500u64,
+                    70u8,
+                    75u8,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "开发者深度监控",
+                ),
+                2 => (2000u64, 95u8, 90u8, false, true, true, true, "游戏免打扰"),
+                _ => (1000u64, 85u8, 85u8, true, true, true, true, "平衡办公"),
+            };
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.sample_interval_ms = ms;
+                st.settings.cpu_alert_threshold = cpu_th;
+                st.settings.mem_alert_threshold = mem_th;
+                st.settings.leak_detection_enabled = leak;
+                st.settings.floating_pill_auto_hide_fullscreen = fs_hide;
+                st.settings.fullscreen_throttle_sampling = fs_throttle;
+                st.settings.fullscreen_silence_alerts = fs_silence;
+                st.save_settings();
+            }
+            app.state.leak_detector.set_enabled(leak);
+            app.restart_collector(ms);
+            sync_floating_pill_layout(&app.pill_shared);
+            if let Some(ui) = &mut app.ui {
+                ui.sample_interval_ms = ms;
+                ui.cpu_alert_threshold = cpu_th;
+                ui.mem_alert_threshold = mem_th;
+                ui.leak_detection_enabled = leak;
+                ui.floating_pill_auto_hide_fullscreen = fs_hide;
+                ui.fullscreen_throttle_sampling = fs_throttle;
+                ui.fullscreen_silence_alerts = fs_silence;
+                ui.sync_anomaly_notifications(&app.state.leak_detector);
+                ui.show_toast(super::concat_str("已应用场景方案: ", label, ""));
+            }
+        }
+        UiAction::SetCpuAlertThreshold(pct) => {
+            let clamped = pct.clamp(50, 99);
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.cpu_alert_threshold = clamped;
+                st.save_settings();
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.cpu_alert_threshold = clamped;
+            }
+        }
+        UiAction::SetMemAlertThreshold(pct) => {
+            let clamped = pct.clamp(50, 99);
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.mem_alert_threshold = clamped;
+                st.save_settings();
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.mem_alert_threshold = clamped;
+            }
+        }
+        UiAction::ToggleFullscreenThrottleSampling => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.fullscreen_throttle_sampling =
+                    !st.settings.fullscreen_throttle_sampling;
+                st.save_settings();
+                st.settings.fullscreen_throttle_sampling
+            };
+            if !next && app.fullscreen_throttled {
+                app.fullscreen_throttled = false;
+                let base_ms = app.pill_shared.borrow().settings.sample_interval_ms;
+                app.restart_collector(base_ms);
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.fullscreen_throttle_sampling = next;
+            }
+        }
+        UiAction::ToggleFullscreenSilenceAlerts => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.fullscreen_silence_alerts = !st.settings.fullscreen_silence_alerts;
+                st.save_settings();
+                st.settings.fullscreen_silence_alerts
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.fullscreen_silence_alerts = next;
+            }
+        }
+        UiAction::SetUpdateStrategy(strategy) => {
+            let (auto_check, auto_upd) = match strategy {
+                1 => (true, true),
+                2 => (false, false),
+                _ => (true, false),
+            };
+            {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.auto_check_update = auto_check;
+                st.settings.auto_update = auto_upd;
+                st.save_settings();
+            }
+            if let Some(ui) = &mut app.ui {
+                ui.auto_check_update = auto_check;
+                ui.auto_update = auto_upd;
+            }
+        }
+        UiAction::ExportSettingsJson => {
+            if let Some(path) = pick_save_json_dialog(hwnd, "velt-settings.json") {
+                let json = serialize_settings_json(&app.pill_shared.borrow().settings);
+                let msg = match std::fs::write(&path, json) {
+                    Ok(()) => "配置已导出为 JSON 文件",
+                    Err(_) => "导出配置文件失败，请检查目标路径权限",
+                };
+                if let Some(ui) = &mut app.ui {
+                    ui.show_toast(msg);
+                }
+            }
+        }
+        UiAction::ImportSettingsJson => {
+            if let Some(path) = pick_open_json_dialog(hwnd) {
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        if let Some(imported) = parse_settings_json(&text) {
+                            apply_full_settings(app, hwnd, imported, "已导入配置文件并生效");
+                        } else if let Some(ui) = &mut app.ui {
+                            ui.show_toast("配置文件格式无效");
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(ui) = &mut app.ui {
+                            ui.show_toast("读取配置文件失败");
+                        }
+                    }
+                }
+            }
+        }
+        UiAction::ResetSettingsDefault => {
+            let defaults = VeltSettings::default();
+            apply_full_settings(
+                app,
+                hwnd,
+                defaults,
+                "已恢复出厂默认设置（已保留看门狗规则）",
+            );
         }
         UiAction::RepairElevatedAutostartAccess => {
             let result = (|| -> Result<&'static str, String> {

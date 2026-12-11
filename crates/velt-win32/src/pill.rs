@@ -379,6 +379,7 @@ pub fn resize_pill_window(hwnd: HWND, width: i32, height: i32) {
 pub enum TaskbarDockSide {
     #[default]
     Left,
+    Center,
     Right,
 }
 
@@ -550,6 +551,7 @@ fn select_taskbar_slot(
     let fits = |slot: &Range<i32>| slot.end - slot.start >= required;
     match side {
         TaskbarDockSide::Left => slots.find(fits),
+        TaskbarDockSide::Center => slots.filter(fits).max_by_key(|s| s.end - s.start),
         TaskbarDockSide::Right => slots.rfind(fits),
     }
 }
@@ -557,6 +559,7 @@ fn select_taskbar_slot(
 fn align_in_slot(slot: &Range<i32>, width: i32, side: TaskbarDockSide) -> i32 {
     match side {
         TaskbarDockSide::Left => slot.start,
+        TaskbarDockSide::Center => slot.start + ((slot.end - slot.start - width) / 2).max(0),
         TaskbarDockSide::Right => slot.end - width,
     }
 }
@@ -942,7 +945,7 @@ pub fn compute_taskbar_dock_rect(
     match compute_taskbar_dock_plan(pill_w, pill_h, None, preferred_side)? {
         TaskbarDockLayout::Single { rect } => Some(rect),
         TaskbarDockLayout::Split { left, right } => match preferred_side {
-            TaskbarDockSide::Left => Some(left),
+            TaskbarDockSide::Left | TaskbarDockSide::Center => Some(left),
             TaskbarDockSide::Right => Some(right),
         },
     }
@@ -1459,6 +1462,7 @@ mod tests {
                 let expected_x = match side {
                     TaskbarDockSide::Left => scale(-840) + TASKBAR_GAP,
                     TaskbarDockSide::Right => notify.left - TASKBAR_GAP - scale(320),
+                    TaskbarDockSide::Center => unreachable!(),
                 };
                 assert_eq!(rect.0, expected_x);
             }
@@ -1789,6 +1793,7 @@ mod tests {
                         match side {
                             TaskbarDockSide::Left => x(160) + TASKBAR_GAP,
                             TaskbarDockSide::Right => x(2062) - TASKBAR_GAP - scale(320),
+                            TaskbarDockSide::Center => unreachable!(),
                         }
                     );
                     assert_dock_clear(&geom, plan);
@@ -1852,6 +1857,7 @@ mod tests {
                                     assert!(px >= x(icons_right) + TASKBAR_GAP);
                                     assert_eq!(px + width, x(1850) - TASKBAR_GAP);
                                 }
+                                TaskbarDockSide::Center => unreachable!(),
                             }
                             assert_dock_clear(&geom, plan);
                         }
@@ -1931,6 +1937,7 @@ mod tests {
                     rect: match side {
                         TaskbarDockSide::Left => (88, 1037, 164, 38),
                         TaskbarDockSide::Right => (1008, 1037, 234, 38),
+                        TaskbarDockSide::Center => unreachable!(),
                     }
                 }
             );

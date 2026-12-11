@@ -355,6 +355,25 @@ pub enum UiAction {
     ToggleEscClosesWindow,
     RecordMemoryHotkey,
     ClearMemoryHotkey,
+    RecordGlobalHotkey(u8),
+    ClearGlobalHotkey(u8),
+    FocusSettingsSearch,
+    ClearSettingsSearch,
+    SetFloatingPillSurface(velt_core::PillSurface),
+    SetFloatingPillDblClick(velt_core::PillDoubleClickAction),
+    SetPillPreviewDark(bool),
+    SetTaskbarLayoutMode(velt_core::TaskbarLayoutMode),
+    ToggleTaskbarShowTrayPreview,
+    ApplyMonitorPreset(u8),
+    SetCpuAlertThreshold(u8),
+    SetMemAlertThreshold(u8),
+    ToggleFullscreenThrottleSampling,
+    ToggleFullscreenSilenceAlerts,
+    SetAutostartStrategy(u8),
+    ExportSettingsJson,
+    ImportSettingsJson,
+    ResetSettingsDefault,
+    SetUpdateStrategy(u8),
     CloseModalCancel,
     CloseModalToggleRemember,
     CloseModalMinimizeToTray,
@@ -852,22 +871,36 @@ pub struct VeltUi {
     pub is_elevated: bool,
     pub close_behavior: CloseBehavior,
     pub esc_closes_window: bool,
+    pub toggle_window_hotkey: Option<velt_core::HotkeyConfig>,
+    pub toggle_pill_hotkey: Option<velt_core::HotkeyConfig>,
     pub memory_clean_hotkey: Option<velt_core::HotkeyConfig>,
+    pub hunter_hotkey: Option<velt_core::HotkeyConfig>,
     pub hotkey_recording: bool,
+    pub hotkey_recording_slot: Option<u8>,
     pub hotkey_error: Option<&'static str>,
+    pub settings_search: String,
+    pub pill_preview_dark: bool,
     pub floating_pill_enabled: bool,
     pub floating_pill_metrics: velt_core::MonitorMetrics,
     pub floating_pill_style: u8,
+    pub floating_pill_surface: velt_core::PillSurface,
     pub floating_pill_opacity: u8,
     pub floating_pill_show_bars: bool,
+    pub floating_pill_dblclick: velt_core::PillDoubleClickAction,
     pub floating_pill_locked: bool,
     pub floating_pill_snap_edge: bool,
     pub floating_pill_auto_hide_fullscreen: bool,
     pub pill_click_through: bool,
     pub taskbar_display_enabled: bool,
     pub taskbar_display_metrics: velt_core::MonitorMetrics,
+    pub taskbar_layout_mode: velt_core::TaskbarLayoutMode,
     pub taskbar_display_side: u8,
+    pub taskbar_show_tray_preview: bool,
     pub taskbar_display_auto_hide_fullscreen: bool,
+    pub cpu_alert_threshold: u8,
+    pub mem_alert_threshold: u8,
+    pub fullscreen_throttle_sampling: bool,
+    pub fullscreen_silence_alerts: bool,
     pub launch_at_startup: AutostartState,
     pub elevated_autostart: AutostartState,
     pub always_on_top: bool,
@@ -1233,22 +1266,36 @@ impl VeltUi {
             is_elevated: false,
             close_behavior: CloseBehavior::Ask,
             esc_closes_window: true,
+            toggle_window_hotkey: None,
+            toggle_pill_hotkey: None,
             memory_clean_hotkey: None,
+            hunter_hotkey: None,
             hotkey_recording: false,
+            hotkey_recording_slot: None,
             hotkey_error: None,
+            settings_search: String::new(),
+            pill_preview_dark: false,
             floating_pill_enabled: false,
             floating_pill_metrics: velt_core::MonitorMetrics::DEFAULT_FLOATING,
             floating_pill_style: 0,
+            floating_pill_surface: velt_core::PillSurface::FollowTheme,
             floating_pill_opacity: 100,
             floating_pill_show_bars: true,
+            floating_pill_dblclick: velt_core::PillDoubleClickAction::OpenMain,
             floating_pill_locked: false,
             floating_pill_snap_edge: true,
             floating_pill_auto_hide_fullscreen: true,
             pill_click_through: false,
             taskbar_display_enabled: false,
             taskbar_display_metrics: velt_core::MonitorMetrics::DEFAULT_TASKBAR,
+            taskbar_layout_mode: velt_core::TaskbarLayoutMode::CompactSingle,
             taskbar_display_side: 0,
+            taskbar_show_tray_preview: true,
             taskbar_display_auto_hide_fullscreen: true,
+            cpu_alert_threshold: 85,
+            mem_alert_threshold: 85,
+            fullscreen_throttle_sampling: true,
+            fullscreen_silence_alerts: true,
             launch_at_startup: AutostartState::Unknown(String::new()),
             elevated_autostart: AutostartState::Unknown(String::new()),
             always_on_top: false,
@@ -1504,8 +1551,13 @@ impl VeltUi {
     }
 
     pub fn begin_hotkey_recording(&mut self) {
+        self.begin_hotkey_recording_slot(2);
+    }
+
+    pub fn begin_hotkey_recording_slot(&mut self, slot: u8) {
         self.clear_text_focus();
         self.hotkey_recording = true;
+        self.hotkey_recording_slot = Some(slot.min(3));
         self.hotkey_error = None;
     }
 
@@ -1516,6 +1568,7 @@ impl VeltUi {
         }
         if vk == 0x1B {
             self.hotkey_recording = false;
+            self.hotkey_recording_slot = None;
             self.hotkey_error = None;
             return None;
         }
@@ -2252,6 +2305,7 @@ impl VeltUi {
                 FocusedInput::RuleInput => self.rule_input.is_empty(),
                 FocusedInput::RuleMemory => self.rule_memory_input.is_empty(),
                 FocusedInput::CustomAccent => self.custom_accent_input.is_empty(),
+                FocusedInput::SettingsSearch => self.settings_search.is_empty(),
                 FocusedInput::HunterFile => self.hunter_file_input.is_empty(),
                 FocusedInput::HunterPort => self.hunter_port_input.is_empty(),
                 FocusedInput::Search => search_query.is_empty(),
@@ -2282,6 +2336,11 @@ impl VeltUi {
                 }
                 FocusedInput::CustomAccent => {
                     self.custom_accent_input.clear();
+                    true
+                }
+                FocusedInput::SettingsSearch => {
+                    self.settings_search.clear();
+                    self.reset_scroll();
                     true
                 }
                 FocusedInput::HunterFile => {
@@ -2349,6 +2408,11 @@ impl VeltUi {
                 }
                 FocusedInput::CustomAccent => {
                     self.custom_accent_input.pop();
+                    true
+                }
+                FocusedInput::SettingsSearch => {
+                    self.settings_search.pop();
+                    self.reset_scroll();
                     true
                 }
                 FocusedInput::HunterFile => {
@@ -2472,6 +2536,15 @@ impl VeltUi {
                     );
                     true
                 }
+                FocusedInput::SettingsSearch => {
+                    if self.text_selected_all {
+                        self.settings_search.clear();
+                        self.text_selected_all = false;
+                    }
+                    self.settings_search.push_str(text);
+                    self.reset_scroll();
+                    true
+                }
                 FocusedInput::HunterFile => {
                     if self.text_selected_all {
                         self.hunter_file_input.clear();
@@ -2545,6 +2618,15 @@ impl VeltUi {
                     &mut self.text_selected_all,
                     ch,
                 ),
+                FocusedInput::SettingsSearch => {
+                    if self.text_selected_all {
+                        self.settings_search.clear();
+                        self.text_selected_all = false;
+                    }
+                    self.settings_search.push(ch);
+                    self.reset_scroll();
+                    true
+                }
                 FocusedInput::HunterFile => {
                     if self.text_selected_all {
                         self.hunter_file_input.clear();

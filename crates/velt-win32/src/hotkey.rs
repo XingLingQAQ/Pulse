@@ -7,21 +7,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 
-pub(crate) const MEMORY_CLEAN_HOTKEY_ID: i32 = 0x564D;
+pub const TOGGLE_WINDOW_HOTKEY_ID: i32 = 0x564B;
+pub const TOGGLE_PILL_HOTKEY_ID: i32 = 0x564C;
+pub const MEMORY_CLEAN_HOTKEY_ID: i32 = 0x564D;
+pub const HUNTER_HOTKEY_ID: i32 = 0x564E;
 
-/// Replaces or disables this window's shortcut. A failed replacement leaves it disabled.
+/// Replaces or disables a registered global shortcut on this window.
 #[inline(never)]
-pub fn set_memory_clean_hotkey(
+pub fn set_global_hotkey(
     hwnd: HWND,
+    id: i32,
     hotkey: Option<HotkeyConfig>,
 ) -> Result<(), &'static str> {
-    // SAFETY: hwnd belongs to the calling UI thread; this ID is reserved for memory cleanup.
+    // SAFETY: hwnd belongs to the calling UI thread; id is one of our reserved hotkey slots.
     unsafe {
-        let _ = UnregisterHotKey(Some(hwnd), MEMORY_CLEAN_HOTKEY_ID);
+        let _ = UnregisterHotKey(Some(hwnd), id);
         if let Some(hotkey) = hotkey {
             RegisterHotKey(
                 Some(hwnd),
-                MEMORY_CLEAN_HOTKEY_ID,
+                id,
                 HOT_KEY_MODIFIERS(hotkey.modifiers() as u32) | MOD_NOREPEAT,
                 hotkey.key() as u32,
             )
@@ -35,6 +39,15 @@ pub fn set_memory_clean_hotkey(
         }
     }
     Ok(())
+}
+
+/// Replaces or disables this window's memory-clean shortcut. A failed replacement leaves it disabled.
+#[inline(never)]
+pub fn set_memory_clean_hotkey(
+    hwnd: HWND,
+    hotkey: Option<HotkeyConfig>,
+) -> Result<(), &'static str> {
+    set_global_hotkey(hwnd, MEMORY_CLEAN_HOTKEY_ID, hotkey)
 }
 
 pub(crate) fn key_modifiers() -> u8 {

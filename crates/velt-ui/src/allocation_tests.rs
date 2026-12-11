@@ -1072,15 +1072,23 @@ fn pill_styles_and_constrained_dpi_viewports_have_zero_allocation_steady_frames(
     let metrics = PillMetrics {
         cpu_pct: 25.0,
         mem_pct: 42.0,
+        mem_used_bytes: 14_170_000_000,
         rx_bps: 123456,
         tx_bps: 9876543,
         gpu_pct: Some(70.0),
+        npu_pct: Some(8.0),
         disk_pct: Some(14.0),
+        temp_celsius: Some(52),
         cpu_spark: [25.0; 16],
     };
     for dpi in [96, 144, 192] {
         let scale = dpi as f32 / 96.0;
-        for style in [PillStyle::Compact, PillStyle::Card, PillStyle::Micro] {
+        for style in [
+            PillStyle::Compact,
+            PillStyle::Card,
+            PillStyle::Micro,
+            PillStyle::Ring,
+        ] {
             for constrained in [false, true] {
                 let mut cfg = PillDisplayConfig {
                     style,

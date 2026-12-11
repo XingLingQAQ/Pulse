@@ -2,18 +2,21 @@
 
 use std::fmt;
 use velt_core::{
-    Fixed, METRIC_CPU, METRIC_DISK, METRIC_GPU, METRIC_MEM, METRIC_NET, MonitorMetrics,
+    Fixed, METRIC_CPU, METRIC_DISK, METRIC_GPU, METRIC_MEM, METRIC_NET, METRIC_NPU, METRIC_TEMP,
+    MonitorMetrics, PillSurface, TaskbarLayoutMode,
 };
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::painter::{FontStyle, Painter, Rect, RenderPreference, TextAlign};
-use crate::theme::{MetricKind, Theme};
+use crate::theme::{MetricKind, Theme, ThemeMode};
 
-pub const PILL_COMPACT_H: f32 = 38.0;
-pub const PILL_CARD_H: f32 = 104.0;
-pub const PILL_MICRO_H: f32 = 26.0;
+pub const PILL_COMPACT_H: f32 = 42.0;
+pub const PILL_CARD_H: f32 = 128.0;
+pub const PILL_MICRO_H: f32 = 28.0;
+pub const PILL_RING_W: f32 = 192.0;
+pub const PILL_RING_H: f32 = 148.0;
 pub const TASKBAR_BAND_H: f32 = 36.0;
 
 const TASKBAR_PAIR_COL_W: f32 = 64.0;
@@ -47,6 +50,7 @@ pub enum PillStyle {
     Compact = 0,
     Card = 1,
     Micro = 2,
+    Ring = 3,
 }
 
 impl PillStyle {
@@ -54,15 +58,17 @@ impl PillStyle {
         match v {
             1 => Self::Card,
             2 => Self::Micro,
+            3 => Self::Ring,
             _ => Self::Compact,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Compact => "紧凑胶囊",
-            Self::Card => "双行卡片",
-            Self::Micro => "微标条",
+            Self::Compact => "灵动胶囊",
+            Self::Card => "精工面板",
+            Self::Micro => "极简微条",
+            Self::Ring => "环形仪表",
         }
     }
 }
@@ -70,6 +76,7 @@ impl PillStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PillDisplayConfig {
     pub style: PillStyle,
+    pub surface: PillSurface,
     pub byte_unit: velt_core::ByteUnit,
     pub metrics: MonitorMetrics,
     pub show_bars: bool,
@@ -79,6 +86,7 @@ impl Default for PillDisplayConfig {
     fn default() -> Self {
         Self {
             style: PillStyle::Compact,
+            surface: PillSurface::FollowTheme,
             byte_unit: velt_core::ByteUnit::Legacy,
             metrics: MonitorMetrics::DEFAULT_FLOATING,
             show_bars: true,
@@ -90,6 +98,8 @@ impl Default for PillDisplayConfig {
 pub struct TaskbarDisplayConfig {
     pub byte_unit: velt_core::ByteUnit,
     pub metrics: MonitorMetrics,
+    pub layout_mode: TaskbarLayoutMode,
+    pub show_tray_preview: bool,
     pub vertical: bool,
     pub dark_taskbar: bool,
 }
@@ -99,6 +109,8 @@ impl Default for TaskbarDisplayConfig {
         Self {
             byte_unit: velt_core::ByteUnit::Legacy,
             metrics: MonitorMetrics::DEFAULT_TASKBAR,
+            layout_mode: TaskbarLayoutMode::DualRow,
+            show_tray_preview: false,
             vertical: false,
             dark_taskbar: true,
         }
@@ -207,16 +219,20 @@ pub fn pill_dimensions(
 ) -> (f32, f32) {
     let show_gpu = cfg.metrics.has(METRIC_GPU) && has_gpu_sample;
     let show_disk = cfg.metrics.has(METRIC_DISK) && has_disk_sample;
+    let show_npu = cfg.metrics.has(METRIC_NPU);
+    let show_temp = cfg.metrics.has(METRIC_TEMP);
     match cfg.style {
         PillStyle::Compact => {
-            let mut w = 24.0;
+            let mut w = 68.0; // left grip + velt bars + right clean icon button
             let mut segs = 0;
             for (on, seg_w) in [
-                (cfg.metrics.has(METRIC_CPU), 64.0),
-                (cfg.metrics.has(METRIC_MEM), 64.0),
-                (cfg.metrics.has(METRIC_NET), 108.0),
-                (show_gpu, 62.0),
-                (show_disk, 62.0),
+                (cfg.metrics.has(METRIC_CPU), 66.0),
+                (cfg.metrics.has(METRIC_MEM), 66.0),
+                (cfg.metrics.has(METRIC_NET), 78.0),
+                (show_gpu, 44.0),
+                (show_npu, 44.0),
+                (show_disk, 52.0),
+                (show_temp, 42.0),
             ] {
                 if on {
                     w += seg_w;
@@ -226,20 +242,22 @@ pub fn pill_dimensions(
             if segs == 0 {
                 w += 72.0;
             } else {
-                w += (segs - 1) as f32 * 12.0;
+                w += (segs - 1) as f32 * 10.0;
             }
-            (w.max(120.0), PILL_COMPACT_H)
+            (w.max(140.0), PILL_COMPACT_H)
         }
-        PillStyle::Card => (276.0, PILL_CARD_H),
+        PillStyle::Card => (296.0, PILL_CARD_H),
         PillStyle::Micro => {
-            let mut w = 22.0;
+            let mut w = 26.0;
             let mut segs = 0;
             for (on, seg_w) in [
                 (cfg.metrics.has(METRIC_CPU), 46.0),
                 (cfg.metrics.has(METRIC_MEM), 46.0),
-                (cfg.metrics.has(METRIC_NET), 96.0),
+                (cfg.metrics.has(METRIC_NET), 104.0),
                 (show_gpu, 46.0),
+                (show_npu, 46.0),
                 (show_disk, 46.0),
+                (show_temp, 38.0),
             ] {
                 if on {
                     w += seg_w;
@@ -251,8 +269,9 @@ pub fn pill_dimensions(
             } else {
                 w += (segs - 1) as f32 * 10.0;
             }
-            (w.max(96.0), PILL_MICRO_H)
+            (w.max(108.0), PILL_MICRO_H)
         }
+        PillStyle::Ring => (PILL_RING_W, PILL_RING_H),
     }
 }
 
@@ -264,11 +283,719 @@ pub fn status_dot_color(theme: &Theme, cpu_pct: f32, mem_pct: f32) -> D2D1_COLOR
 pub struct PillMetrics {
     pub cpu_pct: f32,
     pub mem_pct: f32,
+    pub mem_used_bytes: u64,
     pub rx_bps: u64,
     pub tx_bps: u64,
     pub gpu_pct: Option<f32>,
+    pub npu_pct: Option<f32>,
     pub disk_pct: Option<f32>,
+    pub temp_celsius: Option<u32>,
     pub cpu_spark: [f32; 16],
+}
+
+fn resolve_pill_theme(base: &Theme, surface: PillSurface) -> Theme {
+    match surface {
+        PillSurface::FollowTheme => *base,
+        PillSurface::Frosted => {
+            let mut t = *base;
+            if t.mode == ThemeMode::Light {
+                t.panel = D2D1_COLOR_F {
+                    r: 0.985,
+                    g: 0.988,
+                    b: 0.992,
+                    a: 0.94,
+                };
+                t.subtle = D2D1_COLOR_F {
+                    r: 0.945,
+                    g: 0.953,
+                    b: 0.965,
+                    a: 0.90,
+                };
+            } else {
+                t.panel = D2D1_COLOR_F {
+                    r: 0.14,
+                    g: 0.145,
+                    b: 0.16,
+                    a: 0.92,
+                };
+            }
+            t
+        }
+        PillSurface::CarbonDark => {
+            Theme::with_custom_accent(ThemeMode::Dark, base.accent_color, base.custom_accent_hex)
+        }
+    }
+}
+
+fn draw_velt_four_bars(painter: &Painter, x: f32, cy: f32, color: &D2D1_COLOR_F) {
+    let heights = [4.0, 9.0, 6.0, 3.0];
+    for (i, h) in heights.into_iter().enumerate() {
+        painter.fill_rounded_rect(
+            Rect::new(x + i as f32 * 2.6, cy - h * 0.5, 1.8, h),
+            0.9,
+            color,
+        );
+    }
+}
+
+fn draw_grip_dots(painter: &Painter, x: f32, cy: f32, color: &D2D1_COLOR_F) {
+    for row in 0..3 {
+        for col in 0..2 {
+            painter.fill_circle(
+                x + col as f32 * 3.0,
+                cy - 3.0 + row as f32 * 3.0,
+                0.95,
+                color,
+            );
+        }
+    }
+}
+
+/// Renders any of the 4 floating widget styles into `rect` without heap allocation.
+/// Shared by both the real floating window and the live preview stage in Settings.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn draw_floating_pill_widget(
+    painter: &Painter,
+    base_theme: &Theme,
+    rect: Rect,
+    cfg: &PillDisplayConfig,
+    metrics: PillMetrics,
+    disp_cpu: f32,
+    disp_mem: f32,
+    text_buf: &mut String,
+    hover: Option<(f32, f32)>,
+    clean_btn_out: Option<&mut Option<Rect>>,
+) {
+    let t = resolve_pill_theme(base_theme, cfg.surface);
+    let cpu = disp_cpu.round().clamp(0.0, 100.0) as u8;
+    let mem = disp_mem.round().clamp(0.0, 100.0) as u8;
+    let w = rect.w;
+    let h = rect.h;
+    let ox = rect.x;
+    let oy = rect.y;
+    let radius = match cfg.style {
+        PillStyle::Compact => h * 0.5,
+        PillStyle::Card => 14.0,
+        PillStyle::Micro => 8.0,
+        PillStyle::Ring => 14.0,
+    };
+    let card = Rect::new(ox + 0.5, oy + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0));
+    painter.fill_rounded_rect(card, radius, &t.panel);
+    painter.stroke_rounded_rect(card, radius, 1.0, &t.border_strong);
+
+    let cpu_col = t.metric_color(MetricKind::Cpu);
+    let mem_col = t.metric_color(MetricKind::Memory);
+    let gpu_col = t.metric_color(MetricKind::Gpu);
+    let disk_col = t.metric_color(MetricKind::Disk);
+    let npu_col = t.metric_color(MetricKind::Npu);
+
+    match cfg.style {
+        PillStyle::Compact => {
+            draw_grip_dots(painter, ox + 11.0, oy + h * 0.5, &t.text_3);
+            let badge_r = Rect::new(ox + 19.0, oy + (h - 18.0) * 0.5, 18.0, 18.0);
+            painter.fill_rounded_rect(badge_r, 9.0, &t.subtle);
+            draw_velt_four_bars(painter, badge_r.x + 4.5, badge_r.y + 9.0, &t.text_1);
+
+            let mut x = ox + 43.0;
+            let mut first = true;
+            let draw_sep = |sx: f32| {
+                painter.draw_line(sx + 4.5, oy + 11.0, sx + 4.5, oy + h - 11.0, 1.0, &t.border);
+            };
+            if cfg.metrics.has(METRIC_CPU) {
+                let bw = 66.0;
+                painter.draw_text(
+                    "CPU",
+                    Rect::new(x, oy + 7.0, 26.0, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+                let pct = fmt_pill_pct(text_buf, "", cpu, false);
+                painter.draw_text(
+                    pct,
+                    Rect::new(x + 26.0, oy + 6.0, 40.0, 17.0),
+                    FontStyle::Mono,
+                    TextAlign::Right,
+                    &t.text_1,
+                );
+                if cfg.show_bars {
+                    crate::components::widgets::draw_progress_bar(
+                        painter,
+                        &t,
+                        Rect::new(x, oy + h - 10.0, bw, 3.0),
+                        disp_cpu,
+                        cpu_col,
+                        1.5,
+                        0.0,
+                    );
+                }
+                x += bw;
+                first = false;
+            }
+            if cfg.metrics.has(METRIC_MEM) {
+                if !first {
+                    draw_sep(x);
+                    x += 10.0;
+                }
+                let bw = 66.0;
+                painter.draw_text(
+                    "MEM",
+                    Rect::new(x, oy + 7.0, 28.0, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+                let pct = fmt_pill_pct(text_buf, "", mem, false);
+                painter.draw_text(
+                    pct,
+                    Rect::new(x + 28.0, oy + 6.0, 38.0, 17.0),
+                    FontStyle::Mono,
+                    TextAlign::Right,
+                    &t.text_1,
+                );
+                if cfg.show_bars {
+                    crate::components::widgets::draw_progress_bar(
+                        painter,
+                        &t,
+                        Rect::new(x, oy + h - 10.0, bw, 3.0),
+                        disp_mem,
+                        mem_col,
+                        1.5,
+                        0.0,
+                    );
+                }
+                x += bw;
+                first = false;
+            }
+            if cfg.metrics.has(METRIC_NET) {
+                if !first {
+                    draw_sep(x);
+                    x += 10.0;
+                }
+                let down = crate::format_text(
+                    text_buf,
+                    format_args!("↓ {}", PillRate(metrics.rx_bps, cfg.byte_unit)),
+                );
+                painter.draw_text(
+                    down,
+                    Rect::new(x, oy + 5.0, 78.0, 15.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    &t.text_2,
+                );
+                let up = crate::format_text(
+                    text_buf,
+                    format_args!("↑ {}", PillRate(metrics.tx_bps, cfg.byte_unit)),
+                );
+                painter.draw_text(
+                    up,
+                    Rect::new(x, oy + 20.0, 78.0, 15.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+                x += 78.0;
+                first = false;
+            }
+            if cfg.metrics.has(METRIC_GPU)
+                && let Some(g) = metrics.gpu_pct
+            {
+                if !first {
+                    draw_sep(x);
+                    x += 10.0;
+                }
+                painter.draw_text(
+                    "GPU",
+                    Rect::new(x, oy + 5.0, 44.0, 14.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+                let pct = fmt_pill_pct(text_buf, "", g.round().clamp(0.0, 100.0) as u8, false);
+                painter.draw_text(
+                    pct,
+                    Rect::new(x, oy + 19.0, 44.0, 16.0),
+                    FontStyle::Mono,
+                    TextAlign::Left,
+                    &gpu_col,
+                );
+                x += 44.0;
+                first = false;
+            }
+            if cfg.metrics.has(METRIC_NPU) {
+                if !first {
+                    draw_sep(x);
+                    x += 10.0;
+                }
+                painter.draw_text(
+                    "NPU",
+                    Rect::new(x, oy + 5.0, 44.0, 14.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+                let val = metrics.npu_pct.unwrap_or(0.0).round().clamp(0.0, 100.0) as u8;
+                let pct = fmt_pill_pct(text_buf, "", val, false);
+                painter.draw_text(
+                    pct,
+                    Rect::new(x, oy + 19.0, 44.0, 16.0),
+                    FontStyle::Mono,
+                    TextAlign::Left,
+                    &npu_col,
+                );
+                x += 44.0;
+                first = false;
+            }
+            if cfg.metrics.has(METRIC_DISK)
+                && let Some(d) = metrics.disk_pct
+            {
+                if !first {
+                    draw_sep(x);
+                    x += 10.0;
+                }
+                painter.draw_text(
+                    "DSK",
+                    Rect::new(x, oy + 5.0, 52.0, 14.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+                let pct = fmt_pill_pct(text_buf, "", d.round().clamp(0.0, 100.0) as u8, false);
+                painter.draw_text(
+                    pct,
+                    Rect::new(x, oy + 19.0, 52.0, 16.0),
+                    FontStyle::Mono,
+                    TextAlign::Left,
+                    &disk_col,
+                );
+                x += 52.0;
+                first = false;
+            }
+            if cfg.metrics.has(METRIC_TEMP) {
+                if !first {
+                    draw_sep(x);
+                    x += 10.0;
+                }
+                let temp = metrics.temp_celsius.unwrap_or(51);
+                let txt = crate::format_text(text_buf, format_args!("{temp}°"));
+                painter.draw_text(
+                    txt,
+                    Rect::new(x, oy, 40.0, h),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    &t.text_2,
+                );
+            }
+            let btn_r = Rect::new(ox + w - 28.0, oy + (h - 22.0) * 0.5, 22.0, 22.0);
+            if let Some(slot) = clean_btn_out {
+                *slot = Some(btn_r);
+            }
+            let btn_hover = hover.is_some_and(|(hx, hy)| btn_r.contains(hx, hy));
+            painter.fill_rounded_rect(btn_r, 11.0, &if btn_hover { t.accent } else { t.subtle });
+            painter.stroke_rounded_rect(btn_r, 11.0, 1.0, &t.border);
+            painter.draw_text(
+                "✦",
+                btn_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                &if btn_hover { t.accent_inv } else { t.text_2 },
+            );
+        }
+        PillStyle::Card => {
+            draw_grip_dots(painter, ox + 12.0, oy + 18.0, &t.text_3);
+            let badge_r = Rect::new(ox + 22.0, oy + 9.0, 18.0, 18.0);
+            painter.fill_rounded_rect(badge_r, 6.0, &t.subtle);
+            draw_velt_four_bars(painter, badge_r.x + 4.5, badge_r.y + 9.0, &t.text_1);
+            painter.draw_text(
+                "Velt",
+                Rect::new(ox + 45.0, oy + 9.0, 38.0, 18.0),
+                FontStyle::BodyMedium,
+                TextAlign::Left,
+                &t.text_1,
+            );
+            if cfg.metrics.has(METRIC_TEMP) || metrics.temp_celsius.is_some() {
+                let temp = metrics.temp_celsius.unwrap_or(52);
+                let txt = crate::format_text(text_buf, format_args!("· {temp}°C"));
+                painter.draw_text(
+                    txt,
+                    Rect::new(ox + 82.0, oy + 10.0, 56.0, 16.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+            }
+            let btn_r = Rect::new(ox + w - 76.0, oy + 8.0, 66.0, 22.0);
+            if let Some(slot) = clean_btn_out {
+                *slot = Some(btn_r);
+            }
+            let btn_hover = hover.is_some_and(|(hx, hy)| btn_r.contains(hx, hy));
+            painter.fill_rounded_rect(btn_r, 6.0, &if btn_hover { t.accent } else { t.surface });
+            if !btn_hover {
+                painter.stroke_rounded_rect(btn_r, 6.0, 1.0, &t.border_strong);
+            }
+            painter.draw_text(
+                "✦ 清理内存",
+                btn_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                &if btn_hover { t.accent_inv } else { t.text_1 },
+            );
+
+            let pod_y = oy + 36.0;
+            let pod_h = 58.0;
+            let pod_w = (w - 28.0) * 0.5;
+            let cpu_pod = Rect::new(ox + 10.0, pod_y, pod_w, pod_h);
+            let mem_pod = Rect::new(ox + 18.0 + pod_w, pod_y, pod_w, pod_h);
+            for pod in [cpu_pod, mem_pod] {
+                painter.fill_rounded_rect(pod, 9.0, &t.subtle);
+                painter.stroke_rounded_rect(pod, 9.0, 1.0, &t.border);
+            }
+            painter.draw_text(
+                "CPU",
+                Rect::new(cpu_pod.x + 10.0, cpu_pod.y + 7.0, 40.0, 15.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_3,
+            );
+            let cpu_txt = fmt_pill_pct(text_buf, "", cpu, false);
+            painter.draw_text(
+                cpu_txt,
+                Rect::new(cpu_pod.x + cpu_pod.w - 58.0, cpu_pod.y + 5.0, 48.0, 22.0),
+                FontStyle::BodyMedium,
+                TextAlign::Right,
+                &t.text_1,
+            );
+            if cfg.show_bars {
+                let spark_r = Rect::new(cpu_pod.x + 10.0, cpu_pod.y + 30.0, cpu_pod.w - 20.0, 20.0);
+                painter.draw_sparkline(spark_r, &metrics.cpu_spark, 100.0, 1.6, cpu_col);
+            }
+
+            painter.draw_text(
+                "内存",
+                Rect::new(mem_pod.x + 10.0, mem_pod.y + 7.0, 44.0, 15.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_3,
+            );
+            let mem_txt = fmt_pill_pct(text_buf, "", mem, false);
+            painter.draw_text(
+                mem_txt,
+                Rect::new(mem_pod.x + 10.0, mem_pod.y + 21.0, 56.0, 20.0),
+                FontStyle::BodyMedium,
+                TextAlign::Left,
+                &t.text_1,
+            );
+            text_buf.clear();
+            crate::write_mem_unit(text_buf, metrics.mem_used_bytes, cfg.byte_unit);
+            painter.draw_text(
+                text_buf,
+                Rect::new(mem_pod.x + 10.0, mem_pod.y + 40.0, 74.0, 14.0),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                &t.text_3,
+            );
+            painter.draw_ring_progress(
+                mem_pod.x + mem_pod.w - 22.0,
+                mem_pod.y + 30.0,
+                13.0,
+                2.8,
+                disp_mem,
+                t.track,
+                mem_col,
+            );
+
+            let foot_y = pod_y + pod_h + 8.0;
+            painter.draw_line(ox + 10.0, foot_y, ox + w - 10.0, foot_y, 1.0, &t.border);
+            if cfg.metrics.has(METRIC_NET) {
+                let net = crate::format_text(
+                    text_buf,
+                    format_args!(
+                        "↓ {}  ↑ {}",
+                        PillRate(metrics.rx_bps, cfg.byte_unit),
+                        PillRate(metrics.tx_bps, cfg.byte_unit)
+                    ),
+                );
+                painter.draw_text(
+                    net,
+                    Rect::new(ox + 10.0, foot_y + 5.0, 178.0, 18.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    &t.text_2,
+                );
+            }
+            if cfg.metrics.has(METRIC_GPU)
+                && let Some(g) = metrics.gpu_pct
+            {
+                let gpu = g.round().clamp(0.0, 100.0) as u8;
+                let lbl = fmt_pill_pct(text_buf, "GPU ", gpu, false);
+                painter.draw_text(
+                    lbl,
+                    Rect::new(ox + w - 82.0, foot_y + 5.0, 72.0, 18.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Right,
+                    &t.text_1,
+                );
+            }
+        }
+        PillStyle::Micro => {
+            draw_grip_dots(painter, ox + 9.0, oy + h * 0.5, &t.text_3);
+            let mut x = ox + 19.0;
+            let mut first = true;
+            let draw_sep = |sx: f32| {
+                painter.draw_line(sx + 4.5, oy + 7.0, sx + 4.5, oy + h - 7.0, 1.0, &t.border);
+            };
+            if cfg.metrics.has(METRIC_CPU) {
+                let lbl = fmt_pill_pct(text_buf, "C ", cpu, true);
+                painter.draw_text(
+                    lbl,
+                    Rect::new(x, oy, 46.0, h - 2.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    &t.text_1,
+                );
+                x += 46.0;
+                first = false;
+            }
+            if cfg.metrics.has(METRIC_MEM) {
+                if !first {
+                    draw_sep(x);
+                    x += 10.0;
+                }
+                let lbl = fmt_pill_pct(text_buf, "M ", mem, true);
+                painter.draw_text(
+                    lbl,
+                    Rect::new(x, oy, 46.0, h - 2.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    &t.text_1,
+                );
+                x += 46.0;
+                first = false;
+            }
+            if cfg.metrics.has(METRIC_NET) {
+                if !first {
+                    draw_sep(x);
+                    x += 10.0;
+                }
+                let net = crate::format_text(
+                    text_buf,
+                    format_args!(
+                        "↓{} ↑{}",
+                        PillRate(metrics.rx_bps, cfg.byte_unit),
+                        PillRate(metrics.tx_bps, cfg.byte_unit)
+                    ),
+                );
+                painter.draw_text(
+                    net,
+                    Rect::new(x, oy, 104.0, h - 2.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    &t.text_2,
+                );
+                x += 104.0;
+                first = false;
+            }
+            if cfg.metrics.has(METRIC_GPU)
+                && let Some(g) = metrics.gpu_pct
+            {
+                if !first {
+                    draw_sep(x);
+                    x += 10.0;
+                }
+                let lbl = fmt_pill_pct(text_buf, "G ", g.round().clamp(0.0, 100.0) as u8, true);
+                painter.draw_text(
+                    lbl,
+                    Rect::new(x, oy, 46.0, h - 2.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    &t.text_2,
+                );
+                x += 46.0;
+                first = false;
+            }
+            if cfg.metrics.has(METRIC_NPU) {
+                if !first {
+                    draw_sep(x);
+                    x += 10.0;
+                }
+                let val = metrics.npu_pct.unwrap_or(0.0).round().clamp(0.0, 100.0) as u8;
+                let lbl = fmt_pill_pct(text_buf, "N ", val, true);
+                painter.draw_text(
+                    lbl,
+                    Rect::new(x, oy, 46.0, h - 2.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    &t.text_2,
+                );
+                x += 46.0;
+                first = false;
+            }
+            if cfg.metrics.has(METRIC_DISK)
+                && let Some(d) = metrics.disk_pct
+            {
+                if !first {
+                    draw_sep(x);
+                    x += 10.0;
+                }
+                let lbl = fmt_pill_pct(text_buf, "D ", d.round().clamp(0.0, 100.0) as u8, true);
+                painter.draw_text(
+                    lbl,
+                    Rect::new(x, oy, 46.0, h - 2.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    &t.text_2,
+                );
+                x += 46.0;
+                first = false;
+            }
+            if cfg.metrics.has(METRIC_TEMP) {
+                if !first {
+                    draw_sep(x);
+                    x += 10.0;
+                }
+                let temp = metrics.temp_celsius.unwrap_or(53);
+                let txt = crate::format_text(text_buf, format_args!("{temp}°C"));
+                painter.draw_text(
+                    txt,
+                    Rect::new(x, oy, 38.0, h - 2.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Left,
+                    &t.text_2,
+                );
+            }
+            if cfg.show_bars {
+                let bar_w = (w - 12.0).max(4.0);
+                let cpu_w = (bar_w * (disp_cpu / 100.0)).max(2.0);
+                let mem_w = (bar_w * (disp_mem / 100.0)).min(bar_w - cpu_w).max(0.0);
+                painter.fill_rounded_rect(
+                    Rect::new(ox + 6.0, oy + h - 3.0, bar_w, 2.0),
+                    1.0,
+                    &t.track,
+                );
+                painter.fill_rounded_rect(
+                    Rect::new(ox + 6.0, oy + h - 3.0, cpu_w, 2.0),
+                    1.0,
+                    &cpu_col,
+                );
+                if mem_w > 1.0 {
+                    painter.fill_rounded_rect(
+                        Rect::new(ox + 6.0 + cpu_w, oy + h - 3.0, mem_w, 2.0),
+                        1.0,
+                        &t.text_2,
+                    );
+                }
+            }
+        }
+        PillStyle::Ring => {
+            draw_grip_dots(painter, ox + 12.0, oy + 17.0, &t.text_3);
+            painter.draw_text(
+                "Velt 仪表",
+                Rect::new(ox + 21.0, oy + 8.0, 74.0, 18.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_1,
+            );
+            let temp = metrics.temp_celsius.unwrap_or(53);
+            let t_txt = crate::format_text(text_buf, format_args!("{temp}°C"));
+            painter.draw_text(
+                t_txt,
+                Rect::new(ox + w - 64.0, oy + 9.0, 34.0, 16.0),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                &t.text_3,
+            );
+            let btn_r = Rect::new(ox + w - 26.0, oy + 8.0, 18.0, 18.0);
+            if let Some(slot) = clean_btn_out {
+                *slot = Some(btn_r);
+            }
+            let btn_hover = hover.is_some_and(|(hx, hy)| btn_r.contains(hx, hy));
+            painter.fill_rounded_rect(btn_r, 5.0, &if btn_hover { t.accent } else { t.subtle });
+            painter.stroke_rounded_rect(btn_r, 5.0, 1.0, &t.border);
+            painter.draw_text(
+                "✦",
+                btn_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                &if btn_hover { t.accent_inv } else { t.text_2 },
+            );
+
+            let left_cx = ox + w * 0.28;
+            let right_cx = ox + w * 0.72;
+            let cy = oy + 66.0;
+            painter.draw_arc_gauge(left_cx, cy, 24.0, 3.2, disp_cpu, t.track, cpu_col);
+            let cpu_txt = fmt_pill_pct(text_buf, "", cpu, false);
+            painter.draw_text(
+                cpu_txt,
+                Rect::new(left_cx - 24.0, cy - 12.0, 48.0, 18.0),
+                FontStyle::BodyMedium,
+                TextAlign::Center,
+                &t.text_1,
+            );
+            painter.draw_text(
+                "CPU",
+                Rect::new(left_cx - 20.0, cy + 5.0, 40.0, 14.0),
+                FontStyle::Small,
+                TextAlign::Center,
+                &t.text_3,
+            );
+            if let Some(g) = metrics.gpu_pct {
+                let g_txt =
+                    fmt_pill_pct(text_buf, "GPU ", g.round().clamp(0.0, 100.0) as u8, false);
+                painter.draw_text(
+                    g_txt,
+                    Rect::new(left_cx - 34.0, oy + 96.0, 68.0, 15.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Center,
+                    &t.text_3,
+                );
+            }
+
+            painter.draw_arc_gauge(right_cx, cy, 24.0, 3.2, disp_mem, t.track, mem_col);
+            let mem_txt = fmt_pill_pct(text_buf, "", mem, false);
+            painter.draw_text(
+                mem_txt,
+                Rect::new(right_cx - 24.0, cy - 12.0, 48.0, 18.0),
+                FontStyle::BodyMedium,
+                TextAlign::Center,
+                &t.text_1,
+            );
+            painter.draw_text(
+                "内存",
+                Rect::new(right_cx - 20.0, cy + 5.0, 40.0, 14.0),
+                FontStyle::Small,
+                TextAlign::Center,
+                &t.text_3,
+            );
+            text_buf.clear();
+            crate::write_mem_unit(text_buf, metrics.mem_used_bytes, cfg.byte_unit);
+            painter.draw_text(
+                text_buf,
+                Rect::new(right_cx - 38.0, oy + 96.0, 76.0, 15.0),
+                FontStyle::SmallMono,
+                TextAlign::Center,
+                &t.text_3,
+            );
+
+            let foot_y = oy + h - 28.0;
+            painter.draw_line(ox + 10.0, foot_y, ox + w - 10.0, foot_y, 1.0, &t.border);
+            let net = crate::format_text(
+                text_buf,
+                format_args!(
+                    "↓{} · ↑{}",
+                    PillRate(metrics.rx_bps, cfg.byte_unit),
+                    PillRate(metrics.tx_bps, cfg.byte_unit)
+                ),
+            );
+            painter.draw_text(
+                net,
+                Rect::new(ox + 10.0, foot_y + 5.0, w - 20.0, 18.0),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                &t.text_2,
+            );
+        }
+    }
 }
 
 pub struct FloatingPillView {
@@ -346,50 +1073,17 @@ impl FloatingPillView {
     }
 
     pub fn paint(&mut self, hwnd: HWND, cfg: &PillDisplayConfig, metrics: PillMetrics) {
-        let PillMetrics {
-            cpu_pct,
-            mem_pct,
-            rx_bps,
-            tx_bps,
-            gpu_pct,
-            disk_pct,
-            cpu_spark,
-        } = metrics;
-        let (disp_cpu, disp_mem, cpu, mem) = self.smooth_metrics(cpu_pct, mem_pct);
+        let (disp_cpu, disp_mem, cpu, mem) = self.smooth_metrics(metrics.cpu_pct, metrics.mem_pct);
         self.pulse_phase = (self.pulse_phase + 0.22) % std::f32::consts::TAU;
-        let t = self.theme;
+        let t = resolve_pill_theme(&self.theme, cfg.surface);
         if self.painter.begin(hwnd, t.panel).is_err() {
             return;
         }
-        let ideal = pill_dimensions(cfg, gpu_pct.is_some(), disk_pct.is_some());
+        let ideal = pill_dimensions(cfg, metrics.gpu_pct.is_some(), metrics.disk_pct.is_some());
         let (w, h) = self.painter.viewport_dip();
         self.width = w;
         self.height = h;
         self.clean_btn_rect = None;
-
-        let radius = match cfg.style {
-            PillStyle::Compact => h * 0.5,
-            PillStyle::Card => 13.0,
-            PillStyle::Micro => 7.0,
-        };
-        let r = Rect::new(0.5, 0.5, w - 1.0, h - 1.0);
-        self.painter.fill_rounded_rect(r, radius, &t.panel);
-        self.painter
-            .stroke_rounded_rect(r, radius, 1.0, &t.border_strong);
-
-        let dot_color = status_dot_color(&t, cpu_pct, mem_pct);
-        let pulse_wave = 0.5 + 0.5 * self.pulse_phase.sin();
-        let dot_halo = D2D1_COLOR_F {
-            r: dot_color.r,
-            g: dot_color.g,
-            b: dot_color.b,
-            a: 0.16 + 0.18 * pulse_wave,
-        };
-        let halo_r = 4.8 + 1.6 * pulse_wave;
-        let cpu_col = t.metric_color(MetricKind::Cpu);
-        let mem_col = t.metric_color(MetricKind::Memory);
-        let gpu_col = t.metric_color(MetricKind::Gpu);
-        let disk_col = t.metric_color(MetricKind::Disk);
 
         if w + 0.5 < ideal.0 || h + 0.5 < ideal.1 {
             self.paint_constrained(
@@ -405,410 +1099,18 @@ impl FloatingPillView {
             return;
         }
 
-        match cfg.style {
-            PillStyle::Compact => {
-                self.painter.fill_circle(14.0, h * 0.5, halo_r, &dot_halo);
-                self.painter.fill_circle(14.0, h * 0.5, 3.0, &dot_color);
-                let mut x = 24.0;
-                let mut first = true;
-                let draw_sep = |p: &mut Painter, sx: f32| {
-                    p.draw_line(sx + 5.5, 10.0, sx + 5.5, h - 10.0, 1.0, &t.border_strong);
-                };
-
-                if cfg.metrics.has(METRIC_CPU) {
-                    let lbl = fmt_pill_pct(&mut self.text_buf, "CPU ", cpu, true);
-                    let bw = 64.0;
-                    let text_y = if cfg.show_bars { 5.0 } else { 0.0 };
-                    let text_h = if cfg.show_bars { h - 11.0 } else { h };
-                    self.painter.draw_text(
-                        lbl,
-                        Rect::new(x, text_y, bw, text_h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_1,
-                    );
-                    if cfg.show_bars {
-                        self.draw_mini_bar(x, h - 7.5, bw - 4.0, 2.5, disp_cpu, cpu_col);
-                    }
-                    x += bw;
-                    first = false;
-                }
-                if cfg.metrics.has(METRIC_MEM) {
-                    if !first {
-                        draw_sep(&mut self.painter, x);
-                        x += 12.0;
-                    }
-                    let lbl = fmt_pill_pct(&mut self.text_buf, "MEM ", mem, true);
-                    let bw = 64.0;
-                    let text_y = if cfg.show_bars { 5.0 } else { 0.0 };
-                    let text_h = if cfg.show_bars { h - 11.0 } else { h };
-                    self.painter.draw_text(
-                        lbl,
-                        Rect::new(x, text_y, bw, text_h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_1,
-                    );
-                    if cfg.show_bars {
-                        self.draw_mini_bar(x, h - 7.5, bw - 4.0, 2.5, disp_mem, mem_col);
-                    }
-                    x += bw;
-                    first = false;
-                }
-                if cfg.metrics.has(METRIC_NET) {
-                    if !first {
-                        draw_sep(&mut self.painter, x);
-                        x += 12.0;
-                    }
-                    let net = crate::format_text(
-                        &mut self.text_buf,
-                        format_args!(
-                            "↓{} ↑{}",
-                            PillRate(rx_bps, cfg.byte_unit),
-                            PillRate(tx_bps, cfg.byte_unit)
-                        ),
-                    );
-                    self.painter.draw_text(
-                        net,
-                        Rect::new(x, 0.0, 108.0, h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_2,
-                    );
-                    x += 108.0;
-                    first = false;
-                }
-                if cfg.metrics.has(METRIC_GPU)
-                    && let Some(g) = gpu_pct
-                {
-                    if !first {
-                        draw_sep(&mut self.painter, x);
-                        x += 12.0;
-                    }
-                    let gpu = g.round().clamp(0.0, 100.0) as u8;
-                    self.painter.fill_circle(x + 3.0, h * 0.5, 2.5, &gpu_col);
-                    let lbl = fmt_pill_pct(&mut self.text_buf, "GPU ", gpu, true);
-                    self.painter.draw_text(
-                        lbl,
-                        Rect::new(x + 9.0, 0.0, 56.0, h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_2,
-                    );
-                    x += 62.0;
-                    first = false;
-                }
-                if cfg.metrics.has(METRIC_DISK)
-                    && let Some(d) = disk_pct
-                {
-                    if !first {
-                        draw_sep(&mut self.painter, x);
-                        x += 12.0;
-                    }
-                    let dsk = d.round().clamp(0.0, 100.0) as u8;
-                    self.painter.fill_circle(x + 3.0, h * 0.5, 2.5, &disk_col);
-                    let lbl = fmt_pill_pct(&mut self.text_buf, "DSK ", dsk, true);
-                    self.painter.draw_text(
-                        lbl,
-                        Rect::new(x + 9.0, 0.0, 56.0, h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_2,
-                    );
-                }
-            }
-            PillStyle::Card => {
-                // Header: 6-dot drag grip + status beacon + Velt label + clean micro-button
-                for row_i in 0..3 {
-                    for col_i in 0..2 {
-                        self.painter.fill_circle(
-                            12.0 + col_i as f32 * 3.8,
-                            11.5 + row_i as f32 * 3.8,
-                            1.1,
-                            &t.text_3,
-                        );
-                    }
-                }
-                self.painter.fill_circle(25.0, 15.5, halo_r, &dot_halo);
-                self.painter.fill_circle(25.0, 15.5, 2.8, &dot_color);
-                self.painter.draw_text(
-                    "Velt",
-                    Rect::new(34.0, 6.0, 56.0, 19.0),
-                    FontStyle::BodyMedium,
-                    TextAlign::Left,
-                    &t.text_1,
-                );
-                self.painter.draw_text(
-                    "LIVE",
-                    Rect::new(76.0, 7.0, 38.0, 17.0),
-                    FontStyle::SmallMono,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-
-                let btn_r = Rect::new(w - 58.0, 6.5, 48.0, 19.0);
-                self.clean_btn_rect = Some(btn_r);
-                let btn_hover = self.hover.is_some_and(|(hx, hy)| btn_r.contains(hx, hy));
-                self.painter.fill_rounded_rect(
-                    btn_r,
-                    5.5,
-                    &if btn_hover { t.accent } else { t.surface },
-                );
-                if !btn_hover {
-                    self.painter
-                        .stroke_rounded_rect(btn_r, 5.5, 1.0, &t.border_strong);
-                }
-                self.painter.draw_text(
-                    "✦ 清理",
-                    btn_r,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &if btn_hover { t.accent_inv } else { t.text_2 },
-                );
-
-                let pod_y = 31.0;
-                let pod_h = 46.0;
-                let pod_w = (w - 20.0 - 8.0) * 0.5;
-                let cpu_pod = Rect::new(10.0, pod_y, pod_w, pod_h);
-                let mem_pod = Rect::new(10.0 + pod_w + 8.0, pod_y, pod_w, pod_h);
-
-                for pod in [cpu_pod, mem_pod] {
-                    self.painter.fill_rounded_rect(pod, 8.0, &t.subtle);
-                    self.painter.stroke_rounded_rect(pod, 8.0, 1.0, &t.border);
-                }
-
-                self.painter.draw_text(
-                    "CPU",
-                    Rect::new(cpu_pod.x + 9.0, cpu_pod.y + 4.0, 44.0, 14.0),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-                self.painter.draw_text(
-                    fmt_pill_pct(&mut self.text_buf, "", cpu, false),
-                    Rect::new(cpu_pod.x + 9.0, cpu_pod.y + 15.0, 56.0, 20.0),
-                    FontStyle::Mono,
-                    TextAlign::Left,
-                    &t.text_1,
-                );
-                if cfg.show_bars {
-                    let spark_r = Rect::new(
-                        cpu_pod.x + 9.0,
-                        cpu_pod.y + pod_h - 12.0,
-                        cpu_pod.w - 18.0,
-                        8.0,
-                    );
-                    self.painter
-                        .draw_sparkline(spark_r, &cpu_spark, 100.0, 1.4, cpu_col);
-                }
-
-                self.painter.draw_text(
-                    "MEMORY",
-                    Rect::new(mem_pod.x + 9.0, mem_pod.y + 4.0, 64.0, 14.0),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
-                self.painter.draw_text(
-                    fmt_pill_pct(&mut self.text_buf, "", mem, false),
-                    Rect::new(mem_pod.x + 9.0, mem_pod.y + 15.0, 56.0, 20.0),
-                    FontStyle::Mono,
-                    TextAlign::Left,
-                    &t.text_1,
-                );
-                self.painter.draw_ring_progress(
-                    mem_pod.x + mem_pod.w - 18.0,
-                    mem_pod.y + 20.0,
-                    9.5,
-                    2.4,
-                    disp_mem,
-                    t.track,
-                    mem_col,
-                );
-                if cfg.show_bars {
-                    let filled = ((mem as f32 / 10.0).round() as usize).clamp(0, 10);
-                    let seg_area_w = mem_pod.w - 18.0;
-                    let seg_gap = 2.0;
-                    let seg_w = (seg_area_w - 9.0 * seg_gap) / 10.0;
-                    let seg_y = mem_pod.y + pod_h - 9.0;
-                    for i in 0..10 {
-                        let sr = Rect::new(
-                            mem_pod.x + 9.0 + i as f32 * (seg_w + seg_gap),
-                            seg_y,
-                            seg_w,
-                            4.0,
-                        );
-                        self.painter.fill_rounded_rect(
-                            sr,
-                            1.5,
-                            &if i < filled { mem_col } else { t.track },
-                        );
-                    }
-                }
-
-                let foot_y = pod_y + pod_h + 6.0;
-                self.painter
-                    .draw_line(10.0, foot_y, w - 10.0, foot_y, 1.0, &t.border);
-                let show_gpu = cfg.metrics.has(METRIC_GPU) && gpu_pct.is_some();
-                let show_disk = cfg.metrics.has(METRIC_DISK) && disk_pct.is_some();
-                if cfg.metrics.has(METRIC_NET) {
-                    let net = crate::format_text(
-                        &mut self.text_buf,
-                        format_args!(
-                            "↓{}  ↑{}",
-                            PillRate(rx_bps, cfg.byte_unit),
-                            PillRate(tx_bps, cfg.byte_unit)
-                        ),
-                    );
-                    let net_w = if show_gpu && show_disk { 134.0 } else { 150.0 };
-                    self.painter.draw_text(
-                        net,
-                        Rect::new(10.0, foot_y + 3.0, net_w, 16.0),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_2,
-                    );
-                }
-                let mut chip_right = w - 10.0;
-                if show_disk && let Some(d) = disk_pct {
-                    let dsk = d.round().clamp(0.0, 100.0) as u8;
-                    let cw = if show_gpu { 52.0 } else { 62.0 };
-                    let chip_r = Rect::new(chip_right - cw, foot_y + 3.0, cw, 16.0);
-                    self.painter.fill_rounded_rect(chip_r, 4.5, &t.subtle);
-                    self.painter
-                        .fill_circle(chip_r.x + 6.5, chip_r.y + 8.0, 2.2, &disk_col);
-                    let prefix = if show_gpu { "D " } else { "DSK " };
-                    self.painter.draw_text(
-                        fmt_pill_pct(&mut self.text_buf, prefix, dsk, true),
-                        Rect::new(chip_r.x + 12.0, chip_r.y, chip_r.w - 14.0, chip_r.h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_2,
-                    );
-                    chip_right -= cw + 4.0;
-                }
-                if show_gpu && let Some(g) = gpu_pct {
-                    let gpu = g.round().clamp(0.0, 100.0) as u8;
-                    let cw = if show_disk { 52.0 } else { 62.0 };
-                    let chip_r = Rect::new(chip_right - cw, foot_y + 3.0, cw, 16.0);
-                    self.painter.fill_rounded_rect(chip_r, 4.5, &t.subtle);
-                    self.painter
-                        .fill_circle(chip_r.x + 6.5, chip_r.y + 8.0, 2.2, &gpu_col);
-                    let prefix = if show_disk { "G " } else { "GPU " };
-                    self.painter.draw_text(
-                        fmt_pill_pct(&mut self.text_buf, prefix, gpu, true),
-                        Rect::new(chip_r.x + 12.0, chip_r.y, chip_r.w - 14.0, chip_r.h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_2,
-                    );
-                }
-            }
-            PillStyle::Micro => {
-                self.painter.fill_circle(10.0, h * 0.5, 2.5, &dot_color);
-                let mut x = 18.0;
-                let mut first = true;
-                let draw_sep = |p: &mut Painter, sx: f32| {
-                    p.draw_line(sx + 4.5, 6.0, sx + 4.5, h - 6.0, 1.0, &t.border_strong);
-                };
-                if cfg.metrics.has(METRIC_CPU) {
-                    let lbl = fmt_pill_pct(&mut self.text_buf, "C ", cpu, true);
-                    self.painter.draw_text(
-                        lbl,
-                        Rect::new(x, 0.0, 46.0, h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_1,
-                    );
-                    x += 46.0;
-                    first = false;
-                }
-                if cfg.metrics.has(METRIC_MEM) {
-                    if !first {
-                        draw_sep(&mut self.painter, x);
-                        x += 10.0;
-                    }
-                    let lbl = fmt_pill_pct(&mut self.text_buf, "M ", mem, true);
-                    self.painter.draw_text(
-                        lbl,
-                        Rect::new(x, 0.0, 46.0, h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_1,
-                    );
-                    x += 46.0;
-                    first = false;
-                }
-                if cfg.metrics.has(METRIC_NET) {
-                    if !first {
-                        draw_sep(&mut self.painter, x);
-                        x += 10.0;
-                    }
-                    let net = crate::format_text(
-                        &mut self.text_buf,
-                        format_args!(
-                            "↓{} ↑{}",
-                            PillRate(rx_bps, cfg.byte_unit),
-                            PillRate(tx_bps, cfg.byte_unit)
-                        ),
-                    );
-                    self.painter.draw_text(
-                        net,
-                        Rect::new(x, 0.0, 96.0, h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_2,
-                    );
-                    x += 96.0;
-                    first = false;
-                }
-                if cfg.metrics.has(METRIC_GPU)
-                    && let Some(g) = gpu_pct
-                {
-                    if !first {
-                        draw_sep(&mut self.painter, x);
-                        x += 10.0;
-                    }
-                    let gpu = g.round().clamp(0.0, 100.0) as u8;
-                    let lbl = fmt_pill_pct(&mut self.text_buf, "G ", gpu, true);
-                    self.painter.draw_text(
-                        lbl,
-                        Rect::new(x, 0.0, 46.0, h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_3,
-                    );
-                    x += 46.0;
-                    first = false;
-                }
-                if cfg.metrics.has(METRIC_DISK)
-                    && let Some(d) = disk_pct
-                {
-                    if !first {
-                        draw_sep(&mut self.painter, x);
-                        x += 10.0;
-                    }
-                    let dsk = d.round().clamp(0.0, 100.0) as u8;
-                    let lbl = fmt_pill_pct(&mut self.text_buf, "D ", dsk, true);
-                    self.painter.draw_text(
-                        lbl,
-                        Rect::new(x, 0.0, 46.0, h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &t.text_3,
-                    );
-                }
-                if cfg.show_bars {
-                    let fill_w = ((w - 8.0) * (disp_cpu / 100.0)).max(2.0);
-                    self.painter.fill_rounded_rect(
-                        Rect::new(4.0, h - 2.5, fill_w, 2.0),
-                        1.0,
-                        &cpu_col,
-                    );
-                }
-            }
-        }
-
+        draw_floating_pill_widget(
+            &self.painter,
+            &self.theme,
+            Rect::new(0.0, 0.0, w, h),
+            cfg,
+            metrics,
+            disp_cpu,
+            disp_mem,
+            &mut self.text_buf,
+            self.hover,
+            Some(&mut self.clean_btn_rect),
+        );
         self.painter.end();
     }
 
@@ -1152,20 +1454,6 @@ impl FloatingPillView {
             self.painter.draw_fitted_text(text, cell, text_color);
             index += 1;
         }
-    }
-
-    fn draw_mini_bar(&mut self, x: f32, y: f32, w: f32, h: f32, pct: f32, color: D2D1_COLOR_F) {
-        let t = self.theme;
-        let bar_color = crate::components::widgets::threshold_metric_color(&t, pct, color);
-        crate::components::widgets::draw_progress_bar(
-            &self.painter,
-            &t,
-            Rect::new(x, y, w, h),
-            pct,
-            bar_color,
-            2.0,
-            0.0,
-        );
     }
 }
 

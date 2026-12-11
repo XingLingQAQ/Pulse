@@ -1053,6 +1053,53 @@ impl Painter {
         draw_arc(active_segs.min(SEGS), fill);
     }
 
+    /// Draws an open 240-degree dial gauge arc (150° clockwise to 390°).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn draw_arc_gauge(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        thickness: f32,
+        pct: f32,
+        track: D2D1_COLOR_F,
+        fill: D2D1_COLOR_F,
+    ) {
+        const SEGS: usize = 24;
+        let start = 150.0_f32.to_radians();
+        let sweep = 240.0_f32.to_radians();
+        let step = sweep / SEGS as f32;
+        let draw_arc = |segs: usize, color: D2D1_COLOR_F| {
+            if segs == 0 {
+                return;
+            }
+            if let Some((target, brush)) = self.set_color(&color) {
+                self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                // SAFETY: target and brush are active render resources from the same target.
+                unsafe {
+                    let mut a = start;
+                    let mut prev = Vector2 {
+                        X: cx + radius * a.cos(),
+                        Y: cy + radius * a.sin(),
+                    };
+                    for _ in 0..segs {
+                        a += step;
+                        let cur = Vector2 {
+                            X: cx + radius * a.cos(),
+                            Y: cy + radius * a.sin(),
+                        };
+                        target.DrawLine(prev, cur, brush, thickness, None);
+                        prev = cur;
+                    }
+                }
+            }
+        };
+        draw_arc(SEGS, track);
+        let active_segs = ((pct.clamp(0.0, 100.0) / 100.0) * SEGS as f32).round() as usize;
+        draw_arc(active_segs.min(SEGS), fill);
+    }
+
     #[inline(never)]
     pub fn draw_dashed_rect(
         &self,

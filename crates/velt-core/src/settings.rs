@@ -23,7 +23,10 @@ pub const METRIC_MEM: u8 = 1 << 1;
 pub const METRIC_NET: u8 = 1 << 2;
 pub const METRIC_GPU: u8 = 1 << 3;
 pub const METRIC_DISK: u8 = 1 << 4;
-pub const METRIC_ALL_MASK: u8 = METRIC_CPU | METRIC_MEM | METRIC_NET | METRIC_GPU | METRIC_DISK;
+pub const METRIC_NPU: u8 = 1 << 5;
+pub const METRIC_TEMP: u8 = 1 << 6;
+pub const METRIC_ALL_MASK: u8 =
+    METRIC_CPU | METRIC_MEM | METRIC_NET | METRIC_GPU | METRIC_DISK | METRIC_NPU | METRIC_TEMP;
 
 /// Compact bitmask selecting which performance metrics are shown in a monitor surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,9 +160,124 @@ impl TrayIconStyle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PillSurface {
+    #[default]
+    FollowTheme = 0,
+    Frosted = 1,
+    CarbonDark = 2,
+}
+
+impl PillSurface {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Frosted,
+            2 => Self::CarbonDark,
+            _ => Self::FollowTheme,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FollowTheme => "follow_theme",
+            Self::Frosted => "frosted",
+            Self::CarbonDark => "carbon_dark",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "frosted" | "1" => Self::Frosted,
+            "carbon_dark" | "carbon" | "2" => Self::CarbonDark,
+            _ => Self::FollowTheme,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PillDoubleClickAction {
+    #[default]
+    OpenMain = 0,
+    CleanMemory = 1,
+    CycleStyle = 2,
+}
+
+impl PillDoubleClickAction {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::CleanMemory,
+            2 => Self::CycleStyle,
+            _ => Self::OpenMain,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenMain => "open_main",
+            Self::CleanMemory => "clean_memory",
+            Self::CycleStyle => "cycle_style",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "clean_memory" | "clean" | "1" => Self::CleanMemory,
+            "cycle_style" | "style" | "2" => Self::CycleStyle,
+            _ => Self::OpenMain,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskbarLayoutMode {
+    #[default]
+    CompactSingle = 0,
+    DualRow = 1,
+    SplitDual = 2,
+}
+
+impl TaskbarLayoutMode {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::DualRow,
+            2 => Self::SplitDual,
+            _ => Self::CompactSingle,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CompactSingle => "compact_single",
+            Self::DualRow => "dual_row",
+            Self::SplitDual => "split_dual",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "dual_row" | "1" => Self::DualRow,
+            "split_dual" | "2" => Self::SplitDual,
+            _ => Self::CompactSingle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TaskbarDockSide {
     #[default]
     Left,
+    Center,
     Right,
 }
 
@@ -167,12 +285,14 @@ impl TaskbarDockSide {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Left => "left",
+            Self::Center => "center",
             Self::Right => "right",
         }
     }
 
     pub fn parse(raw: &str) -> Self {
         match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "center" => Self::Center,
             "right" => Self::Right,
             _ => Self::Left,
         }
@@ -216,19 +336,26 @@ pub struct VeltSettings {
     pub floating_pill_locked: bool,
     pub floating_pill_pos: Option<(i32, i32)>,
     pub floating_pill_style: u8,
+    pub floating_pill_surface: PillSurface,
     pub floating_pill_opacity: u8,
     pub floating_pill_show_bars: bool,
+    pub floating_pill_dblclick: PillDoubleClickAction,
     pub floating_pill_snap_edge: bool,
     pub floating_pill_auto_hide_fullscreen: bool,
     pub pill_click_through: bool,
     pub taskbar_display_enabled: bool,
     pub taskbar_display_metrics: MonitorMetrics,
+    pub taskbar_layout_mode: TaskbarLayoutMode,
     pub taskbar_display_side: TaskbarDockSide,
+    pub taskbar_show_tray_preview: bool,
     pub taskbar_display_auto_hide_fullscreen: bool,
     pub launch_at_startup: bool,
     pub close_behavior: CloseBehavior,
     pub esc_closes_window: bool,
+    pub toggle_window_hotkey: Option<HotkeyConfig>,
+    pub toggle_pill_hotkey: Option<HotkeyConfig>,
     pub memory_clean_hotkey: Option<HotkeyConfig>,
+    pub hunter_hotkey: Option<HotkeyConfig>,
     pub always_on_top: bool,
     pub default_tab: u8,
     pub tray_icon_style: TrayIconStyle,
@@ -239,6 +366,10 @@ pub struct VeltSettings {
     pub row_density: u8,
     pub font_scale_pct: u8,
     pub sample_interval_ms: u64,
+    pub cpu_alert_threshold: u8,
+    pub mem_alert_threshold: u8,
+    pub fullscreen_throttle_sampling: bool,
+    pub fullscreen_silence_alerts: bool,
     pub auto_check_update: bool,
     pub auto_update: bool,
     pub selected_net_adapter_luid: Option<u64>,
@@ -268,19 +399,26 @@ impl Default for VeltSettings {
             floating_pill_locked: false,
             floating_pill_pos: None,
             floating_pill_style: 0,
+            floating_pill_surface: PillSurface::FollowTheme,
             floating_pill_opacity: 100,
             floating_pill_show_bars: true,
+            floating_pill_dblclick: PillDoubleClickAction::OpenMain,
             floating_pill_snap_edge: true,
             floating_pill_auto_hide_fullscreen: true,
             pill_click_through: false,
             taskbar_display_enabled: false,
             taskbar_display_metrics: MonitorMetrics::DEFAULT_TASKBAR,
+            taskbar_layout_mode: TaskbarLayoutMode::CompactSingle,
             taskbar_display_side: TaskbarDockSide::Left,
+            taskbar_show_tray_preview: true,
             taskbar_display_auto_hide_fullscreen: true,
             launch_at_startup: false,
             close_behavior: CloseBehavior::Ask,
             esc_closes_window: true,
+            toggle_window_hotkey: None,
+            toggle_pill_hotkey: None,
             memory_clean_hotkey: None,
+            hunter_hotkey: None,
             always_on_top: false,
             default_tab: 0,
             tray_icon_style: TrayIconStyle::Sparkline,
@@ -291,6 +429,10 @@ impl Default for VeltSettings {
             row_density: 1,
             font_scale_pct: 100,
             sample_interval_ms: 1000,
+            cpu_alert_threshold: 85,
+            mem_alert_threshold: 85,
+            fullscreen_throttle_sampling: true,
+            fullscreen_silence_alerts: true,
             auto_check_update: true,
             auto_update: false,
             selected_net_adapter_luid: None,
@@ -494,6 +636,18 @@ fn remove_owned_startup_value(
     }
 }
 
+pub fn serialize_settings_json(s: &VeltSettings) -> String {
+    serialize_settings(s)
+}
+
+pub fn parse_settings_json(content: &str) -> Option<VeltSettings> {
+    let trimmed = content.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    Some(parse_settings(trimmed))
+}
+
 pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
     use std::fmt::Write as _;
     enum Val<'a> {
@@ -504,7 +658,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         Str(&'a str),
     }
     let t = s.mem_clean_targets;
-    let fields: [(&str, Val<'_>); 52] = [
+    let fields: [(&str, Val<'_>); 63] = [
         (
             "auto_clean_mem_threshold",
             Val::OptU64(s.auto_clean_mem_threshold.map(u64::from)),
@@ -538,12 +692,20 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
             Val::U64(s.floating_pill_style as u64),
         ),
         (
+            "floating_pill_surface",
+            Val::Str(s.floating_pill_surface.as_str()),
+        ),
+        (
             "floating_pill_opacity",
             Val::U64(s.floating_pill_opacity as u64),
         ),
         (
             "floating_pill_show_bars",
             Val::Bool(s.floating_pill_show_bars),
+        ),
+        (
+            "floating_pill_dblclick",
+            Val::Str(s.floating_pill_dblclick.as_str()),
         ),
         (
             "floating_pill_snap_edge",
@@ -563,8 +725,16 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
             Val::U64(s.taskbar_display_metrics.bits() as u64),
         ),
         (
+            "taskbar_layout_mode",
+            Val::Str(s.taskbar_layout_mode.as_str()),
+        ),
+        (
             "taskbar_display_side",
             Val::Str(s.taskbar_display_side.as_str()),
+        ),
+        (
+            "taskbar_show_tray_preview",
+            Val::Bool(s.taskbar_show_tray_preview),
         ),
         (
             "taskbar_display_auto_hide_fullscreen",
@@ -574,8 +744,20 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         ("close_behavior", Val::Str(s.close_behavior.as_str())),
         ("esc_closes_window", Val::Bool(s.esc_closes_window)),
         (
+            "toggle_window_hotkey",
+            Val::OptU64(s.toggle_window_hotkey.map(|h| u64::from(h.encode()))),
+        ),
+        (
+            "toggle_pill_hotkey",
+            Val::OptU64(s.toggle_pill_hotkey.map(|h| u64::from(h.encode()))),
+        ),
+        (
             "memory_clean_hotkey",
             Val::OptU64(s.memory_clean_hotkey.map(|h| u64::from(h.encode()))),
+        ),
+        (
+            "hunter_hotkey",
+            Val::OptU64(s.hunter_hotkey.map(|h| u64::from(h.encode()))),
         ),
         ("always_on_top", Val::Bool(s.always_on_top)),
         ("default_tab", Val::U64(s.default_tab as u64)),
@@ -590,6 +772,22 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         ("row_density", Val::U64(s.row_density as u64)),
         ("font_scale_pct", Val::U64(s.font_scale_pct as u64)),
         ("sample_interval_ms", Val::U64(s.sample_interval_ms)),
+        (
+            "cpu_alert_threshold",
+            Val::U64(s.cpu_alert_threshold as u64),
+        ),
+        (
+            "mem_alert_threshold",
+            Val::U64(s.mem_alert_threshold as u64),
+        ),
+        (
+            "fullscreen_throttle_sampling",
+            Val::Bool(s.fullscreen_throttle_sampling),
+        ),
+        (
+            "fullscreen_silence_alerts",
+            Val::Bool(s.fullscreen_silence_alerts),
+        ),
         ("auto_check_update", Val::Bool(s.auto_check_update)),
         ("auto_update", Val::Bool(s.auto_update)),
         (
@@ -765,7 +963,7 @@ fn extract_u64(content: &str, key: &str) -> Option<u64> {
 
 pub(crate) fn parse_settings(content: &str) -> VeltSettings {
     let mut s = VeltSettings::default();
-    let bool_fields: [(&str, &mut bool); 29] = [
+    let bool_fields: [(&str, &mut bool); 32] = [
         (
             "mem_target_working_sets",
             &mut s.mem_clean_targets.working_sets,
@@ -796,6 +994,10 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
             &mut s.floating_pill_auto_hide_fullscreen,
         ),
         ("pill_click_through", &mut s.pill_click_through),
+        (
+            "taskbar_show_tray_preview",
+            &mut s.taskbar_show_tray_preview,
+        ),
         ("launch_at_startup", &mut s.launch_at_startup),
         ("esc_closes_window", &mut s.esc_closes_window),
         ("always_on_top", &mut s.always_on_top),
@@ -805,6 +1007,14 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         ("auto_update", &mut s.auto_update),
         ("cpu_use_utility", &mut s.cpu_use_utility),
         ("leak_detection_enabled", &mut s.leak_detection_enabled),
+        (
+            "fullscreen_throttle_sampling",
+            &mut s.fullscreen_throttle_sampling,
+        ),
+        (
+            "fullscreen_silence_alerts",
+            &mut s.fullscreen_silence_alerts,
+        ),
         ("hover_pause_sort", &mut s.hover_pause_sort),
         ("proc_col_status", &mut s.proc_col_status),
         ("proc_col_gpu", &mut s.proc_col_gpu),
@@ -818,7 +1028,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         *slot = extract_bool(content, k, *slot);
     }
     let bounded_u8: [(&str, &mut u8, u8); 4] = [
-        ("floating_pill_style", &mut s.floating_pill_style, 2),
+        ("floating_pill_style", &mut s.floating_pill_style, 3),
         ("default_tab", &mut s.default_tab, 7),
         ("accent_color", &mut s.accent_color, 6),
         ("row_density", &mut s.row_density, 2),
@@ -829,6 +1039,15 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         {
             *slot = v;
         }
+    }
+    if let Some(v) = extract_token(content, "floating_pill_surface") {
+        s.floating_pill_surface = PillSurface::parse(v);
+    }
+    if let Some(v) = extract_token(content, "floating_pill_dblclick") {
+        s.floating_pill_dblclick = PillDoubleClickAction::parse(v);
+    }
+    if let Some(v) = extract_token(content, "taskbar_layout_mode") {
+        s.taskbar_layout_mode = TaskbarLayoutMode::parse(v);
     }
     s.auto_clean_mem_threshold = extract_u64(content, "auto_clean_mem_threshold")
         .and_then(|v| u8::try_from(v).ok())
@@ -841,7 +1060,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
     s.floating_pill_pos = x.zip(y);
     if let Some(v) = extract_u64(content, "floating_pill_opacity")
         .and_then(|v| u8::try_from(v).ok())
-        .filter(|&v| matches!(v, 100 | 92 | 82 | 72))
+        .filter(|&v| (40..=100).contains(&v))
     {
         s.floating_pill_opacity = v;
     }
@@ -892,9 +1111,30 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
             s.taskbar_display_enabled = false;
         }
     }
+    s.toggle_window_hotkey = extract_u64(content, "toggle_window_hotkey")
+        .and_then(|v| u32::try_from(v).ok())
+        .and_then(HotkeyConfig::decode);
+    s.toggle_pill_hotkey = extract_u64(content, "toggle_pill_hotkey")
+        .and_then(|v| u32::try_from(v).ok())
+        .and_then(HotkeyConfig::decode);
     s.memory_clean_hotkey = extract_u64(content, "memory_clean_hotkey")
         .and_then(|v| u32::try_from(v).ok())
         .and_then(HotkeyConfig::decode);
+    s.hunter_hotkey = extract_u64(content, "hunter_hotkey")
+        .and_then(|v| u32::try_from(v).ok())
+        .and_then(HotkeyConfig::decode);
+    if let Some(v) = extract_u64(content, "cpu_alert_threshold")
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|&v| matches!(v, 70 | 85 | 95))
+    {
+        s.cpu_alert_threshold = v;
+    }
+    if let Some(v) = extract_u64(content, "mem_alert_threshold")
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|&v| matches!(v, 75 | 85 | 90))
+    {
+        s.mem_alert_threshold = v;
+    }
     if let Some(v) = extract_token(content, "close_behavior").and_then(CloseBehavior::from_token) {
         s.close_behavior = v;
     }
@@ -1186,9 +1426,11 @@ mod tests {
             floating_pill_metrics: MonitorMetrics::from_bits(METRIC_CPU | METRIC_NET | METRIC_DISK),
             floating_pill_locked: true,
             floating_pill_pos: Some((1240, 24)),
-            floating_pill_style: 1,
+            floating_pill_style: 3,
+            floating_pill_surface: PillSurface::CarbonDark,
             floating_pill_opacity: 82,
             floating_pill_show_bars: false,
+            floating_pill_dblclick: PillDoubleClickAction::CleanMemory,
             floating_pill_snap_edge: false,
             floating_pill_auto_hide_fullscreen: false,
             pill_click_through: true,
@@ -1196,12 +1438,17 @@ mod tests {
             taskbar_display_metrics: MonitorMetrics::from_bits(
                 METRIC_MEM | METRIC_GPU | METRIC_DISK,
             ),
-            taskbar_display_side: TaskbarDockSide::Right,
+            taskbar_layout_mode: TaskbarLayoutMode::DualRow,
+            taskbar_display_side: TaskbarDockSide::Center,
+            taskbar_show_tray_preview: true,
             taskbar_display_auto_hide_fullscreen: false,
             launch_at_startup: true,
             close_behavior: CloseBehavior::Exit,
             esc_closes_window: false,
+            toggle_window_hotkey: HotkeyConfig::new(6, 0x56),
+            toggle_pill_hotkey: HotkeyConfig::new(6, 0x46),
             memory_clean_hotkey: HotkeyConfig::new(3, 0x4D),
+            hunter_hotkey: HotkeyConfig::new(6, 0x48),
             always_on_top: true,
             default_tab: 7,
             tray_icon_style: TrayIconStyle::Number,
@@ -1217,6 +1464,10 @@ mod tests {
             selected_net_adapter_luid: Some(0x0006_0000_0001_0000),
             cpu_use_utility: true,
             leak_detection_enabled: false,
+            cpu_alert_threshold: 70,
+            mem_alert_threshold: 75,
+            fullscreen_throttle_sampling: false,
+            fullscreen_silence_alerts: false,
             leak_ignored_processes: vec!["chrome.exe".to_owned(), "node.exe".to_owned()],
             hover_pause_sort: false,
             proc_col_status: false,
@@ -1319,8 +1570,10 @@ mod tests {
             floating_pill_locked: true,
             floating_pill_pos: Some((-320, 480)),
             floating_pill_style: 2,
+            floating_pill_surface: PillSurface::Frosted,
             floating_pill_opacity: 72,
             floating_pill_show_bars: false,
+            floating_pill_dblclick: PillDoubleClickAction::CycleStyle,
             floating_pill_snap_edge: false,
             floating_pill_auto_hide_fullscreen: false,
             pill_click_through: true,
@@ -1328,12 +1581,17 @@ mod tests {
             taskbar_display_metrics: MonitorMetrics::from_bits(
                 METRIC_CPU | METRIC_NET | METRIC_DISK,
             ),
+            taskbar_layout_mode: TaskbarLayoutMode::SplitDual,
             taskbar_display_side: TaskbarDockSide::Right,
+            taskbar_show_tray_preview: false,
             taskbar_display_auto_hide_fullscreen: false,
             launch_at_startup: true,
             close_behavior: CloseBehavior::MinimizeToTray,
             esc_closes_window: false,
+            toggle_window_hotkey: None,
+            toggle_pill_hotkey: HotkeyConfig::new(3, 0x50),
             memory_clean_hotkey: HotkeyConfig::new(6, 0x76),
+            hunter_hotkey: None,
             always_on_top: true,
             default_tab: 7,
             tray_icon_style: TrayIconStyle::Sparkline,
@@ -1349,6 +1607,10 @@ mod tests {
             selected_net_adapter_luid: Some(123456789),
             cpu_use_utility: true,
             leak_detection_enabled: false,
+            cpu_alert_threshold: 95,
+            mem_alert_threshold: 90,
+            fullscreen_throttle_sampling: true,
+            fullscreen_silence_alerts: false,
             leak_ignored_processes: vec!["foo.exe".to_owned()],
             hover_pause_sort: false,
             proc_col_status: false,
