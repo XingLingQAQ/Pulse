@@ -3,8 +3,8 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use crate::components::table::{self, InlineAction};
-use crate::painter::{FontStyle, Rect, TextAlign};
+use crate::components::table;
+use crate::painter::{FontStyle, Rect, TextAlign, UiGlyph};
 use crate::*;
 use velt_core::{ServiceStartType, ServiceStatus};
 use velt_state::AppState;
@@ -70,7 +70,7 @@ impl VeltUi {
         );
         let name_w = self.col_w(2, 0, 170.0);
         let pid_w = self.col_w(2, 1, 66.0);
-        let (st_w, type_w, act_w) = (82.0, 82.0, 110.0);
+        let (st_w, type_w, act_w) = (84.0, 90.0, 128.0);
         let desc_w = (hdr.w - name_w - pid_w - st_w - type_w - act_w).max(80.0);
 
         self.painter.draw_text(
@@ -96,9 +96,9 @@ impl VeltUi {
         self.push_col_divider(cx, hdr, 2, Some(c0), Some(c1));
         self.painter.draw_text(
             "PID",
-            Rect::new(cx, hdr.y, pid_w, hdr.h),
+            Rect::new(cx, hdr.y, (pid_w - 10.0).max(20.0), hdr.h),
             FontStyle::SmallMono,
-            TextAlign::Center,
+            TextAlign::Right,
             &t.text_3,
         );
         cx += pid_w;
@@ -181,9 +181,9 @@ impl VeltUi {
             };
             self.painter.draw_text(
                 pid_str,
-                Rect::new(vx, rr.y, pid_w, rr.h),
+                Rect::new(vx, rr.y, (pid_w - 10.0).max(20.0), rr.h),
                 FontStyle::Mono,
-                TextAlign::Center,
+                TextAlign::Right,
                 &t.text_3,
             );
             vx += pid_w;
@@ -201,17 +201,21 @@ impl VeltUi {
             );
             vx += desc_w;
 
-            let st_txt = match s.status {
-                ServiceStatus::Running => "正在运行",
-                ServiceStatus::Stopped => "已停止",
-                ServiceStatus::Paused => "已暂停",
-                ServiceStatus::StartPending => "正在启动",
-                ServiceStatus::StopPending => "正在停止",
-                ServiceStatus::Other(_) => "其他",
+            let (st_txt, st_col) = match s.status {
+                ServiceStatus::Running => ("正在运行", t.success),
+                ServiceStatus::Stopped => ("已停止", t.text_3),
+                ServiceStatus::Paused => ("已暂停", t.amber),
+                ServiceStatus::StartPending => ("正在启动", t.amber),
+                ServiceStatus::StopPending => ("正在停止", t.amber),
+                ServiceStatus::Other(_) => ("其他", t.text_3),
             };
-            let badge_w = 60.0;
-            let badge_x = (vx + (st_w - badge_w) * 0.5).round();
-            self.draw_mini_badge(Rect::new(badge_x, rr.y + 8.0, badge_w, 20.0), st_txt);
+            self.painter.draw_text(
+                st_txt,
+                Rect::new(vx, rr.y, st_w, rr.h),
+                FontStyle::Small,
+                TextAlign::Center,
+                &st_col,
+            );
             vx += st_w;
 
             let type_txt = match s.start_type {
@@ -238,37 +242,51 @@ impl VeltUi {
                 .get(svc_idx)
                 .cloned()
                 .unwrap_or_else(|| Arc::from(s.name.as_str()));
-            let actions = [
-                InlineAction {
-                    label: if is_running { "停止" } else { "启动" },
-                    width: 34.0,
-                    danger: false,
-                    enabled: true,
-                },
-                InlineAction {
-                    label: "重启",
-                    width: 34.0,
-                    danger: false,
-                    enabled: true,
-                },
-            ];
-            table::draw_inline_actions(
-                &self.painter,
-                &t,
-                &mut self.hit_regions,
-                vx,
-                act_w,
-                rr,
-                6.0,
-                &actions,
-                &mut |i| {
-                    Some(if i == 0 {
-                        UiAction::ToggleService(Arc::clone(&name_key))
+            let btn_w = 54.0;
+            let btn_h = 22.0;
+            let btn_y = (rr.y + (rr.h - btn_h) * 0.5).round();
+            let gap = 6.0;
+            let start_x = (vx + (act_w - (btn_w * 2.0 + gap)) * 0.5).round();
+            let allow_hover = !self.run_modal_open && !self.context_menu.open;
+            for (i, (glyph, label, action)) in [
+                (
+                    if is_running {
+                        UiGlyph::Stop
                     } else {
-                        UiAction::RestartService(Arc::clone(&name_key))
-                    })
-                },
-            );
+                        UiGlyph::Play
+                    },
+                    if is_running { "停止" } else { "启动" },
+                    UiAction::ToggleService(Arc::clone(&name_key)),
+                ),
+                (
+                    UiGlyph::Restart,
+                    "重启",
+                    UiAction::RestartService(Arc::clone(&name_key)),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let br = Rect::new(start_x + i as f32 * (btn_w + gap), btn_y, btn_w, btn_h);
+                let bhov = allow_hover && br.contains(self.hover_pos.0, self.hover_pos.1);
+                if bhov {
+                    self.painter.fill_rounded_rect(br, 5.0, &t.hover);
+                }
+                let fg = if bhov { t.text_1 } else { t.text_2 };
+                self.painter.draw_ui_glyph(
+                    glyph,
+                    Rect::new(br.x + 5.0, br.y + 5.0, 12.0, 12.0),
+                    fg,
+                );
+                self.painter.draw_text(
+                    label,
+                    Rect::new(br.x + 19.0, br.y, br.w - 21.0, br.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &fg,
+                );
+                self.hit_regions.push(HitRegion { rect: br, action });
+            }
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{}", s.name);
             self.rclick_regions.push(RClickRegion {

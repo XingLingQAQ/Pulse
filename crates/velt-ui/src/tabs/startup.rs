@@ -6,7 +6,37 @@ use std::sync::Arc;
 use crate::components::table;
 use crate::painter::{FontStyle, Rect, TextAlign};
 use crate::*;
-use velt_core::StartupSource;
+use velt_core::{StartupItem, StartupSource};
+
+fn startup_impact(item: &StartupItem) -> (&'static str, u8) {
+    let cmd = item.command.as_bytes();
+    let contains_ci = |haystack: &[u8], needle: &[u8]| {
+        haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    if contains_ci(cmd, b"docker")
+        || contains_ci(cmd, b"edge")
+        || contains_ci(cmd, b"chrome")
+        || contains_ci(cmd, b"teams")
+        || contains_ci(cmd, b"discord")
+        || contains_ci(cmd, b"steam")
+        || contains_ci(cmd, b"onedrive")
+        || contains_ci(cmd, b"electron")
+    {
+        ("高", 2)
+    } else if contains_ci(cmd, b"powertoys")
+        || contains_ci(cmd, b"wechat")
+        || contains_ci(cmd, b"qq")
+        || contains_ci(cmd, b"clash")
+        || contains_ci(cmd, b"spotify")
+        || matches!(item.source, StartupSource::StartupFolder)
+    {
+        ("中", 1)
+    } else {
+        ("低", 0)
+    }
+}
 
 impl VeltUi {
     #[inline(never)]
@@ -26,26 +56,38 @@ impl VeltUi {
             &mut label_buf,
             format_args!("{enabled_cnt} / {} 已启用", startups.len()),
         );
-        self.draw_page_header_actions(
-            r.x + r.w - 22.0,
-            r.y + 13.0,
-            28.0,
-            Some((
-                summary_txt,
-                FontStyle::SmallMono,
-                r.x + r.w - 126.0 - 96.0 - 132.0,
-                r.y + 18.0,
-                20.0,
-            )),
-            &[("+ 添加启动项", 104.0), ("导出 CSV…", 88.0)],
-            &mut |i| {
-                if i == 0 {
-                    UiAction::AddStartupItem
-                } else {
-                    UiAction::ExportCsv(ActiveTab::Startup)
-                }
-            },
+        let add_w = 104.0;
+        let csv_w = 88.0;
+        let btn_h = 28.0;
+        let btn_y = (r.y + 13.0).round();
+        let add_r = Rect::new((r.x + r.w - 22.0 - add_w).round(), btn_y, add_w, btn_h);
+        let csv_r = Rect::new((add_r.x - 8.0 - csv_w).round(), btn_y, csv_w, btn_h);
+        self.painter.draw_text(
+            summary_txt,
+            Rect::new(csv_r.x - 136.0, r.y + 18.0, 124.0, 20.0),
+            FontStyle::SmallMono,
+            TextAlign::Right,
+            &t.text_3,
         );
+        self.draw_outline_btn(
+            csv_r,
+            "导出 CSV",
+            false,
+            false,
+            UiAction::ExportCsv(ActiveTab::Startup),
+        );
+        self.painter.fill_rounded_rect(add_r, 6.0, &t.accent);
+        self.painter.draw_text(
+            "+ 添加启动项",
+            add_r,
+            FontStyle::Small,
+            TextAlign::Center,
+            &t.accent_inv,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: add_r,
+            action: UiAction::AddStartupItem,
+        });
 
         let hdr = Rect::new(
             body.x + 20.0,
@@ -54,9 +96,10 @@ impl VeltUi {
             COLHDR_H - 4.0,
         );
         let name_w = self.col_w(3, 0, 200.0);
+        let impact_w = 72.0;
         let src_w = self.col_w(3, 1, 104.0);
         let state_w = 64.0;
-        let cmd_w = (hdr.w - name_w - src_w - state_w).max(80.0);
+        let cmd_w = (hdr.w - name_w - impact_w - src_w - state_w).max(80.0);
 
         self.painter.draw_text(
             "应用",
@@ -90,18 +133,31 @@ impl VeltUi {
             TextAlign::Left,
             &t.text_3,
         );
-        self.push_col_divider(hdr.x + name_w + cmd_w, hdr, 3, None, Some(c1));
+        self.draw_static_col_divider(hdr.x + name_w + cmd_w, hdr);
         self.painter.draw_text(
-            "来源",
-            Rect::new(hdr.x + name_w + cmd_w, hdr.y, src_w, hdr.h),
+            "启动影响",
+            Rect::new(hdr.x + name_w + cmd_w, hdr.y, impact_w, hdr.h),
             FontStyle::Small,
             TextAlign::Center,
             &t.text_3,
         );
-        self.draw_static_col_divider(hdr.x + name_w + cmd_w + src_w, hdr);
+        self.push_col_divider(hdr.x + name_w + cmd_w + impact_w, hdr, 3, None, Some(c1));
+        self.painter.draw_text(
+            "来源",
+            Rect::new(hdr.x + name_w + cmd_w + impact_w, hdr.y, src_w, hdr.h),
+            FontStyle::Small,
+            TextAlign::Center,
+            &t.text_3,
+        );
+        self.draw_static_col_divider(hdr.x + name_w + cmd_w + impact_w + src_w, hdr);
         self.painter.draw_text(
             "状态",
-            Rect::new(hdr.x + name_w + cmd_w + src_w, hdr.y, state_w, hdr.h),
+            Rect::new(
+                hdr.x + name_w + cmd_w + impact_w + src_w,
+                hdr.y,
+                state_w,
+                hdr.h,
+            ),
             FontStyle::Small,
             TextAlign::Center,
             &t.text_3,
@@ -153,6 +209,19 @@ impl VeltUi {
                 TextAlign::Left,
                 &t.text_3,
             );
+            let (impact_lbl, impact_lvl) = startup_impact(item);
+            let impact_col = match impact_lvl {
+                2 => t.amber,
+                1 => t.text_2,
+                _ => t.text_3,
+            };
+            self.painter.draw_text(
+                impact_lbl,
+                Rect::new(rr.x + 10.0 + name_w + cmd_w, rr.y, impact_w, rr.h),
+                FontStyle::Small,
+                TextAlign::Center,
+                &impact_col,
+            );
             let src_label = match item.source {
                 StartupSource::RegistryCurrentUser => "HKCU\\Run",
                 StartupSource::RegistryLocalMachine => "HKLM\\Run",
@@ -160,12 +229,12 @@ impl VeltUi {
             };
             self.painter.draw_text(
                 src_label,
-                Rect::new(rr.x + 10.0 + name_w + cmd_w, rr.y, src_w, rr.h),
+                Rect::new(rr.x + 10.0 + name_w + cmd_w + impact_w, rr.y, src_w, rr.h),
                 FontStyle::SmallMono,
                 TextAlign::Center,
                 &t.text_3,
             );
-            let state_x = rr.x + 10.0 + name_w + cmd_w + src_w;
+            let state_x = rr.x + 10.0 + name_w + cmd_w + impact_w + src_w;
             let sw_r = Rect::new(
                 (state_x + (state_w - 32.0) * 0.5).round(),
                 rr.y + 9.0,
