@@ -1094,9 +1094,16 @@ fn pill_styles_and_constrained_dpi_viewports_have_zero_allocation_steady_frames(
                 })?;
             }
         }
-        for (vertical, constrained) in [(false, false), (false, true), (true, false)] {
+        for (layout_mode, vertical, constrained) in [
+            (velt_core::TaskbarLayoutMode::CompactSingle, false, false),
+            (velt_core::TaskbarLayoutMode::DualRow, false, false),
+            (velt_core::TaskbarLayoutMode::SplitDual, false, false),
+            (velt_core::TaskbarLayoutMode::CompactSingle, false, true),
+            (velt_core::TaskbarLayoutMode::CompactSingle, true, false),
+        ] {
             let mut tb_cfg = TaskbarDisplayConfig {
                 metrics: velt_core::MonitorMetrics::from_bits(velt_core::METRIC_ALL_MASK),
+                layout_mode,
                 vertical,
                 ..Default::default()
             };

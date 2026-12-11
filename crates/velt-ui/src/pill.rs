@@ -19,10 +19,23 @@ pub const PILL_RING_W: f32 = 192.0;
 pub const PILL_RING_H: f32 = 148.0;
 pub const TASKBAR_BAND_H: f32 = 36.0;
 
-const TASKBAR_PAIR_COL_W: f32 = 64.0;
+const TASKBAR_PAD_LEFT: f32 = 8.0;
+const TASKBAR_PAD_RIGHT: f32 = 10.0;
+const TASKBAR_BRAND_BADGE_W: f32 = 18.0;
+const TASKBAR_BRAND_DIV_W: f32 = 9.0;
+const TASKBAR_LEADING_W: f32 = TASKBAR_PAD_LEFT + TASKBAR_BRAND_BADGE_W + TASKBAR_BRAND_DIV_W;
+const TASKBAR_DUAL_LEADING_W: f32 = 28.0;
+const TASKBAR_SEP_W: f32 = 10.0;
+const TASKBAR_BAR_METRIC_W: f32 = 68.0;
+const TASKBAR_STACK_METRIC_W: f32 = 46.0;
+const TASKBAR_PAIR_COL_W: f32 = 68.0;
 const TASKBAR_NET_COL_W: f32 = 68.0;
-const TASKBAR_COL_GAP: f32 = 8.0;
-const TASKBAR_PAD_X: f32 = 6.0;
+const TASKBAR_TRAY_BADGE_W: f32 = 20.0;
+const TASKBAR_SPLIT_GAP: f32 = 8.0;
+const TASKBAR_SPLIT_POD_PAD_X: f32 = 8.0;
+const TASKBAR_VERTICAL_W: f32 = 60.0;
+const TASKBAR_LABEL_W: f32 = 30.0;
+const TASKBAR_PCT_W: f32 = 38.0;
 
 #[inline(never)]
 fn fmt_pill_pct<'a>(buf: &'a mut String, prefix: &str, val: u8, pad2: bool) -> &'a str {
@@ -109,7 +122,7 @@ impl Default for TaskbarDisplayConfig {
         Self {
             byte_unit: velt_core::ByteUnit::Legacy,
             metrics: MonitorMetrics::DEFAULT_TASKBAR,
-            layout_mode: TaskbarLayoutMode::DualRow,
+            layout_mode: TaskbarLayoutMode::CompactSingle,
             show_tray_preview: false,
             vertical: false,
             dark_taskbar: true,
@@ -173,20 +186,70 @@ pub fn taskbar_columns(
     (cols, count)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarSegmentKind {
+    Cpu,
+    Mem,
+    Net,
+    Gpu,
+    Disk,
+}
+
+impl TaskbarSegmentKind {
+    pub const fn width(self) -> f32 {
+        match self {
+            Self::Cpu | Self::Mem => TASKBAR_BAR_METRIC_W,
+            Self::Net => TASKBAR_NET_COL_W,
+            Self::Gpu | Self::Disk => TASKBAR_STACK_METRIC_W,
+        }
+    }
+}
+
+/// Returns enabled horizontal taskbar segments in display order without heap allocation.
+pub fn taskbar_compact_segments(
+    metrics: MonitorMetrics,
+    has_gpu_sample: bool,
+    has_disk_sample: bool,
+) -> ([Option<TaskbarSegmentKind>; 5], usize) {
+    let mut segs = [None; 5];
+    let mut n = 0usize;
+    if metrics.has(METRIC_CPU) {
+        segs[n] = Some(TaskbarSegmentKind::Cpu);
+        n += 1;
+    }
+    if metrics.has(METRIC_MEM) {
+        segs[n] = Some(TaskbarSegmentKind::Mem);
+        n += 1;
+    }
+    if metrics.has(METRIC_NET) {
+        segs[n] = Some(TaskbarSegmentKind::Net);
+        n += 1;
+    }
+    if metrics.has(METRIC_GPU) && has_gpu_sample {
+        segs[n] = Some(TaskbarSegmentKind::Gpu);
+        n += 1;
+    }
+    if metrics.has(METRIC_DISK) && has_disk_sample {
+        segs[n] = Some(TaskbarSegmentKind::Disk);
+        n += 1;
+    }
+    (segs, n)
+}
+
 pub fn taskbar_dimensions(
     cfg: &TaskbarDisplayConfig,
     has_gpu_sample: bool,
     has_disk_sample: bool,
 ) -> (f32, f32) {
     if cfg.vertical {
-        let mut h = 8.0;
+        let mut h = 10.0;
         let mut segs = 0;
         for (bit, avail, seg_h) in [
-            (METRIC_CPU, true, 24.0),
-            (METRIC_MEM, true, 24.0),
+            (METRIC_CPU, true, 26.0),
+            (METRIC_MEM, true, 26.0),
             (METRIC_NET, true, 30.0),
-            (METRIC_GPU, has_gpu_sample, 24.0),
-            (METRIC_DISK, has_disk_sample, 24.0),
+            (METRIC_GPU, has_gpu_sample, 26.0),
+            (METRIC_DISK, has_disk_sample, 26.0),
         ] {
             if cfg.metrics.has(bit) && avail {
                 h += seg_h;
@@ -196,45 +259,95 @@ pub fn taskbar_dimensions(
         if segs == 0 {
             h += 24.0;
         } else {
-            h += (segs - 1) as f32 * 4.0;
+            h += (segs - 1) as f32 * 6.0;
         }
-        return (54.0, h.max(48.0));
+        return (TASKBAR_VERTICAL_W, h.max(48.0));
     }
 
-    if cfg.layout_mode == TaskbarLayoutMode::CompactSingle {
-        let show_gpu = cfg.metrics.has(METRIC_GPU) && has_gpu_sample;
-        let show_disk = cfg.metrics.has(METRIC_DISK) && has_disk_sample;
-        let mut w = 22.0;
-        let mut segs = 0;
-        for (on, seg_w) in [
-            (cfg.metrics.has(METRIC_CPU), 58.0),
-            (cfg.metrics.has(METRIC_MEM), 58.0),
-            (cfg.metrics.has(METRIC_NET), 96.0),
-            (show_gpu, 56.0),
-            (show_disk, 56.0),
-        ] {
-            if on {
-                w += seg_w;
-                segs += 1;
+    match cfg.layout_mode {
+        TaskbarLayoutMode::CompactSingle => {
+            let (segs, count) =
+                taskbar_compact_segments(cfg.metrics, has_gpu_sample, has_disk_sample);
+            if count == 0 {
+                let extra = if cfg.show_tray_preview {
+                    TASKBAR_SEP_W + TASKBAR_TRAY_BADGE_W
+                } else {
+                    0.0
+                };
+                return (68.0 + extra, TASKBAR_BAND_H);
             }
+            let mut w = TASKBAR_LEADING_W + (count - 1) as f32 * TASKBAR_SEP_W + TASKBAR_PAD_RIGHT;
+            for seg in segs.into_iter().take(count).flatten() {
+                w += seg.width();
+            }
+            if cfg.show_tray_preview {
+                w += TASKBAR_SEP_W + TASKBAR_TRAY_BADGE_W;
+            }
+            (w, TASKBAR_BAND_H)
         }
-        if segs == 0 {
-            w = 56.0;
-        } else {
-            w += (segs - 1) as f32 * 8.0;
+        TaskbarLayoutMode::DualRow => {
+            let (cols, count) = taskbar_columns(cfg.metrics, has_gpu_sample, has_disk_sample);
+            if count == 0 {
+                let extra = if cfg.show_tray_preview {
+                    TASKBAR_SEP_W + TASKBAR_TRAY_BADGE_W
+                } else {
+                    0.0
+                };
+                return (68.0 + extra, TASKBAR_BAND_H);
+            }
+            let mut w =
+                TASKBAR_DUAL_LEADING_W + (count - 1) as f32 * TASKBAR_SEP_W + TASKBAR_PAD_RIGHT;
+            for col in cols.into_iter().take(count).flatten() {
+                w += col.width();
+            }
+            if cfg.show_tray_preview {
+                w += TASKBAR_SEP_W + TASKBAR_TRAY_BADGE_W;
+            }
+            (w, TASKBAR_BAND_H)
         }
-        return (w, 30.0);
+        TaskbarLayoutMode::SplitDual => {
+            let (segs, count) =
+                taskbar_compact_segments(cfg.metrics, has_gpu_sample, has_disk_sample);
+            if count == 0 {
+                let extra = if cfg.show_tray_preview {
+                    TASKBAR_SEP_W + TASKBAR_TRAY_BADGE_W
+                } else {
+                    0.0
+                };
+                return (68.0 + extra, TASKBAR_BAND_H);
+            }
+            let mut scalar_count = 0usize;
+            let mut scalar_w = 0.0_f32;
+            let mut has_net = false;
+            for seg in segs.into_iter().take(count).flatten() {
+                if seg == TaskbarSegmentKind::Net {
+                    has_net = true;
+                } else {
+                    scalar_w += seg.width();
+                    scalar_count += 1;
+                }
+            }
+            let mut w = TASKBAR_LEADING_W;
+            if scalar_count > 0 {
+                w += scalar_w + (scalar_count - 1) as f32 * TASKBAR_SEP_W;
+            }
+            if has_net {
+                if scalar_count > 0 {
+                    w += TASKBAR_SPLIT_GAP;
+                }
+                w += TASKBAR_NET_COL_W + TASKBAR_SPLIT_POD_PAD_X * 2.0;
+            }
+            if cfg.show_tray_preview {
+                w += TASKBAR_SPLIT_GAP + TASKBAR_TRAY_BADGE_W;
+            }
+            w += if has_net || cfg.show_tray_preview {
+                8.0
+            } else {
+                TASKBAR_PAD_RIGHT
+            };
+            (w, TASKBAR_BAND_H)
+        }
     }
-
-    let (cols, count) = taskbar_columns(cfg.metrics, has_gpu_sample, has_disk_sample);
-    if count == 0 {
-        return (48.0, TASKBAR_BAND_H);
-    }
-    let mut w = TASKBAR_PAD_X * 2.0 + (count - 1) as f32 * TASKBAR_COL_GAP;
-    for col in cols.into_iter().take(count).flatten() {
-        w += col.width();
-    }
-    (w, TASKBAR_BAND_H)
 }
 
 pub fn pill_dimensions(
@@ -1174,76 +1287,683 @@ impl FloatingPillView {
         );
         self.painter.end();
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn draw_taskbar_bar_metric(
+    painter: &Painter,
+    t: &Theme,
+    x: f32,
+    oy: f32,
+    h: f32,
+    label: &str,
+    val: u8,
+    disp_val: f32,
+    metric_kind: MetricKind,
+    text_buf: &mut String,
+) {
+    let val_col = crate::components::widgets::threshold_metric_color(t, disp_val, t.text_1);
+    let bar_col = crate::components::widgets::threshold_metric_color(
+        t,
+        disp_val,
+        t.metric_color(metric_kind),
+    );
+    painter.draw_text(
+        label,
+        Rect::new(x, oy + 5.0, TASKBAR_LABEL_W, 15.0),
+        FontStyle::Small,
+        TextAlign::Left,
+        &t.text_3,
+    );
+    let pct = fmt_pill_pct(text_buf, "", val, false);
+    painter.draw_text(
+        pct,
+        Rect::new(x + TASKBAR_LABEL_W, oy + 4.0, TASKBAR_PCT_W, 16.0),
+        FontStyle::Mono,
+        TextAlign::Right,
+        &val_col,
+    );
+    crate::components::widgets::draw_progress_bar(
+        painter,
+        t,
+        Rect::new(x, oy + h - 10.0, TASKBAR_BAR_METRIC_W, 3.0),
+        disp_val,
+        bar_col,
+        1.5,
+        0.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_taskbar_stack_metric(
+    painter: &Painter,
+    t: &Theme,
+    x: f32,
+    oy: f32,
+    label: &str,
+    raw_pct: f32,
+    metric_kind: MetricKind,
+    text_buf: &mut String,
+) {
+    let clamped = raw_pct.clamp(0.0, 100.0);
+    let val = clamped.round() as u8;
+    let col =
+        crate::components::widgets::threshold_metric_color(t, clamped, t.metric_color(metric_kind));
+    painter.draw_text(
+        label,
+        Rect::new(x, oy + 4.0, TASKBAR_STACK_METRIC_W, 14.0),
+        FontStyle::Small,
+        TextAlign::Left,
+        &t.text_3,
+    );
+    let pct = fmt_pill_pct(text_buf, "", val, false);
+    painter.draw_text(
+        pct,
+        Rect::new(x, oy + 17.0, TASKBAR_STACK_METRIC_W, 15.0),
+        FontStyle::Mono,
+        TextAlign::Left,
+        &col,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_taskbar_net_block(
+    painter: &Painter,
+    t: &Theme,
+    x: f32,
+    oy: f32,
+    h: f32,
+    rx_bps: u64,
+    tx_bps: u64,
+    byte_unit: velt_core::ByteUnit,
+    text_buf: &mut String,
+) {
+    let row_h = ((h - 8.0) * 0.5).max(12.0);
+    let top_y = oy + (h - row_h * 2.0) * 0.5;
+    let down = crate::format_text(text_buf, format_args!("↓ {}", PillRate(rx_bps, byte_unit)));
+    painter.draw_text(
+        down,
+        Rect::new(x, top_y, TASKBAR_NET_COL_W, row_h),
+        FontStyle::SmallMono,
+        TextAlign::Left,
+        &t.text_2,
+    );
+    let up = crate::format_text(text_buf, format_args!("↑ {}", PillRate(tx_bps, byte_unit)));
+    painter.draw_text(
+        up,
+        Rect::new(x, top_y + row_h, TASKBAR_NET_COL_W, row_h),
+        FontStyle::SmallMono,
+        TextAlign::Left,
+        &t.text_3,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_taskbar_dual_scalar(
+    painter: &Painter,
+    t: &Theme,
+    rect: Rect,
+    bit: u8,
+    cpu: u8,
+    mem: u8,
+    metrics: PillMetrics,
+    text_buf: &mut String,
+) {
+    let Some((label, val, pct)) =
+        scalar_metric_value(bit, cpu, mem, metrics.gpu_pct, metrics.disk_pct)
+    else {
+        return;
+    };
+    let col = crate::components::widgets::threshold_metric_color(t, pct, t.text_1);
+    painter.draw_text(
+        label,
+        Rect::new(rect.x, rect.y, TASKBAR_LABEL_W, rect.h),
+        FontStyle::Small,
+        TextAlign::Left,
+        &t.text_3,
+    );
+    let txt = fmt_pill_pct(text_buf, "", val, false);
+    painter.draw_text(
+        txt,
+        Rect::new(rect.x + TASKBAR_LABEL_W, rect.y, TASKBAR_PCT_W, rect.h),
+        FontStyle::SmallMono,
+        TextAlign::Right,
+        &col,
+    );
+}
+
+fn draw_taskbar_tray_badge(painter: &Painter, t: &Theme, x: f32, oy: f32, h: f32) {
+    let badge = Rect::new(
+        x,
+        oy + (h - TASKBAR_TRAY_BADGE_W) * 0.5,
+        TASKBAR_TRAY_BADGE_W,
+        TASKBAR_TRAY_BADGE_W,
+    );
+    painter.fill_rounded_rect(badge, TASKBAR_TRAY_BADGE_W * 0.5, &t.subtle);
+    painter.stroke_rounded_rect(badge, TASKBAR_TRAY_BADGE_W * 0.5, 1.0, &t.border);
+    draw_clean_sparkle(
+        painter,
+        badge.x + badge.w * 0.5,
+        badge.y + badge.h * 0.5,
+        &t.text_2,
+    );
+}
+
+/// Renders the taskbar capsule into `rect` without heap allocation.
+/// Shared by both the real taskbar window and offscreen visual audit tests.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn draw_taskbar_capsule_widget(
+    painter: &Painter,
+    base_theme: &Theme,
+    rect: Rect,
+    cfg: &TaskbarDisplayConfig,
+    metrics: PillMetrics,
+    disp_cpu: f32,
+    disp_mem: f32,
+    text_buf: &mut String,
+    hovered: bool,
+) {
+    let mode = if cfg.dark_taskbar {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    let t = Theme::with_custom_accent(mode, base_theme.accent_color, base_theme.custom_accent_hex);
+    let cpu = disp_cpu.round().clamp(0.0, 100.0) as u8;
+    let mem = disp_mem.round().clamp(0.0, 100.0) as u8;
+    let ox = rect.x;
+    let oy = rect.y;
+    let w = rect.w;
+    let h = rect.h;
+
+    let hover_bg = if cfg.dark_taskbar {
+        D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.06,
+        }
+    } else {
+        D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.035,
+        }
+    };
+
+    let capsule = Rect::new(ox + 0.5, oy + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0));
+    let radius = if cfg.vertical {
+        10.0
+    } else {
+        (capsule.h * 0.5).min(18.0)
+    };
+    painter.fill_rounded_rect(capsule, radius, &t.panel);
+    if hovered {
+        painter.fill_rounded_rect(capsule, radius, &hover_bg);
+    }
+    painter.stroke_rounded_rect(capsule, radius, 1.0, &t.border_strong);
+
+    if cfg.vertical {
+        let mut y = oy + 5.0;
+        let mut drawn = 0usize;
+        for bit in [METRIC_CPU, METRIC_MEM, METRIC_NET, METRIC_GPU, METRIC_DISK] {
+            if !cfg.metrics.has(bit) {
+                continue;
+            }
+            if bit == METRIC_GPU && metrics.gpu_pct.is_none() {
+                continue;
+            }
+            if bit == METRIC_DISK && metrics.disk_pct.is_none() {
+                continue;
+            }
+            if drawn > 0 {
+                painter.draw_line(ox + 8.0, y - 3.0, ox + w - 8.0, y - 3.0, 1.0, &t.border);
+            }
+            if bit == METRIC_NET {
+                let dn = crate::format_text(
+                    text_buf,
+                    format_args!("↓{}", PillRate(metrics.rx_bps, cfg.byte_unit)),
+                );
+                painter.draw_text(
+                    dn,
+                    Rect::new(ox + 3.0, y, w - 6.0, 14.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Center,
+                    &t.text_2,
+                );
+                let up = crate::format_text(
+                    text_buf,
+                    format_args!("↑{}", PillRate(metrics.tx_bps, cfg.byte_unit)),
+                );
+                painter.draw_text(
+                    up,
+                    Rect::new(ox + 3.0, y + 15.0, w - 6.0, 14.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Center,
+                    &t.text_3,
+                );
+                y += 36.0;
+            } else if let Some((label, val, pct)) =
+                scalar_metric_value(bit, cpu, mem, metrics.gpu_pct, metrics.disk_pct)
+            {
+                let col = crate::components::widgets::threshold_metric_color(&t, pct, t.text_1);
+                painter.draw_text(
+                    label,
+                    Rect::new(ox + 3.0, y, w - 6.0, 12.0),
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    &t.text_3,
+                );
+                let txt = fmt_pill_pct(text_buf, "", val, false);
+                painter.draw_text(
+                    txt,
+                    Rect::new(ox + 3.0, y + 12.0, w - 6.0, 14.0),
+                    FontStyle::SmallMono,
+                    TextAlign::Center,
+                    &col,
+                );
+                y += 32.0;
+            }
+            drawn += 1;
+        }
+        if drawn == 0 {
+            draw_velt_four_bars(painter, ox + (w - 10.0) * 0.5, oy + h * 0.5, &t.text_1);
+        }
+        return;
+    }
+
+    let draw_sep = |sx: f32| {
+        painter.draw_line(
+            sx + 4.5,
+            oy + 8.0,
+            sx + 4.5,
+            oy + (h - 8.0).max(9.0),
+            1.0,
+            &t.border_strong,
+        );
+    };
+
+    match cfg.layout_mode {
+        TaskbarLayoutMode::CompactSingle => {
+            let badge_r = Rect::new(
+                ox + TASKBAR_PAD_LEFT,
+                oy + (h - TASKBAR_BRAND_BADGE_W) * 0.5,
+                TASKBAR_BRAND_BADGE_W,
+                TASKBAR_BRAND_BADGE_W,
+            );
+            painter.fill_rounded_rect(badge_r, TASKBAR_BRAND_BADGE_W * 0.5, &t.subtle);
+            draw_velt_four_bars(painter, badge_r.x + 4.2, badge_r.y + 9.0, &t.text_1);
+
+            let (segs, count) = taskbar_compact_segments(
+                cfg.metrics,
+                metrics.gpu_pct.is_some(),
+                metrics.disk_pct.is_some(),
+            );
+            if count == 0 {
+                painter.draw_text(
+                    "Velt",
+                    Rect::new(badge_r.x + badge_r.w + 6.0, oy, 32.0, h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_2,
+                );
+                if cfg.show_tray_preview {
+                    let sx = ox + 68.0;
+                    draw_sep(sx);
+                    draw_taskbar_tray_badge(painter, &t, sx + TASKBAR_SEP_W, oy, h);
+                }
+                return;
+            }
+
+            painter.draw_line(
+                ox + TASKBAR_PAD_LEFT + TASKBAR_BRAND_BADGE_W + 4.5,
+                oy + 8.0,
+                ox + TASKBAR_PAD_LEFT + TASKBAR_BRAND_BADGE_W + 4.5,
+                oy + (h - 8.0).max(9.0),
+                1.0,
+                &t.border_strong,
+            );
+
+            let mut x = ox + TASKBAR_LEADING_W;
+            for (idx, seg) in segs.into_iter().take(count).flatten().enumerate() {
+                if idx > 0 {
+                    draw_sep(x);
+                    x += TASKBAR_SEP_W;
+                }
+                match seg {
+                    TaskbarSegmentKind::Cpu => draw_taskbar_bar_metric(
+                        painter,
+                        &t,
+                        x,
+                        oy,
+                        h,
+                        "CPU",
+                        cpu,
+                        disp_cpu,
+                        MetricKind::Cpu,
+                        text_buf,
+                    ),
+                    TaskbarSegmentKind::Mem => draw_taskbar_bar_metric(
+                        painter,
+                        &t,
+                        x,
+                        oy,
+                        h,
+                        "MEM",
+                        mem,
+                        disp_mem,
+                        MetricKind::Memory,
+                        text_buf,
+                    ),
+                    TaskbarSegmentKind::Net => draw_taskbar_net_block(
+                        painter,
+                        &t,
+                        x,
+                        oy,
+                        h,
+                        metrics.rx_bps,
+                        metrics.tx_bps,
+                        cfg.byte_unit,
+                        text_buf,
+                    ),
+                    TaskbarSegmentKind::Gpu => {
+                        if let Some(g) = metrics.gpu_pct {
+                            draw_taskbar_stack_metric(
+                                painter,
+                                &t,
+                                x,
+                                oy,
+                                "GPU",
+                                g,
+                                MetricKind::Gpu,
+                                text_buf,
+                            );
+                        }
+                    }
+                    TaskbarSegmentKind::Disk => {
+                        if let Some(d) = metrics.disk_pct {
+                            draw_taskbar_stack_metric(
+                                painter,
+                                &t,
+                                x,
+                                oy,
+                                "DSK",
+                                d,
+                                MetricKind::Disk,
+                                text_buf,
+                            );
+                        }
+                    }
+                }
+                x += seg.width();
+            }
+            if cfg.show_tray_preview {
+                draw_sep(x);
+                draw_taskbar_tray_badge(painter, &t, x + TASKBAR_SEP_W, oy, h);
+            }
+        }
+        TaskbarLayoutMode::DualRow => {
+            draw_velt_four_bars(painter, ox + 9.0, oy + h * 0.5, &t.text_1);
+
+            let (cols, count) = taskbar_columns(
+                cfg.metrics,
+                metrics.gpu_pct.is_some(),
+                metrics.disk_pct.is_some(),
+            );
+            if count == 0 {
+                painter.draw_text(
+                    "Velt",
+                    Rect::new(ox + 26.0, oy, 36.0, h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_2,
+                );
+                if cfg.show_tray_preview {
+                    let sx = ox + 68.0;
+                    draw_sep(sx);
+                    draw_taskbar_tray_badge(painter, &t, sx + TASKBAR_SEP_W, oy, h);
+                }
+                return;
+            }
+
+            painter.draw_line(
+                ox + 23.5,
+                oy + 8.0,
+                ox + 23.5,
+                oy + (h - 8.0).max(9.0),
+                1.0,
+                &t.border_strong,
+            );
+
+            let row_h = ((h - 8.0) * 0.5).max(12.0);
+            let top_y = oy + (h - row_h * 2.0) * 0.5;
+            let bot_y = top_y + row_h;
+            let mut x = ox + TASKBAR_DUAL_LEADING_W;
+            for (idx, col) in cols.into_iter().take(count).flatten().enumerate() {
+                if idx > 0 {
+                    draw_sep(x);
+                    x += TASKBAR_SEP_W;
+                }
+                let cw = col.width();
+                match col {
+                    TaskbarColumn::Pair(top_bit, bot_bit) => {
+                        if let Some(bot) = bot_bit {
+                            draw_taskbar_dual_scalar(
+                                painter,
+                                &t,
+                                Rect::new(x, top_y, cw, row_h),
+                                top_bit,
+                                cpu,
+                                mem,
+                                metrics,
+                                text_buf,
+                            );
+                            draw_taskbar_dual_scalar(
+                                painter,
+                                &t,
+                                Rect::new(x, bot_y, cw, row_h),
+                                bot,
+                                cpu,
+                                mem,
+                                metrics,
+                                text_buf,
+                            );
+                        } else {
+                            draw_taskbar_dual_scalar(
+                                painter,
+                                &t,
+                                Rect::new(x, oy + (h - 15.0) * 0.5, cw, 15.0),
+                                top_bit,
+                                cpu,
+                                mem,
+                                metrics,
+                                text_buf,
+                            );
+                        }
+                    }
+                    TaskbarColumn::Net => draw_taskbar_net_block(
+                        painter,
+                        &t,
+                        x,
+                        oy,
+                        h,
+                        metrics.rx_bps,
+                        metrics.tx_bps,
+                        cfg.byte_unit,
+                        text_buf,
+                    ),
+                }
+                x += cw;
+            }
+            if cfg.show_tray_preview {
+                draw_sep(x);
+                draw_taskbar_tray_badge(painter, &t, x + TASKBAR_SEP_W, oy, h);
+            }
+        }
+        TaskbarLayoutMode::SplitDual => {
+            let badge_r = Rect::new(
+                ox + TASKBAR_PAD_LEFT,
+                oy + (h - TASKBAR_BRAND_BADGE_W) * 0.5,
+                TASKBAR_BRAND_BADGE_W,
+                TASKBAR_BRAND_BADGE_W,
+            );
+            painter.fill_rounded_rect(badge_r, TASKBAR_BRAND_BADGE_W * 0.5, &t.subtle);
+            draw_velt_four_bars(painter, badge_r.x + 4.2, badge_r.y + 9.0, &t.text_1);
+
+            let (segs, count) = taskbar_compact_segments(
+                cfg.metrics,
+                metrics.gpu_pct.is_some(),
+                metrics.disk_pct.is_some(),
+            );
+            if count == 0 {
+                painter.draw_text(
+                    "Velt",
+                    Rect::new(badge_r.x + badge_r.w + 6.0, oy, 32.0, h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_2,
+                );
+                if cfg.show_tray_preview {
+                    let sx = ox + 68.0;
+                    draw_sep(sx);
+                    draw_taskbar_tray_badge(painter, &t, sx + TASKBAR_SEP_W, oy, h);
+                }
+                return;
+            }
+
+            painter.draw_line(
+                ox + TASKBAR_PAD_LEFT + TASKBAR_BRAND_BADGE_W + 4.5,
+                oy + 8.0,
+                ox + TASKBAR_PAD_LEFT + TASKBAR_BRAND_BADGE_W + 4.5,
+                oy + (h - 8.0).max(9.0),
+                1.0,
+                &t.border_strong,
+            );
+
+            let mut x = ox + TASKBAR_LEADING_W;
+            let mut scalar_drawn = 0usize;
+            let mut has_net = false;
+            for seg in segs.into_iter().take(count).flatten() {
+                if seg == TaskbarSegmentKind::Net {
+                    has_net = true;
+                    continue;
+                }
+                if scalar_drawn > 0 {
+                    draw_sep(x);
+                    x += TASKBAR_SEP_W;
+                }
+                match seg {
+                    TaskbarSegmentKind::Cpu => draw_taskbar_bar_metric(
+                        painter,
+                        &t,
+                        x,
+                        oy,
+                        h,
+                        "CPU",
+                        cpu,
+                        disp_cpu,
+                        MetricKind::Cpu,
+                        text_buf,
+                    ),
+                    TaskbarSegmentKind::Mem => draw_taskbar_bar_metric(
+                        painter,
+                        &t,
+                        x,
+                        oy,
+                        h,
+                        "MEM",
+                        mem,
+                        disp_mem,
+                        MetricKind::Memory,
+                        text_buf,
+                    ),
+                    TaskbarSegmentKind::Gpu => {
+                        if let Some(g) = metrics.gpu_pct {
+                            draw_taskbar_stack_metric(
+                                painter,
+                                &t,
+                                x,
+                                oy,
+                                "GPU",
+                                g,
+                                MetricKind::Gpu,
+                                text_buf,
+                            );
+                        }
+                    }
+                    TaskbarSegmentKind::Disk => {
+                        if let Some(d) = metrics.disk_pct {
+                            draw_taskbar_stack_metric(
+                                painter,
+                                &t,
+                                x,
+                                oy,
+                                "DSK",
+                                d,
+                                MetricKind::Disk,
+                                text_buf,
+                            );
+                        }
+                    }
+                    TaskbarSegmentKind::Net => {}
+                }
+                x += seg.width();
+                scalar_drawn += 1;
+            }
+
+            if has_net {
+                if scalar_drawn > 0 {
+                    x += TASKBAR_SPLIT_GAP;
+                }
+                let pod_w = TASKBAR_NET_COL_W + TASKBAR_SPLIT_POD_PAD_X * 2.0;
+                let pod_h = (h - 8.0).max(24.0);
+                let pod_y = oy + (h - pod_h) * 0.5;
+                let pod_r = Rect::new(x, pod_y, pod_w, pod_h);
+                painter.fill_rounded_rect(pod_r, pod_h * 0.5, &t.subtle);
+                painter.stroke_rounded_rect(pod_r, pod_h * 0.5, 1.0, &t.border);
+                draw_taskbar_net_block(
+                    painter,
+                    &t,
+                    x + TASKBAR_SPLIT_POD_PAD_X,
+                    oy,
+                    h,
+                    metrics.rx_bps,
+                    metrics.tx_bps,
+                    cfg.byte_unit,
+                    text_buf,
+                );
+                x += pod_w;
+            }
+
+            if cfg.show_tray_preview {
+                x += TASKBAR_SPLIT_GAP;
+                draw_taskbar_tray_badge(painter, &t, x, oy, h);
+            }
+        }
+    }
+}
+
+impl FloatingPillView {
     /// Renders a rounded taskbar capsule adapted to the Windows taskbar light/dark theme.
     pub fn paint_taskbar(&mut self, hwnd: HWND, cfg: &TaskbarDisplayConfig, metrics: PillMetrics) {
-        let (_disp_cpu, _disp_mem, cpu, mem) =
-            self.smooth_metrics(metrics.cpu_pct, metrics.mem_pct);
-        let theme_ref = if cfg.dark_taskbar {
-            Theme::dark()
+        let (disp_cpu, disp_mem, cpu, mem) = self.smooth_metrics(metrics.cpu_pct, metrics.mem_pct);
+        let bg = if cfg.dark_taskbar {
+            D2D1_COLOR_F {
+                r: 0.11,
+                g: 0.11,
+                b: 0.11,
+                a: 1.0,
+            }
         } else {
-            Theme::light()
+            D2D1_COLOR_F {
+                r: 0.953,
+                g: 0.953,
+                b: 0.953,
+                a: 1.0,
+            }
         };
-        let (bg, capsule_bg, hover_bg, border_col, text_primary, text_secondary) =
-            if cfg.dark_taskbar {
-                (
-                    D2D1_COLOR_F {
-                        r: 0.11,
-                        g: 0.11,
-                        b: 0.11,
-                        a: 1.0,
-                    },
-                    theme_ref.panel,
-                    D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.06,
-                    },
-                    theme_ref.border_strong,
-                    D2D1_COLOR_F {
-                        r: 0.95,
-                        g: 0.95,
-                        b: 0.95,
-                        a: 1.0,
-                    },
-                    D2D1_COLOR_F {
-                        r: 0.72,
-                        g: 0.72,
-                        b: 0.72,
-                        a: 1.0,
-                    },
-                )
-            } else {
-                (
-                    D2D1_COLOR_F {
-                        r: 0.953,
-                        g: 0.953,
-                        b: 0.953,
-                        a: 1.0,
-                    },
-                    theme_ref.panel,
-                    D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.04,
-                    },
-                    theme_ref.border_strong,
-                    D2D1_COLOR_F {
-                        r: 0.10,
-                        g: 0.10,
-                        b: 0.10,
-                        a: 1.0,
-                    },
-                    D2D1_COLOR_F {
-                        r: 0.40,
-                        g: 0.40,
-                        b: 0.40,
-                        a: 1.0,
-                    },
-                )
-            };
 
         if self.painter.begin(hwnd, bg).is_err() {
             return;
@@ -1254,21 +1974,26 @@ impl FloatingPillView {
         self.height = h;
         self.clean_btn_rect = None;
 
-        // Rounded capsule background + crisp refined border
-        let capsule = Rect::new(0.5, 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0));
-        let radius = if cfg.vertical {
-            10.0
-        } else {
-            (capsule.h * 0.5).min(18.0)
-        };
-        self.painter.fill_rounded_rect(capsule, radius, &capsule_bg);
-        if self.hover.is_some() {
-            self.painter.fill_rounded_rect(capsule, radius, &hover_bg);
-        }
-        self.painter
-            .stroke_rounded_rect(capsule, radius, 1.0, &border_col);
-
         if w + 0.5 < ideal.0 || h + 0.5 < ideal.1 {
+            let mode = if cfg.dark_taskbar {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            let t = Theme::with_custom_accent(
+                mode,
+                self.theme.accent_color,
+                self.theme.custom_accent_hex,
+            );
+            let capsule = Rect::new(0.5, 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0));
+            let radius = if cfg.vertical {
+                10.0
+            } else {
+                (capsule.h * 0.5).min(18.0)
+            };
+            self.painter.fill_rounded_rect(capsule, radius, &t.panel);
+            self.painter
+                .stroke_rounded_rect(capsule, radius, 1.0, &t.border_strong);
             self.paint_constrained(
                 cfg.metrics,
                 cfg.byte_unit,
@@ -1276,269 +2001,24 @@ impl FloatingPillView {
                 metrics,
                 cpu,
                 mem,
-                text_primary,
+                t.text_1,
             );
             self.painter.end();
             return;
         }
 
-        if !cfg.vertical && cfg.layout_mode == TaskbarLayoutMode::CompactSingle {
-            let show_gpu = cfg.metrics.has(METRIC_GPU) && metrics.gpu_pct.is_some();
-            let show_disk = cfg.metrics.has(METRIC_DISK) && metrics.disk_pct.is_some();
-            let mut x = 11.0_f32;
-            let mut drawn = 0usize;
-            let div_col = theme_ref.border;
-            let draw_div = |painter: &crate::painter::Painter, cx: &mut f32, count: usize| {
-                if count > 0 {
-                    painter.draw_line(*cx + 3.5, 8.0, *cx + 3.5, (h - 8.0).max(9.0), 1.0, &div_col);
-                    *cx += 8.0;
-                }
-            };
-            for (bit, enabled, seg_w) in [
-                (METRIC_CPU, cfg.metrics.has(METRIC_CPU), 58.0_f32),
-                (METRIC_MEM, cfg.metrics.has(METRIC_MEM), 58.0_f32),
-                (METRIC_NET, cfg.metrics.has(METRIC_NET), 96.0_f32),
-                (METRIC_GPU, show_gpu, 56.0_f32),
-                (METRIC_DISK, show_disk, 56.0_f32),
-            ] {
-                if !enabled {
-                    continue;
-                }
-                draw_div(&self.painter, &mut x, drawn);
-                if bit == METRIC_NET {
-                    let row_h = ((h - 4.0) * 0.5).max(11.0);
-                    let top_y = (h - row_h * 2.0) * 0.5;
-                    let up = crate::format_text(
-                        &mut self.text_buf,
-                        format_args!("↑{}", PillRate(metrics.tx_bps, cfg.byte_unit)),
-                    );
-                    self.painter.draw_text(
-                        up,
-                        Rect::new(x, top_y, seg_w, row_h),
-                        FontStyle::SmallMono,
-                        TextAlign::Center,
-                        &text_secondary,
-                    );
-                    let dn = crate::format_text(
-                        &mut self.text_buf,
-                        format_args!("↓{}", PillRate(metrics.rx_bps, cfg.byte_unit)),
-                    );
-                    self.painter.draw_text(
-                        dn,
-                        Rect::new(x, top_y + row_h, seg_w, row_h),
-                        FontStyle::SmallMono,
-                        TextAlign::Center,
-                        &text_primary,
-                    );
-                } else if let Some((label, val, pct)) =
-                    scalar_metric_value(bit, cpu, mem, metrics.gpu_pct, metrics.disk_pct)
-                {
-                    let dot_col = status_dot_color(&theme_ref, pct, pct);
-                    let val_col = crate::components::widgets::threshold_metric_color(
-                        &theme_ref,
-                        pct,
-                        text_primary,
-                    );
-                    self.painter.fill_circle(x + 3.0, h * 0.5, 2.4, &dot_col);
-                    self.painter.draw_text(
-                        label,
-                        Rect::new(x + 8.0, 0.0, 22.0, h),
-                        FontStyle::Small,
-                        TextAlign::Left,
-                        &text_secondary,
-                    );
-                    let txt = fmt_pill_pct(&mut self.text_buf, "", val, true);
-                    self.painter.draw_text(
-                        txt,
-                        Rect::new(x + 28.0, 0.0, seg_w - 28.0, h),
-                        FontStyle::SmallMono,
-                        TextAlign::Right,
-                        &val_col,
-                    );
-                }
-                x += seg_w;
-                drawn += 1;
-            }
-            if drawn == 0 {
-                self.painter.draw_text(
-                    "Velt",
-                    Rect::new(0.0, 0.0, w, h),
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &text_secondary,
-                );
-            }
-            self.painter.end();
-            return;
-        }
-
-        if cfg.vertical {
-            let mut y = 4.0;
-            for bit in [METRIC_CPU, METRIC_MEM, METRIC_NET, METRIC_GPU, METRIC_DISK] {
-                if !cfg.metrics.has(bit) {
-                    continue;
-                }
-                if bit == METRIC_NET {
-                    let up = crate::format_text(
-                        &mut self.text_buf,
-                        format_args!("↑{}", PillRate(metrics.tx_bps, cfg.byte_unit)),
-                    );
-                    self.painter.draw_text(
-                        up,
-                        Rect::new(2.0, y, w - 4.0, 14.0),
-                        FontStyle::SmallMono,
-                        TextAlign::Center,
-                        &text_secondary,
-                    );
-                    let dn = crate::format_text(
-                        &mut self.text_buf,
-                        format_args!("↓{}", PillRate(metrics.rx_bps, cfg.byte_unit)),
-                    );
-                    self.painter.draw_text(
-                        dn,
-                        Rect::new(2.0, y + 14.0, w - 4.0, 14.0),
-                        FontStyle::SmallMono,
-                        TextAlign::Center,
-                        &text_primary,
-                    );
-                    y += 34.0;
-                } else if let Some((label, val, pct)) =
-                    scalar_metric_value(bit, cpu, mem, metrics.gpu_pct, metrics.disk_pct)
-                {
-                    let col = crate::components::widgets::threshold_metric_color(
-                        &theme_ref,
-                        pct,
-                        text_primary,
-                    );
-                    self.painter.draw_text(
-                        label,
-                        Rect::new(2.0, y, w - 4.0, 11.0),
-                        FontStyle::Small,
-                        TextAlign::Center,
-                        &text_secondary,
-                    );
-                    let txt = fmt_pill_pct(&mut self.text_buf, "", val, true);
-                    self.painter.draw_text(
-                        txt,
-                        Rect::new(2.0, y + 10.0, w - 4.0, 13.0),
-                        FontStyle::SmallMono,
-                        TextAlign::Center,
-                        &col,
-                    );
-                    y += 28.0;
-                }
-            }
-            self.painter.end();
-            return;
-        }
-
-        let (cols, count) = taskbar_columns(
-            cfg.metrics,
-            metrics.gpu_pct.is_some(),
-            metrics.disk_pct.is_some(),
+        draw_taskbar_capsule_widget(
+            &self.painter,
+            &self.theme,
+            Rect::new(0.0, 0.0, w, h),
+            cfg,
+            metrics,
+            disp_cpu,
+            disp_mem,
+            &mut self.text_buf,
+            self.hover.is_some(),
         );
-        if count == 0 {
-            self.painter.draw_text(
-                "Velt",
-                Rect::new(0.0, 0.0, w, h),
-                FontStyle::Small,
-                TextAlign::Center,
-                &text_secondary,
-            );
-            self.painter.end();
-            return;
-        }
-
-        let row_h = ((h - 4.0) * 0.5).max(12.0);
-        let top_y = (h - row_h * 2.0) * 0.5;
-        let bot_y = top_y + row_h;
-        let mut x = TASKBAR_PAD_X;
-        for col in cols.into_iter().take(count).flatten() {
-            let cw = col.width();
-            match col {
-                TaskbarColumn::Pair(top_bit, bot_bit) => {
-                    if let Some(bot) = bot_bit {
-                        self.draw_taskbar_scalar(
-                            Rect::new(x, top_y, cw, row_h),
-                            top_bit,
-                            cpu,
-                            mem,
-                            metrics,
-                            &theme_ref,
-                            text_primary,
-                        );
-                        self.draw_taskbar_scalar(
-                            Rect::new(x, bot_y, cw, row_h),
-                            bot,
-                            cpu,
-                            mem,
-                            metrics,
-                            &theme_ref,
-                            text_primary,
-                        );
-                    } else {
-                        self.draw_taskbar_scalar(
-                            Rect::new(x, 0.0, cw, h),
-                            top_bit,
-                            cpu,
-                            mem,
-                            metrics,
-                            &theme_ref,
-                            text_primary,
-                        );
-                    }
-                }
-                TaskbarColumn::Net => {
-                    let up = crate::format_text(
-                        &mut self.text_buf,
-                        format_args!("↑ {}", PillRate(metrics.tx_bps, cfg.byte_unit)),
-                    );
-                    self.painter.draw_text(
-                        up,
-                        Rect::new(x, top_y, cw, row_h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &text_secondary,
-                    );
-                    let dn = crate::format_text(
-                        &mut self.text_buf,
-                        format_args!("↓ {}", PillRate(metrics.rx_bps, cfg.byte_unit)),
-                    );
-                    self.painter.draw_text(
-                        dn,
-                        Rect::new(x, bot_y, cw, row_h),
-                        FontStyle::SmallMono,
-                        TextAlign::Left,
-                        &text_primary,
-                    );
-                }
-            }
-            x += cw + TASKBAR_COL_GAP;
-        }
-
         self.painter.end();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_taskbar_scalar(
-        &mut self,
-        rect: Rect,
-        bit: u8,
-        cpu: u8,
-        mem: u8,
-        metrics: PillMetrics,
-        theme_ref: &Theme,
-        base_color: D2D1_COLOR_F,
-    ) {
-        let Some((prefix, val, pct)) =
-            scalar_metric_prefix(bit, cpu, mem, metrics.gpu_pct, metrics.disk_pct)
-        else {
-            return;
-        };
-        let col = crate::components::widgets::threshold_metric_color(theme_ref, pct, base_color);
-        let txt = fmt_pill_pct(&mut self.text_buf, prefix, val, true);
-        self.painter
-            .draw_text(txt, rect, FontStyle::SmallMono, TextAlign::Left, &col);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1644,23 +2124,6 @@ fn scalar_metric_value(
     }
 }
 
-fn scalar_metric_prefix(
-    bit: u8,
-    cpu: u8,
-    mem: u8,
-    gpu_pct: Option<f32>,
-    disk_pct: Option<f32>,
-) -> Option<(&'static str, u8, f32)> {
-    let (label, val, pct) = scalar_metric_value(bit, cpu, mem, gpu_pct, disk_pct)?;
-    let prefix = match label {
-        "CPU" => "CPU ",
-        "MEM" => "MEM ",
-        "GPU" => "GPU ",
-        _ => "DSK ",
-    };
-    Some((prefix, val, pct))
-}
-
 struct PillRate(u64, velt_core::ByteUnit);
 
 impl fmt::Display for PillRate {
@@ -1728,7 +2191,11 @@ mod tests {
 
     #[test]
     fn taskbar_dual_row_columns_pack_enabled_metrics_dynamically() {
-        // Default: CPU + MEM + NET => 2 columns: Pair(CPU, MEM) + Net
+        // Default DualRow: CPU + MEM + NET => 2 columns: Pair(CPU, MEM) + Net
+        let dual_default = TaskbarDisplayConfig {
+            layout_mode: TaskbarLayoutMode::DualRow,
+            ..Default::default()
+        };
         let (cols, n) = taskbar_columns(MonitorMetrics::DEFAULT_TASKBAR, true, true);
         assert_eq!(n, 2);
         assert_eq!(
@@ -1736,15 +2203,20 @@ mod tests {
             Some(TaskbarColumn::Pair(METRIC_CPU, Some(METRIC_MEM)))
         );
         assert_eq!(cols[1], Some(TaskbarColumn::Net));
-        let default_w = taskbar_dimensions(&TaskbarDisplayConfig::default(), true, true).0;
+        let default_w = taskbar_dimensions(&dual_default, true, true).0;
         assert_eq!(
             default_w,
-            TASKBAR_PAD_X * 2.0 + TASKBAR_PAIR_COL_W + TASKBAR_COL_GAP + TASKBAR_NET_COL_W
+            TASKBAR_DUAL_LEADING_W
+                + TASKBAR_PAIR_COL_W
+                + TASKBAR_SEP_W
+                + TASKBAR_NET_COL_W
+                + TASKBAR_PAD_RIGHT
         );
 
         // All 5 metrics => 3 columns: Pair(CPU, MEM), Pair(GPU, DISK), Net
         let all_cfg = TaskbarDisplayConfig {
             metrics: MonitorMetrics::from_bits(METRIC_ALL_MASK),
+            layout_mode: TaskbarLayoutMode::DualRow,
             ..Default::default()
         };
         let (all_cols, all_n) = taskbar_columns(all_cfg.metrics, true, true);
@@ -1760,6 +2232,7 @@ mod tests {
         // Single metric (CPU only) => 1 compact column without trailing whitespace
         let cpu_only = TaskbarDisplayConfig {
             metrics: MonitorMetrics::from_bits(METRIC_CPU),
+            layout_mode: TaskbarLayoutMode::DualRow,
             ..Default::default()
         };
         let (one_cols, one_n) = taskbar_columns(cpu_only.metrics, true, true);
@@ -1767,17 +2240,24 @@ mod tests {
         assert_eq!(one_cols[0], Some(TaskbarColumn::Pair(METRIC_CPU, None)));
         assert_eq!(
             taskbar_dimensions(&cpu_only, true, true),
-            (TASKBAR_PAD_X * 2.0 + TASKBAR_PAIR_COL_W, TASKBAR_BAND_H)
+            (
+                TASKBAR_DUAL_LEADING_W + TASKBAR_PAIR_COL_W + TASKBAR_PAD_RIGHT,
+                TASKBAR_BAND_H
+            )
         );
 
         // Net only => 1 net column
         let net_only = TaskbarDisplayConfig {
             metrics: MonitorMetrics::from_bits(METRIC_NET),
+            layout_mode: TaskbarLayoutMode::DualRow,
             ..Default::default()
         };
         assert_eq!(
             taskbar_dimensions(&net_only, true, true),
-            (TASKBAR_PAD_X * 2.0 + TASKBAR_NET_COL_W, TASKBAR_BAND_H)
+            (
+                TASKBAR_DUAL_LEADING_W + TASKBAR_NET_COL_W + TASKBAR_PAD_RIGHT,
+                TASKBAR_BAND_H
+            )
         );
 
         // Vertical taskbar stays narrow and grows vertically
@@ -1786,7 +2266,157 @@ mod tests {
             ..all_cfg
         };
         let (vw, vh) = taskbar_dimensions(&vert_cfg, true, true);
-        assert_eq!(vw, 54.0);
+        assert_eq!(vw, TASKBAR_VERTICAL_W);
         assert!(vh > vw);
+    }
+
+    #[test]
+    fn taskbar_all_modes_pack_exact_widths_with_zero_unused_whitespace() {
+        // Default mode is CompactSingle (minimalist capsule)
+        let default_cfg = TaskbarDisplayConfig::default();
+        assert_eq!(default_cfg.layout_mode, TaskbarLayoutMode::CompactSingle);
+
+        // CompactSingle default (CPU + MEM + NET): exact sum of leading + 3 segments + 2 seps + pad_r
+        let (w_def, h_def) = taskbar_dimensions(&default_cfg, true, true);
+        assert_eq!(h_def, TASKBAR_BAND_H);
+        assert_eq!(
+            w_def,
+            TASKBAR_LEADING_W
+                + TASKBAR_BAR_METRIC_W * 2.0
+                + TASKBAR_NET_COL_W
+                + TASKBAR_SEP_W * 2.0
+                + TASKBAR_PAD_RIGHT
+        );
+
+        // CompactSingle full (CPU + MEM + NET + GPU + DISK) + tray preview
+        let full_cfg = TaskbarDisplayConfig {
+            metrics: MonitorMetrics::from_bits(METRIC_ALL_MASK),
+            layout_mode: TaskbarLayoutMode::CompactSingle,
+            show_tray_preview: true,
+            ..Default::default()
+        };
+        let (w_full, h_full) = taskbar_dimensions(&full_cfg, true, true);
+        assert_eq!(h_full, TASKBAR_BAND_H);
+        assert_eq!(
+            w_full,
+            TASKBAR_LEADING_W
+                + TASKBAR_BAR_METRIC_W * 2.0
+                + TASKBAR_NET_COL_W
+                + TASKBAR_STACK_METRIC_W * 2.0
+                + TASKBAR_SEP_W * 4.0
+                + TASKBAR_SEP_W
+                + TASKBAR_TRAY_BADGE_W
+                + TASKBAR_PAD_RIGHT
+        );
+
+        // SplitDual (CPU + MEM + NET): scalar zone + split gap + net inset pod + right pad
+        let split_cfg = TaskbarDisplayConfig {
+            metrics: MonitorMetrics::DEFAULT_TASKBAR,
+            layout_mode: TaskbarLayoutMode::SplitDual,
+            ..Default::default()
+        };
+        let (w_split, h_split) = taskbar_dimensions(&split_cfg, true, true);
+        assert_eq!(h_split, TASKBAR_BAND_H);
+        assert_eq!(
+            w_split,
+            TASKBAR_LEADING_W
+                + TASKBAR_BAR_METRIC_W * 2.0
+                + TASKBAR_SEP_W
+                + TASKBAR_SPLIT_GAP
+                + (TASKBAR_NET_COL_W + TASKBAR_SPLIT_POD_PAD_X * 2.0)
+                + 8.0
+        );
+
+        // SplitDual CPU-only collapses net zone completely (no empty pod whitespace)
+        let split_cpu = TaskbarDisplayConfig {
+            metrics: MonitorMetrics::from_bits(METRIC_CPU),
+            layout_mode: TaskbarLayoutMode::SplitDual,
+            ..Default::default()
+        };
+        let (w_split_cpu, _) = taskbar_dimensions(&split_cpu, true, true);
+        assert_eq!(
+            w_split_cpu,
+            TASKBAR_LEADING_W + TASKBAR_BAR_METRIC_W + TASKBAR_PAD_RIGHT
+        );
+
+        // SplitDual NET-only collapses scalar zone completely (no negative or extra gap)
+        let split_net = TaskbarDisplayConfig {
+            metrics: MonitorMetrics::from_bits(METRIC_NET),
+            layout_mode: TaskbarLayoutMode::SplitDual,
+            ..Default::default()
+        };
+        let (w_split_net, _) = taskbar_dimensions(&split_net, true, true);
+        assert_eq!(
+            w_split_net,
+            TASKBAR_LEADING_W + (TASKBAR_NET_COL_W + TASKBAR_SPLIT_POD_PAD_X * 2.0) + 8.0
+        );
+
+        // Empty metrics stays compact across all 3 horizontal modes
+        for mode in [
+            TaskbarLayoutMode::CompactSingle,
+            TaskbarLayoutMode::DualRow,
+            TaskbarLayoutMode::SplitDual,
+        ] {
+            let empty_cfg = TaskbarDisplayConfig {
+                metrics: MonitorMetrics::from_bits(0),
+                layout_mode: mode,
+                ..Default::default()
+            };
+            let (ew, eh) = taskbar_dimensions(&empty_cfg, true, true);
+            assert_eq!((ew, eh), (68.0, TASKBAR_BAND_H));
+        }
+    }
+
+    #[test]
+    fn taskbar_capsule_labels_and_values_never_truncate_across_dpis() {
+        for dpi in [96_u32, 120, 144, 192] {
+            let painter = Painter::new(dpi, 100).expect("painter init");
+            for label in ["CPU", "MEM", "GPU", "DSK"] {
+                let w = painter.measure_text_width(label, FontStyle::Small);
+                assert!(
+                    w <= TASKBAR_LABEL_W,
+                    "label '{label}' width {w:.2} exceeds TASKBAR_LABEL_W ({TASKBAR_LABEL_W}) at {dpi} DPI"
+                );
+                assert!(
+                    w <= TASKBAR_STACK_METRIC_W,
+                    "label '{label}' width {w:.2} exceeds TASKBAR_STACK_METRIC_W ({TASKBAR_STACK_METRIC_W}) at {dpi} DPI"
+                );
+            }
+            for pct in ["0%", "8%", "61%", "99%", "100%"] {
+                let w_mono = painter.measure_text_width(pct, FontStyle::Mono);
+                let w_small = painter.measure_text_width(pct, FontStyle::SmallMono);
+                assert!(
+                    w_mono <= TASKBAR_PCT_W,
+                    "pct '{pct}' Mono width {w_mono:.2} exceeds TASKBAR_PCT_W ({TASKBAR_PCT_W}) at {dpi} DPI"
+                );
+                assert!(
+                    w_small <= TASKBAR_PCT_W,
+                    "pct '{pct}' SmallMono width {w_small:.2} exceeds TASKBAR_PCT_W ({TASKBAR_PCT_W}) at {dpi} DPI"
+                );
+                assert!(
+                    w_mono <= TASKBAR_STACK_METRIC_W,
+                    "pct '{pct}' Mono width {w_mono:.2} exceeds TASKBAR_STACK_METRIC_W ({TASKBAR_STACK_METRIC_W}) at {dpi} DPI"
+                );
+            }
+            for rate in [
+                "↓ 0B",
+                "↑ 2K",
+                "↓ 1.8M",
+                "↑ 236K",
+                "↓ 999MB",
+                "↓ 999.9Mi",
+                "↑ 999.9Mi",
+            ] {
+                let w = painter.measure_text_width(rate, FontStyle::SmallMono);
+                assert!(
+                    w <= TASKBAR_NET_COL_W,
+                    "rate '{rate}' width {w:.2} exceeds TASKBAR_NET_COL_W ({TASKBAR_NET_COL_W}) at {dpi} DPI"
+                );
+            }
+            const {
+                assert!(TASKBAR_LABEL_W + TASKBAR_PCT_W <= TASKBAR_BAR_METRIC_W);
+                assert!(TASKBAR_LABEL_W + TASKBAR_PCT_W <= TASKBAR_PAIR_COL_W);
+            }
+        }
     }
 }
