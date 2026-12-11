@@ -1628,8 +1628,54 @@ impl VeltUi {
                 TextAlign::Left,
                 &primary_color,
             );
-            let mut inline_x =
-                (label_x + primary_measured.min(cell_layout.primary_rect_w) + 6.0).round();
+            if let Some((pill_x, pill_w)) = cell_layout.tag_rect {
+                let pill_bg = if t.mode == ThemeMode::Dark {
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.08,
+                    }
+                } else {
+                    D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.055,
+                    }
+                };
+                self.painter.fill_rounded_rect(
+                    Rect::new(pill_x.round(), (rr.y + 9.0).round(), pill_w.round(), 18.0),
+                    4.0,
+                    &pill_bg,
+                );
+                if let Some((text_x, text_w)) = cell_layout.tag_text_rect {
+                    self.painter.draw_text(
+                        &row.semantic_tag,
+                        Rect::new(text_x, rr.y, text_w, rr.h),
+                        FontStyle::Small,
+                        TextAlign::Left,
+                        &t.text_2,
+                    );
+                }
+            }
+            let mut inline_x = if let (Some(exe), Some((sec_x, sec_w))) =
+                (secondary_exe, cell_layout.secondary_rect)
+            {
+                let sec_measured = self.painter.measure_text_width(exe, FontStyle::Small);
+                self.painter.draw_text(
+                    exe,
+                    Rect::new(sec_x, rr.y, sec_w, rr.h),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+                (sec_x + sec_measured.min(sec_w) + 6.0).round()
+            } else if let Some((pill_x, pill_w)) = cell_layout.tag_rect {
+                (pill_x + pill_w + 6.0).round()
+            } else {
+                (label_x + primary_measured.min(cell_layout.primary_rect_w) + 6.0).round()
+            };
             let inline_y = (rr.y + (rr.h - 13.0) * 0.5).round();
             if is_watched {
                 self.painter.draw_ui_glyph(
@@ -1676,46 +1722,6 @@ impl VeltUi {
                         );
                     }
                 }
-            }
-            if let Some((pill_x, pill_w)) = cell_layout.tag_rect {
-                let pill_bg = if t.mode == ThemeMode::Dark {
-                    D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.08,
-                    }
-                } else {
-                    D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.055,
-                    }
-                };
-                self.painter.fill_rounded_rect(
-                    Rect::new(pill_x.round(), (rr.y + 9.0).round(), pill_w.round(), 18.0),
-                    4.0,
-                    &pill_bg,
-                );
-                if let Some((text_x, text_w)) = cell_layout.tag_text_rect {
-                    self.painter.draw_text(
-                        &row.semantic_tag,
-                        Rect::new(text_x, rr.y, text_w, rr.h),
-                        FontStyle::Small,
-                        TextAlign::Left,
-                        &t.text_2,
-                    );
-                }
-            }
-            if let (Some(exe), Some((sec_x, sec_w))) = (secondary_exe, cell_layout.secondary_rect) {
-                self.painter.draw_text(
-                    exe,
-                    Rect::new(sec_x, rr.y, sec_w, rr.h),
-                    FontStyle::Small,
-                    TextAlign::Left,
-                    &t.text_3,
-                );
             }
 
             let mut vx = rr.x + 10.0 + name_w;
