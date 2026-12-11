@@ -229,6 +229,7 @@ fn apply_full_settings(app: &mut VeltApp, hwnd: HWND, next: VeltSettings, toast_
         });
         ui.auto_check_update = next.auto_check_update;
         ui.auto_update = next.auto_update;
+        ui.last_update_check = next.last_update_check;
         ui.default_tab = next.default_tab;
         ui.tray_icon_style = next.tray_icon_style;
         ui.floating_pill_enabled = next.floating_pill_enabled;
@@ -516,7 +517,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::CheckForUpdates => {
-            app.spawn_update_check(hwnd.0 as isize, 0);
+            app.spawn_update_check(hwnd.0 as isize, 0, crate::UpdateCheckReason::Manual);
         }
         UiAction::InstallUpdate => {
             let target = app.ui.as_ref().and_then(|ui| match &ui.update_status {
@@ -528,6 +529,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 _ => None,
             });
             if let Some((tag, url)) = target {
+                if let Some(ui) = &mut app.ui {
+                    ui.update_popup_visible = false;
+                }
+                app.pending_update_popup_tag = None;
                 app.spawn_update_download(hwnd.0 as isize, tag, url);
             }
         }
@@ -541,6 +546,34 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 })
                 .unwrap_or_else(|| "https://github.com/XingLingQAQ/Velt/releases".to_owned());
             let _ = velt_win32::open_url(&url);
+        }
+        UiAction::SkipUpdateVersion => {
+            let skipped_tag = app.ui.as_mut().and_then(|ui| {
+                if let UpdateStatus::Available {
+                    latest_tag,
+                    skipped,
+                    ..
+                } = &mut ui.update_status
+                {
+                    *skipped = true;
+                    ui.update_popup_visible = false;
+                    Some(latest_tag.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(tag) = skipped_tag {
+                app.pending_update_popup_tag = None;
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.skipped_version = Some(tag);
+                st.save_settings();
+            }
+        }
+        UiAction::DismissUpdatePopup => {
+            if let Some(ui) = &mut app.ui {
+                ui.update_popup_visible = false;
+            }
+            app.pending_update_popup_tag = None;
         }
         UiAction::CycleDefaultTab => {
             let next = {
@@ -902,17 +935,17 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
         }
         UiAction::SetUpdateStrategy(strategy) => {
-            let (auto_check, auto_upd) = match strategy {
-                1 => (true, true),
-                2 => (false, false),
-                _ => (true, false),
+            let policy = match strategy {
+                1 => velt_core::UpdatePolicy::Auto,
+                2 => velt_core::UpdatePolicy::Manual,
+                _ => velt_core::UpdatePolicy::Notify,
             };
-            {
+            let (auto_check, auto_upd) = {
                 let mut st = app.pill_shared.borrow_mut();
-                st.settings.auto_check_update = auto_check;
-                st.settings.auto_update = auto_upd;
+                st.settings.set_update_policy(policy);
                 st.save_settings();
-            }
+                (st.settings.auto_check_update, st.settings.auto_update)
+            };
             if let Some(ui) = &mut app.ui {
                 ui.auto_check_update = auto_check;
                 ui.auto_update = auto_upd;

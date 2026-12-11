@@ -14,11 +14,12 @@ use windows::Win32::System::Threading::{
 };
 
 use windows::Win32::Networking::WinHttp::{
-    URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen,
-    WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest,
+    URL_COMPONENTS, WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetTimeouts,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -33,6 +34,9 @@ pub struct ReleaseInfo {
     pub html_url: String,
     pub body_summary: String,
     pub download_url: Option<String>,
+    pub asset_size_bytes: Option<u64>,
+    pub published_at: Option<String>,
+    pub prerelease: Option<bool>,
     pub is_newer: bool,
 }
 
@@ -90,10 +94,28 @@ impl Drop for WinHttpHandle {
     }
 }
 
-fn last_win32_error() -> String {
+fn last_win32_error_code() -> u32 {
     // SAFETY: GetLastError has no preconditions.
-    let code = unsafe { windows::Win32::Foundation::GetLastError().0 };
+    unsafe { windows::Win32::Foundation::GetLastError().0 }
+}
+
+fn last_win32_error() -> String {
+    let code = last_win32_error_code();
     format!("Win32 错误 {code}")
+}
+
+fn is_retryable_winhttp_error(code: u32) -> bool {
+    matches!(
+        code,
+        12002 // ERROR_WINHTTP_TIMEOUT
+            | 12007 // ERROR_WINHTTP_NAME_NOT_RESOLVED
+            | 12029 // ERROR_WINHTTP_CANNOT_CONNECT
+            | 12030 // ERROR_WINHTTP_CONNECTION_ERROR
+            | 12031 // ERROR_WINHTTP_RESEND_REQUEST
+            | 12152 // ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+            | 12175 // ERROR_WINHTTP_SECURE_FAILURE
+            | 12180 // ERROR_WINHTTP_AUTODETECTION_FAILED
+    )
 }
 
 struct ParsedUrl {
@@ -139,30 +161,26 @@ fn crack_url(url: &str) -> Result<ParsedUrl, String> {
     })
 }
 
-fn winhttp_get_bytes(url: &str, accept: Option<&str>) -> Result<(u32, Vec<u8>), String> {
-    let parsed = crack_url(url)?;
+fn winhttp_get_bytes_with_proxy(
+    parsed: &ParsedUrl,
+    accept: Option<&str>,
+    access_type: WINHTTP_ACCESS_TYPE,
+) -> Result<(u32, Vec<u8>), (u32, String)> {
     let agent = to_wide_null(concat!("Velt/", env!("CARGO_PKG_VERSION")));
     // SAFETY: Standard WinHTTP synchronous GET sequence with RAII handle cleanup.
     unsafe {
-        let mut session = WinHttpHandle(WinHttpOpen(
+        let session = WinHttpHandle(WinHttpOpen(
             PCWSTR(agent.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            access_type,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
         ));
         if session.0.is_null() {
-            session = WinHttpHandle(WinHttpOpen(
-                PCWSTR(agent.as_ptr()),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            ));
+            let code = last_win32_error_code();
+            return Err((code, format!("Win32 错误 {code}")));
         }
-        if session.0.is_null() {
-            return Err(last_win32_error());
-        }
+        let _ = WinHttpSetTimeouts(session.0, 5_000, 5_000, 15_000, 15_000);
 
         let host_w = to_wide_null(&parsed.host);
         let connect = WinHttpHandle(WinHttpConnect(
@@ -172,7 +190,8 @@ fn winhttp_get_bytes(url: &str, accept: Option<&str>) -> Result<(u32, Vec<u8>), 
             0,
         ));
         if connect.0.is_null() {
-            return Err(last_win32_error());
+            let code = last_win32_error_code();
+            return Err((code, format!("Win32 错误 {code}")));
         }
 
         let path_w = to_wide_null(&parsed.path_and_query);
@@ -191,17 +210,20 @@ fn winhttp_get_bytes(url: &str, accept: Option<&str>) -> Result<(u32, Vec<u8>), 
             flags,
         ));
         if request.0.is_null() {
-            return Err(last_win32_error());
+            let code = last_win32_error_code();
+            return Err((code, format!("Win32 错误 {code}")));
         }
 
         let headers_w: Option<Vec<u16>> =
             accept.map(|a| format!("Accept: {a}\r\n").encode_utf16().collect());
         let headers_slice: Option<&[u16]> = headers_w.as_deref();
         if WinHttpSendRequest(request.0, headers_slice, None, 0, 0, 0).is_err() {
-            return Err(last_win32_error());
+            let code = last_win32_error_code();
+            return Err((code, format!("Win32 错误 {code}")));
         }
         if WinHttpReceiveResponse(request.0, std::ptr::null_mut()).is_err() {
-            return Err(last_win32_error());
+            let code = last_win32_error_code();
+            return Err((code, format!("Win32 错误 {code}")));
         }
 
         let mut status: u32 = 0;
@@ -216,14 +238,16 @@ fn winhttp_get_bytes(url: &str, accept: Option<&str>) -> Result<(u32, Vec<u8>), 
         )
         .is_err()
         {
-            return Err(last_win32_error());
+            let code = last_win32_error_code();
+            return Err((code, format!("Win32 错误 {code}")));
         }
 
         let mut out = Vec::new();
         loop {
             let mut avail: u32 = 0;
             if WinHttpQueryDataAvailable(request.0, &mut avail).is_err() {
-                return Err(last_win32_error());
+                let code = last_win32_error_code();
+                return Err((code, format!("Win32 错误 {code}")));
             }
             if avail == 0 {
                 break;
@@ -240,7 +264,8 @@ fn winhttp_get_bytes(url: &str, accept: Option<&str>) -> Result<(u32, Vec<u8>), 
             )
             .is_err()
             {
-                return Err(last_win32_error());
+                let code = last_win32_error_code();
+                return Err((code, format!("Win32 错误 {code}")));
             }
             out.truncate(start + read as usize);
             if read == 0 {
@@ -249,6 +274,33 @@ fn winhttp_get_bytes(url: &str, accept: Option<&str>) -> Result<(u32, Vec<u8>), 
         }
         Ok((status, out))
     }
+}
+
+fn winhttp_get_bytes(url: &str, accept: Option<&str>) -> Result<(u32, Vec<u8>), String> {
+    let parsed = crack_url(url)?;
+    let modes = [
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_ACCESS_TYPE_NO_PROXY,
+    ];
+    let mut last_err = String::new();
+    for (idx, mode) in modes.into_iter().enumerate() {
+        match winhttp_get_bytes_with_proxy(&parsed, accept, mode) {
+            Ok(ok) => return Ok(ok),
+            Err((code, msg)) => {
+                last_err = msg;
+                if idx + 1 < modes.len() && is_retryable_winhttp_error(code) {
+                    continue;
+                }
+                if idx == 0 && !is_retryable_winhttp_error(code) {
+                    // WinHttpOpen with AUTOMATIC_PROXY can fail on some systems; try DEFAULT_PROXY once.
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 fn unescape_json_string(raw: &str) -> String {
@@ -317,21 +369,199 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     find_json_string_from(json, key, 0).map(|(s, _)| s)
 }
 
-fn extract_matching_asset_url(json: &str, suffix: &str) -> Option<String> {
-    let mut pos = 0;
-    while let Some((url, next_pos)) = find_json_string_from(json, "browser_download_url", pos) {
-        if url.ends_with(suffix) && !url.ends_with("-setup.exe") {
-            return Some(url);
+fn find_top_level_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = json.as_bytes();
+    let key_bytes = key.as_bytes();
+    let mut i = 0;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
         }
-        pos = next_pos;
+        match b {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' => {
+                if depth == 1 {
+                    let key_start = i + 1;
+                    let key_end = key_start + key_bytes.len();
+                    if key_end < bytes.len()
+                        && &bytes[key_start..key_end] == key_bytes
+                        && bytes[key_end] == b'"'
+                    {
+                        let mut j = key_end + 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b':' {
+                            return Some(json[j + 1..].trim_start());
+                        }
+                    }
+                }
+                in_str = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
     }
     None
 }
 
+fn parse_leading_json_string(val_rest: &str) -> Option<String> {
+    let after_quote = val_rest.strip_prefix('"')?;
+    let mut escaped = false;
+    for (i, ch) in after_quote.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            return Some(unescape_json_string(&after_quote[..i]));
+        }
+    }
+    None
+}
+
+fn extract_top_level_string(json: &str, key: &str) -> Option<String> {
+    parse_leading_json_string(find_top_level_value(json, key)?)
+}
+
+fn extract_top_level_bool(json: &str, key: &str) -> Option<bool> {
+    let rest = find_top_level_value(json, key)?;
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn extract_top_level_u64(json: &str, key: &str) -> Option<u64> {
+    let rest = find_top_level_value(json, key)?;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<u64>().ok()
+}
+
+fn extract_matching_asset(json: &str, suffix: &str) -> (Option<String>, Option<u64>) {
+    let Some(assets_rest) = find_top_level_value(json, "assets") else {
+        return (None, None);
+    };
+    if !assets_rest.starts_with('[') {
+        return (None, None);
+    }
+    let bytes = assets_rest.as_bytes();
+    let mut i = 1;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut depth = 0i32;
+    let mut obj_start: Option<usize> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(start) = obj_start.take()
+                {
+                    let obj = &assets_rest[start..=i];
+                    if let Some(url) = extract_top_level_string(obj, "browser_download_url")
+                        && url.ends_with(suffix)
+                        && !url.ends_with("-setup.exe")
+                    {
+                        let size = extract_top_level_u64(obj, "size");
+                        return (Some(url), size);
+                    }
+                }
+            }
+            b']' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    (None, None)
+}
+
+fn strip_markdown_line(line: &str) -> String {
+    let mut s = line.trim();
+    // Strip leading heading hashes (#, ##, ### ...)
+    s = s.trim_start_matches('#').trim_start();
+    // Strip blockquote marker
+    while let Some(rest) = s.strip_prefix('>') {
+        s = rest.trim_start();
+    }
+    // Strip unordered list bullets (-, *, +)
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("+ "))
+    {
+        s = rest.trim_start();
+    } else {
+        // Strip ordered list prefix like "1. " or "12) "
+        let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 {
+            let after_digits = &s[digits..];
+            if let Some(rest) = after_digits
+                .strip_prefix(". ")
+                .or_else(|| after_digits.strip_prefix(") "))
+            {
+                s = rest.trim_start();
+            }
+        }
+    }
+    // Remove simple inline markdown wrappers (**, __, `)
+    s.replace("**", "").replace("__", "").replace('`', "")
+}
+
 fn summarize_release_body(body: &str) -> String {
-    let first_lines: Vec<&str> = body
+    let first_lines: Vec<String> = body
         .lines()
-        .map(str::trim)
+        .map(strip_markdown_line)
         .filter(|l| !l.is_empty())
         .take(2)
         .collect();
@@ -351,17 +581,26 @@ pub(crate) fn parse_latest_release_json(
     current_version: &str,
     arch_suffix: &str,
 ) -> Option<ReleaseInfo> {
-    let tag_name = extract_json_string(json, "tag_name")?;
-    let html_url = extract_json_string(json, "html_url")
+    let tag_name = extract_top_level_string(json, "tag_name")
+        .or_else(|| extract_json_string(json, "tag_name"))?;
+    let html_url = extract_top_level_string(json, "html_url")
+        .or_else(|| extract_json_string(json, "html_url"))
         .unwrap_or_else(|| format!("https://github.com/XingLingQAQ/Velt/releases/tag/{tag_name}"));
-    let body = extract_json_string(json, "body").unwrap_or_default();
-    let download_url = extract_matching_asset_url(json, arch_suffix);
+    let body = extract_top_level_string(json, "body")
+        .or_else(|| extract_json_string(json, "body"))
+        .unwrap_or_default();
+    let published_at = extract_top_level_string(json, "published_at");
+    let prerelease = extract_top_level_bool(json, "prerelease");
+    let (download_url, asset_size_bytes) = extract_matching_asset(json, arch_suffix);
     let is_newer = is_newer_version(current_version, &tag_name);
     Some(ReleaseInfo {
         tag_name,
         html_url,
         body_summary: summarize_release_body(&body),
         download_url,
+        asset_size_bytes,
+        published_at,
+        prerelease,
         is_newer,
     })
 }
@@ -374,6 +613,9 @@ pub(crate) fn parse_tags_json(json: &str, current_version: &str) -> Option<Relea
         tag_name,
         body_summary: String::new(),
         download_url: None,
+        asset_size_bytes: None,
+        published_at: None,
+        prerelease: None,
         is_newer,
     })
 }
@@ -402,6 +644,9 @@ pub(crate) fn parse_latest_release_html(
         )),
         tag_name: tag,
         body_summary: String::new(),
+        asset_size_bytes: None,
+        published_at: None,
+        prerelease: None,
         is_newer,
     })
 }
@@ -663,6 +908,39 @@ mod tests {
                 "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.0/velt-v0.2.0-arm64.exe"
             )
         );
+    }
+
+    #[test]
+    fn parses_release_metadata_from_matching_asset_and_strips_markdown() {
+        let json = r###"{
+            "tag_name": "v0.2.9",
+            "html_url": "https://github.com/XingLingQAQ/Velt/releases/tag/v0.2.9",
+            "published_at": "2026-12-12T01:40:00Z",
+            "prerelease": false,
+            "body": "## 更新亮点\n- 优化 **内存清理** 与 `WinHTTP` 超时处理\n- 修复侧边栏图标",
+            "assets": [
+                {"name": "velt-v0.2.9-x64-setup.exe", "size": 9999999, "browser_download_url": "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/velt-v0.2.9-x64-setup.exe"},
+                {"name": "velt-v0.2.9-x64.exe", "size": 5033164, "browser_download_url": "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/velt-v0.2.9-x64.exe"},
+                {"name": "velt-v0.2.9-arm64.exe", "size": 4194304, "browser_download_url": "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/velt-v0.2.9-arm64.exe"}
+            ]
+        }"###;
+        let x64 = parse_latest_release_json(json, "0.2.8", "-x64.exe").unwrap();
+        assert_eq!(x64.asset_size_bytes, Some(5_033_164));
+        assert_eq!(x64.published_at.as_deref(), Some("2026-12-12T01:40:00Z"));
+        assert_eq!(x64.prerelease, Some(false));
+        assert_eq!(
+            x64.body_summary,
+            "更新亮点 · 优化 内存清理 与 WinHTTP 超时处理"
+        );
+
+        let arm64 = parse_latest_release_json(json, "0.2.8", "-arm64.exe").unwrap();
+        assert_eq!(arm64.asset_size_bytes, Some(4_194_304));
+
+        let html = r#"<a href="/XingLingQAQ/Velt/releases/tag/v0.2.9">v0.2.9</a>"#;
+        let web = parse_latest_release_html(html, "0.2.8", "-x64.exe").unwrap();
+        assert_eq!(web.asset_size_bytes, None);
+        assert_eq!(web.published_at, None);
+        assert_eq!(web.prerelease, None);
     }
 
     #[test]

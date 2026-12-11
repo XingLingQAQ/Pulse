@@ -326,6 +326,24 @@ impl CloseBehavior {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdatePolicy {
+    #[default]
+    Notify,
+    Auto,
+    Manual,
+}
+
+impl UpdatePolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VeltSettings {
     pub auto_clean_mem_threshold: Option<u8>,
@@ -372,6 +390,8 @@ pub struct VeltSettings {
     pub fullscreen_silence_alerts: bool,
     pub auto_check_update: bool,
     pub auto_update: bool,
+    pub skipped_version: Option<String>,
+    pub last_update_check: Option<u64>,
     pub selected_net_adapter_luid: Option<u64>,
     pub cpu_use_utility: bool,
     pub leak_detection_enabled: bool,
@@ -435,6 +455,8 @@ impl Default for VeltSettings {
             fullscreen_silence_alerts: true,
             auto_check_update: true,
             auto_update: false,
+            skipped_version: None,
+            last_update_check: None,
             selected_net_adapter_luid: None,
             cpu_use_utility: false,
             leak_detection_enabled: true,
@@ -462,6 +484,33 @@ impl VeltSettings {
         self.proc_col_net = defaults.proc_col_net;
         self.proc_col_threads = defaults.proc_col_threads;
         self.proc_extra_cols = defaults.proc_extra_cols;
+    }
+
+    pub const fn effective_update_policy(&self) -> UpdatePolicy {
+        if self.auto_update {
+            UpdatePolicy::Auto
+        } else if self.auto_check_update {
+            UpdatePolicy::Notify
+        } else {
+            UpdatePolicy::Manual
+        }
+    }
+
+    pub fn set_update_policy(&mut self, policy: UpdatePolicy) {
+        match policy {
+            UpdatePolicy::Notify => {
+                self.auto_check_update = true;
+                self.auto_update = false;
+            }
+            UpdatePolicy::Auto => {
+                self.auto_check_update = true;
+                self.auto_update = true;
+            }
+            UpdatePolicy::Manual => {
+                self.auto_check_update = false;
+                self.auto_update = false;
+            }
+        }
     }
 }
 
@@ -656,9 +705,10 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         OptU64(Option<u64>),
         OptI32(Option<i32>),
         Str(&'a str),
+        OptStr(Option<&'a str>),
     }
     let t = s.mem_clean_targets;
-    let fields: [(&str, Val<'_>); 63] = [
+    let fields: [(&str, Val<'_>); 65] = [
         (
             "auto_clean_mem_threshold",
             Val::OptU64(s.auto_clean_mem_threshold.map(u64::from)),
@@ -790,6 +840,8 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         ),
         ("auto_check_update", Val::Bool(s.auto_check_update)),
         ("auto_update", Val::Bool(s.auto_update)),
+        ("skipped_version", Val::OptStr(s.skipped_version.as_deref())),
+        ("last_update_check", Val::OptU64(s.last_update_check)),
         (
             "selected_net_adapter_luid",
             Val::OptU64(s.selected_net_adapter_luid),
@@ -830,11 +882,9 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
             Val::OptI32(Some(n)) => {
                 let _ = write!(out, "{n}");
             }
-            Val::OptU64(None) | Val::OptI32(None) => out.push_str("null"),
-            Val::Str(sv) => {
-                out.push('"');
-                out.push_str(sv);
-                out.push('"');
+            Val::OptU64(None) | Val::OptI32(None) | Val::OptStr(None) => out.push_str("null"),
+            Val::Str(sv) | Val::OptStr(Some(sv)) => {
+                write_json_escaped_str(&mut out, sv);
             }
         }
         out.push_str(",\n");
@@ -845,21 +895,32 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
     out
 }
 
+fn write_json_escaped_str(out: &mut String, value: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 fn serialize_string_array(items: &[String]) -> String {
     let mut out = String::from("[");
     for (idx, item) in items.iter().enumerate() {
         if idx > 0 {
             out.push_str(", ");
         }
-        out.push('"');
-        for ch in item.chars() {
-            match ch {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                _ => out.push(ch),
-            }
-        }
-        out.push('"');
+        write_json_escaped_str(&mut out, item);
     }
     out.push(']');
     out
@@ -959,6 +1020,39 @@ fn extract_bool(content: &str, key: &str, default: bool) -> bool {
 
 fn extract_u64(content: &str, key: &str) -> Option<u64> {
     extract_token(content, key)?.parse::<u64>().ok()
+}
+
+fn extract_json_string(content: &str, key: &str) -> Option<String> {
+    let rest = find_json_value_start(content, key)?;
+    let after_quote = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = after_quote.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if hex.len() != 4 {
+                        return None;
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
 }
 
 pub(crate) fn parse_settings(content: &str) -> VeltSettings {
@@ -1156,6 +1250,10 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         s.sample_interval_ms = v;
     }
     s.selected_net_adapter_luid = extract_u64(content, "selected_net_adapter_luid");
+    s.skipped_version = extract_json_string(content, "skipped_version")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    s.last_update_check = extract_u64(content, "last_update_check");
     if let Some(v) = parse_string_array(content, "leak_ignored_processes") {
         s.leak_ignored_processes = v;
     }
@@ -1461,6 +1559,8 @@ mod tests {
             sample_interval_ms: 500,
             auto_check_update: false,
             auto_update: true,
+            skipped_version: Some("v0.2.9".to_owned()),
+            last_update_check: Some(1_765_504_242),
             selected_net_adapter_luid: Some(0x0006_0000_0001_0000),
             cpu_use_utility: true,
             leak_detection_enabled: false,
@@ -1604,6 +1704,8 @@ mod tests {
             sample_interval_ms: 2000,
             auto_check_update: false,
             auto_update: true,
+            skipped_version: None,
+            last_update_check: Some(1_765_500_000),
             selected_net_adapter_luid: Some(123456789),
             cpu_use_utility: true,
             leak_detection_enabled: false,
@@ -1760,6 +1862,36 @@ mod tests {
             CloseBehavior::Exit
         );
         assert_eq!(VeltSettings::default().close_behavior, CloseBehavior::Ask);
+    }
+
+    #[test]
+    fn update_policy_and_update_metadata_round_trip() {
+        let mut s = VeltSettings::default();
+        assert_eq!(s.effective_update_policy(), UpdatePolicy::Notify);
+        assert_eq!(s.skipped_version, None);
+        assert_eq!(s.last_update_check, None);
+
+        s.set_update_policy(UpdatePolicy::Auto);
+        assert!(s.auto_check_update && s.auto_update);
+        assert_eq!(s.effective_update_policy(), UpdatePolicy::Auto);
+
+        s.set_update_policy(UpdatePolicy::Manual);
+        assert!(!s.auto_check_update && !s.auto_update);
+        assert_eq!(s.effective_update_policy(), UpdatePolicy::Manual);
+
+        // Legacy combination where auto_update=true but auto_check_update=false still resolves to Auto
+        s.auto_update = true;
+        assert_eq!(s.effective_update_policy(), UpdatePolicy::Auto);
+
+        s.skipped_version = Some("v0.2.9-rc\"1\\beta".to_owned());
+        s.last_update_check = Some(1_765_504_242);
+        let raw = serialize_settings(&s);
+        let parsed = parse_settings(&raw);
+        assert_eq!(
+            parsed.skipped_version.as_deref(),
+            Some("v0.2.9-rc\"1\\beta")
+        );
+        assert_eq!(parsed.last_update_check, Some(1_765_504_242));
     }
 
     #[test]

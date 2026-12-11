@@ -103,10 +103,10 @@ pub use settings::{
     EXTRA_COL_POWER_USAGE, EXTRA_COL_RUNTIME, METRIC_ALL_MASK, METRIC_CPU, METRIC_DISK, METRIC_GPU,
     METRIC_MEM, METRIC_NET, METRIC_NPU, METRIC_TEMP, MonitorMetrics, PillDoubleClickAction,
     PillSurface, SettingsLoadOutcome, TaskbarDockSide, TaskbarLayoutMode, TrayIconStyle,
-    VeltSettings, app_data_dir, is_run_at_startup, load_settings, load_settings_checked_from,
-    load_settings_from, parse_apps_use_light_theme, parse_settings_json, query_system_dark_mode,
-    query_system_taskbar_dark_mode, save_settings, save_settings_to, serialize_settings_json,
-    set_run_at_startup, sync_run_at_startup_if_needed,
+    UpdatePolicy, VeltSettings, app_data_dir, is_run_at_startup, load_settings,
+    load_settings_checked_from, load_settings_from, parse_apps_use_light_theme,
+    parse_settings_json, query_system_dark_mode, query_system_taskbar_dark_mode, save_settings,
+    save_settings_to, serialize_settings_json, set_run_at_startup, sync_run_at_startup_if_needed,
 };
 pub use smart::{
     DiskBusProtocol, DiskSmartHealth, SmartHealthStatus, parse_physical_drive_index,

@@ -19,8 +19,8 @@ use velt_core::{
     CloseBehavior, CoreError, DiskSmartHealth, HistoryPoint, HistoryStore, IconPixels,
     IfeoRemoveOutcome, MAX_CLEAN_LOG_ENTRIES, MemoryCleanLogEntry, MemoryCleanMode,
     MemoryCleanReport, MemoryCleanTargets, PaletteCommand, ReleaseInfo, RuleEvaluator, ServiceInfo,
-    ServiceOp, TaskbarDockSide, TrustReport, VeltSettings, WaitChainReport, WatchdogRule,
-    analyze_process_wait_chain, check_latest_release, clean_system_memory,
+    ServiceOp, TaskbarDockSide, TrustReport, UpdatePolicy, VeltSettings, WaitChainReport,
+    WatchdogRule, analyze_process_wait_chain, check_latest_release, clean_system_memory,
     clean_system_memory_with_targets, download_and_apply_update, extract_exe_icon,
     find_lockers_for_paths, flush_dns_cache, inspect_process, inspect_process_for_instance,
     inspect_process_handles_for_instance, inspect_process_modules_for_instance,
@@ -29,7 +29,7 @@ use velt_core::{
     normalize_lock_path, now_unix_secs, parse_lock_paths, parse_palette_command,
     parse_physical_drive_index, query_disk_smart_health, query_memory_overview,
     query_system_dark_mode, query_system_taskbar_dark_mode, remove_taskmgr_replacement,
-    restart_service, resume_process_for_instance, save_clean_history, save_rules, save_settings,
+    restart_service, resume_process_for_instance, save_clean_history, save_rules,
     set_taskmgr_replacement, start_service, stop_service, suspend_process_for_instance,
     sync_run_at_startup_if_needed, sync_taskmgr_replacement_if_needed,
     terminate_process_for_instance, top5_from_processes, trim_current_working_set,
@@ -62,7 +62,8 @@ use velt_win32::{
     set_capture, set_caret_timer, set_pill_click_through, set_pill_opacity, set_pill_visible,
     set_window_dark_mode, set_window_topmost, show_message_box, show_popup_menu,
     sync_floating_pill_position, sync_pill_exact_rect, toggle_main_window_visibility,
-    toggle_maximize_window, try_acquire_single_instance, update_tray_icon_metrics,
+    toggle_maximize_window, trigger_existing_instance_update_check, try_acquire_single_instance,
+    update_tray_icon_metrics,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -189,10 +190,10 @@ impl PillShared {
         if self.settings_load_failed {
             return;
         }
-        let res = match &self.data_dir {
-            Some(dir) => velt_core::save_settings_to(&dir.join("settings.json"), &self.settings),
-            None => save_settings(&self.settings),
+        let Some(dir) = &self.data_dir else {
+            return;
         };
+        let res = velt_core::save_settings_to(&dir.join("settings.json"), &self.settings);
         match res {
             Ok(()) => {
                 self.settings_dirty = false;
@@ -810,8 +811,18 @@ enum MaintenanceResult {
     Alert(velt_core::RuleAlert, u64),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateCheckReason {
+    Startup,
+    Manual,
+}
+
 enum UpdateWorkerMsg {
-    Checked(Result<ReleaseInfo, String>),
+    Checked {
+        reason: UpdateCheckReason,
+        completed_at: u64,
+        result: Result<ReleaseInfo, String>,
+    },
     Downloaded {
         tag_name: String,
         result: Result<(), String>,
@@ -888,7 +899,8 @@ struct VeltApp {
     update_tx: mpsc::Sender<UpdateWorkerMsg>,
     update_rx: mpsc::Receiver<UpdateWorkerMsg>,
     update_in_flight: bool,
-    update_toast_shown: bool,
+    pending_update_popup_tag: Option<String>,
+    shown_update_popup_tag: Option<String>,
 }
 
 fn history_sample_due(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
@@ -1389,29 +1401,42 @@ impl VeltApp {
             update_tx,
             update_rx,
             update_in_flight: false,
-            update_toast_shown: false,
+            pending_update_popup_tag: None,
+            shown_update_popup_tag: None,
         }
     }
 
-    fn spawn_update_check(&mut self, raw_hwnd: isize, delay_secs: u64) {
+    fn spawn_update_check(&mut self, raw_hwnd: isize, delay_secs: u64, reason: UpdateCheckReason) {
         if self.update_in_flight {
             return;
         }
         self.update_in_flight = true;
-        if delay_secs == 0
-            && let Some(ui) = &mut self.ui
-        {
+        if let Some(ui) = &mut self.ui {
             ui.update_status = UpdateStatus::Checking;
         }
         let tx = self.update_tx.clone();
-        std::thread::spawn(Box::new(move || {
-            if delay_secs > 0 {
-                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+        let spawned = std::thread::Builder::new()
+            .name("velt-update-check".to_owned())
+            .spawn(move || {
+                if delay_secs > 0 {
+                    std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+                }
+                let res =
+                    check_latest_release(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string());
+                let completed_at = now_unix_secs();
+                let _ = tx.send(UpdateWorkerMsg::Checked {
+                    reason,
+                    completed_at,
+                    result: res,
+                });
+                post_snapshot_ready(raw_hwnd);
+            });
+        if let Err(err) = spawned {
+            self.update_in_flight = false;
+            if let Some(ui) = &mut self.ui {
+                ui.update_status = UpdateStatus::Error(format!("无法启动更新检查线程：{err}"));
             }
-            let res = check_latest_release(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string());
-            let _ = tx.send(UpdateWorkerMsg::Checked(res));
-            post_snapshot_ready(raw_hwnd);
-        }) as Box<dyn FnOnce() + Send>);
+        }
     }
 
     fn spawn_update_download(&mut self, raw_hwnd: isize, tag_name: String, download_url: String) {
@@ -2498,6 +2523,7 @@ impl WindowHandler for VeltApp {
                 }
                 ui.auto_check_update = settings_copy.auto_check_update;
                 ui.auto_update = settings_copy.auto_update;
+                ui.last_update_check = settings_copy.last_update_check;
                 ui.default_tab = settings_copy.default_tab;
                 ui.tray_icon_style = settings_copy.tray_icon_style;
                 ui.is_maximized = is_window_maximized(hwnd);
@@ -2563,8 +2589,8 @@ impl WindowHandler for VeltApp {
         self.start_workers(hwnd.0 as isize);
         self.refresh_tab_data();
         self.restart_collector(settings_copy.sample_interval_ms);
-        if settings_copy.auto_check_update {
-            self.spawn_update_check(hwnd.0 as isize, 4);
+        if settings_copy.effective_update_policy() != UpdatePolicy::Manual {
+            self.spawn_update_check(hwnd.0 as isize, 4, UpdateCheckReason::Startup);
         }
         let (tx, rx) = mpsc::channel::<String>();
         let ready = self.icon_ready.clone();
@@ -3731,44 +3757,86 @@ impl WindowHandler for VeltApp {
             dirty = true;
             self.update_in_flight = false;
             match msg {
-                UpdateWorkerMsg::Checked(Ok(info)) => {
-                    if info.is_newer {
-                        let auto_dl = self
-                            .pill_shared
-                            .borrow()
-                            .settings
-                            .auto_update
-                            .then(|| info.download_url.clone())
-                            .flatten();
-                        let tag = info.tag_name.clone();
-                        if let Some(ui) = &mut self.ui {
-                            ui.update_status = UpdateStatus::Available {
-                                latest_tag: info.tag_name,
-                                html_url: info.html_url,
-                                download_url: info.download_url,
-                                summary: info.body_summary,
-                            };
-                            if !self.update_toast_shown {
-                                self.update_toast_shown = true;
-                                ui.show_toast(actions::concat_str(
-                                    "发现新版本 ",
-                                    &tag,
-                                    "，可在设置中更新",
-                                ));
+                UpdateWorkerMsg::Checked {
+                    reason,
+                    completed_at,
+                    result,
+                } => {
+                    let (policy, skipped_version) = {
+                        let mut st = self.pill_shared.borrow_mut();
+                        st.settings.last_update_check = Some(completed_at);
+                        st.save_settings();
+                        (
+                            st.settings.effective_update_policy(),
+                            st.settings.skipped_version.clone(),
+                        )
+                    };
+                    if let Some(ui) = &mut self.ui {
+                        ui.last_update_check = Some(completed_at);
+                    }
+                    match result {
+                        Ok(info) => {
+                            if info.is_newer {
+                                let skipped =
+                                    skipped_version.as_deref() == Some(info.tag_name.as_str());
+                                let auto_dl = (!skipped && policy == UpdatePolicy::Auto)
+                                    .then(|| info.download_url.clone())
+                                    .flatten();
+                                let tag = info.tag_name.clone();
+                                let visible = !hwnd.0.is_null()
+                                    // SAFETY: hwnd is the live main window handle.
+                                    && unsafe {
+                                        IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+                                    };
+                                if let Some(ui) = &mut self.ui {
+                                    ui.update_status = UpdateStatus::Available {
+                                        latest_tag: info.tag_name,
+                                        html_url: info.html_url,
+                                        download_url: info.download_url,
+                                        summary: info.body_summary,
+                                        asset_size_bytes: info.asset_size_bytes,
+                                        published_at: info.published_at,
+                                        prerelease: info.prerelease,
+                                        skipped,
+                                    };
+                                    if skipped {
+                                        if self.pending_update_popup_tag.as_deref()
+                                            == Some(tag.as_str())
+                                        {
+                                            self.pending_update_popup_tag = None;
+                                        }
+                                        ui.update_popup_visible = false;
+                                    } else if reason == UpdateCheckReason::Manual
+                                        || self.shown_update_popup_tag.as_deref()
+                                            != Some(tag.as_str())
+                                    {
+                                        if visible {
+                                            ui.update_popup_visible = true;
+                                            self.shown_update_popup_tag = Some(tag.clone());
+                                            self.pending_update_popup_tag = None;
+                                        } else {
+                                            self.pending_update_popup_tag = Some(tag.clone());
+                                        }
+                                    }
+                                }
+                                if let Some(url) = auto_dl {
+                                    self.spawn_update_download(hwnd.0 as isize, tag, url);
+                                }
+                            } else {
+                                self.pending_update_popup_tag = None;
+                                if let Some(ui) = &mut self.ui {
+                                    ui.update_status = UpdateStatus::UpToDate {
+                                        latest_tag: info.tag_name,
+                                    };
+                                    ui.update_popup_visible = false;
+                                }
                             }
                         }
-                        if let Some(url) = auto_dl {
-                            self.spawn_update_download(hwnd.0 as isize, tag, url);
+                        Err(err) => {
+                            if let Some(ui) = &mut self.ui {
+                                ui.update_status = UpdateStatus::Error(err);
+                            }
                         }
-                    } else if let Some(ui) = &mut self.ui {
-                        ui.update_status = UpdateStatus::UpToDate {
-                            latest_tag: info.tag_name,
-                        };
-                    }
-                }
-                UpdateWorkerMsg::Checked(Err(err)) => {
-                    if let Some(ui) = &mut self.ui {
-                        ui.update_status = UpdateStatus::Error(err);
                     }
                 }
                 UpdateWorkerMsg::Downloaded {
@@ -4282,8 +4350,33 @@ impl WindowHandler for VeltApp {
         }
     }
 
-    fn on_shown_from_tray(&mut self, _hwnd: HWND) {
+    fn on_shown_from_tray(&mut self, hwnd: HWND) {
         self.sync_history_subscription();
+        if let Some(pending_tag) = self.pending_update_popup_tag.clone()
+            && let Some(ui) = &mut self.ui
+            && matches!(
+                &ui.update_status,
+                UpdateStatus::Available {
+                    latest_tag,
+                    skipped: false,
+                    ..
+                } if latest_tag == &pending_tag
+            )
+        {
+            ui.update_popup_visible = true;
+            self.shown_update_popup_tag = Some(pending_tag);
+            self.pending_update_popup_tag = None;
+            if !hwnd.0.is_null() {
+                self.ensure_animating(hwnd);
+                invalidate(hwnd);
+            }
+        }
+    }
+
+    fn on_update_check_requested(&mut self, hwnd: HWND) {
+        if self.pill_shared.borrow().settings.effective_update_policy() != UpdatePolicy::Manual {
+            self.spawn_update_check(hwnd.0 as isize, 0, UpdateCheckReason::Startup);
+        }
     }
 
     fn on_close_requested(&mut self, hwnd: HWND) -> bool {
@@ -4743,6 +4836,7 @@ fn main() {
             if !start_minimized {
                 let _ = activate_existing_instance();
             }
+            let _ = trigger_existing_instance_update_check();
             return;
         };
         Some(guard)
@@ -4766,6 +4860,7 @@ fn main() {
             if !start_minimized {
                 let _ = activate_existing_instance();
             }
+            let _ = trigger_existing_instance_update_check();
             return;
         }
     }
@@ -5986,6 +6081,84 @@ mod tests {
             &UiAction::SelectMetric(velt_ui::PerfMetric::Cpu),
         );
         assert!(matches!(queue.recv(), Maintenance::History(None)));
+        Ok(())
+    }
+
+    #[test]
+    fn update_check_records_timestamp_defers_popup_when_hidden_and_respects_skip()
+    -> windows::core::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "velt_update_flow_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = VeltApp::new_with_data_dir(None, None, None, Some(&dir));
+        app.ui = Some(VeltUi::new(96)?);
+        let hwnd = HWND::default();
+
+        let info = ReleaseInfo {
+            tag_name: "v0.2.9".to_owned(),
+            html_url: "https://github.com/XingLingQAQ/Velt/releases/tag/v0.2.9".to_owned(),
+            body_summary: "优化更新中心与图标".to_owned(),
+            download_url: Some(
+                "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/velt-v0.2.9-x64.exe"
+                    .to_owned(),
+            ),
+            asset_size_bytes: Some(5_033_164),
+            published_at: Some("2026-12-12T01:40:00Z".to_owned()),
+            prerelease: Some(false),
+            is_newer: true,
+        };
+        app.update_tx
+            .send(UpdateWorkerMsg::Checked {
+                reason: UpdateCheckReason::Startup,
+                completed_at: 1_765_504_242,
+                result: Ok(info.clone()),
+            })
+            .unwrap();
+        app.on_snapshot_ready(hwnd);
+
+        // Timestamp persisted & synced, popup deferred because HWND is null (hidden).
+        assert_eq!(
+            app.ui.as_ref().unwrap().last_update_check,
+            Some(1_765_504_242)
+        );
+        assert!(!app.ui.as_ref().unwrap().update_popup_visible);
+        assert_eq!(app.pending_update_popup_tag.as_deref(), Some("v0.2.9"));
+        let saved = velt_core::load_settings_from(&dir.join("settings.json"));
+        assert_eq!(saved.last_update_check, Some(1_765_504_242));
+
+        // Showing from tray pops up the pending notification.
+        app.on_shown_from_tray(hwnd);
+        assert!(app.ui.as_ref().unwrap().update_popup_visible);
+        assert_eq!(app.pending_update_popup_tag, None);
+
+        // Skipping version persists skipped_version and closes popup.
+        actions::dispatch(&mut app, hwnd, &UiAction::SkipUpdateVersion);
+        assert!(!app.ui.as_ref().unwrap().update_popup_visible);
+        let saved = velt_core::load_settings_from(&dir.join("settings.json"));
+        assert_eq!(saved.skipped_version.as_deref(), Some("v0.2.9"));
+
+        // Re-checking a skipped version suppresses auto popup while keeping Available status.
+        app.update_tx
+            .send(UpdateWorkerMsg::Checked {
+                reason: UpdateCheckReason::Startup,
+                completed_at: 1_765_504_300,
+                result: Ok(info),
+            })
+            .unwrap();
+        app.on_snapshot_ready(hwnd);
+        assert!(!app.ui.as_ref().unwrap().update_popup_visible);
+        assert_eq!(app.pending_update_popup_tag, None);
+        assert!(matches!(
+            &app.ui.as_ref().unwrap().update_status,
+            UpdateStatus::Available { skipped: true, .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

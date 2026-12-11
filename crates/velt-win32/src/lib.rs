@@ -114,6 +114,7 @@ const WM_APP_VISIBILITY: u32 = WM_APP + 4;
 const FORCE_CLOSE_WPARAM: usize = 0x5055_4C53;
 pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP + 5;
 pub const WM_APP_DEFERRED_INIT: u32 = WM_APP + 6;
+pub const WM_APP_CHECK_UPDATE: u32 = WM_APP + 7;
 const ANIM_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 const ICON_TIMER_ID: usize = 3;
@@ -235,6 +236,7 @@ pub trait WindowHandler: 'static {
     }
     fn on_hidden_to_tray(&mut self);
     fn on_shown_from_tray(&mut self, _hwnd: HWND) {}
+    fn on_update_check_requested(&mut self, _hwnd: HWND) {}
     fn on_close_requested(&mut self, _hwnd: HWND) -> bool {
         true
     }
@@ -545,6 +547,7 @@ struct WindowState<H: WindowHandler> {
     deferred_caret_timer: Cell<bool>,
     deferred_repaint: Cell<bool>,
     deferred_activate: Cell<bool>,
+    deferred_update_check: Cell<bool>,
     deferred_hidden: Cell<Option<bool>>,
     deferred_close: Cell<bool>,
     deferred_hotkey: Cell<Option<(i32, HotkeyConfig)>>,
@@ -586,6 +589,11 @@ impl<H: WindowHandler> WindowState<H> {
         if self.deferred_activate.replace(false) {
             restore_from_tray(hwnd);
             self.deferred_repaint.set(true);
+        }
+        if self.deferred_update_check.replace(false)
+            && let Ok(mut handler) = self.handler.try_borrow_mut()
+        {
+            handler.on_update_check_requested(hwnd);
         }
         if let Some(hidden) = self.deferred_hidden.take() {
             if !hidden {
@@ -902,6 +910,19 @@ pub fn activate_existing_instance() -> bool {
             return false;
         }
         PostMessageW(Some(hwnd), WM_APP_ACTIVATE_INSTANCE, WPARAM(0), LPARAM(0)).is_ok()
+    }
+}
+
+pub fn trigger_existing_instance_update_check() -> bool {
+    // SAFETY: FindWindowW + PostMessageW with a custom WM_APP message is safe.
+    unsafe {
+        let Ok(hwnd) = FindWindowW(w!("VeltMainWindowClass"), None) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        PostMessageW(Some(hwnd), WM_APP_CHECK_UPDATE, WPARAM(0), LPARAM(0)).is_ok()
     }
 }
 
@@ -1672,6 +1693,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             deferred_caret_timer: Cell::new(false),
             deferred_repaint: Cell::new(false),
             deferred_activate: Cell::new(false),
+            deferred_update_check: Cell::new(false),
             deferred_hidden: Cell::new(None),
             deferred_close: Cell::new(false),
         });
@@ -1771,6 +1793,7 @@ pub fn run_window<H: WindowHandler>(config: WindowConfig, handler: H) -> windows
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP_ACTIVATE_INSTANCE, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP_CHECK_UPDATE, MSGFLT_ALLOW, None);
         let margins = MARGINS {
             cxLeftWidth: 1,
             cxRightWidth: 1,
@@ -2348,6 +2371,14 @@ unsafe extern "system" fn wnd_proc<H: WindowHandler>(
             invalidate(hwnd);
             LRESULT(0)
         }
+        WM_APP_CHECK_UPDATE => {
+            if state.handler.try_borrow_mut().is_err() {
+                state.deferred_update_check.set(true);
+                return LRESULT(0);
+            }
+            state.with_handler(hwnd, |handler| handler.on_update_check_requested(hwnd));
+            LRESULT(0)
+        }
         WM_APP_DEFERRED_INIT => {
             state.with_handler(hwnd, |handler| handler.on_deferred_init(hwnd));
             LRESULT(0)
@@ -2713,6 +2744,7 @@ mod tests {
             deferred_caret_timer: Cell::new(false),
             deferred_repaint: Cell::new(false),
             deferred_activate: Cell::new(false),
+            deferred_update_check: Cell::new(false),
             deferred_hidden: Cell::new(None),
             deferred_close: Cell::new(false),
         });
