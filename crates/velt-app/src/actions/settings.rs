@@ -11,8 +11,8 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
 use super::DispatchFlow;
 use crate::{
     Maintenance, VeltApp, close_window, force_close_window, hide_to_tray, invalidate,
-    set_pill_opacity, set_window_topmost, sync_pills_layout, to_win32_tray_style,
-    toggle_maximize_window, update_tray_icon_metrics,
+    set_pill_opacity, set_window_topmost, sync_floating_pill_layout, sync_taskbar_display_layout,
+    to_win32_tray_style, toggle_maximize_window, update_tray_icon_metrics,
 };
 
 fn apply_autostart_toggle<E>(
@@ -473,12 +473,12 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.pill_click_through = next;
                 ui.show_toast(if next {
-                    "已开启浮窗鼠标穿透（桌面浮窗模式生效）"
+                    "已开启悬浮窗鼠标穿透"
                 } else {
-                    "已关闭浮窗鼠标穿透"
+                    "已关闭悬浮窗鼠标穿透"
                 });
             }
-            sync_pills_layout(&app.pill_shared);
+            sync_floating_pill_layout(&app.pill_shared);
         }
         UiAction::SetFloatingPillStyle(style) => {
             {
@@ -489,11 +489,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.floating_pill_style = style;
             }
-            if app.pill_shared.borrow().settings.dock_to_taskbar {
-                sync_pills_layout(&app.pill_shared);
-            } else if let Some(ph) = app.pill_shared.borrow().pill_hwnd {
-                invalidate(ph);
-            }
+            sync_floating_pill_layout(&app.pill_shared);
         }
         UiAction::SetFloatingPillOpacity(op) => {
             {
@@ -504,64 +500,21 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.floating_pill_opacity = op;
             }
-            let (ph, sh) = {
-                let st = app.pill_shared.borrow();
-                (st.pill_hwnd, st.pill_hwnd_secondary)
-            };
-            if let Some(p) = ph {
+            if let Some(p) = app.pill_shared.borrow().pill_hwnd {
                 set_pill_opacity(p, op);
             }
-            if let Some(s) = sh {
-                set_pill_opacity(s, op);
-            }
         }
-        UiAction::ToggleFloatingPillShowCpu => {
+        UiAction::ToggleFloatingPillMetric(bit) => {
             let next = {
                 let mut st = app.pill_shared.borrow_mut();
-                st.settings.floating_pill_show_cpu = !st.settings.floating_pill_show_cpu;
+                st.settings.floating_pill_metrics.toggle(bit);
                 st.save_settings();
-                st.settings.floating_pill_show_cpu
+                st.settings.floating_pill_metrics
             };
             if let Some(ui) = &mut app.ui {
-                ui.floating_pill_show_cpu = next;
+                ui.floating_pill_metrics = next;
             }
-            sync_pills_layout(&app.pill_shared);
-        }
-        UiAction::ToggleFloatingPillShowMem => {
-            let next = {
-                let mut st = app.pill_shared.borrow_mut();
-                st.settings.floating_pill_show_mem = !st.settings.floating_pill_show_mem;
-                st.save_settings();
-                st.settings.floating_pill_show_mem
-            };
-            if let Some(ui) = &mut app.ui {
-                ui.floating_pill_show_mem = next;
-            }
-            sync_pills_layout(&app.pill_shared);
-        }
-        UiAction::ToggleFloatingPillShowNet => {
-            let next = {
-                let mut st = app.pill_shared.borrow_mut();
-                st.settings.floating_pill_show_net = !st.settings.floating_pill_show_net;
-                st.save_settings();
-                st.settings.floating_pill_show_net
-            };
-            if let Some(ui) = &mut app.ui {
-                ui.floating_pill_show_net = next;
-            }
-            sync_pills_layout(&app.pill_shared);
-        }
-        UiAction::ToggleFloatingPillShowGpu => {
-            let next = {
-                let mut st = app.pill_shared.borrow_mut();
-                st.settings.floating_pill_show_gpu = !st.settings.floating_pill_show_gpu;
-                st.save_settings();
-                st.settings.floating_pill_show_gpu
-            };
-            if let Some(ui) = &mut app.ui {
-                ui.floating_pill_show_gpu = next;
-            }
-            sync_pills_layout(&app.pill_shared);
+            sync_floating_pill_layout(&app.pill_shared);
         }
         UiAction::ToggleFloatingPillShowBars => {
             let next = {
@@ -573,15 +526,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.floating_pill_show_bars = next;
             }
-            let (ph, sh) = {
-                let st = app.pill_shared.borrow();
-                (st.pill_hwnd, st.pill_hwnd_secondary)
-            };
-            if let Some(p) = ph {
+            if let Some(p) = app.pill_shared.borrow().pill_hwnd {
                 invalidate(p);
-            }
-            if let Some(s) = sh {
-                invalidate(s);
             }
         }
         UiAction::ToggleFloatingPillLocked => {
@@ -617,8 +563,25 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.floating_pill_auto_hide_fullscreen = next;
             }
+            sync_floating_pill_layout(&app.pill_shared);
         }
-        UiAction::SetPillTaskbarSide(side) => {
+        UiAction::ToggleTaskbarDisplay => {
+            let next = !app.pill_shared.borrow().settings.taskbar_display_enabled;
+            app.set_taskbar_display_enabled(next);
+        }
+        UiAction::ToggleTaskbarDisplayMetric(bit) => {
+            let next = {
+                let mut st = app.pill_shared.borrow_mut();
+                st.settings.taskbar_display_metrics.toggle(bit);
+                st.save_settings();
+                st.settings.taskbar_display_metrics
+            };
+            if let Some(ui) = &mut app.ui {
+                ui.taskbar_display_metrics = next;
+            }
+            sync_taskbar_display_layout(&app.pill_shared);
+        }
+        UiAction::SetTaskbarDisplaySide(side) => {
             let next_side = if side == 1 {
                 TaskbarDockSide::Right
             } else {
@@ -626,48 +589,32 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             };
             {
                 let mut st = app.pill_shared.borrow_mut();
-                st.settings.pill_taskbar_side = next_side;
+                st.settings.taskbar_display_side = next_side;
                 st.save_settings();
             }
             if let Some(ui) = &mut app.ui {
-                ui.pill_taskbar_side = u8::from(next_side == TaskbarDockSide::Right);
-            }
-            sync_pills_layout(&app.pill_shared);
-            if let Some(ui) = &mut app.ui {
+                ui.taskbar_display_side = u8::from(next_side == TaskbarDockSide::Right);
                 ui.show_toast(if next_side == TaskbarDockSide::Left {
                     "已设为优先靠左，空间不足时自动避让"
                 } else {
                     "已设为优先靠右，空间不足时自动避让"
                 });
             }
+            sync_taskbar_display_layout(&app.pill_shared);
             app.ensure_animating(hwnd);
         }
-        UiAction::ToggleDockToTaskbar => {
-            let (next_dock, enabled) = {
+        UiAction::ToggleTaskbarDisplayAutoHide => {
+            let next = {
                 let mut st = app.pill_shared.borrow_mut();
-                st.settings.dock_to_taskbar = !st.settings.dock_to_taskbar;
-                if st.settings.dock_to_taskbar && !st.settings.floating_pill_enabled {
-                    st.settings.floating_pill_enabled = true;
-                }
+                st.settings.taskbar_display_auto_hide_fullscreen =
+                    !st.settings.taskbar_display_auto_hide_fullscreen;
                 st.save_settings();
-                (
-                    st.settings.dock_to_taskbar,
-                    st.settings.floating_pill_enabled,
-                )
+                st.settings.taskbar_display_auto_hide_fullscreen
             };
-            if enabled {
-                let _ = app.ensure_pill_created();
-            }
-            sync_pills_layout(&app.pill_shared);
             if let Some(ui) = &mut app.ui {
-                ui.dock_to_taskbar = next_dock;
-                ui.floating_pill_enabled = enabled;
-                ui.show_toast(if next_dock {
-                    "已启用任务栏显示，有空位时自动出现"
-                } else {
-                    "浮窗已恢复自由悬浮"
-                });
+                ui.taskbar_display_auto_hide_fullscreen = next;
             }
+            sync_taskbar_display_layout(&app.pill_shared);
         }
         UiAction::ToggleFloatingPill => {
             let next = !app.pill_shared.borrow().settings.floating_pill_enabled;

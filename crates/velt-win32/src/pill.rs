@@ -264,26 +264,38 @@ pub fn apply_pill_region(hwnd: HWND, width: i32, height: i32, radius_px: i32) {
         if w <= 0 || h <= 0 {
             return;
         }
-        let d = (radius_px.max(1) * 2).min(h.max(2));
+        let d = if radius_px <= 0 {
+            0
+        } else {
+            (radius_px * 2).min(h.max(2))
+        };
         let key = (hwnd.0 as isize, w, h, d);
         let unchanged = PILL_REGION_CACHE.with(|cache| cache.borrow().contains(&key));
         if unchanged {
             return;
         }
-        let rgn: HRGN = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
-        if !rgn.is_invalid() {
-            if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+        let applied = if d == 0 {
+            SetWindowRgn(hwnd, None, true) != 0
+        } else {
+            let rgn: HRGN = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+            if rgn.is_invalid() {
+                false
+            } else if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
                 let _ = DeleteObject(rgn.into());
+                false
             } else {
-                PILL_REGION_CACHE.with(|cache| {
-                    let mut cache = cache.borrow_mut();
-                    if let Some(slot) = cache.iter_mut().find(|entry| entry.0 == key.0) {
-                        *slot = key;
-                    } else {
-                        cache.push(key);
-                    }
-                });
+                true
             }
+        };
+        if applied {
+            PILL_REGION_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if let Some(slot) = cache.iter_mut().find(|entry| entry.0 == key.0) {
+                    *slot = key;
+                } else {
+                    cache.push(key);
+                }
+            });
         }
     }
 }

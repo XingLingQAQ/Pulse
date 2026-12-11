@@ -16,6 +16,39 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const PERSONALIZE_KEY: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 const APPS_USE_LIGHT_THEME_VALUE: PCWSTR = w!("AppsUseLightTheme");
+const SYSTEM_USES_LIGHT_THEME_VALUE: PCWSTR = w!("SystemUsesLightTheme");
+
+pub const METRIC_CPU: u8 = 1 << 0;
+pub const METRIC_MEM: u8 = 1 << 1;
+pub const METRIC_NET: u8 = 1 << 2;
+pub const METRIC_GPU: u8 = 1 << 3;
+pub const METRIC_DISK: u8 = 1 << 4;
+pub const METRIC_ALL_MASK: u8 = METRIC_CPU | METRIC_MEM | METRIC_NET | METRIC_GPU | METRIC_DISK;
+
+/// Compact bitmask selecting which performance metrics are shown in a monitor surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorMetrics(pub u8);
+
+impl MonitorMetrics {
+    pub const DEFAULT_FLOATING: Self = Self(METRIC_CPU | METRIC_MEM | METRIC_NET | METRIC_GPU);
+    pub const DEFAULT_TASKBAR: Self = Self(METRIC_CPU | METRIC_MEM | METRIC_NET);
+
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & METRIC_ALL_MASK)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0 & METRIC_ALL_MASK
+    }
+
+    pub const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    pub fn toggle(&mut self, bit: u8) {
+        self.0 = (self.0 ^ bit) & METRIC_ALL_MASK;
+    }
+}
 
 pub const EXTRA_COL_RUNTIME: u32 = 1 << 0;
 pub const EXTRA_COL_KERNEL_USER_CPU: u32 = 1 << 1;
@@ -179,20 +212,19 @@ pub struct VeltSettings {
     pub auto_clean_interval_mins: Option<u16>,
     pub mem_clean_targets: MemoryCleanTargets,
     pub floating_pill_enabled: bool,
+    pub floating_pill_metrics: MonitorMetrics,
     pub floating_pill_locked: bool,
     pub floating_pill_pos: Option<(i32, i32)>,
     pub floating_pill_style: u8,
     pub floating_pill_opacity: u8,
-    pub floating_pill_show_cpu: bool,
-    pub floating_pill_show_mem: bool,
-    pub floating_pill_show_net: bool,
-    pub floating_pill_show_gpu: bool,
     pub floating_pill_show_bars: bool,
     pub floating_pill_snap_edge: bool,
     pub floating_pill_auto_hide_fullscreen: bool,
-    pub dock_to_taskbar: bool,
-    pub pill_taskbar_side: TaskbarDockSide,
     pub pill_click_through: bool,
+    pub taskbar_display_enabled: bool,
+    pub taskbar_display_metrics: MonitorMetrics,
+    pub taskbar_display_side: TaskbarDockSide,
+    pub taskbar_display_auto_hide_fullscreen: bool,
     pub launch_at_startup: bool,
     pub close_behavior: CloseBehavior,
     pub esc_closes_window: bool,
@@ -232,20 +264,19 @@ impl Default for VeltSettings {
             auto_clean_interval_mins: None,
             mem_clean_targets: MemoryCleanTargets::gentle(),
             floating_pill_enabled: false,
+            floating_pill_metrics: MonitorMetrics::DEFAULT_FLOATING,
             floating_pill_locked: false,
             floating_pill_pos: None,
             floating_pill_style: 0,
             floating_pill_opacity: 100,
-            floating_pill_show_cpu: true,
-            floating_pill_show_mem: true,
-            floating_pill_show_net: true,
-            floating_pill_show_gpu: true,
             floating_pill_show_bars: true,
             floating_pill_snap_edge: true,
             floating_pill_auto_hide_fullscreen: true,
-            dock_to_taskbar: false,
-            pill_taskbar_side: TaskbarDockSide::Left,
             pill_click_through: false,
+            taskbar_display_enabled: false,
+            taskbar_display_metrics: MonitorMetrics::DEFAULT_TASKBAR,
+            taskbar_display_side: TaskbarDockSide::Left,
+            taskbar_display_auto_hide_fullscreen: true,
             launch_at_startup: false,
             close_behavior: CloseBehavior::Ask,
             esc_closes_window: true,
@@ -426,7 +457,7 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
     let ignored_json = serialize_string_array(&s.leak_ignored_processes);
     let t = s.mem_clean_targets;
     format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_cpu\": {},\n  \"floating_pill_show_mem\": {},\n  \"floating_pill_show_net\": {},\n  \"floating_pill_show_gpu\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"dock_to_taskbar\": {},\n  \"pill_taskbar_side\": \"{}\",\n  \"pill_click_through\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"esc_closes_window\": {},\n  \"memory_clean_hotkey\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": \"{}\",\n  \"theme_dark\": {},\n  \"theme_follow_system\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {},\n  \"byte_unit\": \"{}\",\n  \"trim_on_tray_hide\": {},\n  \"hardware_acceleration\": {}\n}}\n",
+        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_metrics\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"pill_click_through\": {},\n  \"taskbar_display_enabled\": {},\n  \"taskbar_display_metrics\": {},\n  \"taskbar_display_side\": \"{}\",\n  \"taskbar_display_auto_hide_fullscreen\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"esc_closes_window\": {},\n  \"memory_clean_hotkey\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": \"{}\",\n  \"theme_dark\": {},\n  \"theme_follow_system\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {},\n  \"byte_unit\": \"{}\",\n  \"trim_on_tray_hide\": {},\n  \"hardware_acceleration\": {}\n}}\n",
         thresh,
         interval_mins,
         t.working_sets,
@@ -436,21 +467,20 @@ pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
         t.system_file_cache,
         t.modified_page_list,
         s.floating_pill_enabled,
+        s.floating_pill_metrics.bits(),
         s.floating_pill_locked,
         px,
         py,
         s.floating_pill_style,
         s.floating_pill_opacity,
-        s.floating_pill_show_cpu,
-        s.floating_pill_show_mem,
-        s.floating_pill_show_net,
-        s.floating_pill_show_gpu,
         s.floating_pill_show_bars,
         s.floating_pill_snap_edge,
         s.floating_pill_auto_hide_fullscreen,
-        s.dock_to_taskbar,
-        s.pill_taskbar_side.as_str(),
         s.pill_click_through,
+        s.taskbar_display_enabled,
+        s.taskbar_display_metrics.bits(),
+        s.taskbar_display_side.as_str(),
+        s.taskbar_display_auto_hide_fullscreen,
         s.launch_at_startup,
         s.close_behavior.as_str(),
         s.esc_closes_window,
@@ -573,7 +603,7 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         modified_page_list: extract_token(content, "mem_target_modified")
             .map_or(def.mem_clean_targets.modified_page_list, |v| v == "true"),
     };
-    let floating_pill_enabled = extract_token(content, "floating_pill_enabled")
+    let raw_floating_enabled = extract_token(content, "floating_pill_enabled")
         .map_or(def.floating_pill_enabled, |v| v == "true");
     let floating_pill_locked = extract_token(content, "floating_pill_locked")
         .map_or(def.floating_pill_locked, |v| v == "true");
@@ -587,14 +617,25 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         .and_then(|v| v.parse::<u8>().ok())
         .filter(|&v| matches!(v, 100 | 92 | 82 | 72))
         .unwrap_or(def.floating_pill_opacity);
-    let floating_pill_show_cpu = extract_token(content, "floating_pill_show_cpu")
-        .map_or(def.floating_pill_show_cpu, |v| v == "true");
-    let floating_pill_show_mem = extract_token(content, "floating_pill_show_mem")
-        .map_or(def.floating_pill_show_mem, |v| v == "true");
-    let floating_pill_show_net = extract_token(content, "floating_pill_show_net")
-        .map_or(def.floating_pill_show_net, |v| v == "true");
-    let floating_pill_show_gpu = extract_token(content, "floating_pill_show_gpu")
-        .map_or(def.floating_pill_show_gpu, |v| v == "true");
+    let floating_pill_metrics = extract_token(content, "floating_pill_metrics")
+        .and_then(|v| v.parse::<u8>().ok())
+        .map(MonitorMetrics::from_bits)
+        .unwrap_or_else(|| {
+            let mut bits = 0u8;
+            if extract_token(content, "floating_pill_show_cpu").is_none_or(|v| v == "true") {
+                bits |= METRIC_CPU;
+            }
+            if extract_token(content, "floating_pill_show_mem").is_none_or(|v| v == "true") {
+                bits |= METRIC_MEM;
+            }
+            if extract_token(content, "floating_pill_show_net").is_none_or(|v| v == "true") {
+                bits |= METRIC_NET;
+            }
+            if extract_token(content, "floating_pill_show_gpu").is_none_or(|v| v == "true") {
+                bits |= METRIC_GPU;
+            }
+            MonitorMetrics::from_bits(bits)
+        });
     let floating_pill_show_bars = extract_token(content, "floating_pill_show_bars")
         .map_or(def.floating_pill_show_bars, |v| v == "true");
     let floating_pill_snap_edge = extract_token(content, "floating_pill_snap_edge")
@@ -602,12 +643,51 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
     let floating_pill_auto_hide_fullscreen =
         extract_token(content, "floating_pill_auto_hide_fullscreen")
             .map_or(def.floating_pill_auto_hide_fullscreen, |v| v == "true");
-    let dock_to_taskbar =
-        extract_token(content, "dock_to_taskbar").map_or(def.dock_to_taskbar, |v| v == "true");
-    let pill_taskbar_side = extract_token(content, "pill_taskbar_side")
-        .map_or(def.pill_taskbar_side, TaskbarDockSide::parse);
     let pill_click_through = extract_token(content, "pill_click_through")
         .map_or(def.pill_click_through, |v| v == "true");
+
+    let (
+        floating_pill_enabled,
+        taskbar_display_enabled,
+        taskbar_display_metrics,
+        taskbar_display_side,
+        taskbar_display_auto_hide_fullscreen,
+    ) = if let Some(tb_enabled_tok) = extract_token(content, "taskbar_display_enabled") {
+        (
+            raw_floating_enabled,
+            tb_enabled_tok == "true",
+            extract_token(content, "taskbar_display_metrics")
+                .and_then(|v| v.parse::<u8>().ok())
+                .map_or(def.taskbar_display_metrics, MonitorMetrics::from_bits),
+            extract_token(content, "taskbar_display_side")
+                .or_else(|| extract_token(content, "pill_taskbar_side"))
+                .map_or(def.taskbar_display_side, TaskbarDockSide::parse),
+            extract_token(content, "taskbar_display_auto_hide_fullscreen")
+                .map_or(def.taskbar_display_auto_hide_fullscreen, |v| v == "true"),
+        )
+    } else {
+        // Seamless migration from legacy `dock_to_taskbar` configs.
+        let legacy_dock = extract_token(content, "dock_to_taskbar").is_some_and(|v| v == "true");
+        let legacy_side = extract_token(content, "pill_taskbar_side")
+            .map_or(def.taskbar_display_side, TaskbarDockSide::parse);
+        if legacy_dock {
+            (
+                false,
+                raw_floating_enabled,
+                floating_pill_metrics,
+                legacy_side,
+                floating_pill_auto_hide_fullscreen,
+            )
+        } else {
+            (
+                raw_floating_enabled,
+                false,
+                def.taskbar_display_metrics,
+                legacy_side,
+                def.taskbar_display_auto_hide_fullscreen,
+            )
+        }
+    };
     let launch_at_startup =
         extract_token(content, "launch_at_startup").map_or(def.launch_at_startup, |v| v == "true");
     let memory_clean_hotkey = extract_token(content, "memory_clean_hotkey")
@@ -686,20 +766,19 @@ pub(crate) fn parse_settings(content: &str) -> VeltSettings {
         auto_clean_interval_mins,
         mem_clean_targets,
         floating_pill_enabled,
+        floating_pill_metrics,
         floating_pill_locked,
         floating_pill_pos: x.zip(y),
         floating_pill_style,
         floating_pill_opacity,
-        floating_pill_show_cpu,
-        floating_pill_show_mem,
-        floating_pill_show_net,
-        floating_pill_show_gpu,
         floating_pill_show_bars,
         floating_pill_snap_edge,
         floating_pill_auto_hide_fullscreen,
-        dock_to_taskbar,
-        pill_taskbar_side,
         pill_click_through,
+        taskbar_display_enabled,
+        taskbar_display_metrics,
+        taskbar_display_side,
+        taskbar_display_auto_hide_fullscreen,
         launch_at_startup,
         close_behavior,
         esc_closes_window,
@@ -756,19 +835,18 @@ pub const fn parse_apps_use_light_theme(raw: u32) -> Option<bool> {
     }
 }
 
-/// Queries the current Windows app light/dark preference without heap allocations.
-pub fn query_system_dark_mode() -> Option<bool> {
+fn query_personalize_dark(value_name: PCWSTR) -> Option<bool> {
     let key = RegistryKey::open(HKEY_CURRENT_USER, PERSONALIZE_KEY, KEY_QUERY_VALUE)
         .ok()
         .flatten()?;
     let mut buf = [0u8; 4];
     let mut len = buf.len() as u32;
     let mut kind = REG_VALUE_TYPE::default();
-    // SAFETY: key.0 is an open HKEY, APPS_USE_LIGHT_THEME_VALUE is NUL-terminated, and buf has 4 writable bytes.
+    // SAFETY: key.0 is an open HKEY, value_name is NUL-terminated, and buf has 4 writable bytes.
     let status = unsafe {
         RegQueryValueExW(
             key.0,
-            APPS_USE_LIGHT_THEME_VALUE,
+            value_name,
             None,
             Some(&mut kind),
             Some(buf.as_mut_ptr()),
@@ -779,6 +857,16 @@ pub fn query_system_dark_mode() -> Option<bool> {
         return None;
     }
     parse_apps_use_light_theme(u32::from_le_bytes(buf))
+}
+
+/// Queries the current Windows app light/dark preference without heap allocations.
+pub fn query_system_dark_mode() -> Option<bool> {
+    query_personalize_dark(APPS_USE_LIGHT_THEME_VALUE)
+}
+
+/// Queries the current Windows taskbar/shell light/dark preference without heap allocations.
+pub fn query_system_taskbar_dark_mode() -> Option<bool> {
+    query_personalize_dark(SYSTEM_USES_LIGHT_THEME_VALUE)
 }
 
 /// Loads settings without resolving or migrating the user's data directory.
@@ -820,11 +908,13 @@ mod tests {
         assert_eq!(s.tray_icon_style, TrayIconStyle::Sparkline);
         assert!(s.hover_pause_sort && s.leak_detection_enabled);
         assert!(s.hardware_acceleration && s.trim_on_tray_hide && s.auto_check_update);
-        assert!(s.floating_pill_show_cpu && s.floating_pill_show_mem && s.floating_pill_show_net);
-        assert!(s.floating_pill_show_gpu && s.floating_pill_show_bars);
+        assert_eq!(s.floating_pill_metrics, MonitorMetrics::DEFAULT_FLOATING);
+        assert_eq!(s.taskbar_display_metrics, MonitorMetrics::DEFAULT_TASKBAR);
+        assert!(s.floating_pill_show_bars);
         assert!(s.floating_pill_snap_edge && s.floating_pill_auto_hide_fullscreen);
+        assert!(s.taskbar_display_auto_hide_fullscreen);
         assert!(!s.launch_at_startup && !s.auto_update);
-        assert!(!s.floating_pill_enabled && !s.dock_to_taskbar && !s.always_on_top);
+        assert!(!s.floating_pill_enabled && !s.taskbar_display_enabled && !s.always_on_top);
         assert!(!s.floating_pill_locked && !s.pill_click_through);
         assert!(
             !s.cpu_use_utility && !s.proc_col_threads && !s.theme_dark && !s.theme_follow_system
@@ -923,20 +1013,21 @@ mod tests {
             auto_clean_interval_mins: Some(30),
             mem_clean_targets: MemoryCleanTargets::deep(),
             floating_pill_enabled: true,
+            floating_pill_metrics: MonitorMetrics::from_bits(METRIC_CPU | METRIC_NET | METRIC_DISK),
             floating_pill_locked: true,
             floating_pill_pos: Some((1240, 24)),
             floating_pill_style: 1,
             floating_pill_opacity: 82,
-            floating_pill_show_cpu: true,
-            floating_pill_show_mem: false,
-            floating_pill_show_net: true,
-            floating_pill_show_gpu: false,
             floating_pill_show_bars: false,
             floating_pill_snap_edge: false,
             floating_pill_auto_hide_fullscreen: false,
-            dock_to_taskbar: true,
-            pill_taskbar_side: TaskbarDockSide::Right,
             pill_click_through: true,
+            taskbar_display_enabled: true,
+            taskbar_display_metrics: MonitorMetrics::from_bits(
+                METRIC_MEM | METRIC_GPU | METRIC_DISK,
+            ),
+            taskbar_display_side: TaskbarDockSide::Right,
+            taskbar_display_auto_hide_fullscreen: false,
             launch_at_startup: true,
             close_behavior: CloseBehavior::Exit,
             esc_closes_window: false,
@@ -996,20 +1087,21 @@ mod tests {
                 modified_page_list: true,
             },
             floating_pill_enabled: true,
+            floating_pill_metrics: MonitorMetrics::from_bits(METRIC_MEM | METRIC_GPU),
             floating_pill_locked: true,
             floating_pill_pos: Some((-320, 480)),
             floating_pill_style: 2,
             floating_pill_opacity: 72,
-            floating_pill_show_cpu: false,
-            floating_pill_show_mem: true,
-            floating_pill_show_net: false,
-            floating_pill_show_gpu: true,
             floating_pill_show_bars: false,
             floating_pill_snap_edge: false,
             floating_pill_auto_hide_fullscreen: false,
-            dock_to_taskbar: true,
-            pill_taskbar_side: TaskbarDockSide::Right,
             pill_click_through: true,
+            taskbar_display_enabled: true,
+            taskbar_display_metrics: MonitorMetrics::from_bits(
+                METRIC_CPU | METRIC_NET | METRIC_DISK,
+            ),
+            taskbar_display_side: TaskbarDockSide::Right,
+            taskbar_display_auto_hide_fullscreen: false,
             launch_at_startup: true,
             close_behavior: CloseBehavior::MinimizeToTray,
             esc_closes_window: false,
@@ -1046,6 +1138,79 @@ mod tests {
         let loaded = load_settings_from(&path);
         assert_eq!(loaded, custom);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_dock_to_taskbar_migrates_seamlessly_to_independent_taskbar_display() {
+        let legacy_docked = parse_settings(
+            r#"{
+              "floating_pill_enabled": true,
+              "dock_to_taskbar": true,
+              "pill_taskbar_side": "right",
+              "floating_pill_show_cpu": true,
+              "floating_pill_show_mem": false,
+              "floating_pill_show_net": true,
+              "floating_pill_show_gpu": false,
+              "floating_pill_auto_hide_fullscreen": false
+            }"#,
+        );
+        assert!(!legacy_docked.floating_pill_enabled);
+        assert!(legacy_docked.taskbar_display_enabled);
+        assert_eq!(legacy_docked.taskbar_display_side, TaskbarDockSide::Right);
+        assert!(!legacy_docked.taskbar_display_auto_hide_fullscreen);
+        assert_eq!(
+            legacy_docked.taskbar_display_metrics,
+            MonitorMetrics::from_bits(METRIC_CPU | METRIC_NET)
+        );
+        assert_eq!(
+            legacy_docked.floating_pill_metrics,
+            MonitorMetrics::from_bits(METRIC_CPU | METRIC_NET)
+        );
+
+        let legacy_floating = parse_settings(
+            r#"{
+              "floating_pill_enabled": true,
+              "dock_to_taskbar": false,
+              "floating_pill_show_cpu": true,
+              "floating_pill_show_mem": true,
+              "floating_pill_show_net": false,
+              "floating_pill_show_gpu": true
+            }"#,
+        );
+        assert!(legacy_floating.floating_pill_enabled);
+        assert!(!legacy_floating.taskbar_display_enabled);
+        assert_eq!(
+            legacy_floating.floating_pill_metrics,
+            MonitorMetrics::from_bits(METRIC_CPU | METRIC_MEM | METRIC_GPU)
+        );
+        assert_eq!(
+            legacy_floating.taskbar_display_metrics,
+            MonitorMetrics::DEFAULT_TASKBAR
+        );
+
+        let legacy_docked_but_off = parse_settings(
+            r#"{
+              "floating_pill_enabled": false,
+              "dock_to_taskbar": true
+            }"#,
+        );
+        assert!(!legacy_docked_but_off.floating_pill_enabled);
+        assert!(!legacy_docked_but_off.taskbar_display_enabled);
+    }
+
+    #[test]
+    fn floating_and_taskbar_metrics_stay_independent_when_both_enabled() {
+        let mut s = VeltSettings {
+            floating_pill_enabled: true,
+            taskbar_display_enabled: true,
+            floating_pill_metrics: MonitorMetrics::from_bits(METRIC_CPU | METRIC_GPU),
+            taskbar_display_metrics: MonitorMetrics::from_bits(METRIC_NET | METRIC_DISK),
+            ..VeltSettings::default()
+        };
+        s.floating_pill_metrics.toggle(METRIC_DISK);
+        assert!(s.floating_pill_metrics.has(METRIC_DISK));
+        assert!(!s.taskbar_display_metrics.has(METRIC_CPU));
+        assert_eq!(parse_settings(&serialize_settings(&s)), s);
     }
 
     #[test]

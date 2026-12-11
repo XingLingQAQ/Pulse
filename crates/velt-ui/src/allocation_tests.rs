@@ -156,7 +156,7 @@ fn settings_pages_reflow_and_scroll_without_allocating_or_overlapping()
             ui.resize(w as u32, h as u32, dpi);
             ui.set_active_tab(ActiveTab::Settings);
             ui.floating_pill_enabled = true;
-            ui.dock_to_taskbar = true;
+            ui.taskbar_display_enabled = true;
             ui.accent_color = AccentColor::Custom;
             ui.leak_ignored_processes = vec!["程序名称很长的示例.exe".into(), "example.exe".into()];
             ui.rules = (0..12)
@@ -234,7 +234,7 @@ fn settings_trailing_controls_align_in_wide_and_stacked_rows()
             ui.resize(width as u32, 2400, 96);
             ui.set_active_tab(ActiveTab::Settings);
             ui.floating_pill_enabled = true;
-            ui.dock_to_taskbar = true;
+            ui.taskbar_display_enabled = true;
             ui.accent_color = AccentColor::Custom;
             ui.rule_action_idx = 2;
             ui.leak_ignored_processes = vec!["example.exe".into()];
@@ -262,7 +262,7 @@ fn settings_trailing_controls_align_in_wide_and_stacked_rows()
                         | UiAction::SetFontScalePct(110)
                         | UiAction::SetRowDensity(2)
                         | UiAction::SetByteUnit(ByteUnit::DecimalSi)
-                        | UiAction::SetPillTaskbarSide(1)
+                        | UiAction::SetTaskbarDisplaySide(1)
                         | UiAction::SetFloatingPillStyle(2)
                         | UiAction::SetFloatingPillOpacity(72)
                         | UiAction::SetTrayIconStyle(velt_core::TrayIconStyle::Number)
@@ -318,34 +318,52 @@ fn settings_children_follow_parents_without_changing_saved_choices()
         let has = |ui: &VeltUi, action: UiAction| ui.hit_regions.iter().any(|r| r.action == action);
         ui.set_settings_category(2);
         ui.floating_pill_enabled = false;
+        ui.taskbar_display_enabled = false;
         assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
         let collapsed_h = ui.list_scroll.content_h;
         assert!(has(&ui, UiAction::ToggleFloatingPill));
+        assert!(has(&ui, UiAction::ToggleTaskbarDisplay));
         assert!(has(
             &ui,
             UiAction::SetTrayIconStyle(velt_core::TrayIconStyle::Sparkline)
         ));
         assert!(!has(&ui, UiAction::SetFloatingPillStyle(0)));
-        for (dock, locked, through) in [
-            (false, false, false),
-            (false, true, false),
-            (false, false, true),
-            (true, false, false),
+        assert!(!has(&ui, UiAction::SetTaskbarDisplaySide(0)));
+        for (floating, taskbar, locked, through) in [
+            (true, false, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+            (false, true, false, false),
+            (true, true, false, false),
         ] {
-            ui.floating_pill_enabled = true;
-            ui.dock_to_taskbar = dock;
+            ui.floating_pill_enabled = floating;
+            ui.taskbar_display_enabled = taskbar;
             ui.floating_pill_locked = locked;
             ui.pill_click_through = through;
             assert_warmed_no_alloc(|| ui.paint(hwnd, &state));
             assert!(ui.list_scroll.content_h > collapsed_h);
-            assert_eq!(has(&ui, UiAction::SetPillTaskbarSide(0)), dock);
+            assert_eq!(has(&ui, UiAction::SetTaskbarDisplaySide(0)), taskbar);
+            assert_eq!(
+                has(
+                    &ui,
+                    UiAction::ToggleTaskbarDisplayMetric(velt_core::METRIC_DISK)
+                ),
+                taskbar
+            );
+            assert_eq!(
+                has(
+                    &ui,
+                    UiAction::ToggleFloatingPillMetric(velt_core::METRIC_DISK)
+                ),
+                floating
+            );
             assert_eq!(
                 has(&ui, UiAction::ToggleFloatingPillLocked),
-                !dock && !through
+                floating && !through
             );
             assert_eq!(
                 has(&ui, UiAction::ToggleFloatingPillSnapEdge),
-                !dock && !locked && !through
+                floating && !locked && !through
             );
             assert!(ui.floating_pill_snap_edge);
         }
@@ -1047,38 +1065,37 @@ fn zoomed_and_empty_history_frames_reuse_labels_and_geometry()
 fn pill_styles_and_constrained_dpi_viewports_have_zero_allocation_steady_frames()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::pill::{
-        FloatingPillView, PillDisplayConfig, PillMetrics, PillStyle, pill_dimensions,
+        FloatingPillView, PillDisplayConfig, PillMetrics, PillStyle, TaskbarDisplayConfig,
+        pill_dimensions, taskbar_dimensions,
+    };
+    let metrics = PillMetrics {
+        cpu_pct: 25.0,
+        mem_pct: 42.0,
+        rx_bps: 123456,
+        tx_bps: 9876543,
+        gpu_pct: Some(70.0),
+        disk_pct: Some(14.0),
+        cpu_spark: [25.0; 16],
     };
     for dpi in [96, 144, 192] {
+        let scale = dpi as f32 / 96.0;
         for style in [PillStyle::Compact, PillStyle::Card, PillStyle::Micro] {
-            for (vertical, constrained) in
-                [(false, false), (false, true), (true, false), (true, true)]
-            {
+            for constrained in [false, true] {
                 let mut cfg = PillDisplayConfig {
                     style,
-                    dock_to_taskbar: constrained || vertical,
-                    vertical,
+                    metrics: velt_core::MonitorMetrics::from_bits(velt_core::METRIC_ALL_MASK),
                     ..Default::default()
                 };
                 let (w, h) = if constrained {
-                    if vertical { (44.0, 64.0) } else { (48.0, 22.0) }
+                    (48.0, 22.0)
                 } else {
-                    pill_dimensions(&cfg, true)
+                    pill_dimensions(&cfg, true, true)
                 };
-                let scale = dpi as f32 / 96.0;
                 let width = (w * scale).round() as i32;
                 let height = (h * scale).round() as i32;
                 with_render_window(width, height, |hwnd| {
                     let mut view = FloatingPillView::new(dpi, Theme::light())?;
                     view.set_render_preference(RenderPreference::Software);
-                    let metrics = PillMetrics {
-                        cpu_pct: 25.0,
-                        mem_pct: 42.0,
-                        rx_bps: 123456,
-                        tx_bps: 9876543,
-                        gpu_pct: Some(70.0),
-                        cpu_spark: [25.0; 16],
-                    };
                     for theme in [Theme::light(), Theme::dark()] {
                         view.theme = theme;
                         for unit in [ByteUnit::Legacy, ByteUnit::BinaryIec, ByteUnit::DecimalSi] {
@@ -1091,6 +1108,32 @@ fn pill_styles_and_constrained_dpi_viewports_have_zero_allocation_steady_frames(
                     Ok(())
                 })?;
             }
+        }
+        for (vertical, constrained) in [(false, false), (false, true), (true, false)] {
+            let mut tb_cfg = TaskbarDisplayConfig {
+                metrics: velt_core::MonitorMetrics::from_bits(velt_core::METRIC_ALL_MASK),
+                vertical,
+                ..Default::default()
+            };
+            let (w, h) = if constrained {
+                (64.0, 24.0)
+            } else {
+                taskbar_dimensions(&tb_cfg, true, true)
+            };
+            let width = (w * scale).round() as i32;
+            let height = (h * scale).round() as i32;
+            with_render_window(width, height, |hwnd| {
+                let mut view = FloatingPillView::new(dpi, Theme::light())?;
+                view.set_render_preference(RenderPreference::Software);
+                for dark_taskbar in [false, true] {
+                    tb_cfg.dark_taskbar = dark_taskbar;
+                    for unit in [ByteUnit::Legacy, ByteUnit::BinaryIec, ByteUnit::DecimalSi] {
+                        tb_cfg.byte_unit = unit;
+                        assert_warmed_no_alloc(|| view.paint_taskbar(hwnd, &tb_cfg, metrics));
+                    }
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(())

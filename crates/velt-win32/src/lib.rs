@@ -135,6 +135,7 @@ impl TrayIconStyle {
 pub enum TrayMenuCmd {
     ToggleMainWindow,
     ToggleFloatingPill,
+    ToggleTaskbarDisplay,
     CleanMemoryGentle,
     CleanMemoryDeep,
     FlushDns,

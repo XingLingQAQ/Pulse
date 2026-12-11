@@ -511,12 +511,42 @@ impl VeltUi {
     }
 
     #[inline(never)]
+    fn settings_metric_toggles(
+        &mut self,
+        page: &mut Rect,
+        metrics: velt_core::MonitorMetrics,
+        mut make_action: impl FnMut(u8) -> UiAction,
+    ) {
+        const BITS: [u8; 5] = [
+            velt_core::METRIC_CPU,
+            velt_core::METRIC_MEM,
+            velt_core::METRIC_NET,
+            velt_core::METRIC_GPU,
+            velt_core::METRIC_DISK,
+        ];
+        self.settings_segment(
+            page,
+            "显示指标",
+            "点选需要显示的性能指标",
+            &[
+                ("CPU", metrics.has(velt_core::METRIC_CPU)),
+                ("内存", metrics.has(velt_core::METRIC_MEM)),
+                ("网速", metrics.has(velt_core::METRIC_NET)),
+                ("GPU", metrics.has(velt_core::METRIC_GPU)),
+                ("磁盘", metrics.has(velt_core::METRIC_DISK)),
+            ],
+            260.0,
+            &mut |i| make_action(BITS[i]),
+        );
+    }
+
+    #[inline(never)]
     fn draw_pill_settings(&mut self, page: &mut Rect) {
-        self.settings_heading(page, "桌面浮窗");
+        self.settings_heading(page, "桌面悬浮窗");
         self.settings_switch(
             page,
-            "显示浮窗",
-            "随时查看资源用量，双击可打开主窗口",
+            "启用桌面悬浮窗",
+            "在桌面随时查看资源用量，双击可打开主窗口",
             self.floating_pill_enabled,
             UiAction::ToggleFloatingPill,
         );
@@ -534,30 +564,22 @@ impl VeltUi {
                 192.0,
                 &mut |i| UiAction::SetFloatingPillStyle(i as u8),
             );
-            self.settings_segment(
+            self.settings_metric_toggles(
                 &mut child,
-                "显示内容",
-                "点选需要显示的指标",
-                &[
-                    ("CPU", self.floating_pill_show_cpu),
-                    ("内存", self.floating_pill_show_mem),
-                    ("网速", self.floating_pill_show_net),
-                    ("GPU", self.floating_pill_show_gpu),
-                    ("进度条", self.floating_pill_show_bars),
-                ],
-                270.0,
-                &mut |i| match i {
-                    0 => UiAction::ToggleFloatingPillShowCpu,
-                    1 => UiAction::ToggleFloatingPillShowMem,
-                    2 => UiAction::ToggleFloatingPillShowNet,
-                    3 => UiAction::ToggleFloatingPillShowGpu,
-                    _ => UiAction::ToggleFloatingPillShowBars,
-                },
+                self.floating_pill_metrics,
+                UiAction::ToggleFloatingPillMetric,
+            );
+            self.settings_switch(
+                &mut child,
+                "显示进度条",
+                "在悬浮窗内附带负载条或迷你曲线",
+                self.floating_pill_show_bars,
+                UiAction::ToggleFloatingPillShowBars,
             );
             self.settings_segment(
                 &mut child,
                 "不透明度",
-                "降低后可透过浮窗看到下方内容",
+                "降低后可透过悬浮窗看到下方内容",
                 &[
                     ("100%", self.floating_pill_opacity == 100),
                     ("92%", self.floating_pill_opacity == 92),
@@ -577,58 +599,71 @@ impl VeltUi {
             self.settings_switch(
                 &mut child,
                 "全屏时隐藏",
-                "游戏或视频全屏时暂时隐藏浮窗",
+                "游戏或视频全屏时暂时隐藏悬浮窗",
                 self.floating_pill_auto_hide_fullscreen,
                 UiAction::ToggleFloatingPillAutoHide,
             );
             self.settings_switch(
                 &mut child,
-                "固定到任务栏",
-                "使用任务栏空位，无可用空间时暂时隐藏",
-                self.dock_to_taskbar,
-                UiAction::ToggleDockToTaskbar,
+                "鼠标穿透",
+                "点击直接传给下方窗口；可在这里关闭",
+                self.pill_click_through,
+                UiAction::TogglePillClickThrough,
             );
-            if self.dock_to_taskbar {
-                let mut dock = SettingRow::child_column(child);
-                self.settings_segment(
-                    &mut dock,
-                    "停靠位置",
-                    "优先靠所选侧，空间不足时自动避开系统控件",
-                    &[
-                        ("左侧", self.pill_taskbar_side == 0),
-                        ("右侧", self.pill_taskbar_side == 1),
-                    ],
-                    152.0,
-                    &mut |i| UiAction::SetPillTaskbarSide(i as u8),
-                );
-                child.y = dock.y;
-            } else {
+            if !self.pill_click_through {
                 self.settings_switch(
                     &mut child,
-                    "鼠标穿透",
-                    "点击直接传给下方窗口；可在这里关闭",
-                    self.pill_click_through,
-                    UiAction::TogglePillClickThrough,
+                    "锁定位置",
+                    "防止拖动时误移悬浮窗",
+                    self.floating_pill_locked,
+                    UiAction::ToggleFloatingPillLocked,
                 );
-                if !self.pill_click_through {
+                if !self.floating_pill_locked {
                     self.settings_switch(
                         &mut child,
-                        "锁定位置",
-                        "防止拖动时误移浮窗",
-                        self.floating_pill_locked,
-                        UiAction::ToggleFloatingPillLocked,
+                        "贴边吸附",
+                        "拖到屏幕边缘时自动对齐",
+                        self.floating_pill_snap_edge,
+                        UiAction::ToggleFloatingPillSnapEdge,
                     );
-                    if !self.floating_pill_locked {
-                        self.settings_switch(
-                            &mut child,
-                            "贴边吸附",
-                            "拖到屏幕边缘时自动对齐",
-                            self.floating_pill_snap_edge,
-                            UiAction::ToggleFloatingPillSnapEdge,
-                        );
-                    }
                 }
             }
+            page.y = child.y;
+        }
+        page.y += GROUP_GAP;
+        self.settings_heading(page, "任务栏显示");
+        self.settings_switch(
+            page,
+            "启用任务栏显示",
+            "在任务栏空位以紧凑双行显示性能指标，点击可唤起主窗口",
+            self.taskbar_display_enabled,
+            UiAction::ToggleTaskbarDisplay,
+        );
+        if self.taskbar_display_enabled {
+            let mut child = SettingRow::child_column(*page);
+            self.settings_metric_toggles(
+                &mut child,
+                self.taskbar_display_metrics,
+                UiAction::ToggleTaskbarDisplayMetric,
+            );
+            self.settings_segment(
+                &mut child,
+                "显示位置",
+                "优先靠所选侧，自动避开任务栏图标与托盘区",
+                &[
+                    ("左侧", self.taskbar_display_side == 0),
+                    ("右侧", self.taskbar_display_side == 1),
+                ],
+                152.0,
+                &mut |i| UiAction::SetTaskbarDisplaySide(i as u8),
+            );
+            self.settings_switch(
+                &mut child,
+                "全屏时隐藏",
+                "游戏或视频全屏时暂时隐藏任务栏显示",
+                self.taskbar_display_auto_hide_fullscreen,
+                UiAction::ToggleTaskbarDisplayAutoHide,
+            );
             page.y = child.y;
         }
         page.y += GROUP_GAP;

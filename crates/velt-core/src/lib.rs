@@ -99,9 +99,10 @@ pub use settings::{
     EXTRA_COL_CONTEXT_SWITCHES, EXTRA_COL_ELEVATED, EXTRA_COL_FILE_VERSION,
     EXTRA_COL_GPU_DEDICATED, EXTRA_COL_GPU_SHARED, EXTRA_COL_HARD_FAULTS,
     EXTRA_COL_KERNEL_USER_CPU, EXTRA_COL_NON_PAGED_POOL, EXTRA_COL_PAGED_POOL,
-    EXTRA_COL_POWER_USAGE, EXTRA_COL_RUNTIME, TaskbarDockSide, TrayIconStyle, VeltSettings,
+    EXTRA_COL_POWER_USAGE, EXTRA_COL_RUNTIME, METRIC_ALL_MASK, METRIC_CPU, METRIC_DISK, METRIC_GPU,
+    METRIC_MEM, METRIC_NET, MonitorMetrics, TaskbarDockSide, TrayIconStyle, VeltSettings,
     app_data_dir, is_run_at_startup, load_settings, load_settings_from, parse_apps_use_light_theme,
-    query_system_dark_mode, save_settings, set_run_at_startup,
+    query_system_dark_mode, query_system_taskbar_dark_mode, save_settings, set_run_at_startup,
 };
 pub use smart::{
     DiskBusProtocol, DiskSmartHealth, SmartHealthStatus, parse_physical_drive_index,
