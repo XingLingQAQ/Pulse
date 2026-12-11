@@ -1254,7 +1254,7 @@ fn memory_tooltips_and_smart_transfer_totals_reuse_format_buffers()
         };
         ui.set_active_tab(ActiveTab::Performance);
         ui.active_metric = PerfMetric::Memory;
-        ui.hover_pos = (280.0, 124.0);
+        ui.hover_pos = (280.0, 426.0);
         let panel = Rect::new(20.0, 44.0, 1100.0, 680.0);
         for theme in [Theme::light(), Theme::dark()] {
             ui.theme = theme;

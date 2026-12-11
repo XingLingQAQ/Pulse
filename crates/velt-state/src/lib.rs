@@ -657,6 +657,7 @@ pub struct AppState {
     pub expanded_groups: HashSet<String>,
     pub collapsed_tree_pids: HashSet<(u32, i64)>,
     pub cpu_history: RingBuffer<60>,
+    pub kernel_cpu_history: RingBuffer<60>,
     /// One-second buckets in processor-group order; storage changes only with core count.
     pub per_core_cpu_history: Vec<RingBuffer<60>>,
     per_core_last_second: Option<u64>,
@@ -708,6 +709,7 @@ impl AppState {
             expanded_groups: HashSet::new(),
             collapsed_tree_pids: HashSet::new(),
             cpu_history: RingBuffer::new(),
+            kernel_cpu_history: RingBuffer::new(),
             per_core_cpu_history: Vec::new(),
             per_core_last_second: None,
             mem_history: RingBuffer::new(),
@@ -1091,6 +1093,9 @@ impl AppState {
                     as f32
             };
             self.cpu_history.push(summary.total_cpu_percent);
+            let kernel_sum: f32 = snapshot.processes.iter().map(|p| p.kernel_percent).sum();
+            self.kernel_cpu_history
+                .push(kernel_sum.clamp(0.0, summary.total_cpu_percent));
             if !summary.per_core_cpu.is_empty() {
                 let second = snapshot.timestamp_ms / 1000;
                 let steps = self

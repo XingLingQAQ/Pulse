@@ -131,6 +131,27 @@ impl CpuGrid {
     }
 }
 
+fn cpu_isa_label() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            "x86_64 · AVX-512 · AVX2"
+        } else if std::arch::is_x86_feature_detected!("avx2") {
+            "x86_64 · AVX2 · SSE4.2"
+        } else {
+            "x86_64 · SSE4.2"
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        "ARM64 · NEON"
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        "x86"
+    }
+}
+
 impl VeltUi {
     #[inline(never)]
     fn draw_perf_heading(&self, r: Rect, title: &str, subtitle: &str, value: &str, value_w: f32) {
@@ -138,7 +159,7 @@ impl VeltUi {
         let title_w = (r.w - value_w - 16.0).max(0.0);
         self.painter.draw_text(
             title,
-            Rect::new(r.x, r.y + 22.0, title_w, 22.0),
+            Rect::new(r.x, r.y + 20.0, title_w, 24.0),
             FontStyle::Brand,
             TextAlign::Left,
             &t.text_1,
@@ -152,7 +173,7 @@ impl VeltUi {
         );
         self.painter.draw_text(
             value,
-            Rect::new(r.x + r.w - value_w, r.y + 20.0, value_w, 28.0),
+            Rect::new(r.x + r.w - value_w, r.y + 18.0, value_w, 28.0),
             FontStyle::KpiValue,
             TextAlign::Right,
             &t.text_1,
@@ -160,49 +181,162 @@ impl VeltUi {
     }
 
     #[inline(never)]
+    fn draw_selector_pill(&mut self, rect: Rect, label: &str, active: bool, action: UiAction) {
+        let t = self.theme;
+        let hovered = !self.any_overlay_open() && rect.contains(self.hover_pos.0, self.hover_pos.1);
+        if active {
+            self.painter.fill_rounded_rect(rect, 6.0, &t.accent);
+        } else {
+            widgets::draw_card_frame(
+                &self.painter,
+                rect,
+                6.0,
+                if hovered { t.hover } else { t.surface },
+                if hovered { t.border_strong } else { t.border },
+            );
+        }
+        self.painter.draw_text(
+            label,
+            Rect::new(rect.x + 8.0, rect.y, (rect.w - 16.0).max(12.0), rect.h),
+            FontStyle::Small,
+            TextAlign::Center,
+            &if active { t.accent_inv } else { t.text_2 },
+        );
+        self.hit_regions.push(HitRegion { rect, action });
+    }
+
+    #[inline(never)]
     fn draw_cpu_graphs(&mut self, chart: Rect, state: &AppState) {
         let t = self.theme;
         let cores = &state.per_core_cpu_history;
+        let sel = if cores.is_empty() {
+            0
+        } else {
+            self.selected_cpu_core.min(cores.len() - 1)
+        };
+        let hdr_left = format_text(
+            &mut self.fmt_buf,
+            format_args!(
+                "{} 逻辑处理器实时负载矩阵（点击任意核心查看详情）",
+                cores.len()
+            ),
+        );
         self.painter.draw_text(
-            "60 秒内的利用率 %",
-            Rect::new(chart.x + 12.0, chart.y + 6.0, chart.w - 80.0, 18.0),
+            hdr_left,
+            Rect::new(
+                chart.x + 14.0,
+                chart.y + 10.0,
+                (chart.w - 160.0).max(60.0),
+                18.0,
+            ),
             FontStyle::Small,
             TextAlign::Left,
-            &t.text_3,
+            &t.text_2,
         );
-        self.painter.draw_text(
-            "100%",
-            Rect::new(chart.x + chart.w - 64.0, chart.y + 6.0, 48.0, 18.0),
-            FontStyle::SmallMono,
-            TextAlign::Right,
-            &t.text_3,
-        );
+        if !cores.is_empty() {
+            let sel_txt = format_text(
+                &mut self.fmt_buf,
+                format_args!("已选中 CPU {sel} · {:.0}%", Fixed::new(cores[sel].latest())),
+            );
+            self.painter.draw_text(
+                sel_txt,
+                Rect::new(chart.x + chart.w - 150.0, chart.y + 10.0, 136.0, 18.0),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                &t.text_1,
+            );
+        }
         self.cpu_grid = CpuGrid::new(
             Rect::new(
-                chart.x + 12.0,
+                chart.x + 14.0,
                 chart.y + 30.0,
-                (chart.w - 18.0).max(0.0),
-                (chart.h - 36.0).max(0.0),
+                (chart.w - 22.0).max(0.0),
+                (chart.h - 40.0).max(0.0),
             ),
             cores.len(),
         );
         let stroke = t.metric_color(MetricKind::Cpu);
+        let fill = fade_color(
+            stroke,
+            if t.mode == ThemeMode::Dark {
+                0.16
+            } else {
+                0.10
+            },
+        );
+        let transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
         let mut values = [0.0; 60];
+        let overlay = self.any_overlay_open();
         for (index, history) in cores.iter().enumerate() {
             let cell = self.cpu_grid.cell(index);
+            let is_sel = index == sel;
+            let hovered = !overlay && cell.contains(self.hover_pos.0, self.hover_pos.1);
+            let bg = if is_sel {
+                t.selected
+            } else if hovered {
+                t.hover
+            } else {
+                t.surface
+            };
+            let border = if is_sel {
+                t.ink
+            } else if hovered {
+                t.border_strong
+            } else {
+                t.border
+            };
+            widgets::draw_card_frame(&self.painter, cell, 7.0, bg, border);
+            let lbl = format_text(&mut self.fmt_buf, format_args!("CPU {index}"));
+            self.painter.draw_text(
+                lbl,
+                Rect::new(cell.x + 8.0, cell.y + 5.0, (cell.w * 0.55).max(32.0), 15.0),
+                FontStyle::SmallMono,
+                TextAlign::Left,
+                &t.text_3,
+            );
+            let pct_lbl = format_text(
+                &mut self.fmt_buf,
+                format_args!("{:.0}%", Fixed::new(history.latest())),
+            );
+            self.painter.draw_text(
+                pct_lbl,
+                Rect::new(
+                    cell.x + cell.w * 0.5,
+                    cell.y + 5.0,
+                    (cell.w * 0.5 - 8.0).max(24.0),
+                    15.0,
+                ),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                &t.text_1,
+            );
+            let spark_r = Rect::new(
+                cell.x + 6.0,
+                cell.y + 22.0,
+                (cell.w - 12.0).max(8.0),
+                (cell.h - 27.0).max(8.0),
+            );
             self.painter.draw_area_chart(
                 index + 3,
                 state.view_rev,
-                cell,
+                spark_r,
                 history.copy_values(&mut values),
                 100.0,
                 ChartColors {
                     stroke,
-                    fill: fade_color(stroke, 0.12),
-                    grid: t.border,
+                    fill,
+                    grid: transparent,
                 },
             );
-            self.painter.stroke_rounded_rect(cell, 0.0, 1.0, &t.border);
+            self.hit_regions.push(HitRegion {
+                rect: cell,
+                action: UiAction::SelectCpuCore(index),
+            });
         }
         if cores.is_empty() {
             self.painter.draw_text(
@@ -211,29 +345,6 @@ impl VeltUi {
                 FontStyle::Small,
                 TextAlign::Center,
                 &t.text_3,
-            );
-        }
-        if !self.any_overlay_open()
-            && let Some(index) = self.cpu_grid.hit(self.hover_pos.0, self.hover_pos.1)
-        {
-            let cell = self.cpu_grid.cell(index);
-            let tip_w = 148.0_f32.min(chart.w);
-            let tip = Rect::new(
-                cell.x.min(chart.x + chart.w - tip_w),
-                (cell.y - 32.0).max(chart.y),
-                tip_w,
-                28.0,
-            );
-            widgets::draw_card_frame(&self.painter, tip, 6.0, t.surface, t.border_strong);
-            self.painter.draw_text(
-                format_text(
-                    &mut self.fmt_buf,
-                    format_args!("CPU {index} · {:.0}%", Fixed::new(cores[index].latest())),
-                ),
-                tip,
-                FontStyle::SmallMono,
-                TextAlign::Center,
-                &t.text_1,
             );
         }
     }
@@ -601,14 +712,14 @@ impl VeltUi {
                                 format!("{} / {}", x.process_count, x.thread_count),
                             ),
                             ("句柄总数", format!("{}", x.handle_count)),
-                            ("运行时间", format_uptime(x.uptime_secs)),
+                            ("正常运行时间", format_uptime(x.uptime_secs)),
                         ]
                     } else {
                         [
                             ("当前估算频率", "—".into()),
                             ("进程 / 线程", "—".into()),
                             ("句柄总数", "—".into()),
-                            ("运行时间", "—".into()),
+                            ("正常运行时间", "—".into()),
                         ]
                     };
                     (title, big, vals, 100.0, stats)
@@ -619,7 +730,7 @@ impl VeltUi {
                     let title = s
                         .map(|x| {
                             format!(
-                                "内存 · {:.1} GB",
+                                "内存 · {:.2} GB",
                                 Fixed::new(
                                     x.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
                                 )
@@ -627,6 +738,23 @@ impl VeltUi {
                         })
                         .unwrap_or_else(|| "内存".to_owned());
                     let big = format!("{:.1}%", Fixed::new(state.mem_history.latest()));
+                    let pool_str = if self.memory_overview.kernel_paged_bytes > 0
+                        || self.memory_overview.kernel_nonpaged_bytes > 0
+                    {
+                        format!(
+                            "{} / {}",
+                            format_mem_unit(
+                                self.memory_overview.kernel_paged_bytes,
+                                self.byte_unit
+                            ),
+                            format_mem_unit(
+                                self.memory_overview.kernel_nonpaged_bytes,
+                                self.byte_unit
+                            ),
+                        )
+                    } else {
+                        "—".to_owned()
+                    };
                     let stats = if let Some(x) = s {
                         [
                             (
@@ -648,17 +776,14 @@ impl VeltUi {
                                     format_mem_unit(x.memory_commit_limit_bytes, self.byte_unit),
                                 ),
                             ),
-                            (
-                                "占用率",
-                                format!("{:.1}%", Fixed::new(state.mem_history.latest())),
-                            ),
+                            ("分页 / 非分页池", pool_str),
                         ]
                     } else {
                         [
                             ("使用中", "—".into()),
                             ("可用内存", "—".into()),
                             ("已提交", "—".into()),
-                            ("占用率", "—".into()),
+                            ("分页 / 非分页池", "—".into()),
                         ]
                     };
                     (title, big, vals, 100.0, stats)
@@ -683,13 +808,13 @@ impl VeltUi {
                         "—".to_owned()
                     };
                     let title = if let Some(d) = active_disk {
-                        format!("磁盘 · {}", d.instance)
+                        format!("物理磁盘 · {}", d.instance)
                     } else if let Some(x) = s
                         && x.disks.len() == 1
                     {
-                        format!("磁盘 · {}", x.disks[0].instance)
+                        format!("物理磁盘 · {}", x.disks[0].instance)
                     } else {
-                        "物理磁盘 · 总吞吐".to_owned()
+                        "物理磁盘 · 全部磁盘总吞吐".to_owned()
                     };
                     let stats = if let Some(d) = active_disk {
                         [
@@ -702,7 +827,7 @@ impl VeltUi {
                                 },
                             ),
                             (
-                                "读取",
+                                "读取速率",
                                 if d.throughput_available {
                                     format_rate_unit(d.read_bytes_per_sec, self.byte_unit)
                                 } else {
@@ -710,7 +835,7 @@ impl VeltUi {
                                 },
                             ),
                             (
-                                "写入",
+                                "写入速率",
                                 if d.throughput_available {
                                     format_rate_unit(d.write_bytes_per_sec, self.byte_unit)
                                 } else {
@@ -745,15 +870,15 @@ impl VeltUi {
                                     format!("{:.1}%", Fixed::new(x.disk_active_percent))
                                 },
                             ),
-                            ("读取", read_str),
-                            ("写入", write_str),
+                            ("读取速率", read_str),
+                            ("写入速率", write_str),
                             ("总吞吐", big.clone()),
                         ]
                     } else {
                         [
                             ("活动时间", "—".into()),
-                            ("读取", "—".into()),
-                            ("写入", "—".into()),
+                            ("读取速率", "—".into()),
+                            ("写入速率", "—".into()),
                             ("总吞吐", "—".into()),
                         ]
                     };
@@ -772,38 +897,34 @@ impl VeltUi {
                     } else if state.selected_net_adapter.is_some() {
                         "网络 · 所选网卡已断开".to_owned()
                     } else {
-                        "网络 · 全部网卡".to_owned()
+                        "网络 · 全部活动适配器".to_owned()
                     };
                     let rx_latest = history.map_or(0.0, |h| h.rx.latest());
                     let tx_latest = history.map_or(0.0, |h| h.tx.latest());
                     let big = format_rate_mbps((rx_latest + tx_latest) as f64, self.byte_unit, 1);
+                    let port_cnt = state.latest.as_ref().map_or(0, |snap| snap.ports.len());
                     let stats = if let Some(x) = s {
-                        let fourth = if state.selected_net_adapter.is_some() {
-                            (
-                                "链路速率",
-                                format_link_speed(adapter.map_or(0, |a| a.link_speed_bps)),
-                            )
-                        } else {
-                            ("活动网卡", format!("{} 个", x.net_adapters.len()))
-                        };
+                        let link_bps = adapter
+                            .map(|a| a.link_speed_bps)
+                            .unwrap_or(x.net_link_speed_bps);
                         [
                             (
-                                "接收",
+                                "下载速率 (↓)",
                                 format_rate_mbps(rx_latest as f64, self.byte_unit, 2),
                             ),
                             (
-                                "发送",
+                                "上传速率 (↑)",
                                 format_rate_mbps(tx_latest as f64, self.byte_unit, 2),
                             ),
-                            ("60s 峰值", format_rate_mbps(peak as f64, self.byte_unit, 2)),
-                            fourth,
+                            ("链接速度", format_link_speed(link_bps)),
+                            ("本机监听端点", format!("{port_cnt} 个")),
                         ]
                     } else {
                         [
-                            ("接收", "—".into()),
-                            ("发送", "—".into()),
-                            ("60s 峰值", "—".into()),
-                            ("活动网卡", "—".into()),
+                            ("下载速率 (↓)", "—".into()),
+                            ("上传速率 (↑)", "—".into()),
+                            ("链接速度", "—".into()),
+                            ("本机监听端点", "—".into()),
                         ]
                     };
                     (title, big, vals, network_chart_max(peak), stats)
@@ -812,12 +933,17 @@ impl VeltUi {
                     let vals = state.active_gpu_history().copy_values(&mut series_buf);
                     let s = state.latest.as_ref().map(|x| &x.summary);
                     let active_gpu = s.and_then(|x| state.active_gpu(x));
+                    let gpu_idx = active_gpu
+                        .and_then(|g| {
+                            s.and_then(|x| x.gpus.iter().position(|item| item.luid == g.luid))
+                        })
+                        .unwrap_or(0);
                     let title = if let Some(g) = active_gpu {
-                        format!("GPU · {}", g.name)
+                        format!("GPU {gpu_idx} · {}", g.name)
                     } else if let Some(x) = s
                         && !x.gpu_name.is_empty()
                     {
-                        format!("GPU · {}", x.gpu_name)
+                        format!("GPU 0 · {}", x.gpu_name)
                     } else {
                         "GPU · 未检测到独立适配器".to_owned()
                     };
@@ -843,7 +969,7 @@ impl VeltUi {
                             format_mem_unit(g.vram_used_bytes, self.byte_unit)
                         };
                         let shared_str = format_mem_unit(g.shared_vram_used_bytes, self.byte_unit);
-                        let nvml_str = match (g.temp_celsius, g.power_watts) {
+                        let temp_str = match (g.temp_celsius, g.power_watts) {
                             (Some(temp), Some(w)) => {
                                 format!("{temp}°C · {w:.0}W", w = Fixed::new(w))
                             }
@@ -859,9 +985,9 @@ impl VeltUi {
                         [
                             ("专用显存", vram_str),
                             ("共享显存", shared_str),
-                            ("温度 / 功耗", nvml_str),
+                            ("核心温度", temp_str),
                             (
-                                "当前引擎峰值",
+                                "引擎峰值",
                                 format!("{engine_peak:.1}%", engine_peak = Fixed::new(engine_peak)),
                             ),
                         ]
@@ -881,15 +1007,15 @@ impl VeltUi {
                                 "共享显存",
                                 format_mem_unit(x.gpu_shared_vram_used_bytes, self.byte_unit),
                             ),
-                            ("温度 / 功耗", "—".to_owned()),
-                            ("当前引擎峰值", big.clone()),
+                            ("核心温度", "—".to_owned()),
+                            ("引擎峰值", big.clone()),
                         ]
                     } else {
                         [
                             ("专用显存", "—".into()),
                             ("共享显存", "—".into()),
-                            ("温度 / 功耗", "—".into()),
-                            ("当前引擎峰值", "—".into()),
+                            ("核心温度", "—".into()),
+                            ("引擎峰值", "—".into()),
                         ]
                     };
                     (title, big, vals, 100.0, stats)
@@ -940,54 +1066,8 @@ impl VeltUi {
             PerfMetric::Npu => state.active_npu_history().copy_values(&mut series_buf),
             _ => state.active_gpu_history().copy_values(&mut series_buf),
         };
-        if self.active_metric == PerfMetric::Cpu {
-            let seg1_w = 58.0;
-            let seg2_w = 100.0;
-            let track_w = seg1_w + seg2_w + 8.0;
-            let track_r = if cpu_controls_wrap {
-                Rect::new(px, right_r.y + 74.0, track_w, 28.0)
-            } else {
-                Rect::new((px + pw - track_w).round(), right_r.y + 28.0, track_w, 28.0)
-            };
-            let text_w = if cpu_controls_wrap {
-                pw
-            } else {
-                pw - track_w - 16.0
-            };
-
-            self.painter.draw_text(
-                "CPU",
-                Rect::new(px, right_r.y + 20.0, 44.0, 26.0),
-                FontStyle::Brand,
-                TextAlign::Left,
-                &t.text_1,
-            );
-            self.painter.draw_text(
-                &big_val,
-                Rect::new(px + 48.0, right_r.y + 18.0, (text_w - 48.0).max(0.0), 28.0),
-                FontStyle::KpiValue,
-                TextAlign::Left,
-                &t.text_1,
-            );
-            self.painter.draw_text(
-                &title,
-                Rect::new(px, right_r.y + 48.0, text_w.max(0.0), 16.0),
-                FontStyle::Small,
-                TextAlign::Left,
-                &t.text_3,
-            );
-
-            self.draw_segmented_two(
-                track_r,
-                seg1_w,
-                "总体",
-                "逻辑处理器",
-                !self.cpu_grid_mode,
-                self.cpu_seg_x,
-                UiAction::SetCpuGrid(false),
-                UiAction::SetCpuGrid(true),
-            );
-        } else if self.perf_compact {
+        let _ = cpu_controls_wrap;
+        let chart_y = if self.perf_compact {
             self.draw_perf_heading(
                 Rect::new(px, right_r.y, pw, 64.0),
                 &title,
@@ -995,413 +1075,311 @@ impl VeltUi {
                 &big_val,
                 144.0,
             );
-        } else if self.active_metric == PerfMetric::Memory {
-            let btn_w = 84.0;
-            let track_w = 96.0;
-            let controls_w = track_w + 8.0 + btn_w;
-            let ctrl_y = (right_r.y + 20.0 + (44.0 - 28.0) * 0.5).round();
-            let track_r = Rect::new((px + pw - controls_w).round(), ctrl_y, track_w, 28.0);
-            let clean_r = Rect::new(track_r.x + track_w + 8.0, ctrl_y, btn_w, 28.0);
-
-            self.painter.draw_text(
-                &title,
-                Rect::new(px, right_r.y + 20.0, 140.0, 24.0),
-                FontStyle::Brand,
-                TextAlign::Left,
-                &t.text_1,
-            );
-            self.painter.draw_text(
-                &big_val,
-                Rect::new(
-                    px + 144.0,
-                    right_r.y + 18.0,
-                    (pw - controls_w - 156.0).max(80.0),
-                    28.0,
-                ),
-                FontStyle::KpiValue,
-                TextAlign::Left,
-                &t.text_1,
-            );
-            self.painter.draw_text(
-                "最近 60 秒 · 温和模式仅释放工作集与低优先级备用页",
-                Rect::new(
-                    px,
-                    right_r.y + 48.0,
-                    (pw - controls_w - 16.0).max(120.0),
-                    16.0,
-                ),
-                FontStyle::Small,
-                TextAlign::Left,
-                &t.text_3,
-            );
-
-            self.draw_segmented_two(
-                track_r,
-                44.0,
-                "温和",
-                "深度",
-                !self.mem_clean_deep,
-                self.mem_seg_x,
-                UiAction::SetMemoryCleanMode(false),
-                UiAction::SetMemoryCleanMode(true),
-            );
-            self.draw_outline_btn(
-                clean_r,
-                "清理内存",
-                false,
-                false,
-                UiAction::CleanSystemMemory,
-            );
-        } else if self.active_metric == PerfMetric::Network {
-            let btn_w = 84.0;
-            let ctrl_y = (right_r.y + 20.0 + (44.0 - 28.0) * 0.5).round();
-            let dns_r = Rect::new((px + pw - btn_w).round(), ctrl_y, btn_w, 28.0);
-            let net_sub = if state.selected_net_adapter.is_some() {
-                "最近 60 秒 · 单网卡视图"
-            } else {
-                "最近 60 秒 · 全部活动网卡"
-            };
-            self.draw_perf_heading(
-                Rect::new(px, right_r.y, dns_r.x - px - 14.0, 64.0),
-                &title,
-                net_sub,
-                &big_val,
-                128.0,
-            );
-            self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
-        } else {
-            let gpu_count = if self.active_metric == PerfMetric::Gpu {
-                state
-                    .latest
-                    .as_ref()
-                    .map(|x| x.summary.gpus.len())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let disk_count = if self.active_metric == PerfMetric::Disk {
-                state
-                    .latest
-                    .as_ref()
-                    .map(|x| x.summary.disks.len())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-
-            if gpu_count > 1 {
-                let gpus = &state.latest.as_ref().unwrap().summary.gpus;
-                let shown = gpus.len().min(4);
-                let seg_w = 56.0;
-                let track_w = shown as f32 * seg_w + 4.0;
-                let track_r = Rect::new(
-                    (px + pw - track_w).round(),
-                    (right_r.y + 20.0).round(),
-                    track_w,
-                    28.0,
-                );
-                self.draw_perf_heading(
-                    Rect::new(px, right_r.y, track_r.x - px - 10.0, 64.0),
-                    &title,
-                    "最近 60 秒 · 每秒刷新",
-                    &big_val,
-                    82.0,
-                );
-                const GPU_LABELS: [&str; 4] = ["GPU 0", "GPU 1", "GPU 2", "GPU 3"];
-                let active_luid = state
-                    .selected_gpu_luid
-                    .or_else(|| gpus.first().map(|g| g.luid));
-                let mut gpu_items = [widgets::SegmentItem {
-                    label: "",
-                    active: false,
-                    width: Some(seg_w),
-                }; 4];
-                for (idx, gpu) in gpus.iter().take(shown).enumerate() {
-                    gpu_items[idx] = widgets::SegmentItem {
-                        label: GPU_LABELS[idx],
-                        active: Some(gpu.luid) == active_luid,
-                        width: Some(seg_w),
-                    };
-                }
-                widgets::draw_segmented_control(
-                    &self.painter,
-                    &t,
-                    self.hover_pos,
-                    false,
-                    &mut self.hit_regions,
-                    track_r,
-                    &gpu_items[..shown],
-                    widgets::SegmentStyle::Subtle,
-                    FontStyle::Small,
-                    &mut |i| UiAction::SelectGpu(gpus.get(i).map(|g| g.luid)),
-                );
-            } else if disk_count > 1 {
-                let disks = &state.latest.as_ref().unwrap().summary.disks;
-                let shown = disks.len().min(3);
-                let all_w = 64.0;
-                let seg_w = 54.0;
-                let track_w = all_w + shown as f32 * seg_w + 4.0;
-                let track_r = Rect::new(
-                    (px + pw - track_w).round(),
-                    (right_r.y + 20.0).round(),
-                    track_w,
-                    28.0,
-                );
-                self.draw_perf_heading(
-                    Rect::new(px, right_r.y, track_r.x - px - 10.0, 64.0),
-                    &title,
-                    "最近 60 秒 · 每秒刷新",
-                    &big_val,
-                    96.0,
-                );
-                const DISK_LABELS: [&str; 3] = ["磁盘 0", "磁盘 1", "磁盘 2"];
-                let mut disk_items = [widgets::SegmentItem {
-                    label: "",
-                    active: false,
-                    width: Some(seg_w),
-                }; 4];
-                disk_items[0] = widgets::SegmentItem {
-                    label: "全部磁盘",
-                    active: state.selected_disk_instance.is_none(),
-                    width: Some(all_w),
-                };
-                for (idx, disk) in disks.iter().take(shown).enumerate() {
-                    disk_items[idx + 1] = widgets::SegmentItem {
-                        label: DISK_LABELS[idx],
-                        active: state.selected_disk_instance.as_deref()
-                            == Some(disk.instance.as_str()),
-                        width: Some(seg_w),
-                    };
-                }
-                widgets::draw_segmented_control(
-                    &self.painter,
-                    &t,
-                    self.hover_pos,
-                    false,
-                    &mut self.hit_regions,
-                    track_r,
-                    &disk_items[..shown + 1],
-                    widgets::SegmentStyle::Subtle,
-                    FontStyle::Small,
-                    &mut |i| UiAction::SelectDisk(if i == 0 { None } else { Some(i - 1) }),
-                );
-            } else {
-                self.draw_perf_heading(
-                    Rect::new(px, right_r.y, pw, 64.0),
-                    &title,
-                    "最近 60 秒 · 每秒刷新",
-                    &big_val,
-                    134.0,
-                );
-            }
-        }
-
-        let mut memory_tooltip = None;
-        let chart_y = if cpu_controls_wrap {
-            right_r.y + 112.0
-        } else if self.perf_compact {
             right_r.y + 78.0
-        } else if self.active_metric == PerfMetric::Memory {
-            let comp_r = Rect::new(px, right_r.y + 74.0, pw, 40.0);
-            self.mem_comp_rect = comp_r;
-            widgets::draw_card_frame(&self.painter, comp_r, 9.0, t.panel, t.border);
-            let (total_b, used_b, cache_b) = if self.memory_overview.phys_total_bytes > 0 {
-                (
-                    self.memory_overview.phys_total_bytes,
-                    self.memory_overview.phys_used_bytes,
-                    self.memory_overview.system_cache_bytes,
-                )
-            } else if let Some(s) = state.latest.as_ref() {
-                (s.summary.memory_total_bytes, s.summary.memory_used_bytes, 0)
-            } else {
-                (0, 0, 0)
-            };
-            let compressed_b = state
-                .latest
-                .as_ref()
-                .filter(|s| !s.summary.telemetry_pending)
-                .map(|s| s.summary.memory_compressed_bytes);
-            let comp =
-                compute_memory_composition(total_b, used_b, compressed_b.unwrap_or(0), cache_b);
-            self.painter.draw_text(
-                "内存组成",
-                Rect::new(comp_r.x + 12.0, comp_r.y + 5.0, 72.0, 16.0),
-                FontStyle::Small,
-                TextAlign::Left,
-                &t.text_2,
-            );
-            let base = self.byte_unit.base();
-            let gb_unit = self.byte_unit.size_units()[3];
-            let gb_div = base * base * base;
-            let legend = if total_b > 0 {
-                self.fmt_buf.clear();
-                for (label, bytes, show) in [
-                    ("使用中", comp.active_used_bytes, true),
-                    ("已压缩", comp.compressed_bytes, compressed_b.is_some()),
-                    ("缓存", comp.cache_bytes, comp.cache_bytes > 0),
-                    ("可用", comp.avail_bytes, true),
-                ] {
-                    if show {
-                        if !self.fmt_buf.is_empty() {
-                            self.fmt_buf.push_str(" · ");
+        } else {
+            match self.active_metric {
+                PerfMetric::Cpu => {
+                    let s = state.latest.as_ref().map(|x| &x.summary);
+                    let logical =
+                        s.map_or(0, |x| (x.logical_cpus as usize).max(x.per_core_cpu.len()));
+                    let cpu_title = s
+                        .map(|x| x.cpu_name.as_str())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(title.as_str());
+                    let mut sub_buf = std::mem::take(&mut self.label_buf);
+                    let cpu_sub = format_text(
+                        &mut sub_buf,
+                        format_args!("{logical} 逻辑处理器 · 60 秒实时采样 · 计入睿频频率缩放"),
+                    );
+                    self.draw_perf_heading(
+                        Rect::new(px, right_r.y, pw, 64.0),
+                        cpu_title,
+                        cpu_sub,
+                        &big_val,
+                        120.0,
+                    );
+                    self.label_buf = sub_buf;
+                    let seg1_w = 82.0;
+                    let seg2_w = 112.0;
+                    let track_w = seg1_w + seg2_w + 8.0;
+                    let track_r = Rect::new(px, right_r.y + 74.0, track_w, 28.0);
+                    let mut seg_buf = std::mem::take(&mut self.fmt_buf);
+                    let seg2_lbl =
+                        format_text(&mut seg_buf, format_args!("逻辑处理器 ({logical})"));
+                    self.draw_segmented_two(
+                        track_r,
+                        seg1_w,
+                        "总体利用率",
+                        seg2_lbl,
+                        !self.cpu_grid_mode,
+                        self.cpu_seg_x,
+                        UiAction::SetCpuGrid(false),
+                        UiAction::SetCpuGrid(true),
+                    );
+                    self.fmt_buf = seg_buf;
+                    let meta_x = track_r.x + track_r.w + 12.0;
+                    let meta_w = (px + pw - meta_x).max(0.0);
+                    if meta_w >= 140.0 {
+                        let ghz = s.map_or(0.0, |x| x.cpu_mhz as f64 / 1000.0);
+                        let meta_txt = format_text(
+                            &mut self.fmt_buf,
+                            format_args!("估算 {:.2} GHz · {}", Fixed::new(ghz), cpu_isa_label()),
+                        );
+                        self.painter.draw_text(
+                            meta_txt,
+                            Rect::new(meta_x, track_r.y, meta_w, track_r.h),
+                            FontStyle::SmallMono,
+                            TextAlign::Right,
+                            &t.text_3,
+                        );
+                    }
+                    right_r.y + 112.0
+                }
+                PerfMetric::Memory => {
+                    let s = state.latest.as_ref().map(|x| &x.summary);
+                    let commit_lim = s.map_or(0, |x| x.memory_commit_limit_bytes);
+                    self.label_buf.clear();
+                    self.label_buf.push_str("60 秒物理内存实时采样");
+                    if commit_lim > 0 {
+                        self.label_buf.push_str(" · 提交上限 ");
+                        write_mem_unit(&mut self.label_buf, commit_lim, self.byte_unit);
+                    }
+                    self.draw_perf_heading(
+                        Rect::new(px, right_r.y, pw, 64.0),
+                        &title,
+                        &self.label_buf,
+                        &big_val,
+                        120.0,
+                    );
+                    right_r.y + 72.0
+                }
+                PerfMetric::Disk => {
+                    self.draw_perf_heading(
+                        Rect::new(px, right_r.y, pw, 64.0),
+                        &title,
+                        "支持多盘独立吞吐与 SMART 健康诊断",
+                        &big_val,
+                        136.0,
+                    );
+                    let bar_y = right_r.y + 74.0;
+                    let seg_w = 78.0;
+                    let track_w = seg_w * 2.0 + 4.0;
+                    let track_r = Rect::new((px + pw - track_w).round(), bar_y, track_w, 28.0);
+
+                    // Left: disk selector pills
+                    let mut pill_x = px;
+                    let pill_limit = track_r.x - 10.0;
+                    let all_r = Rect::new(pill_x, bar_y, 76.0, 28.0);
+                    self.draw_selector_pill(
+                        all_r,
+                        "全部磁盘",
+                        state.selected_disk_instance.is_none(),
+                        UiAction::SelectDisk(None),
+                    );
+                    pill_x += 82.0;
+                    if let Some(snap) = state.latest.as_ref() {
+                        let mut pbuf = std::mem::take(&mut self.fmt_buf);
+                        for (idx, disk) in snap.summary.disks.iter().take(4).enumerate() {
+                            let lbl = format_text(
+                                &mut pbuf,
+                                format_args!("磁盘 {idx} ({})", disk.instance),
+                            );
+                            let w = (self.painter.measure_text_width(lbl, FontStyle::Small) + 20.0)
+                                .clamp(74.0, 150.0);
+                            if pill_x + w > pill_limit {
+                                break;
+                            }
+                            let pr = Rect::new(pill_x, bar_y, w, 28.0);
+                            let active = state.selected_disk_instance.as_deref()
+                                == Some(disk.instance.as_str());
+                            self.draw_selector_pill(
+                                pr,
+                                lbl,
+                                active,
+                                UiAction::SelectDisk(Some(idx)),
+                            );
+                            pill_x += w + 6.0;
                         }
-                        let _ = write!(
-                            self.fmt_buf,
-                            "{label} {:.1}{gb_unit}",
-                            Fixed::new(bytes as f64 / gb_div)
-                        );
+                        self.fmt_buf = pbuf;
                     }
-                }
-                self.fmt_buf.as_str()
-            } else {
-                "—"
-            };
-            self.painter.draw_text(
-                legend,
-                Rect::new(
-                    comp_r.x + 88.0,
-                    comp_r.y + 5.0,
-                    (comp_r.w - 100.0).max(40.0),
-                    16.0,
-                ),
-                FontStyle::SmallMono,
-                TextAlign::Right,
-                &t.text_3,
-            );
-            let bar_r = Rect::new(
-                comp_r.x + 12.0,
-                comp_r.y + 26.0,
-                (comp_r.w - 24.0).max(12.0),
-                6.0,
-            );
-            self.painter.fill_rounded_rect(bar_r, 3.0, &t.track);
-            if total_b > 0 {
-                let mem_col = t.metric_color(MetricKind::Memory);
-                self.mem_comp_targets = [
-                    comp.active_used_ratio,
-                    comp.compressed_ratio,
-                    comp.cache_ratio,
-                ];
-                let anim_active = self.anim_mem_comp[0].clamp(0.0, 1.0);
-                let anim_comp = self.anim_mem_comp[1].clamp(0.0, 1.0 - anim_active);
-                let anim_cache =
-                    self.anim_mem_comp[2].clamp(0.0, (1.0 - anim_active - anim_comp).max(0.0));
-                let [active_seg, comp_seg, cache_seg] =
-                    memory_bar_segments(bar_r, [anim_active, anim_comp, anim_cache]);
-                let active_w = active_seg.w;
-                if active_w > 0.0 {
-                    self.painter.fill_rounded_rect(active_seg, 3.0, &mem_col);
-                }
-                if comp_seg.w > 0.0 {
-                    let comp_bg = D2D1_COLOR_F {
-                        r: mem_col.r,
-                        g: mem_col.g,
-                        b: mem_col.b,
-                        a: 0.72,
-                    };
-                    self.painter.fill_rounded_rect(comp_seg, 2.0, &comp_bg);
-                    let _clip = self.painter.push_clip(comp_seg);
-                    let stripe_col = D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.55,
-                    };
-                    let mut sx = comp_seg.x - comp_seg.h;
-                    while sx < comp_seg.x + comp_seg.w {
-                        self.painter.draw_line(
-                            sx,
-                            comp_seg.y + comp_seg.h,
-                            sx + comp_seg.h,
-                            comp_seg.y,
-                            1.0,
-                            &stripe_col,
+
+                    widgets::draw_card_frame(&self.painter, track_r, 8.0, t.subtle, t.border);
+                    for (idx, (label, is_smart)) in [("实时吞吐", false), ("SMART 健康", true)]
+                        .iter()
+                        .enumerate()
+                    {
+                        let sr = Rect::new(
+                            track_r.x + 2.0 + idx as f32 * seg_w,
+                            track_r.y + 2.0,
+                            seg_w,
+                            track_r.h - 4.0,
                         );
-                        sx += 4.0;
+                        let active = self.disk_smart_view == *is_smart;
+                        if active {
+                            widgets::draw_card_frame(&self.painter, sr, 6.0, t.panel, t.border);
+                        }
+                        self.painter.draw_text(
+                            label,
+                            sr,
+                            FontStyle::Small,
+                            TextAlign::Center,
+                            &if active { t.text_1 } else { t.text_3 },
+                        );
+                        self.hit_regions.push(HitRegion {
+                            rect: sr,
+                            action: UiAction::SetDiskViewSmart(*is_smart),
+                        });
                     }
+                    if self.disk_smart_view {
+                        let btn_w = 88.0;
+                        let btn_r = Rect::new(track_r.x - btn_w - 8.0, bar_y, btn_w, 28.0);
+                        if btn_r.x >= pill_x {
+                            self.draw_outline_btn(
+                                btn_r,
+                                if self.disk_smart_loading {
+                                    "读取中..."
+                                } else {
+                                    "重新读取"
+                                },
+                                false,
+                                self.disk_smart_loading,
+                                UiAction::RefreshDiskSmart,
+                            );
+                        }
+                        let panel_r =
+                            Rect::new(px, right_r.y + 112.0, pw, (right_r.h - 124.0).max(180.0));
+                        self.draw_disk_smart_panel(panel_r, state);
+                        self.perf_text = Some((title, big_val, max_val, stats));
+                        return;
+                    }
+                    right_r.y + 112.0
                 }
-                if cache_seg.w > 0.0 {
-                    let cache_col = D2D1_COLOR_F {
-                        r: mem_col.r,
-                        g: mem_col.g,
-                        b: mem_col.b,
-                        a: 0.42,
-                    };
-                    self.painter.fill_rounded_rect(cache_seg, 2.0, &cache_col);
+                PerfMetric::Network => {
+                    let s = state.latest.as_ref().map(|x| &x.summary);
+                    let adapter = state.active_net_adapter();
+                    let link_bps = adapter
+                        .map(|a| a.link_speed_bps)
+                        .or_else(|| s.map(|x| x.net_link_speed_bps))
+                        .unwrap_or(0);
+                    let cnt = s.map_or(0, |x| x.net_adapters.len());
+                    self.label_buf.clear();
+                    self.label_buf.push_str("链接速度 ");
+                    let ltxt = format_link_speed_into(&mut self.fmt_buf, link_bps);
+                    self.label_buf.push_str(ltxt);
+                    let _ = write!(self.label_buf, " · {cnt} 个活动适配器");
+                    self.draw_perf_heading(
+                        Rect::new(px, right_r.y, pw, 64.0),
+                        &title,
+                        &self.label_buf,
+                        &big_val,
+                        136.0,
+                    );
+                    let bar_y = right_r.y + 74.0;
+                    let dns_w = 80.0;
+                    let dns_r = Rect::new((px + pw - dns_w).round(), bar_y, dns_w, 28.0);
+                    self.draw_outline_btn(dns_r, "刷新 DNS", false, false, UiAction::FlushDnsCache);
+
+                    let mut pill_x = px;
+                    let pill_limit = dns_r.x - 10.0;
+                    self.list_scroll.viewport =
+                        Rect::new(px, bar_y, (pill_limit - px).max(0.0), 28.0);
+                    let all_r = Rect::new(pill_x, bar_y, 76.0, 28.0);
+                    self.draw_selector_pill(
+                        all_r,
+                        "全部网卡",
+                        state.selected_net_adapter.is_none(),
+                        UiAction::SelectNetAdapter(None),
+                    );
+                    pill_x += 82.0;
+                    if let Some(x) = s {
+                        for a in x.net_adapters.iter().take(4) {
+                            let w = (self.painter.measure_text_width(&a.name, FontStyle::Small)
+                                + 20.0)
+                                .clamp(76.0, 180.0);
+                            if pill_x + w > pill_limit {
+                                break;
+                            }
+                            let pr = Rect::new(pill_x, bar_y, w, 28.0);
+                            let active = state.selected_net_adapter == Some(a.luid);
+                            self.draw_selector_pill(
+                                pr,
+                                &a.name,
+                                active,
+                                UiAction::SelectNetAdapter(Some(a.luid)),
+                            );
+                            pill_x += w + 6.0;
+                        }
+                    }
+                    right_r.y + 112.0
                 }
-            }
-            if total_b > 0
-                && !self.any_overlay_open()
-                && comp_r.contains(self.hover_pos.0, self.hover_pos.1)
-            {
-                memory_tooltip = Some((comp_r, comp, compressed_b));
-            }
-            right_r.y + 124.0
-        } else if self.active_metric == PerfMetric::Disk {
-            let bar_y = right_r.y + 74.0;
-            let seg_w = 72.0;
-            let track_r = Rect::new(px, bar_y, seg_w * 2.0 + 4.0, 28.0);
-            widgets::draw_card_frame(&self.painter, track_r, 8.0, t.subtle, t.border);
-            for (idx, (label, is_smart)) in [("概览", false), ("健康详情", true)].iter().enumerate()
-            {
-                let sr = Rect::new(
-                    track_r.x + 2.0 + idx as f32 * seg_w,
-                    track_r.y + 2.0,
-                    seg_w,
-                    track_r.h - 4.0,
-                );
-                let active = self.disk_smart_view == *is_smart;
-                if active {
-                    widgets::draw_card_frame(&self.painter, sr, 6.0, t.panel, t.border);
-                }
-                self.painter.draw_text(
-                    label,
-                    sr,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &if active { t.text_1 } else { t.text_3 },
-                );
-                self.hit_regions.push(HitRegion {
-                    rect: sr,
-                    action: UiAction::SetDiskViewSmart(*is_smart),
-                });
-            }
-            if self.disk_smart_view {
-                let btn_w = 88.0;
-                let btn_r = Rect::new(px + pw - btn_w, bar_y, btn_w, 28.0);
-                self.draw_outline_btn(
-                    btn_r,
-                    if self.disk_smart_loading {
-                        "读取中..."
+                PerfMetric::Gpu => {
+                    self.draw_perf_heading(
+                        Rect::new(px, right_r.y, pw, 64.0),
+                        &title,
+                        "DXGI 1.6 + PDH 引擎采样 · 3D / Copy / Video Decode / DirectX 12",
+                        &big_val,
+                        120.0,
+                    );
+                    let bar_y = right_r.y + 74.0;
+                    if let Some(snap) = state.latest.as_ref()
+                        && !snap.summary.gpus.is_empty()
+                    {
+                        let active_luid = state
+                            .selected_gpu_luid
+                            .or_else(|| snap.summary.gpus.first().map(|g| g.luid));
+                        let mut pill_x = px;
+                        let pill_limit = px + pw;
+                        let mut pbuf = std::mem::take(&mut self.fmt_buf);
+                        for (idx, gpu) in snap.summary.gpus.iter().take(4).enumerate() {
+                            let lbl =
+                                format_text(&mut pbuf, format_args!("GPU {idx} · {}", gpu.name));
+                            let w = (self.painter.measure_text_width(lbl, FontStyle::Small) + 20.0)
+                                .clamp(92.0, 220.0);
+                            if pill_x + w > pill_limit {
+                                break;
+                            }
+                            let pr = Rect::new(pill_x, bar_y, w, 28.0);
+                            self.draw_selector_pill(
+                                pr,
+                                lbl,
+                                Some(gpu.luid) == active_luid,
+                                UiAction::SelectGpu(Some(gpu.luid)),
+                            );
+                            pill_x += w + 6.0;
+                        }
+                        self.fmt_buf = pbuf;
+                        right_r.y + 112.0
                     } else {
-                        "重新读取"
-                    },
-                    false,
-                    self.disk_smart_loading,
-                    UiAction::RefreshDiskSmart,
-                );
-                let panel_r = Rect::new(px, right_r.y + 112.0, pw, (right_r.h - 124.0).max(180.0));
-                self.draw_disk_smart_panel(panel_r, state);
-                self.perf_text = Some((title, big_val, max_val, stats));
-                return;
+                        right_r.y + 78.0
+                    }
+                }
+                PerfMetric::Npu | PerfMetric::History => {
+                    self.draw_perf_heading(
+                        Rect::new(px, right_r.y, pw, 64.0),
+                        &title,
+                        "最近 60 秒 · 每秒刷新",
+                        &big_val,
+                        134.0,
+                    );
+                    right_r.y + 78.0
+                }
             }
-            right_r.y + 112.0
-        } else {
-            right_r.y + 78.0
         };
 
+        let mut memory_tooltip = None;
         let gpu_layout = (!self.perf_compact && self.active_metric == PerfMetric::Gpu)
             .then(|| layout_gpu_perf_regions(right_r, px, pw));
         let chart_h = if self.perf_compact {
             (right_r.y + right_r.h - chart_y - 20.0).max(0.0)
-        } else if let Some(gl) = gpu_layout {
-            gl.chart_r.h
+        } else if self.active_metric == PerfMetric::Cpu {
+            (right_r.h - (chart_y - right_r.y) - 148.0).clamp(160.0, 300.0)
         } else if self.active_metric == PerfMetric::Memory {
-            (right_r.h - 124.0 - 98.0).clamp(160.0, 320.0)
-        } else if self.active_metric == PerfMetric::Disk {
-            (right_r.h - 112.0 - 96.0).clamp(160.0, 320.0)
-        } else if self.active_metric == PerfMetric::Network {
-            (right_r.h - 78.0 - 210.0).clamp(110.0, 240.0)
+            (right_r.h - (chart_y - right_r.y) - 178.0).clamp(150.0, 260.0)
+        } else if matches!(
+            self.active_metric,
+            PerfMetric::Disk | PerfMetric::Network | PerfMetric::Gpu
+        ) {
+            (right_r.h - (chart_y - right_r.y) - 90.0).clamp(160.0, 320.0)
         } else {
             (right_r.h - (chart_y - right_r.y) - 96.0).clamp(180.0, 340.0)
         };
@@ -1432,14 +1410,105 @@ impl VeltUi {
             } else {
                 0.11
             };
-            let is_network = self.active_metric == PerfMetric::Network;
-            let legend_h = if is_network { 20.0 } else { 0.0 };
+            let hdr_bar_h = if self.perf_compact { 0.0 } else { 28.0 };
             let plot_r = Rect::new(
-                chart_r.x + 12.0,
-                chart_r.y + 10.0 + legend_h,
-                chart_r.w - 24.0,
-                chart_r.h - 20.0 - legend_h,
+                chart_r.x + 14.0,
+                chart_r.y + 8.0 + hdr_bar_h,
+                (chart_r.w - 28.0).max(20.0),
+                (chart_r.h - 18.0 - hdr_bar_h).max(20.0),
             );
+            if !self.perf_compact {
+                let overlay_open = self.any_overlay_open();
+                let mut rbuf = std::mem::take(&mut self.fmt_buf);
+                let (left_lbl, right_lbl) = match self.active_metric {
+                    PerfMetric::Cpu => ("60 秒内总体利用率（虚线为内核态时间）", "最大 100%"),
+                    PerfMetric::Memory => ("60 秒内物理内存使用率", "最大 100%"),
+                    PerfMetric::Disk => {
+                        let peak_str = format_text(
+                            &mut rbuf,
+                            format_args!(
+                                "峰值 {}",
+                                format_rate_mbps_into(
+                                    &mut self.label_buf,
+                                    max_val as f64,
+                                    self.byte_unit,
+                                    1
+                                )
+                            ),
+                        );
+                        ("60 秒内读写总吞吐", peak_str)
+                    }
+                    PerfMetric::Network => {
+                        let history = state.active_net_history();
+                        let rx_l = history.map_or(0.0, |h| h.rx.latest());
+                        let tx_l = history.map_or(0.0, |h| h.tx.latest());
+                        rbuf.clear();
+                        rbuf.push_str("↓ ");
+                        rbuf.push_str(format_rate_mbps_into(
+                            &mut self.label_buf,
+                            rx_l as f64,
+                            self.byte_unit,
+                            1,
+                        ));
+                        rbuf.push_str(" · ↑ ");
+                        rbuf.push_str(format_rate_mbps_into(
+                            &mut self.label_buf,
+                            tx_l as f64,
+                            self.byte_unit,
+                            1,
+                        ));
+                        ("60 秒内实时吞吐（实线下载↓ · 虚线上传↑）", rbuf.as_str())
+                    }
+                    PerfMetric::Gpu => ("60 秒内 GPU 3D 引擎利用率", "100%"),
+                    _ => ("最近 60 秒利用率", "100%"),
+                };
+                self.painter.draw_text(
+                    left_lbl,
+                    Rect::new(
+                        chart_r.x + 14.0,
+                        chart_r.y + 10.0,
+                        (chart_r.w - 180.0).max(60.0),
+                        18.0,
+                    ),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+                let mut right_override = false;
+                if self.active_metric == PerfMetric::Memory
+                    && !overlay_open
+                    && series.len() >= 2
+                    && plot_r.contains(self.hover_pos.0, self.hover_pos.1)
+                {
+                    let norm = ((self.hover_pos.0 - plot_r.x) / plot_r.w.max(1.0)).clamp(0.0, 1.0);
+                    let idx =
+                        ((norm * (series.len() - 1) as f32).round() as usize).min(series.len() - 1);
+                    let secs_ago = series.len() - 1 - idx;
+                    let val = series[idx];
+                    let hover_txt = format_text(
+                        &mut self.label_buf,
+                        format_args!("-{secs_ago}s · {:.1}%", Fixed::new(val)),
+                    );
+                    self.painter.draw_text(
+                        hover_txt,
+                        Rect::new(chart_r.x + chart_r.w - 170.0, chart_r.y + 10.0, 156.0, 18.0),
+                        FontStyle::SmallMono,
+                        TextAlign::Right,
+                        &t.text_1,
+                    );
+                    right_override = true;
+                }
+                if !right_override {
+                    self.painter.draw_text(
+                        right_lbl,
+                        Rect::new(chart_r.x + chart_r.w - 170.0, chart_r.y + 10.0, 156.0, 18.0),
+                        FontStyle::SmallMono,
+                        TextAlign::Right,
+                        &t.text_3,
+                    );
+                }
+                self.fmt_buf = rbuf;
+            }
             self.painter.draw_area_chart(
                 0,
                 state
@@ -1455,12 +1524,26 @@ impl VeltUi {
                     grid: t.border,
                 },
             );
-            if is_network {
+            if self.active_metric == PerfMetric::Cpu {
+                let mut kbuf = [0.0; 60];
+                let kseries = state.kernel_cpu_history.copy_values(&mut kbuf);
+                self.painter.draw_dashed_line_chart(
+                    1,
+                    state
+                        .view_rev
+                        .wrapping_mul(8)
+                        .wrapping_add(PerfMetric::Cpu as u64),
+                    plot_r,
+                    kseries,
+                    100.0,
+                    t.amber,
+                );
+            } else if self.active_metric == PerfMetric::Network {
                 let mut tx_buf = [0.0; 60];
                 let tx = state
                     .active_net_history()
                     .map_or(&[][..], |h| h.tx.copy_values(&mut tx_buf));
-                self.painter.draw_area_chart(
+                self.painter.draw_dashed_line_chart(
                     1,
                     state
                         .view_rev
@@ -1469,42 +1552,32 @@ impl VeltUi {
                     plot_r,
                     tx,
                     max_val,
-                    ChartColors {
-                        stroke: t.text_2,
-                        fill: fade_color(t.text_2, 0.0),
-                        grid: fade_color(t.border, 0.0),
-                    },
+                    t.text_2,
                 );
-                for (index, (label, color)) in [("接收", stroke_col), ("发送", t.text_2)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let x = chart_r.x + 14.0 + index as f32 * 72.0;
-                    let y = chart_r.y + 14.0;
-                    self.painter
-                        .draw_line(x, y + 4.0, x + 16.0, y + 4.0, 1.6, &color);
-                    self.painter.draw_text(
-                        label,
-                        Rect::new(x + 22.0, y - 4.0, 40.0, 16.0),
-                        FontStyle::Small,
-                        TextAlign::Left,
-                        &t.text_2,
-                    );
-                }
-                self.painter.draw_text(
-                    format_rate_mbps_into(&mut self.fmt_buf, max_val as f64, self.byte_unit, 2),
-                    Rect::new(chart_r.x + chart_r.w - 124.0, chart_r.y + 10.0, 110.0, 16.0),
-                    FontStyle::SmallMono,
-                    TextAlign::Right,
-                    &t.text_3,
+            } else if self.active_metric == PerfMetric::Memory
+                && !self.perf_compact
+                && !self.any_overlay_open()
+                && series.len() >= 2
+                && plot_r.contains(self.hover_pos.0, self.hover_pos.1)
+            {
+                let norm = ((self.hover_pos.0 - plot_r.x) / plot_r.w.max(1.0)).clamp(0.0, 1.0);
+                let idx =
+                    ((norm * (series.len() - 1) as f32).round() as usize).min(series.len() - 1);
+                let hx = plot_r.x + (idx as f32 / (series.len() - 1).max(1) as f32) * plot_r.w;
+                let pad_y = (plot_r.h * 0.1).min(10.0);
+                let usable_h = (plot_r.h - pad_y * 2.0).max(1.0);
+                let hy =
+                    plot_r.y + plot_r.h - pad_y - (series[idx] / 100.0).clamp(0.0, 1.0) * usable_h;
+                self.painter.draw_line(
+                    hx,
+                    plot_r.y,
+                    hx,
+                    plot_r.y + plot_r.h,
+                    1.0,
+                    &t.border_strong,
                 );
-            } else if let Some(&last_v) = series.last() {
-                let mv = max_val.max(1.0);
-                let py = plot_r.y + plot_r.h - (last_v.clamp(0.0, mv) / mv) * plot_r.h;
-                let px_end = plot_r.x + plot_r.w;
-                self.painter
-                    .fill_circle(px_end, py, 10.0, &fade_color(stroke_col, 0.22));
-                self.painter.fill_circle(px_end, py, 2.8, &stroke_col);
+                self.painter.fill_circle(hx, hy, 4.5, &t.surface);
+                self.painter.fill_circle(hx, hy, 2.5, &stroke_col);
             }
         }
 
@@ -1513,67 +1586,128 @@ impl VeltUi {
             return;
         }
 
-        let stats_y = if let Some(gl) = gpu_layout {
-            let active_gpu = state
+        let _ = gpu_layout;
+        let stats_y = if self.active_metric == PerfMetric::Memory {
+            // Memory Composition card placed BELOW the main chart card (matching Image 4)
+            let comp_r = Rect::new(px, chart_r.y + chart_r.h + 12.0, pw, 78.0);
+            self.mem_comp_rect = comp_r;
+            widgets::draw_card_frame(&self.painter, comp_r, 10.0, t.panel, t.border);
+            let (total_b, used_b, cache_b) = if self.memory_overview.phys_total_bytes > 0 {
+                (
+                    self.memory_overview.phys_total_bytes,
+                    self.memory_overview.phys_used_bytes,
+                    self.memory_overview.system_cache_bytes,
+                )
+            } else if let Some(s) = state.latest.as_ref() {
+                (s.summary.memory_total_bytes, s.summary.memory_used_bytes, 0)
+            } else {
+                (0, 0, 0)
+            };
+            let compressed_b = state
                 .latest
                 .as_ref()
-                .and_then(|s| state.active_gpu(&s.summary));
-            let engines = [
-                ("3D", active_gpu.map_or(0.0, |g| g.engine_3d)),
-                ("Copy", active_gpu.map_or(0.0, |g| g.engine_copy)),
-                (
-                    "视频编码",
-                    active_gpu.map_or(0.0, |g| g.engine_video_encode),
+                .filter(|s| !s.summary.telemetry_pending)
+                .map(|s| s.summary.memory_compressed_bytes);
+            let comp =
+                compute_memory_composition(total_b, used_b, compressed_b.unwrap_or(0), cache_b);
+            self.painter.draw_text(
+                "内存组成 (Memory Composition)",
+                Rect::new(comp_r.x + 14.0, comp_r.y + 10.0, 220.0, 18.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_1,
+            );
+            self.fmt_buf.clear();
+            self.fmt_buf.push_str("使用中 ");
+            write_mem_unit(&mut self.fmt_buf, used_b, self.byte_unit);
+            self.fmt_buf.push_str(" · 可用 ");
+            write_mem_unit(&mut self.fmt_buf, comp.avail_bytes, self.byte_unit);
+            self.painter.draw_text(
+                &self.fmt_buf,
+                Rect::new(
+                    comp_r.x + 236.0,
+                    comp_r.y + 10.0,
+                    (comp_r.w - 250.0).max(40.0),
+                    18.0,
                 ),
-                (
-                    "视频解码",
-                    active_gpu.map_or(0.0, |g| g.engine_video_decode),
-                ),
+                FontStyle::SmallMono,
+                TextAlign::Right,
+                &t.text_3,
+            );
+
+            let bar_r = Rect::new(
+                comp_r.x + 14.0,
+                comp_r.y + 34.0,
+                (comp_r.w - 28.0).max(12.0),
+                9.0,
+            );
+            self.painter.fill_rounded_rect(bar_r, 4.5, &t.track);
+            let mem_col = t.metric_color(MetricKind::Memory);
+            let cache_col = fade_color(t.text_3, 0.35);
+            if total_b > 0 {
+                self.mem_comp_targets = [
+                    comp.active_used_ratio,
+                    comp.compressed_ratio,
+                    comp.cache_ratio,
+                ];
+                let anim_active = self.anim_mem_comp[0].clamp(0.0, 1.0);
+                let anim_comp = self.anim_mem_comp[1].clamp(0.0, 1.0 - anim_active);
+                let anim_cache =
+                    self.anim_mem_comp[2].clamp(0.0, (1.0 - anim_active - anim_comp).max(0.0));
+                let [active_seg, comp_seg, cache_seg] =
+                    memory_bar_segments(bar_r, [anim_active, anim_comp, anim_cache]);
+                if active_seg.w > 0.0 {
+                    self.painter.fill_rounded_rect(active_seg, 4.0, &mem_col);
+                }
+                if comp_seg.w > 0.0 {
+                    self.painter.fill_rounded_rect(comp_seg, 2.0, &t.amber);
+                }
+                if cache_seg.w > 0.0 {
+                    self.painter.fill_rounded_rect(cache_seg, 2.0, &cache_col);
+                }
+            }
+            // Legend row below bar
+            let free_b = comp.avail_bytes.saturating_sub(comp.cache_bytes);
+            let legend_items = [
+                ("活跃使用", comp.active_used_bytes, mem_col),
+                ("已压缩", comp.compressed_bytes, t.amber),
+                ("备用列表缓存", comp.cache_bytes, cache_col),
+                ("完全空闲", free_b, t.border_strong),
             ];
-            let eng_col = t.metric_color(MetricKind::Gpu);
-            let ew = ((pw - 30.0) / 4.0).max(40.0);
-            for (i, (label, pct)) in engines.iter().enumerate() {
-                let er = Rect::new(
-                    px + i as f32 * (ew + 10.0),
-                    gl.engines_r.y,
-                    ew,
-                    gl.engines_r.h,
-                );
-                widgets::draw_card_frame(&self.painter, er, 8.0, t.panel, t.border);
+            let mut lx = comp_r.x + 14.0;
+            let ly = comp_r.y + 52.0;
+            for (lbl, bytes, col) in legend_items {
+                self.fmt_buf.clear();
+                let _ = write!(self.fmt_buf, "{lbl} (");
+                write_mem_unit(&mut self.fmt_buf, bytes, self.byte_unit);
+                self.fmt_buf.push(')');
+                let tw = self
+                    .painter
+                    .measure_text_width(&self.fmt_buf, FontStyle::Small);
+                if lx + 12.0 + tw > comp_r.x + comp_r.w - 10.0 {
+                    break;
+                }
+                self.painter.fill_circle(lx + 4.0, ly + 8.0, 3.5, &col);
                 self.painter.draw_text(
-                    label,
-                    Rect::new(er.x + 10.0, er.y + 6.0, (er.w * 0.6).max(36.0), 14.0),
+                    &self.fmt_buf,
+                    Rect::new(lx + 11.0, ly, tw + 4.0, 16.0),
                     FontStyle::Small,
                     TextAlign::Left,
-                    &t.text_3,
+                    &t.text_2,
                 );
-                self.painter.draw_text(
-                    format_text(
-                        &mut self.fmt_buf,
-                        format_args!("{pct:.0}%", pct = Fixed::new(*pct)),
-                    ),
-                    Rect::new(
-                        er.x + er.w * 0.5,
-                        er.y + 6.0,
-                        (er.w * 0.5 - 10.0).max(24.0),
-                        14.0,
-                    ),
-                    FontStyle::SmallMono,
-                    TextAlign::Right,
-                    &t.text_1,
-                );
-                let bar_r = Rect::new(er.x + 10.0, er.y + er.h - 11.0, (er.w - 20.0).max(8.0), 5.0);
-                widgets::draw_progress_bar(&self.painter, &t, bar_r, *pct, eng_col, 2.0, 0.5);
+                lx += 11.0 + tw + 16.0;
             }
-            gl.stats_y
+            if total_b > 0
+                && !self.any_overlay_open()
+                && comp_r.contains(self.hover_pos.0, self.hover_pos.1)
+            {
+                memory_tooltip = Some((comp_r, comp, compressed_b));
+            }
+            comp_r.y + comp_r.h + 12.0
         } else {
             chart_r.y + chart_r.h + 14.0
         };
-        let stat_h = if self.active_metric == PerfMetric::Memory {
-            64.0
-        } else {
-            58.0
-        };
+        let stat_h = 58.0;
         let stat_items = [
             (stats[0].0, stats[0].1.as_str()),
             (stats[1].0, stats[1].1.as_str()),
@@ -1582,199 +1716,51 @@ impl VeltUi {
         ];
         widgets::draw_stat_tiles(&self.painter, &t, px, stats_y, pw, stat_h, &stat_items);
 
+        if self.active_metric == PerfMetric::Cpu {
+            let row2_r = Rect::new(px, stats_y + stat_h + 10.0, pw, 56.0);
+            widgets::draw_card_frame(&self.painter, row2_r, 10.0, t.panel, t.border);
+            let col_w = (pw - 28.0) / 3.0;
+            let s = state.latest.as_ref().map(|x| &x.summary);
+            let k_pct = state.kernel_cpu_history.latest();
+            let tot_pct = state.cpu_history.latest();
+            let u_pct = (tot_pct - k_pct).max(0.0);
+            let logical = s.map_or(0, |x| (x.logical_cpus as usize).max(x.per_core_cpu.len()));
+            let ku_txt = format_text(
+                &mut self.fmt_buf,
+                format_args!("{:.1}% / {:.1}%", Fixed::new(k_pct), Fixed::new(u_pct)),
+            );
+            let core_txt = format_text(&mut self.label_buf, format_args!("{logical} 逻辑处理器"));
+            for (i, (k, v)) in [
+                ("内核态 / 用户态", ku_txt),
+                ("处理器拓扑", core_txt),
+                ("指令集架构", cpu_isa_label()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cx = row2_r.x + 14.0 + i as f32 * col_w;
+                self.painter.draw_text(
+                    k,
+                    Rect::new(cx, row2_r.y + 8.0, col_w - 8.0, 16.0),
+                    FontStyle::Small,
+                    TextAlign::Left,
+                    &t.text_3,
+                );
+                self.painter.draw_text(
+                    v,
+                    Rect::new(cx, row2_r.y + 27.0, col_w - 8.0, 20.0),
+                    FontStyle::Mono,
+                    TextAlign::Left,
+                    &t.text_1,
+                );
+            }
+        }
+
         if self.active_metric == PerfMetric::Network {
-            let panel_y = stats_y + stat_h + 14.0;
-            let panel_h = (right_r.y + right_r.h - panel_y - 12.0).max(96.0);
             #[cfg(test)]
             {
                 self.net_stats_bottom_y = stats_y + stat_h;
-                self.net_adapter_panel_y = panel_y;
-            }
-            let panel_r = Rect::new(px, panel_y, pw, panel_h);
-            widgets::draw_card_frame(&self.painter, panel_r, 10.0, t.panel, t.border);
-
-            self.painter.draw_text(
-                "网络适配器",
-                Rect::new(panel_r.x + 14.0, panel_r.y + 10.0, 88.0, 18.0),
-                FontStyle::BodyMedium,
-                TextAlign::Left,
-                &t.text_1,
-            );
-            self.painter.draw_text(
-                "点击切换单张网卡或查看全部",
-                Rect::new(
-                    panel_r.x + 104.0,
-                    panel_r.y + 10.0,
-                    (panel_r.w - 216.0).max(40.0),
-                    18.0,
-                ),
-                FontStyle::Small,
-                TextAlign::Left,
-                &t.text_3,
-            );
-            let all_r = Rect::new(panel_r.x + panel_r.w - 98.0, panel_r.y + 8.0, 84.0, 26.0);
-            self.draw_outline_btn(
-                all_r,
-                "全部网卡",
-                state.selected_net_adapter.is_none(),
-                false,
-                UiAction::SelectNetAdapter(None),
-            );
-
-            let list_r = Rect::new(
-                panel_r.x + 10.0,
-                panel_r.y + 40.0,
-                (panel_r.w - 20.0).max(120.0),
-                (panel_r.h - 48.0).max(40.0),
-            );
-            let adapters = state
-                .latest
-                .as_ref()
-                .map(|s| s.summary.net_adapters.as_slice())
-                .unwrap_or(&[]);
-            if adapters.is_empty() {
-                self.painter.draw_text(
-                    "未检测到活动网络适配器",
-                    list_r,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &t.text_3,
-                );
-            } else {
-                let row_h = 30.0;
-                let gap = 4.0;
-                let content_h = adapters.len() as f32 * (row_h + gap) - gap;
-                self.list_scroll.viewport = list_r;
-                self.list_scroll.content_h = content_h;
-                self.clamp_list_scroll(list_r.h, content_h);
-                let _clip = self.painter.push_clip(list_r);
-                let overlay_open = self.any_overlay_open();
-                for (idx, adapter) in adapters.iter().enumerate() {
-                    let ry =
-                        (list_r.y + idx as f32 * (row_h + gap) - self.list_scroll.offset).round();
-                    let rr = Rect::new(list_r.x, ry, list_r.w, row_h);
-                    if rr.y + rr.h < list_r.y || rr.y > list_r.y + list_r.h {
-                        continue;
-                    }
-                    let selected = state.selected_net_adapter == Some(adapter.luid);
-                    let hovered = !overlay_open && rr.contains(self.hover_pos.0, self.hover_pos.1);
-                    if selected {
-                        widgets::draw_card_frame(
-                            &self.painter,
-                            rr,
-                            7.0,
-                            t.nav_active,
-                            t.border_strong,
-                        );
-                    } else if hovered {
-                        self.painter.fill_rounded_rect(rr, 7.0, &t.hover);
-                    } else {
-                        self.painter.fill_rounded_rect(rr, 7.0, &t.subtle);
-                    }
-
-                    let dot_r = Rect::new(rr.x + 10.0, rr.y + (row_h - 8.0) * 0.5, 8.0, 8.0);
-                    if selected {
-                        self.painter.fill_rounded_rect(dot_r, 4.0, &t.accent);
-                    } else {
-                        self.painter
-                            .stroke_rounded_rect(dot_r, 4.0, 1.0, &t.border_strong);
-                    }
-
-                    let rates_w = 184.0;
-                    let link_w = if rr.w > 520.0 { 72.0 } else { 0.0 };
-                    let kind_w = 34.0;
-                    let badge_w = if adapter.is_default_egress { 64.0 } else { 0.0 };
-                    let left_avail =
-                        (rr.w - 28.0 - rates_w - link_w - kind_w - badge_w - 16.0).max(40.0);
-                    let show_desc = left_avail > 240.0
-                        && !adapter.description.is_empty()
-                        && adapter.description != adapter.name;
-                    let name_w = if show_desc {
-                        (left_avail * 0.42).clamp(90.0, 160.0)
-                    } else {
-                        left_avail
-                    };
-                    self.painter.draw_text(
-                        &adapter.name,
-                        Rect::new(rr.x + 26.0, rr.y + 6.0, name_w, 18.0),
-                        if selected {
-                            FontStyle::BodyMedium
-                        } else {
-                            FontStyle::Body
-                        },
-                        TextAlign::Left,
-                        &t.text_1,
-                    );
-                    self.painter.draw_text(
-                        if adapter.is_hardware {
-                            "物理"
-                        } else {
-                            "虚拟"
-                        },
-                        Rect::new(rr.x + 26.0 + name_w + 6.0, rr.y + 7.0, kind_w, 16.0),
-                        FontStyle::Small,
-                        TextAlign::Left,
-                        &t.text_3,
-                    );
-                    if show_desc {
-                        let desc_x = rr.x + 26.0 + name_w + 6.0 + kind_w + 4.0;
-                        let desc_w =
-                            (rr.w - rates_w - link_w - badge_w - (desc_x - rr.x) - 10.0).max(40.0);
-                        self.painter.draw_text(
-                            &adapter.description,
-                            Rect::new(desc_x, rr.y + 7.0, desc_w, 16.0),
-                            FontStyle::Small,
-                            TextAlign::Left,
-                            &t.text_3,
-                        );
-                    }
-                    if adapter.is_default_egress {
-                        let badge = Rect::new(
-                            rr.x + rr.w - rates_w - link_w - badge_w - 12.0,
-                            rr.y + 6.0,
-                            58.0,
-                            18.0,
-                        );
-                        self.painter.fill_rounded_rect(badge, 4.0, &t.track);
-                        self.painter.draw_text(
-                            "默认出口",
-                            badge,
-                            FontStyle::Small,
-                            TextAlign::Center,
-                            &t.text_2,
-                        );
-                    }
-                    if link_w > 0.0 {
-                        let link_x = rr.x + rr.w - rates_w - link_w - 12.0;
-                        let link_txt =
-                            format_link_speed_into(&mut self.fmt_buf, adapter.link_speed_bps);
-                        self.painter.draw_text(
-                            link_txt,
-                            Rect::new(link_x, rr.y + 7.0, link_w, 16.0),
-                            FontStyle::SmallMono,
-                            TextAlign::Right,
-                            &t.text_3,
-                        );
-                    }
-                    let rate_txt = format_net_pair_into(
-                        &mut self.fmt_buf,
-                        adapter.rx_bytes_per_sec,
-                        adapter.tx_bytes_per_sec,
-                    );
-                    self.painter.draw_text(
-                        rate_txt,
-                        Rect::new(rr.x + rr.w - rates_w - 10.0, rr.y + 7.0, rates_w, 16.0),
-                        FontStyle::SmallMono,
-                        TextAlign::Right,
-                        &if selected { t.text_1 } else { t.text_2 },
-                    );
-                    if let Some(rect) = rr.intersect(list_r) {
-                        self.hit_regions.push(HitRegion {
-                            rect,
-                            action: UiAction::SelectNetAdapter(Some(adapter.luid)),
-                        });
-                    }
-                }
+                self.net_adapter_panel_y = stats_y + stat_h + 14.0;
             }
         }
         if let Some((comp_r, comp, compressed_b)) = memory_tooltip {
