@@ -158,6 +158,21 @@ pub enum WatchMetric {
     Handles,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum UserFlatEntry {
+    Session {
+        idx: usize,
+        expanded: bool,
+        badge_num: usize,
+    },
+    Process {
+        pid: u32,
+        name: String,
+        cpu_percent: f32,
+        memory_bytes: u64,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AffinityPreset {
     All,
@@ -249,6 +264,11 @@ pub enum UiAction {
     ToggleCategory(velt_core::ProcessCategory),
     ToggleCpuGrid,
     SetCpuGrid(bool),
+    SelectCpuCore(usize),
+    DismissAnomalyBanner,
+    ToggleExpandSession(u32),
+    ZoomHistoryIn,
+    ZoomHistoryOut,
     SetHunterMode(HunterMode),
     FocusHunterInput,
     RunHunterFileCheck,
@@ -902,7 +922,7 @@ pub struct VeltUi {
     pub(crate) history_top_rects: [Rect; 5],
     pub(crate) history_point_key: Option<(u64, usize)>,
     pub(crate) history_top_text: [(String, String); 5],
-    pub(crate) history_plot: Rect,
+    pub history_plot: Rect,
     pub history_window_7d: bool,
     pub history_metric: HistoryMetric,
     pub history_view_mode: HistoryViewMode,
@@ -999,6 +1019,12 @@ pub struct VeltUi {
     pub(crate) process_index_rev: u64,
     pub(crate) user_cache_key: Option<(u64, usize, String)>,
     pub(crate) cached_users: Vec<UserSessionRow>,
+    pub expanded_sessions: HashSet<u32>,
+    pub users_expanded_rev: u64,
+    pub(crate) users_flat_key: Option<(u64, usize, u64, String)>,
+    pub(crate) users_flat_rows: Vec<UserFlatEntry>,
+    pub selected_cpu_core: usize,
+    pub anomaly_banner_dismissed_count: usize,
     pub(crate) layout_cache_key: Option<(u32, u32)>,
     shell_layout: ShellLayout,
     pub(crate) cached_shell_layout: (Rect, Rect, Rect),
@@ -1376,6 +1402,12 @@ impl VeltUi {
             process_index_rev: u64::MAX,
             user_cache_key: None,
             cached_users: Vec::new(),
+            expanded_sessions: HashSet::new(),
+            users_expanded_rev: 0,
+            users_flat_key: None,
+            users_flat_rows: Vec::new(),
+            selected_cpu_core: 0,
+            anomaly_banner_dismissed_count: 0,
             layout_cache_key: None,
             cached_shell_layout: (Rect::default(), Rect::default(), Rect::default()),
             last_hover_action: UiAction::None,
@@ -1554,6 +1586,8 @@ impl VeltUi {
             self.sessions = Vec::new();
             self.cached_users = Vec::new();
             self.user_cache_key = None;
+            self.users_flat_rows = Vec::new();
+            self.users_flat_key = None;
         }
         if self.active_tab != ActiveTab::Startup {
             self.startups = Vec::new();
@@ -4817,12 +4851,28 @@ impl VeltUi {
             "设置",
             None,
         );
+        let ver_div_y = (r.y + r.h - 28.0).round() + 0.5;
+        self.painter
+            .draw_line(r.x, ver_div_y, r.x + r.w, ver_div_y, 1.0, &t.border);
+        let arch_label = if cfg!(target_arch = "aarch64") {
+            "ARM64"
+        } else {
+            "x64"
+        };
+        let footer_color = fade_color(t.text_3, 0.82);
         self.painter.draw_text(
             concat!("Velt v", env!("CARGO_PKG_VERSION")),
-            Rect::new(r.x + 18.0, r.y + r.h - 22.0, r.w - 36.0, 14.0),
+            Rect::new(r.x + 18.0, r.y + r.h - 22.0, r.w - 72.0, 14.0),
             FontStyle::SmallMono,
             TextAlign::Left,
-            &fade_color(t.text_3, 0.72),
+            &footer_color,
+        );
+        self.painter.draw_text(
+            arch_label,
+            Rect::new(r.x + r.w - 54.0, r.y + r.h - 22.0, 36.0, 14.0),
+            FontStyle::SmallMono,
+            TextAlign::Right,
+            &footer_color,
         );
         if matches!(
             self.update_status,
@@ -6591,6 +6641,7 @@ pub(crate) fn format_text<'a>(buf: &'a mut String, args: fmt::Arguments<'_>) -> 
     buf
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GpuPerfLayout {
     chart_r: Rect,
@@ -6766,6 +6817,7 @@ pub(crate) fn network_chart_max(peak_mb_per_sec: f32) -> f32 {
     (peak_mb_per_sec * 1.2).max(0.5)
 }
 
+#[allow(dead_code)]
 pub(crate) fn format_net_pair_into(buf: &mut String, rx_bps: u64, tx_bps: u64) -> &str {
     buf.clear();
     buf.push('↓');

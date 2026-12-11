@@ -78,6 +78,7 @@ pub struct Theme {
     pub accent: D2D1_COLOR_F,
     pub accent_inv: D2D1_COLOR_F,
     pub accent_soft: D2D1_COLOR_F,
+    pub success: D2D1_COLOR_F,
     pub amber: D2D1_COLOR_F,
     pub danger: D2D1_COLOR_F,
 }
@@ -207,6 +208,7 @@ impl Theme {
                 accent,
                 accent_inv,
                 accent_soft,
+                success: rgb(0x16a34a),
                 amber: rgb(0xd97706),
                 danger: rgb(0xdc2626),
             },
@@ -231,6 +233,7 @@ impl Theme {
                 accent,
                 accent_inv,
                 accent_soft,
+                success: rgb(0x4ade80),
                 amber: rgb(0xfbbf24),
                 danger: rgb(0xf87171),
             },

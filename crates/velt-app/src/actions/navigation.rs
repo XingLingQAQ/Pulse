@@ -122,6 +122,36 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.reset_scroll();
             }
         }
+        UiAction::SelectCpuCore(core) => {
+            if let Some(ui) = &mut app.ui {
+                ui.selected_cpu_core = *core;
+            }
+        }
+        UiAction::DismissAnomalyBanner => {
+            if let Some(ui) = &mut app.ui {
+                ui.anomaly_banner_dismissed_count = app.state.leak_alerts().len();
+            }
+        }
+        UiAction::ToggleExpandSession(session_id) => {
+            if let Some(ui) = &mut app.ui {
+                if !ui.expanded_sessions.remove(session_id) {
+                    ui.expanded_sessions.insert(*session_id);
+                }
+                ui.users_expanded_rev = ui.users_expanded_rev.wrapping_add(1);
+            }
+        }
+        UiAction::ZoomHistoryIn => {
+            if let Some(ui) = &mut app.ui {
+                let cx = ui.history_plot.x + ui.history_plot.w * 0.5;
+                ui.zoom_history_at(cx, 1.0);
+            }
+        }
+        UiAction::ZoomHistoryOut => {
+            if let Some(ui) = &mut app.ui {
+                let cx = ui.history_plot.x + ui.history_plot.w * 0.5;
+                ui.zoom_history_at(cx, -1.0);
+            }
+        }
         UiAction::CycleSort => {
             let next = match app.state.sort {
                 SortColumn::Memory => SortColumn::Cpu,

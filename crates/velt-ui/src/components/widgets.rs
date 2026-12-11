@@ -242,6 +242,7 @@ pub(crate) enum SegmentStyle {
     /// Track `theme.track` + border (r=7), active `theme.panel` + `border_strong` (r=5), hover, pad=3, gap=2.
     Bordered,
     /// Track `theme.subtle` + border (r=8), active `theme.panel` + border (r=6), pad=2, gap=0.
+    #[allow(dead_code)]
     Subtle,
 }
 

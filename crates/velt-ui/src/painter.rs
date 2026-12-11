@@ -80,6 +80,22 @@ pub enum SidebarIcon {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiGlyph {
+    Eye,
+    Warning,
+    Leaf,
+    ShieldCheck,
+    Stop,
+    Play,
+    Restart,
+    Folder,
+    Pause,
+    Copy,
+    ZoomIn,
+    ZoomOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextAlign {
     Left,
     Center,
@@ -285,6 +301,7 @@ const VECTOR_ICON_CAPACITY: usize = 128;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum VectorIcon {
     Sidebar(SidebarIcon),
+    Glyph(UiGlyph),
     Placeholder,
 }
 
@@ -1116,6 +1133,10 @@ impl Painter {
         self.draw_vector_icon(VectorIcon::Sidebar(icon), rect, [color; 3]);
     }
 
+    pub fn draw_ui_glyph(&self, glyph: UiGlyph, rect: Rect, color: D2D1_COLOR_F) {
+        self.draw_vector_icon(VectorIcon::Glyph(glyph), rect, [color; 3]);
+    }
+
     fn draw_vector_icon(&self, icon: VectorIcon, rect: Rect, colors: [D2D1_COLOR_F; 3]) {
         let Some(target) = &self.target else {
             return;
@@ -1318,6 +1339,82 @@ impl Painter {
         self.draw_area_chart_x(slot, revision, rect, (values, &[]), max_val, colors);
     }
 
+    /// Draws a dashed curve overlay without gridlines or area fill.
+    #[inline(never)]
+    pub fn draw_dashed_line_chart(
+        &self,
+        slot: usize,
+        revision: u64,
+        rect: Rect,
+        values: &[f32],
+        max_val: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        if values.len() < 2 || max_val <= 0.0 || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let Some(brush) = self.brush.as_ref() else {
+            return;
+        };
+
+        let pad_y = (rect.h * 0.1).min(10.0);
+        let usable_h = (rect.h - pad_y * 2.0).max(1.0);
+        let slots = (values.len() - 1).max(1) as f32;
+        let step_x = rect.w / slots;
+        let point_at = |idx: usize, val: f32| -> Vector2 {
+            let norm = (val / max_val).clamp(0.0, 1.0);
+            Vector2 {
+                X: rect.x + idx as f32 * step_x,
+                Y: rect.y + rect.h - pad_y - norm * usable_h,
+            }
+        };
+
+        let key = (
+            revision,
+            [
+                rect.x.to_bits(),
+                rect.y.to_bits(),
+                rect.w.to_bits(),
+                rect.h.to_bits(),
+                max_val.to_bits(),
+            ],
+        );
+        let mut charts = self.charts.borrow_mut();
+        if slot >= charts.len() {
+            charts.resize_with(slot + 1, || None);
+        }
+        let cached = &mut charts[slot];
+        if cached.as_ref().is_none_or(|chart| chart.key != key) {
+            // SAFETY: factory owns both paths; sinks close before rendering.
+            let geometry = unsafe {
+                (|| -> windows_core::Result<ChartGeometry> {
+                    let area = self.factory.CreatePathGeometry()?;
+                    let line = self.factory.CreatePathGeometry()?;
+                    let sink = line.Open()?;
+                    sink.BeginFigure(point_at(0, values[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+                    for (idx, &v) in values.iter().enumerate().skip(1) {
+                        sink.AddLine(point_at(idx, v));
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink.Close()?;
+                    Ok(ChartGeometry { key, area, line })
+                })()
+            };
+            *cached = geometry.ok();
+        }
+        if let Some(chart) = cached {
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            // SAFETY: path is closed; target, brush, and dashed_style belong to this painter.
+            unsafe {
+                brush.SetColor(&color);
+                target.DrawGeometry(&chart.line, brush, 1.4, self.dashed_style.as_ref());
+            }
+        }
+    }
+
     /// Explicit normalized X positions share the same revision contract as sample values.
     #[inline(never)]
     pub(crate) fn draw_area_chart_x(
@@ -1331,9 +1428,47 @@ impl Painter {
     ) {
         let (values, x_positions) = series;
         let ChartColors { stroke, fill, grid } = colors;
-        for i in 1..=4 {
-            let y = rect.y + (rect.h / 5.0) * i as f32;
-            self.draw_line(rect.x, y, rect.x + rect.w, y, 1.0, &grid);
+        if grid.a > 0.0
+            && let (Some(target), Some(brush)) = (self.target.as_ref(), self.brush.as_ref())
+        {
+            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_ALIASED);
+            // SAFETY: target, brush, and dashed_style belong to this painter.
+            unsafe {
+                brush.SetColor(&grid);
+                for i in 1..=3 {
+                    let y = (rect.y + (rect.h / 4.0) * i as f32).round() + 0.5;
+                    target.DrawLine(
+                        Vector2 { X: rect.x, Y: y },
+                        Vector2 {
+                            X: rect.x + rect.w,
+                            Y: y,
+                        },
+                        brush,
+                        1.0,
+                        self.dashed_style.as_ref(),
+                    );
+                }
+                if rect.w >= 180.0 {
+                    let v_grid = D2D1_COLOR_F {
+                        a: grid.a * 0.65,
+                        ..grid
+                    };
+                    brush.SetColor(&v_grid);
+                    for i in 1..=4 {
+                        let x = (rect.x + (rect.w / 5.0) * i as f32).round() + 0.5;
+                        target.DrawLine(
+                            Vector2 { X: x, Y: rect.y },
+                            Vector2 {
+                                X: x,
+                                Y: rect.y + rect.h,
+                            },
+                            brush,
+                            1.0,
+                            self.dashed_style.as_ref(),
+                        );
+                    }
+                }
+            }
         }
         if values.len() < 2 || max_val <= 0.0 || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
@@ -1625,6 +1760,7 @@ impl VectorCanvas<'_> {
     fn draw_icon(&self, icon: VectorIcon, rect: Rect, colors: [D2D1_COLOR_F; 3]) {
         match icon {
             VectorIcon::Sidebar(icon) => self.draw_sidebar_icon(icon, rect, colors[0]),
+            VectorIcon::Glyph(glyph) => self.draw_ui_glyph(glyph, rect, colors[0]),
             VectorIcon::Placeholder => self.draw_placeholder(rect, colors),
         }
     }
@@ -1756,51 +1892,67 @@ impl VectorCanvas<'_> {
 
         match icon {
             SidebarIcon::Processes => {
-                self.stroke_rounded_rect(
-                    Rect::new(px(2.0), py(5.0), 9.0 * s, 9.0 * s),
-                    1.6 * s,
-                    stroke,
-                    &color,
-                );
-                self.draw_round_line(px(2.4), py(7.6), px(10.6), py(7.6), stroke * 0.85, color);
-                let back = [
-                    (px(5.0), py(4.6)),
-                    (px(5.0), py(2.4)),
-                    (px(13.6), py(2.4)),
-                    (px(13.6), py(11.0)),
-                    (px(11.4), py(11.0)),
-                ];
-                self.draw_round_polyline(&back, stroke, color);
+                for (rx, ry) in [(2.2, 2.2), (8.8, 2.2), (2.2, 8.8), (8.8, 8.8)] {
+                    self.stroke_rounded_rect(
+                        Rect::new(px(rx), py(ry), 5.0 * s, 5.0 * s),
+                        1.2 * s,
+                        stroke,
+                        &color,
+                    );
+                }
             }
             SidebarIcon::Performance => {
                 let pulse = [
-                    (px(1.5), py(9.0)),
-                    (px(4.2), py(9.0)),
-                    (px(6.2), py(3.2)),
-                    (px(8.8), py(12.8)),
-                    (px(10.8), py(6.2)),
-                    (px(12.2), py(9.0)),
-                    (px(14.5), py(9.0)),
+                    (px(1.5), py(8.5)),
+                    (px(4.3), py(8.5)),
+                    (px(6.2), py(3.0)),
+                    (px(9.2), py(13.0)),
+                    (px(11.3), py(8.5)),
+                    (px(14.5), py(8.5)),
                 ];
                 self.draw_round_polyline(&pulse, stroke, color);
             }
             SidebarIcon::Startup => {
-                self.draw_round_line(px(8.0), py(11.0), px(8.0), py(2.4), stroke, color);
-                let head = [(px(4.6), py(5.8)), (px(8.0), py(2.4)), (px(11.4), py(5.8))];
-                self.draw_round_polyline(&head, stroke, color);
-                self.draw_round_line(px(3.2), py(13.4), px(12.8), py(13.4), stroke, color);
+                self.draw_round_line(px(8.0), py(2.0), px(8.0), py(7.6), stroke, color);
+                // Open power circle arc from ~-52 deg to ~232 deg (gap at top).
+                let mut pts = [(0.0_f32, 0.0_f32); 17];
+                let start = -std::f32::consts::FRAC_PI_2 + 0.62;
+                let end = std::f32::consts::TAU - std::f32::consts::FRAC_PI_2 - 0.62;
+                for (i, pt) in pts.iter_mut().enumerate() {
+                    let a = start + (end - start) * (i as f32 / 16.0);
+                    let (sa, ca) = a.sin_cos();
+                    *pt = (px(8.0 + ca * 5.2), py(8.6 + sa * 5.2));
+                }
+                self.draw_round_polyline(&pts, stroke, color);
             }
             SidebarIcon::Users => {
-                self.stroke_circle(px(8.0), py(5.2), 2.5 * s, stroke, &color);
-                let shoulders = [
-                    (px(2.8), py(13.4)),
-                    (px(3.6), py(11.1)),
-                    (px(5.5), py(10.0)),
-                    (px(10.5), py(10.0)),
-                    (px(12.4), py(11.1)),
-                    (px(13.2), py(13.4)),
+                // Primary user (left-center)
+                self.stroke_circle(px(6.2), py(5.2), 2.3 * s, stroke, &color);
+                let front = [
+                    (px(1.8), py(13.4)),
+                    (px(2.4), py(11.0)),
+                    (px(4.2), py(9.9)),
+                    (px(8.2), py(9.9)),
+                    (px(10.0), py(11.0)),
+                    (px(10.6), py(13.4)),
                 ];
-                self.draw_round_polyline(&shoulders, stroke, color);
+                self.draw_round_polyline(&front, stroke, color);
+                // Secondary user (right)
+                let back_head = [
+                    (px(10.4), py(3.4)),
+                    (px(11.7), py(3.6)),
+                    (px(12.5), py(4.6)),
+                    (px(12.5), py(5.9)),
+                    (px(11.7), py(6.9)),
+                    (px(10.4), py(7.2)),
+                ];
+                self.draw_round_polyline(&back_head, stroke, color);
+                let back_shoulder = [
+                    (px(11.5), py(9.9)),
+                    (px(13.2), py(10.8)),
+                    (px(14.2), py(13.4)),
+                ];
+                self.draw_round_polyline(&back_shoulder, stroke, color);
             }
             SidebarIcon::Services => {
                 self.stroke_rounded_rect(
@@ -1829,40 +1981,195 @@ impl VectorCanvas<'_> {
                 );
             }
             SidebarIcon::Hunter => {
-                self.stroke_circle(px(6.8), py(6.8), 4.2 * s, stroke, &color);
-                self.draw_round_line(px(9.9), py(9.9), px(13.8), py(13.8), stroke * 1.1, color);
-                self.fill_circle(px(6.8), py(6.8), 1.2 * s, &color);
+                self.stroke_circle(px(8.0), py(8.0), 5.6 * s, stroke, &color);
+                self.stroke_circle(px(8.0), py(8.0), 3.1 * s, stroke * 0.9, &color);
+                self.fill_circle(px(8.0), py(8.0), 1.15 * s, &color);
+                self.draw_round_line(px(8.0), py(8.0), px(12.1), py(3.9), stroke, color);
             }
             SidebarIcon::MemoryCleaner => {
                 self.stroke_rounded_rect(
-                    Rect::new(px(2.0), py(4.8), 11.6 * s, 6.0 * s),
-                    1.2 * s,
+                    Rect::new(px(4.2), py(4.2), 7.6 * s, 7.6 * s),
+                    1.4 * s,
                     stroke,
                     &color,
                 );
-                for x in [5.0, 7.8, 10.6] {
-                    self.draw_round_line(px(x), py(6.6), px(x), py(9.0), stroke * 0.9, color);
+                self.stroke_rounded_rect(
+                    Rect::new(px(6.4), py(6.4), 3.2 * s, 3.2 * s),
+                    0.6 * s,
+                    stroke * 0.85,
+                    &color,
+                );
+                for pos in [6.0, 8.0, 10.0] {
+                    self.draw_round_line(px(pos), py(1.8), px(pos), py(4.0), stroke * 0.9, color);
+                    self.draw_round_line(px(pos), py(12.0), px(pos), py(14.2), stroke * 0.9, color);
+                    self.draw_round_line(px(1.8), py(pos), px(4.0), py(pos), stroke * 0.9, color);
+                    self.draw_round_line(px(12.0), py(pos), px(14.2), py(pos), stroke * 0.9, color);
                 }
-                for x in [3.8, 6.4, 9.2, 11.8] {
-                    self.draw_round_line(px(x), py(10.8), px(x), py(12.8), stroke * 0.9, color);
-                }
-                self.draw_round_line(px(12.0), py(2.6), px(14.2), py(2.6), stroke * 0.85, color);
-                self.draw_round_line(px(13.1), py(1.5), px(13.1), py(3.7), stroke * 0.85, color);
             }
             SidebarIcon::Settings => {
                 self.stroke_circle(px(8.0), py(8.0), 4.0 * s, stroke, &color);
-                self.stroke_circle(px(8.0), py(8.0), 1.6 * s, stroke, &color);
+                self.stroke_circle(px(8.0), py(8.0), 1.8 * s, stroke, &color);
                 for i in 0..8 {
                     let angle = i as f32 * std::f32::consts::FRAC_PI_4;
                     let (sin_a, cos_a) = angle.sin_cos();
                     self.draw_round_line(
-                        px(8.0 + cos_a * 4.4),
-                        py(8.0 + sin_a * 4.4),
-                        px(8.0 + cos_a * 6.1),
-                        py(8.0 + sin_a * 6.1),
-                        stroke,
+                        px(8.0 + cos_a * 4.2),
+                        py(8.0 + sin_a * 4.2),
+                        px(8.0 + cos_a * 6.0),
+                        py(8.0 + sin_a * 6.0),
+                        stroke * 1.15,
                         color,
                     );
+                }
+            }
+        }
+    }
+
+    fn draw_ui_glyph(&self, glyph: UiGlyph, rect: Rect, color: D2D1_COLOR_F) {
+        let side = rect.w.min(rect.h).max(1.0);
+        let s = side / 16.0;
+        let ox = rect.x + (rect.w - side) * 0.5;
+        let oy = rect.y + (rect.h - side) * 0.5;
+        let px = |x: f32| ox + x * s;
+        let py = |y: f32| oy + y * s;
+        let stroke = (1.35 * s).max(1.05);
+
+        match glyph {
+            UiGlyph::Eye => {
+                let top = [
+                    (px(1.6), py(8.0)),
+                    (px(4.2), py(4.8)),
+                    (px(8.0), py(3.8)),
+                    (px(11.8), py(4.8)),
+                    (px(14.4), py(8.0)),
+                ];
+                let bot = [
+                    (px(1.6), py(8.0)),
+                    (px(4.2), py(11.2)),
+                    (px(8.0), py(12.2)),
+                    (px(11.8), py(11.2)),
+                    (px(14.4), py(8.0)),
+                ];
+                self.draw_round_polyline(&top, stroke, color);
+                self.draw_round_polyline(&bot, stroke, color);
+                self.stroke_circle(px(8.0), py(8.0), 2.1 * s, stroke, &color);
+            }
+            UiGlyph::Warning => {
+                let tri = [
+                    (px(8.0), py(2.2)),
+                    (px(14.2), py(13.2)),
+                    (px(1.8), py(13.2)),
+                    (px(8.0), py(2.2)),
+                ];
+                self.draw_round_polyline(&tri, stroke, color);
+                self.draw_round_line(px(8.0), py(6.2), px(8.0), py(9.6), stroke, color);
+                self.fill_circle(px(8.0), py(11.5), 0.85 * s, &color);
+            }
+            UiGlyph::Leaf => {
+                let outline = [
+                    (px(3.0), py(13.0)),
+                    (px(3.6), py(7.6)),
+                    (px(6.8), py(4.2)),
+                    (px(13.2), py(2.8)),
+                    (px(12.0), py(9.2)),
+                    (px(8.6), py(12.2)),
+                    (px(3.0), py(13.0)),
+                ];
+                self.draw_round_polyline(&outline, stroke, color);
+                self.draw_round_line(px(3.0), py(13.0), px(9.6), py(6.4), stroke * 0.9, color);
+            }
+            UiGlyph::ShieldCheck => {
+                let shield = [
+                    (px(8.0), py(1.8)),
+                    (px(13.2), py(4.0)),
+                    (px(12.6), py(9.4)),
+                    (px(8.0), py(14.0)),
+                    (px(3.4), py(9.4)),
+                    (px(2.8), py(4.0)),
+                    (px(8.0), py(1.8)),
+                ];
+                self.draw_round_polyline(&shield, stroke, color);
+                let check = [(px(5.4), py(8.0)), (px(7.3), py(9.9)), (px(10.8), py(6.0))];
+                self.draw_round_polyline(&check, stroke, color);
+            }
+            UiGlyph::Stop => {
+                self.stroke_rounded_rect(
+                    Rect::new(px(3.2), py(3.2), 9.6 * s, 9.6 * s),
+                    1.6 * s,
+                    stroke,
+                    &color,
+                );
+            }
+            UiGlyph::Play => {
+                let tri = [
+                    (px(4.5), py(3.0)),
+                    (px(12.8), py(8.0)),
+                    (px(4.5), py(13.0)),
+                    (px(4.5), py(3.0)),
+                ];
+                self.draw_round_polyline(&tri, stroke, color);
+            }
+            UiGlyph::Restart => {
+                let mut pts = [(0.0_f32, 0.0_f32); 13];
+                let start = -0.35_f32;
+                let end = std::f32::consts::TAU - 1.15;
+                for (i, pt) in pts.iter_mut().enumerate() {
+                    let a = start + (end - start) * (i as f32 / 12.0);
+                    let (sa, ca) = a.sin_cos();
+                    *pt = (px(8.0 + ca * 4.8), py(8.0 + sa * 4.8));
+                }
+                self.draw_round_polyline(&pts, stroke, color);
+                let arrow = [(px(10.4), py(2.4)), (px(12.8), py(4.8)), (px(9.6), py(5.8))];
+                self.draw_round_polyline(&arrow, stroke, color);
+            }
+            UiGlyph::Folder => {
+                let path = [
+                    (px(2.0), py(4.2)),
+                    (px(6.2), py(4.2)),
+                    (px(7.6), py(5.8)),
+                    (px(14.0), py(5.8)),
+                    (px(14.0), py(12.6)),
+                    (px(2.0), py(12.6)),
+                    (px(2.0), py(4.2)),
+                ];
+                self.draw_round_polyline(&path, stroke, color);
+            }
+            UiGlyph::Pause => {
+                self.stroke_rounded_rect(
+                    Rect::new(px(4.0), py(3.0), 2.8 * s, 10.0 * s),
+                    0.8 * s,
+                    stroke,
+                    &color,
+                );
+                self.stroke_rounded_rect(
+                    Rect::new(px(9.2), py(3.0), 2.8 * s, 10.0 * s),
+                    0.8 * s,
+                    stroke,
+                    &color,
+                );
+            }
+            UiGlyph::Copy => {
+                self.stroke_rounded_rect(
+                    Rect::new(px(5.4), py(5.4), 8.2 * s, 8.2 * s),
+                    1.4 * s,
+                    stroke,
+                    &color,
+                );
+                let back = [
+                    (px(4.8), py(10.4)),
+                    (px(2.6), py(10.4)),
+                    (px(2.6), py(2.6)),
+                    (px(10.4), py(2.6)),
+                    (px(10.4), py(4.8)),
+                ];
+                self.draw_round_polyline(&back, stroke, color);
+            }
+            UiGlyph::ZoomIn | UiGlyph::ZoomOut => {
+                self.stroke_circle(px(7.2), py(7.2), 4.4 * s, stroke, &color);
+                self.draw_round_line(px(10.5), py(10.5), px(13.8), py(13.8), stroke * 1.1, color);
+                self.draw_round_line(px(5.2), py(7.2), px(9.2), py(7.2), stroke * 0.95, color);
+                if matches!(glyph, UiGlyph::ZoomIn) {
+                    self.draw_round_line(px(7.2), py(5.2), px(7.2), py(9.2), stroke * 0.95, color);
                 }
             }
         }
@@ -2245,7 +2552,9 @@ mod tests {
                             for (key, cached) in painter.vector_icons.borrow().iter() {
                                 let rect = match key.icon {
                                     VectorIcon::Sidebar(icon) => rects[icon as usize],
-                                    VectorIcon::Placeholder => Rect::new(10.0, 48.5, 24.0, 24.0),
+                                    VectorIcon::Placeholder | VectorIcon::Glyph(_) => {
+                                        Rect::new(10.0, 48.5, 24.0, 24.0)
+                                    }
                                 };
                                 let left = rect.x - f32::from_bits(key.rect[0]) + cached.bounds.x;
                                 let top = rect.y - f32::from_bits(key.rect[1]) + cached.bounds.y;
