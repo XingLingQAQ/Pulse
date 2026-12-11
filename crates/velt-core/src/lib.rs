@@ -43,8 +43,8 @@ pub use fixed::{
 pub use history::{
     HISTORY_RETENTION_SECS, HISTORY_SAMPLE_SECS, HistoryPoint, HistoryStore, HistorySummary,
     ONE_DAY_SECS, SEVEN_DAYS_SECS, TopProcessStat, format_filetime_local, format_process_uptime,
-    format_unix_local, format_unix_local_into, local_utc_offset_secs, now_unix_secs,
-    round_history_percent, summarize_history, top5_from_processes,
+    format_unix_local, format_unix_local_hms_into, format_unix_local_into, local_utc_offset_secs,
+    now_unix_secs, round_history_percent, summarize_history, top5_from_processes,
 };
 pub use hotkey::HotkeyConfig;
 pub use icon::{IconCache, IconPixels, extract_exe_icon};

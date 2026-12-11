@@ -3308,14 +3308,306 @@ impl VeltUi {
         self.draw_system_icon_btn(bc2, "恢复默认", 2, true, UiAction::ResetSettingsDefault);
         page.y += b1 + b2 + GROUP_GAP;
 
-        // Group 3: Version & Update
-        self.draw_group_header(page, "版本与更新", None);
-        let u1 = Self::grouped_row_height(page.w, 224.0);
-        let u2 = Self::grouped_row_height(page.w, 184.0);
-        let card3 = self.draw_grouped_card_shell(page.x, page.y, page.w, u1 + u2);
+        // Group 3: Version & Update Center
+        let mut fmt_buf = std::mem::take(&mut self.fmt_buf);
+        fmt_buf.clear();
+        let last_check_hint = if let Some(ts) = self.last_update_check {
+            fmt_buf.push_str("上次检查 ");
+            let mut hms_buf = std::mem::take(&mut self.label_buf);
+            let hms = velt_core::format_unix_local_hms_into(&mut hms_buf, ts);
+            fmt_buf.push_str(hms);
+            self.label_buf = hms_buf;
+            fmt_buf.as_str()
+        } else {
+            "尚未检查"
+        };
+        self.draw_group_header(page, "版本与更新中心", Some(last_check_hint));
+        self.fmt_buf = fmt_buf;
 
-        let mut ry3 = card3.y;
-        let upd_strat = if self.auto_check_update && self.auto_update {
+        let is_avail = matches!(self.update_status, UpdateStatus::Available { .. });
+        let hero_h = 74.0_f32;
+        let detail_h = if is_avail { 76.0_f32 } else { 0.0_f32 };
+        let u1 = Self::grouped_row_height(page.w, 224.0);
+        let card3 = self.draw_grouped_card_shell(page.x, page.y, page.w, hero_h + detail_h + u1);
+
+        // Top section: Velt 4-bar badge + Version/Channel title + Status subtitle + Primary CTA
+        #[cfg(test)]
+        self.settings_row_bounds
+            .borrow_mut()
+            .push(Rect::new(card3.x, card3.y, card3.w, hero_h));
+
+        let badge = Rect::new(card3.x + 16.0, card3.y + (hero_h - 40.0) * 0.5, 40.0, 40.0);
+        self.draw_velt_four_bar_badge(badge);
+
+        let btn_w = 104.0_f32;
+        let btn_h = 32.0_f32;
+        let btn_r = Rect::new(
+            card3.x + card3.w - 16.0 - btn_w,
+            card3.y + (hero_h - btn_h) * 0.5,
+            btn_w,
+            btn_h,
+        );
+        let info_x = badge.x + badge.w + 14.0;
+        let info_w = (btn_r.x - info_x - 12.0).max(80.0);
+
+        let mut fmt_buf = std::mem::take(&mut self.fmt_buf);
+        let mut label_buf = std::mem::take(&mut self.label_buf);
+        fmt_buf.clear();
+        let channel_label = match &self.update_status {
+            UpdateStatus::Available {
+                prerelease: Some(true),
+                ..
+            } => "测试版通道",
+            _ => "稳定版通道",
+        };
+        let _ = write!(
+            &mut fmt_buf,
+            "Velt v{} · {channel_label}",
+            env!("CARGO_PKG_VERSION")
+        );
+        self.painter.draw_text(
+            &fmt_buf,
+            Rect::new(info_x, card3.y + 16.0, info_w, 20.0),
+            FontStyle::BodyMedium,
+            TextAlign::Left,
+            &t.text_1,
+        );
+
+        let (sub_color, btn_kind) = match &self.update_status {
+            UpdateStatus::Idle => {
+                label_buf.clear();
+                label_buf.push_str("点击右侧按钮检查最新版本");
+                (t.text_2, 0u8)
+            }
+            UpdateStatus::Checking => {
+                label_buf.clear();
+                label_buf.push_str("正在检查更新…");
+                (t.text_2, 1u8)
+            }
+            UpdateStatus::UpToDate { .. } => {
+                label_buf.clear();
+                label_buf.push_str("当前已是最新版本");
+                (t.text_2, 0u8)
+            }
+            UpdateStatus::Available {
+                latest_tag,
+                download_url,
+                asset_size_bytes,
+                published_at,
+                ..
+            } => {
+                label_buf.clear();
+                let _ = write!(&mut label_buf, "发现新版本 {latest_tag}");
+                let date_str = published_at
+                    .as_deref()
+                    .and_then(|s| s.get(..10))
+                    .filter(|d| {
+                        d.as_bytes().get(4) == Some(&b'-') && d.as_bytes().get(7) == Some(&b'-')
+                    });
+                match (asset_size_bytes, date_str) {
+                    (Some(bytes), Some(date)) => {
+                        let mb = *bytes as f64 / (1024.0 * 1024.0);
+                        let _ = write!(&mut label_buf, " ({mb:.1} MB · {date})");
+                    }
+                    (Some(bytes), None) => {
+                        let mb = *bytes as f64 / (1024.0 * 1024.0);
+                        let _ = write!(&mut label_buf, " ({mb:.1} MB)");
+                    }
+                    (None, Some(date)) => {
+                        let _ = write!(&mut label_buf, " ({date})");
+                    }
+                    (None, None) => {}
+                }
+                (t.accent, if download_url.is_some() { 4u8 } else { 5u8 })
+            }
+            UpdateStatus::Downloading { latest_tag } => {
+                label_buf.clear();
+                let _ = write!(&mut label_buf, "正在下载 {latest_tag}…");
+                (t.accent, 2u8)
+            }
+            UpdateStatus::ReadyToRestart { latest_tag } => {
+                label_buf.clear();
+                let _ = write!(&mut label_buf, "更新 {latest_tag} 已就绪，即将安装重启");
+                (t.accent, 3u8)
+            }
+            UpdateStatus::Error(err) => {
+                label_buf.clear();
+                let _ = write!(&mut label_buf, "检查更新失败：{err}");
+                (t.danger, 0u8)
+            }
+        };
+        self.painter.draw_text(
+            &label_buf,
+            Rect::new(info_x, card3.y + 39.0, info_w, 18.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &sub_color,
+        );
+
+        match btn_kind {
+            1 => {
+                self.painter.fill_rounded_rect(btn_r, 7.0, &t.subtle);
+                self.painter.stroke_rounded_rect(btn_r, 7.0, 1.0, &t.border);
+                self.painter.draw_text(
+                    "检查中…",
+                    btn_r,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    &t.text_3,
+                );
+            }
+            2 => {
+                self.painter.fill_rounded_rect(btn_r, 7.0, &t.subtle);
+                self.painter.stroke_rounded_rect(btn_r, 7.0, 1.0, &t.border);
+                self.painter.draw_text(
+                    "下载中…",
+                    btn_r,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    &t.text_3,
+                );
+            }
+            3 => {
+                self.painter.fill_rounded_rect(btn_r, 7.0, &t.accent_soft);
+                self.painter.draw_text(
+                    "即将重启",
+                    btn_r,
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    &t.accent,
+                );
+            }
+            4 | 5 => {
+                let hov =
+                    !self.any_overlay_open() && btn_r.contains(self.hover_pos.0, self.hover_pos.1);
+                let bg = if hov { fade_color(t.ink, 0.88) } else { t.ink };
+                self.painter.fill_rounded_rect(btn_r, 7.0, &bg);
+                self.draw_download_icon(btn_r.x + 12.0, btn_r.y + btn_r.h * 0.5, &t.ink_inv);
+                self.painter.draw_text(
+                    if btn_kind == 4 {
+                        "下载更新"
+                    } else {
+                        "前往下载"
+                    },
+                    Rect::new(btn_r.x + 24.0, btn_r.y, btn_r.w - 30.0, btn_r.h),
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    &t.ink_inv,
+                );
+                self.push_hit(
+                    btn_r,
+                    if btn_kind == 4 {
+                        UiAction::InstallUpdate
+                    } else {
+                        UiAction::OpenReleasePage
+                    },
+                );
+            }
+            _ => {
+                self.draw_system_icon_btn(btn_r, "检查更新", 3, false, UiAction::CheckForUpdates);
+            }
+        }
+
+        let mut ry3 = card3.y + hero_h;
+
+        // Expanded lower section when a newer version is available
+        if let UpdateStatus::Available {
+            latest_tag,
+            summary,
+            skipped,
+            ..
+        } = &self.update_status
+        {
+            let skipped = *skipped;
+            self.painter.draw_line(
+                card3.x + 16.0,
+                ry3 + 0.5,
+                card3.x + card3.w - 16.0,
+                ry3 + 0.5,
+                1.0,
+                &t.border,
+            );
+            fmt_buf.clear();
+            let _ = write!(
+                &mut fmt_buf,
+                "v{} → {latest_tag}",
+                env!("CARGO_PKG_VERSION")
+            );
+            if !summary.trim().is_empty() {
+                fmt_buf.push_str(" · ");
+                fmt_buf.push_str(summary.trim());
+            }
+            label_buf.clear();
+            if skipped {
+                let _ = write!(&mut label_buf, "已跳过 {latest_tag}");
+            } else {
+                let _ = write!(&mut label_buf, "跳过 {latest_tag}");
+            }
+            self.painter.draw_text(
+                &fmt_buf,
+                Rect::new(card3.x + 16.0, ry3 + 12.0, card3.w - 32.0, 18.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_2,
+            );
+
+            // Bottom action row: left [📄 查看完整更新日志], right 跳过 v0.2.y / 已跳过 v0.2.y
+            let action_y = ry3 + 38.0;
+            let log_r = Rect::new(card3.x + 16.0, action_y, 146.0, 28.0);
+            let log_hov =
+                !self.any_overlay_open() && log_r.contains(self.hover_pos.0, self.hover_pos.1);
+            self.painter.fill_rounded_rect(
+                log_r,
+                7.0,
+                if log_hov { &t.nav_active } else { &t.panel },
+            );
+            self.painter.stroke_rounded_rect(
+                log_r,
+                7.0,
+                1.0,
+                if log_hov { &t.border_strong } else { &t.border },
+            );
+            self.draw_doc_icon(log_r.x + 10.0, log_r.y + log_r.h * 0.5, &t.text_2);
+            self.painter.draw_text(
+                "查看完整更新日志",
+                Rect::new(log_r.x + 24.0, log_r.y, log_r.w - 30.0, log_r.h),
+                FontStyle::Small,
+                TextAlign::Center,
+                &t.text_1,
+            );
+            self.push_hit(log_r, UiAction::OpenReleasePage);
+
+            let skip_w = 112.0_f32;
+            let skip_r = Rect::new(card3.x + card3.w - 16.0 - skip_w, action_y, skip_w, 28.0);
+            let skip_hov = !skipped
+                && !self.any_overlay_open()
+                && skip_r.contains(self.hover_pos.0, self.hover_pos.1);
+            self.painter.draw_text(
+                &label_buf,
+                skip_r,
+                FontStyle::Small,
+                TextAlign::Right,
+                if skip_hov { &t.text_1 } else { &t.text_3 },
+            );
+            if !skipped {
+                self.push_hit(skip_r, UiAction::SkipUpdateVersion);
+            }
+
+            ry3 += detail_h;
+        }
+        self.fmt_buf = fmt_buf;
+        self.label_buf = label_buf;
+
+        // Divider before Update Policy row
+        self.painter.draw_line(
+            card3.x + 16.0,
+            ry3 + 0.5,
+            card3.x + card3.w - 16.0,
+            ry3 + 0.5,
+            1.0,
+            &t.border,
+        );
+        let upd_strat = if self.auto_update {
             1u8
         } else if self.auto_check_update {
             0u8
@@ -3327,7 +3619,7 @@ impl VeltUi {
             ry3,
             card3.w,
             u1,
-            false,
+            true,
             "更新策略",
             "控制启动时检查 GitHub Release 新版本的方式",
             (224.0, 30.0),
@@ -3340,154 +3632,7 @@ impl VeltUi {
                 ("仅手动", upd_strat == 2, UiAction::SetUpdateStrategy(2)),
             ],
         );
-        ry3 += u1;
-
-        let mut label_buf = std::mem::take(&mut self.label_buf);
-        let (about_desc, btn_kind) = match &self.update_status {
-            UpdateStatus::Idle => (
-                concat!(
-                    "v",
-                    env!("CARGO_PKG_VERSION"),
-                    " · Windows x64 Native Direct2D / Rust"
-                ),
-                0u8,
-            ),
-            UpdateStatus::Checking => (
-                concat!("v", env!("CARGO_PKG_VERSION"), " · 正在检查新版本..."),
-                1u8,
-            ),
-            UpdateStatus::UpToDate { latest_tag } => {
-                label_buf.clear();
-                let _ = write!(
-                    &mut label_buf,
-                    "v{} · 已是最新版本 ({latest_tag})",
-                    env!("CARGO_PKG_VERSION")
-                );
-                (label_buf.as_str(), 0u8)
-            }
-            UpdateStatus::Available {
-                latest_tag,
-                download_url,
-                ..
-            } => {
-                label_buf.clear();
-                let _ = write!(
-                    &mut label_buf,
-                    "v{} · 发现新版本 {latest_tag}",
-                    env!("CARGO_PKG_VERSION")
-                );
-                (
-                    label_buf.as_str(),
-                    if download_url.is_some() { 4u8 } else { 5u8 },
-                )
-            }
-            UpdateStatus::Downloading { latest_tag } => {
-                label_buf.clear();
-                let _ = write!(&mut label_buf, "正在下载更新 {latest_tag}...");
-                (label_buf.as_str(), 2u8)
-            }
-            UpdateStatus::ReadyToRestart { latest_tag } => {
-                label_buf.clear();
-                let _ = write!(&mut label_buf, "更新 {latest_tag} 已就绪，即将重启...");
-                (label_buf.as_str(), 3u8)
-            }
-            UpdateStatus::Error(err) => {
-                label_buf.clear();
-                let _ = write!(&mut label_buf, "检查更新失败：{err}");
-                (label_buf.as_str(), 0u8)
-            }
-        };
-        let uc2 = self.draw_grouped_row(
-            card3.x,
-            ry3,
-            card3.w,
-            u2,
-            true,
-            "关于 Velt",
-            about_desc,
-            (184.0, 30.0),
-        );
-        self.label_buf = label_buf;
-
-        match btn_kind {
-            1 => {
-                let br = Rect::new(uc2.x + uc2.w - 88.0, uc2.y, 88.0, 30.0);
-                self.painter.fill_rounded_rect(br, 7.0, &t.subtle);
-                self.painter.stroke_rounded_rect(br, 7.0, 1.0, &t.border);
-                self.painter.draw_text(
-                    "检查中...",
-                    br,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &t.text_3,
-                );
-            }
-            2 => {
-                let br = Rect::new(uc2.x + uc2.w - 88.0, uc2.y, 88.0, 30.0);
-                self.painter.fill_rounded_rect(br, 7.0, &t.subtle);
-                self.painter.stroke_rounded_rect(br, 7.0, 1.0, &t.border);
-                self.painter.draw_text(
-                    "下载中...",
-                    br,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &t.text_3,
-                );
-            }
-            3 => {
-                let br = Rect::new(uc2.x + uc2.w - 88.0, uc2.y, 88.0, 30.0);
-                self.painter.fill_rounded_rect(br, 7.0, &t.accent_soft);
-                self.painter.draw_text(
-                    "即将重启",
-                    br,
-                    FontStyle::Small,
-                    TextAlign::Center,
-                    &t.accent,
-                );
-            }
-            4 => {
-                self.draw_outline_btn(
-                    Rect::new(uc2.x, uc2.y, 88.0, 30.0),
-                    "立即更新",
-                    true,
-                    false,
-                    UiAction::InstallUpdate,
-                );
-                self.draw_outline_btn(
-                    Rect::new(uc2.x + 96.0, uc2.y, 88.0, 30.0),
-                    "发布说明",
-                    false,
-                    false,
-                    UiAction::OpenReleasePage,
-                );
-            }
-            5 => {
-                self.draw_outline_btn(
-                    Rect::new(uc2.x, uc2.y, 88.0, 30.0),
-                    "发布说明",
-                    false,
-                    false,
-                    UiAction::OpenReleasePage,
-                );
-                self.draw_outline_btn(
-                    Rect::new(uc2.x + 96.0, uc2.y, 88.0, 30.0),
-                    "重新检查",
-                    false,
-                    false,
-                    UiAction::CheckForUpdates,
-                );
-            }
-            _ => {
-                self.draw_system_icon_btn(
-                    Rect::new(uc2.x + uc2.w - 96.0, uc2.y, 96.0, 30.0),
-                    "检查更新",
-                    3,
-                    false,
-                    UiAction::CheckForUpdates,
-                );
-            }
-        }
-        page.y += u1 + u2 + GROUP_GAP;
+        page.y += hero_h + detail_h + u1 + GROUP_GAP;
     }
 
     fn draw_system_icon_btn(

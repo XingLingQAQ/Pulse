@@ -164,6 +164,19 @@ pub fn format_unix_local_into(out: &mut String, unix_secs: u64) -> &str {
     out
 }
 
+/// Formats local `HH:MM:SS` time using caller-owned storage without heap allocation.
+pub fn format_unix_local_hms_into(out: &mut String, unix_secs: u64) -> &str {
+    use std::fmt::Write;
+    let local_unix = local_unix_secs(unix_secs);
+    let rem = local_unix.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    out.clear();
+    let _ = write!(out, "{hour:02}:{min:02}:{sec:02}");
+    out
+}
+
 pub fn format_filetime_local(filetime_100ns: i64) -> String {
     if filetime_100ns <= 0 {
         return "—".to_owned();

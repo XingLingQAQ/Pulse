@@ -4770,8 +4770,324 @@ impl VeltUi {
             }
         }
 
+        if self.update_popup_visible {
+            self.draw_update_popup();
+        }
+
         if self.close_modal_open {
             self.draw_close_modal();
+        }
+    }
+
+    pub(crate) fn draw_velt_four_bar_badge(&self, r: Rect) {
+        let t = self.theme;
+        let radius = (r.w * 0.25).clamp(6.0, 12.0);
+        self.painter.fill_rounded_rect(r, radius, &t.subtle);
+        self.painter.stroke_rounded_rect(r, radius, 1.0, &t.border);
+        let bar_w = (r.w * 0.085).clamp(2.4, 3.6);
+        let gap = (r.w * 0.09).clamp(2.6, 4.0);
+        let total_w = bar_w * 4.0 + gap * 3.0;
+        let start_x = r.x + (r.w - total_w) * 0.5;
+        let cy = r.y + r.h * 0.5;
+        let heights = [0.24_f32, 0.52, 0.38, 0.20];
+        for (idx, h_ratio) in heights.into_iter().enumerate() {
+            let bh = (r.h * h_ratio).max(bar_w);
+            let bx = start_x + idx as f32 * (bar_w + gap);
+            let br = Rect::new(bx, cy - bh * 0.5, bar_w, bh);
+            self.painter.fill_rounded_rect(br, bar_w * 0.5, &t.text_1);
+        }
+    }
+
+    pub(crate) fn draw_download_icon(&self, x: f32, cy: f32, color: &D2D1_COLOR_F) {
+        self.painter
+            .draw_line(x + 5.0, cy - 4.5, x + 5.0, cy + 2.0, 1.3, color);
+        self.painter
+            .draw_line(x + 2.4, cy - 0.5, x + 5.0, cy + 2.2, 1.3, color);
+        self.painter
+            .draw_line(x + 7.6, cy - 0.5, x + 5.0, cy + 2.2, 1.3, color);
+        self.painter
+            .draw_line(x + 1.5, cy + 4.3, x + 8.5, cy + 4.3, 1.3, color);
+    }
+
+    pub(crate) fn draw_doc_icon(&self, x: f32, cy: f32, color: &D2D1_COLOR_F) {
+        let doc = Rect::new(x + 1.5, cy - 5.0, 7.6, 10.0);
+        self.painter.stroke_rounded_rect(doc, 1.6, 1.15, color);
+        self.painter
+            .draw_line(x + 3.2, cy - 2.0, x + 7.4, cy - 2.0, 1.0, color);
+        self.painter
+            .draw_line(x + 3.2, cy + 0.5, x + 7.4, cy + 0.5, 1.0, color);
+        self.painter
+            .draw_line(x + 3.2, cy + 3.0, x + 6.0, cy + 3.0, 1.0, color);
+    }
+
+    #[inline(never)]
+    fn draw_update_popup(&mut self) {
+        let (is_avail, is_dl, is_ready, has_dl_url, skipped, prerelease, asset_size) = match &self
+            .update_status
+        {
+            UpdateStatus::Available {
+                download_url,
+                asset_size_bytes,
+                prerelease,
+                skipped,
+                ..
+            } => (
+                true,
+                false,
+                false,
+                download_url.is_some(),
+                *skipped,
+                *prerelease,
+                *asset_size_bytes,
+            ),
+            UpdateStatus::Downloading { .. } => (false, true, false, false, false, None, None),
+            UpdateStatus::ReadyToRestart { .. } => (false, false, true, false, false, None, None),
+            _ => return,
+        };
+
+        let t = self.theme;
+        let w = 360.0_f32.min((self.width - 24.0).max(280.0));
+        let h = 152.0_f32;
+        let x = (self.width - w - 20.0).max(12.0);
+        let y = (self.height - h - 20.0).max(12.0);
+        let card = Rect::new(x, y, w, h);
+
+        // Soft layered shadow for floating card elevation
+        let shadow_alpha = if t.mode == ThemeMode::Dark {
+            0.28
+        } else {
+            0.06
+        };
+        self.painter.fill_rounded_rect(
+            Rect::new(x - 1.0, y + 6.0, w + 2.0, h + 2.0),
+            14.0,
+            &D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: shadow_alpha * 0.55,
+            },
+        );
+        self.painter.fill_rounded_rect(
+            Rect::new(x, y + 3.0, w, h + 1.0),
+            13.0,
+            &D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: shadow_alpha,
+            },
+        );
+        self.painter.fill_rounded_rect(card, 12.0, &t.panel);
+        self.painter.stroke_rounded_rect(card, 12.0, 1.0, &t.border);
+
+        // Top-right close button (×)
+        let close_r = Rect::new(x + w - 34.0, y + 12.0, 22.0, 22.0);
+        let close_hov = close_r.contains(self.hover_pos.0, self.hover_pos.1);
+        if close_hov {
+            self.painter.fill_rounded_rect(close_r, 6.0, &t.nav_active);
+        }
+        let cx = close_r.x + close_r.w * 0.5;
+        let cy = close_r.y + close_r.h * 0.5;
+        let close_fg = if close_hov { t.text_1 } else { t.text_3 };
+        self.painter
+            .draw_line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, 1.3, &close_fg);
+        self.painter
+            .draw_line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, 1.3, &close_fg);
+        self.push_hit(close_r, UiAction::DismissUpdatePopup);
+
+        // Header: Velt 4-bar badge + Title + Subtitle
+        let badge = Rect::new(x + 16.0, y + 14.0, 36.0, 36.0);
+        self.draw_velt_four_bar_badge(badge);
+
+        let text_x = badge.x + badge.w + 12.0;
+        let text_w = (close_r.x - text_x - 6.0).max(80.0);
+        self.painter.draw_text(
+            "发现 Velt 新版本",
+            Rect::new(text_x, y + 13.0, text_w, 20.0),
+            FontStyle::BodyMedium,
+            TextAlign::Left,
+            &t.text_1,
+        );
+
+        let mut fmt_buf = std::mem::take(&mut self.fmt_buf);
+        fmt_buf.clear();
+        let latest_tag = match &self.update_status {
+            UpdateStatus::Available { latest_tag, .. }
+            | UpdateStatus::Downloading { latest_tag }
+            | UpdateStatus::ReadyToRestart { latest_tag } => latest_tag.as_str(),
+            _ => "",
+        };
+        let channel = if prerelease == Some(true) {
+            "测试版"
+        } else {
+            "稳定版"
+        };
+        let _ = write!(
+            &mut fmt_buf,
+            "v{} → {latest_tag} · {channel}",
+            env!("CARGO_PKG_VERSION")
+        );
+        if let Some(bytes) = asset_size {
+            let mb = bytes as f64 / (1024.0 * 1024.0);
+            let _ = write!(&mut fmt_buf, " · {mb:.1} MB");
+        }
+        self.painter.draw_text(
+            &fmt_buf,
+            Rect::new(text_x, y + 34.0, text_w, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_2,
+        );
+
+        // Body: 2-line summary
+        let body_x = x + 16.0;
+        let body_w = w - 32.0;
+        let summary_str = match &self.update_status {
+            UpdateStatus::Available { summary, .. } if !summary.trim().is_empty() => {
+                summary.as_str()
+            }
+            UpdateStatus::Downloading { .. } => "正在后台下载安装包，完成后将自动准备替换并重启…",
+            UpdateStatus::ReadyToRestart { .. } => "新版本已准备就绪，即将安装并重启 Velt。",
+            _ => "包含性能与稳定性改进，建议更新以获取最新体验。",
+        };
+        let (line1, line2) = self.split_two_lines(summary_str, body_w, FontStyle::Small);
+        self.painter.draw_text(
+            line1,
+            Rect::new(body_x, y + 62.0, body_w, 18.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_2,
+        );
+        if !line2.is_empty() {
+            self.painter.draw_text(
+                line2,
+                Rect::new(body_x, y + 81.0, body_w, 18.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_2,
+            );
+        }
+        self.fmt_buf = fmt_buf;
+
+        // Footer actions
+        let fy = y + h - 42.0;
+        let log_r = Rect::new(x + 16.0, fy, 88.0, 28.0);
+        let log_hov = log_r.contains(self.hover_pos.0, self.hover_pos.1);
+        self.painter
+            .fill_rounded_rect(log_r, 7.0, if log_hov { &t.nav_active } else { &t.panel });
+        self.painter.stroke_rounded_rect(
+            log_r,
+            7.0,
+            1.0,
+            if log_hov { &t.border_strong } else { &t.border },
+        );
+        self.draw_doc_icon(log_r.x + 9.0, log_r.y + log_r.h * 0.5, &t.text_2);
+        self.painter.draw_text(
+            "更新日志",
+            Rect::new(log_r.x + 22.0, log_r.y, log_r.w - 26.0, log_r.h),
+            FontStyle::Small,
+            TextAlign::Center,
+            &t.text_1,
+        );
+        self.push_hit(log_r, UiAction::OpenReleasePage);
+
+        if is_avail && !skipped {
+            let skip_r = Rect::new(log_r.x + log_r.w + 10.0, fy, 74.0, 28.0);
+            let skip_hov = skip_r.contains(self.hover_pos.0, self.hover_pos.1);
+            self.painter.draw_text(
+                "跳过此版本",
+                skip_r,
+                FontStyle::Small,
+                TextAlign::Left,
+                if skip_hov { &t.text_1 } else { &t.text_3 },
+            );
+            self.push_hit(skip_r, UiAction::SkipUpdateVersion);
+        }
+
+        // Right primary action button
+        let btn_w = 100.0;
+        let btn_r = Rect::new(x + w - 16.0 - btn_w, fy - 1.0, btn_w, 30.0);
+        if is_dl {
+            self.painter.fill_rounded_rect(btn_r, 7.0, &t.subtle);
+            self.painter.stroke_rounded_rect(btn_r, 7.0, 1.0, &t.border);
+            self.painter.draw_text(
+                "下载中…",
+                btn_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                &t.text_3,
+            );
+        } else if is_ready {
+            self.painter.fill_rounded_rect(btn_r, 7.0, &t.accent_soft);
+            self.painter.draw_text(
+                "即将重启",
+                btn_r,
+                FontStyle::Small,
+                TextAlign::Center,
+                &t.accent,
+            );
+        } else {
+            let btn_hov = btn_r.contains(self.hover_pos.0, self.hover_pos.1);
+            let bg = if btn_hov {
+                fade_color(t.ink, 0.88)
+            } else {
+                t.ink
+            };
+            self.painter.fill_rounded_rect(btn_r, 7.0, &bg);
+            self.draw_download_icon(btn_r.x + 12.0, btn_r.y + btn_r.h * 0.5, &t.ink_inv);
+            self.painter.draw_text(
+                if has_dl_url {
+                    "下载更新"
+                } else {
+                    "前往下载"
+                },
+                Rect::new(btn_r.x + 24.0, btn_r.y, btn_r.w - 30.0, btn_r.h),
+                FontStyle::Small,
+                TextAlign::Center,
+                &t.ink_inv,
+            );
+            self.push_hit(
+                btn_r,
+                if has_dl_url {
+                    UiAction::InstallUpdate
+                } else {
+                    UiAction::OpenReleasePage
+                },
+            );
+        }
+    }
+
+    fn split_two_lines<'a>(
+        &self,
+        text: &'a str,
+        max_w: f32,
+        style: FontStyle,
+    ) -> (&'a str, &'a str) {
+        if self.painter.measure_text_width(text, style) <= max_w {
+            return (text, "");
+        }
+        if let Some(pos) = text.find(" · ") {
+            let first = text[..pos].trim();
+            let second = text[pos + " · ".len()..].trim();
+            if !first.is_empty()
+                && !second.is_empty()
+                && self.painter.measure_text_width(first, style) <= max_w
+            {
+                return (first, second);
+            }
+        }
+        let mut split_idx = text.len();
+        for (idx, _) in text.char_indices().skip(1) {
+            if self.painter.measure_text_width(&text[..idx], style) > max_w {
+                break;
+            }
+            split_idx = idx;
+        }
+        if split_idx < text.len() {
+            (&text[..split_idx], text[split_idx..].trim_start())
+        } else {
+            (text, "")
         }
     }
 
