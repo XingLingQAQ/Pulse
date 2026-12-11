@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use crate::components::widgets;
-use crate::painter::{FontStyle, Rect, TextAlign};
+use crate::painter::{FontStyle, Rect, TextAlign, UiGlyph};
 use crate::theme::{MetricKind, ThemeMode};
 use crate::*;
 use velt_core::{
@@ -245,7 +245,17 @@ impl VeltUi {
         items: &[ProcessListItem],
     ) {
         self.anomaly_hover_text.clear();
-        let kpi_r = Rect::new(r.x, r.y, r.w, KPI_H);
+        let alerts = state.leak_alerts();
+        if alerts.is_empty() {
+            self.anomaly_banner_dismissed_count = 0;
+        }
+        let show_banner = !alerts.is_empty() && alerts.len() != self.anomaly_banner_dismissed_count;
+        let banner_h = if show_banner { 36.0 } else { 0.0 };
+        if show_banner {
+            self.draw_anomaly_banner(Rect::new(r.x, r.y, r.w, banner_h), state);
+        }
+
+        let kpi_r = Rect::new(r.x, r.y + banner_h, r.w, KPI_H);
         self.draw_kpi_strip(kpi_r, state);
 
         let sub_r = Rect::new(r.x, kpi_r.y + kpi_r.h, r.w, SUBBAR_H);
@@ -324,6 +334,122 @@ impl VeltUi {
                 &self.theme.ink_inv,
             );
         }
+    }
+
+    #[inline(never)]
+    fn draw_anomaly_banner(&mut self, r: Rect, state: &AppState) {
+        let t = self.theme;
+        let alerts = state.leak_alerts();
+        let Some(primary) = alerts.iter().max_by_key(|a| a.kind.severity()) else {
+            return;
+        };
+        let bg = D2D1_COLOR_F {
+            r: t.amber.r,
+            g: t.amber.g,
+            b: t.amber.b,
+            a: if t.mode == ThemeMode::Dark {
+                0.14
+            } else {
+                0.08
+            },
+        };
+        let border = D2D1_COLOR_F {
+            r: t.amber.r,
+            g: t.amber.g,
+            b: t.amber.b,
+            a: 0.28,
+        };
+        self.painter.fill_rect(r, &bg);
+        let line_y = (r.y + r.h).round() - 0.5;
+        self.painter
+            .draw_line(r.x, line_y, r.x + r.w, line_y, 1.0, &border);
+
+        self.painter.draw_ui_glyph(
+            UiGlyph::Warning,
+            Rect::new(r.x + 14.0, r.y + 11.0, 14.0, 14.0),
+            t.amber,
+        );
+
+        let close_r = Rect::new(r.x + r.w - 30.0, r.y + 6.0, 22.0, 24.0);
+        let primary_row = state.latest.as_ref().and_then(|s| {
+            s.processes
+                .iter()
+                .find(|p| velt_core::ProcessKey::from(*p) == primary.key)
+        });
+        let (act_label, act_action) = match (primary.kind, primary_row) {
+            (velt_state::AnomalyKind::Memory | velt_state::AnomalyKind::RuleMemory, Some(p)) => (
+                "修剪内存",
+                UiAction::EmptyWorkingSetPid(p.pid, p.create_time),
+            ),
+            (velt_state::AnomalyKind::Hung, _) => {
+                ("等待链", UiAction::AnalyzeWaitChain(primary.key))
+            }
+            _ => ("查看详情", UiAction::RevealAnomaly(primary.key)),
+        };
+        let act_w = 74.0;
+        let loc_w = 70.0;
+        let act_r = Rect::new((close_r.x - 6.0 - act_w).round(), r.y + 6.0, act_w, 24.0);
+        let loc_r = Rect::new((act_r.x - 6.0 - loc_w).round(), r.y + 6.0, loc_w, 24.0);
+
+        let proc_name = primary_row.map_or("进程", |p| p.name.as_str());
+        self.label_buf.clear();
+        let _ = write!(
+            self.label_buf,
+            "检测到 {} 项资源异常 · {} {}",
+            alerts.len(),
+            proc_name,
+            primary.kind.label()
+        );
+        if primary.kind.is_memory() {
+            let secs = primary.updated_ms.saturating_sub(primary.since_ms) / 1000;
+            let _ = write!(self.label_buf, "（工作集 {secs}s 内由 ");
+            write_mem_unit(&mut self.label_buf, primary.baseline_value, self.byte_unit);
+            self.label_buf.push_str(" 升至 ");
+            write_mem_unit(&mut self.label_buf, primary.current_value, self.byte_unit);
+            self.label_buf.push('）');
+        }
+        let text_x = r.x + 34.0;
+        let text_w = (loc_r.x - text_x - 10.0).max(40.0);
+        self.painter.draw_text(
+            &self.label_buf,
+            Rect::new(text_x, r.y, text_w, r.h),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_1,
+        );
+
+        widgets::draw_card_frame(&self.painter, loc_r, 5.0, t.surface, t.border_strong);
+        self.painter.draw_text(
+            "定位进程",
+            loc_r,
+            FontStyle::Small,
+            TextAlign::Center,
+            &t.text_1,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: loc_r,
+            action: UiAction::RevealAnomaly(primary.key),
+        });
+
+        self.painter.fill_rounded_rect(act_r, 5.0, &t.accent);
+        self.painter.draw_text(
+            act_label,
+            act_r,
+            FontStyle::Small,
+            TextAlign::Center,
+            &t.accent_inv,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: act_r,
+            action: act_action,
+        });
+
+        self.painter
+            .draw_text("×", close_r, FontStyle::Body, TextAlign::Center, &t.text_2);
+        self.hit_regions.push(HitRegion {
+            rect: close_r,
+            action: UiAction::DismissAnomalyBanner,
+        });
     }
 
     #[inline(never)]
@@ -1240,10 +1366,10 @@ impl VeltUi {
             self.draw_sortable_col_header(
                 state,
                 SortColumn::Threads,
-                "线程/句柄",
+                "线程",
                 Rect::new(cx, hdr_r.y, thr_w, hdr_r.h),
                 FontStyle::Small,
-                TextAlign::Center,
+                TextAlign::Right,
                 true,
                 is_pro,
             );
@@ -1436,7 +1562,83 @@ impl VeltUi {
             self.draw_process_icon(&row.exe_path, icon_r);
             let aggregate = !is_pro && !item.is_group_child && row.child_count > 1;
             let anomaly_count = state.anomaly_count_for_row(row, aggregate);
-            let badge_w = if anomaly_count > 0 { 50.0 } else { 0.0 };
+            let is_watched = state.is_process_watched(&row.exe_path, &row.name);
+            let inline_icons_w =
+                if is_watched { 18.0 } else { 0.0 } + if anomaly_count > 0 { 18.0 } else { 0.0 };
+
+            let (primary_raw, secondary_exe) = row.display_name();
+            let has_group_count = !is_pro && !item.is_group_child && row.child_count > 1;
+            let primary = if has_group_count {
+                format_text(
+                    &mut self.fmt_buf,
+                    format_args!("{primary_raw}  ({})", row.child_count),
+                )
+            } else {
+                primary_raw
+            };
+
+            let label_x = icon_r.x + icon_r.w + 8.0;
+            let label_w = (rr.x + 10.0 + name_w - label_x - 8.0 - inline_icons_w).max(20.0);
+            let primary_style = if selected {
+                FontStyle::BodyMedium
+            } else if item.is_group_child {
+                FontStyle::Small
+            } else {
+                FontStyle::Body
+            };
+            let primary_color = if row.is_suspended {
+                t.text_3
+            } else if item.is_group_child {
+                t.text_2
+            } else {
+                t.text_1
+            };
+            let mut primary_measured = self.painter.measure_text_width(primary_raw, primary_style);
+            if has_group_count {
+                self.label_buf.clear();
+                let _ = write!(self.label_buf, "  ({})", row.child_count);
+                primary_measured += self
+                    .painter
+                    .measure_text_width(&self.label_buf, primary_style);
+            }
+            let cell_layout = if row.semantic_tag.is_empty() && secondary_exe.is_none() {
+                NameCellLayout {
+                    primary_rect_w: label_w,
+                    tag_rect: None,
+                    tag_text_rect: None,
+                    secondary_rect: None,
+                }
+            } else {
+                let tag_measured = (!row.semantic_tag.is_empty()).then(|| {
+                    self.painter
+                        .measure_text_width(&row.semantic_tag, FontStyle::Small)
+                });
+                layout_name_cell_segments(
+                    label_x,
+                    label_w,
+                    primary_measured,
+                    tag_measured,
+                    secondary_exe.is_some(),
+                )
+            };
+            self.painter.draw_text(
+                primary,
+                Rect::new(label_x, rr.y, cell_layout.primary_rect_w, rr.h),
+                primary_style,
+                TextAlign::Left,
+                &primary_color,
+            );
+            let mut inline_x =
+                (label_x + primary_measured.min(cell_layout.primary_rect_w) + 6.0).round();
+            let inline_y = (rr.y + (rr.h - 13.0) * 0.5).round();
+            if is_watched {
+                self.painter.draw_ui_glyph(
+                    UiGlyph::Eye,
+                    Rect::new(inline_x, inline_y, 13.0, 13.0),
+                    t.text_3,
+                );
+                inline_x += 17.0;
+            }
             if anomaly_count > 0 {
                 let key = velt_core::ProcessKey::new(row.pid, row.create_time);
                 let affected = |a: &&velt_state::Anomaly| {
@@ -1459,15 +1661,12 @@ impl VeltUi {
                 } else {
                     t.amber
                 };
-                let badge = Rect::new(rr.x + name_w - 40.0, rr.y + (rr.h - 22.0) * 0.5, 44.0, 22.0);
-                self.painter.stroke_rounded_rect(badge, 5.0, 1.0, &color);
-                let text = format_text(&mut self.label_buf, format_args!("异常 {anomaly_count}"));
-                self.painter
-                    .draw_text(text, badge, FontStyle::Small, TextAlign::Center, &color);
-                if !aggregate {
-                    self.painter.stroke_rounded_rect(rr, 8.0, 1.0, &color);
-                }
-                if !self.any_overlay_open() && badge.contains(self.hover_pos.0, self.hover_pos.1) {
+                let warn_r = Rect::new(inline_x, inline_y, 13.0, 13.0);
+                self.painter.draw_ui_glyph(UiGlyph::Warning, warn_r, color);
+                if !self.any_overlay_open()
+                    && Rect::new(warn_r.x - 3.0, rr.y, 19.0, rr.h)
+                        .contains(self.hover_pos.0, self.hover_pos.1)
+                {
                     let total = state.leak_alerts().iter().filter(affected).count();
                     if let Some(worst) = worst {
                         let _ = write!(
@@ -1478,70 +1677,6 @@ impl VeltUi {
                     }
                 }
             }
-
-            let (primary_raw, secondary_exe) = row.display_name();
-            let has_group_count = !is_pro && !item.is_group_child && row.child_count > 1;
-            let primary = if has_group_count {
-                format_text(
-                    &mut self.fmt_buf,
-                    format_args!("{primary_raw}  ({})", row.child_count),
-                )
-            } else {
-                primary_raw
-            };
-
-            let label_x = icon_r.x + icon_r.w + 8.0;
-            let label_w = (rr.x + 10.0 + name_w - label_x - 8.0 - badge_w).max(20.0);
-            let primary_style = if selected {
-                FontStyle::BodyMedium
-            } else if item.is_group_child {
-                FontStyle::Small
-            } else {
-                FontStyle::Body
-            };
-            let primary_color = if row.is_suspended {
-                t.text_3
-            } else if item.is_group_child {
-                t.text_2
-            } else {
-                t.text_1
-            };
-            let cell_layout = if row.semantic_tag.is_empty() && secondary_exe.is_none() {
-                NameCellLayout {
-                    primary_rect_w: label_w,
-                    tag_rect: None,
-                    tag_text_rect: None,
-                    secondary_rect: None,
-                }
-            } else {
-                let mut primary_measured =
-                    self.painter.measure_text_width(primary_raw, primary_style);
-                if has_group_count {
-                    self.label_buf.clear();
-                    let _ = write!(self.label_buf, "  ({})", row.child_count);
-                    primary_measured += self
-                        .painter
-                        .measure_text_width(&self.label_buf, primary_style);
-                }
-                let tag_measured = (!row.semantic_tag.is_empty()).then(|| {
-                    self.painter
-                        .measure_text_width(&row.semantic_tag, FontStyle::Small)
-                });
-                layout_name_cell_segments(
-                    label_x,
-                    label_w,
-                    primary_measured,
-                    tag_measured,
-                    secondary_exe.is_some(),
-                )
-            };
-            self.painter.draw_text(
-                primary,
-                Rect::new(label_x, rr.y, cell_layout.primary_rect_w, rr.h),
-                primary_style,
-                TextAlign::Left,
-                &primary_color,
-            );
             if let Some((pill_x, pill_w)) = cell_layout.tag_rect {
                 let pill_bg = if t.mode == ThemeMode::Dark {
                     D2D1_COLOR_F {
@@ -1595,58 +1730,60 @@ impl VeltUi {
                 vx += pid_w;
             }
             if self.show_col_status {
-                if let Some(status_txt) = row.status_label() {
+                if row.is_hung {
+                    self.painter.draw_text(
+                        "无响应",
+                        Rect::new(vx, rr.y, status_w, rr.h),
+                        FontStyle::Small,
+                        TextAlign::Center,
+                        &t.danger,
+                    );
+                } else if row.is_suspended {
+                    self.painter.draw_text(
+                        "已挂起",
+                        Rect::new(vx, rr.y, status_w, rr.h),
+                        FontStyle::Small,
+                        TextAlign::Center,
+                        &t.amber,
+                    );
+                } else if row.is_efficiency_mode {
+                    let pill_w = 50.0_f32.min((status_w - 8.0).max(24.0));
                     let pill_r = Rect::new(
-                        (vx + 6.0).round(),
-                        (rr.y + 8.0).round(),
-                        (status_w - 12.0).max(20.0),
+                        (vx + (status_w - pill_w) * 0.5).round(),
+                        (rr.y + (rr.h - 20.0) * 0.5).round(),
+                        pill_w,
                         20.0,
                     );
-                    let (bg, fg) = if row.is_hung {
-                        (
-                            D2D1_COLOR_F {
-                                r: 0.86,
-                                g: 0.15,
-                                b: 0.15,
-                                a: 0.12,
-                            },
-                            t.danger,
-                        )
-                    } else if row.is_efficiency_mode {
-                        (
-                            D2D1_COLOR_F {
-                                r: 0.09,
-                                g: 0.64,
-                                b: 0.29,
-                                a: 0.12,
-                            },
-                            if t.mode == ThemeMode::Dark {
-                                D2D1_COLOR_F {
-                                    r: 0.29,
-                                    g: 0.87,
-                                    b: 0.50,
-                                    a: 1.0,
-                                }
-                            } else {
-                                D2D1_COLOR_F {
-                                    r: 0.08,
-                                    g: 0.50,
-                                    b: 0.24,
-                                    a: 1.0,
-                                }
-                            },
-                        )
-                    } else {
-                        (t.subtle, t.text_2)
+                    let eco_bg = D2D1_COLOR_F {
+                        r: t.success.r,
+                        g: t.success.g,
+                        b: t.success.b,
+                        a: if t.mode == ThemeMode::Dark {
+                            0.14
+                        } else {
+                            0.10
+                        },
                     };
-                    widgets::draw_pill_badge(
-                        &self.painter,
-                        pill_r,
-                        status_txt,
-                        bg,
-                        fg,
-                        None,
+                    self.painter.fill_rounded_rect(pill_r, 5.0, &eco_bg);
+                    self.painter.draw_ui_glyph(
+                        UiGlyph::Leaf,
+                        Rect::new(pill_r.x + 6.0, pill_r.y + 4.5, 11.0, 11.0),
+                        t.success,
+                    );
+                    self.painter.draw_text(
+                        "效率",
+                        Rect::new(pill_r.x + 18.0, pill_r.y, pill_r.w - 20.0, pill_r.h),
                         FontStyle::Small,
+                        TextAlign::Left,
+                        &t.success,
+                    );
+                } else {
+                    self.painter.draw_text(
+                        "运行中",
+                        Rect::new(vx, rr.y, status_w, rr.h),
+                        FontStyle::Small,
+                        TextAlign::Center,
+                        &t.text_3,
                     );
                 }
                 vx += status_w;
@@ -1733,15 +1870,12 @@ impl VeltUi {
                 vx += net_w;
             }
             if self.show_col_threads {
-                let th_txt = format_text(
-                    &mut self.fmt_buf,
-                    format_args!("{}/{}", row.threads, row.handles),
-                );
+                let th_txt = format_text(&mut self.fmt_buf, format_args!("{}", row.threads));
                 self.painter.draw_text(
                     th_txt,
-                    Rect::new(vx, rr.y, thr_w, rr.h),
-                    FontStyle::SmallMono,
-                    TextAlign::Center,
+                    Rect::new(vx, rr.y, (thr_w - 10.0).max(16.0), rr.h),
+                    FontStyle::Mono,
+                    TextAlign::Right,
                     &t.text_3,
                 );
                 vx += thr_w;
@@ -2167,11 +2301,13 @@ impl VeltUi {
             return;
         };
 
-        let top_h = 108.0;
+        let top_h = 120.0;
         let px = r.x + 16.0;
         let pw = r.w - 32.0;
 
-        let icon_r = Rect::new(px, r.y + 15.0, 18.0, 18.0);
+        let icon_box = Rect::new(px, r.y + 13.0, 28.0, 28.0);
+        widgets::draw_card_frame(&self.painter, icon_box, 6.0, t.subtle, t.border);
+        let icon_r = Rect::new(icon_box.x + 5.0, icon_box.y + 5.0, 18.0, 18.0);
         self.draw_process_icon(&row.exe_path, icon_r);
 
         let arch = if row.arch.is_empty() {
@@ -2185,69 +2321,85 @@ impl VeltUi {
             &row.integrity
         };
 
+        let title_x = icon_box.x + icon_box.w + 10.0;
+        let title_w = (close_r.x - title_x - 8.0).max(60.0);
         self.painter.draw_text(
             &row.name,
-            Rect::new(
-                icon_r.x + 26.0,
-                r.y + 12.0,
-                (close_r.x - icon_r.x - 32.0).max(60.0),
-                24.0,
-            ),
-            FontStyle::Brand,
+            Rect::new(title_x, r.y + 10.0, title_w, 20.0),
+            FontStyle::BodyMedium,
             TextAlign::Left,
             &t.text_1,
         );
+        let subtitle = if !row.desc.is_empty() {
+            row.desc.as_ref()
+        } else if !row.window_title.is_empty() {
+            row.window_title.as_str()
+        } else {
+            arch
+        };
+        self.painter.draw_text(
+            subtitle,
+            Rect::new(title_x, r.y + 29.0, title_w, 16.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_3,
+        );
 
-        let trust_badge = self
+        let (trust_badge, trust_col) = self
             .selected_trust
             .as_ref()
             .filter(|(pid, _)| *pid == row.pid)
             .map(|(_, tr)| match &tr.status {
                 SignatureStatus::Verified => {
                     if tr.path_anomaly.is_some() {
-                        "路径异常"
+                        ("路径异常", t.amber)
                     } else {
-                        "已签名"
+                        ("已签名", t.success)
                     }
                 }
-                SignatureStatus::Unsigned => "未签名",
-                SignatureStatus::Invalid(_) => "签名无效",
-                SignatureStatus::Unknown => "未知",
+                SignatureStatus::Unsigned => ("未签名", t.text_3),
+                SignatureStatus::Invalid(_) => ("签名无效", t.danger),
+                SignatureStatus::Unknown => ("未知", t.text_3),
             })
-            .unwrap_or("校验中");
+            .unwrap_or(("校验中", t.text_3));
 
-        let badge2_r = Rect::new(px + pw - 38.0, r.y + 37.0, 38.0, 18.0);
-        let badge1_r = Rect::new(badge2_r.x - 40.0, r.y + 37.0, 36.0, 18.0);
-        self.draw_mini_badge(badge1_r, arch);
-        self.draw_mini_badge(badge2_r, integrity);
-
-        let sub_text = format_text(
+        let meta_prefix = format_text(
             &mut self.fmt_buf,
             format_args!(
-                "PID {} · PPID {} · {} · {}",
-                row.pid,
-                row.ppid,
-                if row.is_suspended {
-                    "已挂起"
-                } else if row.is_hung {
-                    "无响应"
-                } else {
-                    "运行中"
-                },
-                trust_badge
+                "PID {} · PPID {} · {} · 完整性 {} · ",
+                row.pid, row.ppid, arch, integrity
             ),
         );
+        let prefix_w = self
+            .painter
+            .measure_text_width(meta_prefix, FontStyle::SmallMono)
+            .min((pw - 48.0).max(40.0));
         self.painter.draw_text(
-            sub_text,
-            Rect::new(px, r.y + 38.0, (badge1_r.x - px - 6.0).max(80.0), 16.0),
+            meta_prefix,
+            Rect::new(px, r.y + 52.0, prefix_w + 4.0, 16.0),
             FontStyle::SmallMono,
             TextAlign::Left,
             &t.text_3,
         );
+        self.painter.draw_text(
+            trust_badge,
+            Rect::new(
+                px + prefix_w + 2.0,
+                r.y + 52.0,
+                (pw - prefix_w - 2.0).max(36.0),
+                16.0,
+            ),
+            FontStyle::Small,
+            TextAlign::Left,
+            &trust_col,
+        );
 
-        let q1 = Rect::new(px, r.y + 64.0, 62.0, 26.0);
-        let q2 = Rect::new(px + 68.0, r.y + 64.0, 74.0, 26.0);
-        let q3 = Rect::new(px + pw - 86.0, r.y + 64.0, 86.0, 26.0);
+        let is_watched = state.is_process_watched(&row.exe_path, &row.name);
+        let act_y = r.y + 78.0;
+        let q1 = Rect::new(px, act_y, 64.0, 28.0);
+        let q2 = Rect::new(px + 70.0, act_y, 76.0, 28.0);
+        let q_dir = Rect::new(px + 152.0, act_y, 30.0, 28.0);
+        let q3 = Rect::new(px + pw - 90.0, act_y, 90.0, 28.0);
         self.draw_outline_btn(
             q1,
             if row.is_suspended { "恢复" } else { "挂起" },
@@ -2255,7 +2407,23 @@ impl VeltUi {
             false,
             UiAction::ToggleSuspendSelected,
         );
-        self.draw_outline_btn(q2, "打开目录", false, false, UiAction::OpenSelectedLocation);
+        self.draw_outline_btn(
+            q2,
+            if is_watched { "追踪中" } else { "追踪" },
+            is_watched,
+            false,
+            UiAction::ToggleWatchProcessPid(row.pid),
+        );
+        widgets::draw_card_frame(&self.painter, q_dir, 6.0, t.surface, t.border_strong);
+        self.painter.draw_ui_glyph(
+            UiGlyph::Folder,
+            Rect::new(q_dir.x + 8.0, q_dir.y + 7.0, 14.0, 14.0),
+            t.text_2,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: q_dir,
+            action: UiAction::OpenSelectedLocation,
+        });
         self.draw_outline_btn(q3, "结束进程树", false, true, UiAction::EndTreeSelected);
 
         let tabs_y = (r.y + top_h).round() + 0.5;
@@ -2264,6 +2432,14 @@ impl VeltUi {
 
         let tabs_h = 34.0;
         let tab_w = (r.w - 24.0) / 3.0;
+        let mod_label = if self.selected_modules.is_empty() {
+            "模块"
+        } else {
+            format_text(
+                &mut self.fmt_buf,
+                format_args!("模块 ({})", self.selected_modules.len()),
+            )
+        };
         let drawer_tabs = [
             widgets::UnderlineTabItem {
                 label: "概览",
@@ -2271,7 +2447,7 @@ impl VeltUi {
                 active: state.drawer_tab == DrawerTab::Overview,
             },
             widgets::UnderlineTabItem {
-                label: "模块",
+                label: mod_label,
                 width: tab_w,
                 active: state.drawer_tab == DrawerTab::Modules,
             },
@@ -2369,7 +2545,7 @@ impl VeltUi {
         let key = velt_core::ProcessKey::new(row.pid, row.create_time);
         let leak_card_h = state.leak_detector.alerts_for(key).count() as f32 * 180.0;
         let cw = (r.w - 16.0).max(80.0);
-        let content_h = 466.0 + 204.0 + leak_card_h + core_rows as f32 * 30.0 + 16.0;
+        let content_h = 520.0 + 210.0 + leak_card_h + core_rows as f32 * 30.0 + 16.0;
         self.drawer_scroll.viewport = r;
         self.drawer_scroll.content_h = content_h;
         self.clamp_drawer_scroll(r.h, content_h);
@@ -2483,17 +2659,21 @@ impl VeltUi {
             format_text(&mut buf, format_args!("Session {}", row.session_id)),
             true,
         );
-        let ppid_r = Rect::new(r.x + c3_w * 2.0, y, c3_w, 34.0);
+        let energy_lbl = if row.is_efficiency_mode {
+            "效率"
+        } else if row.cpu_percent >= 12.0 || row.gpu_percent >= 15.0 {
+            "高"
+        } else if row.cpu_percent >= 2.0 || row.gpu_percent >= 2.0 {
+            "中"
+        } else {
+            "低"
+        };
         self.draw_kv(
-            ppid_r,
-            "父进程",
-            format_text(&mut buf, format_args!("PID {} ↗", row.ppid)),
-            true,
+            Rect::new(r.x + c3_w * 2.0, y, c3_w, 34.0),
+            "能耗评估",
+            energy_lbl,
+            false,
         );
-        self.hit_regions.push(HitRegion {
-            rect: ppid_r,
-            action: UiAction::JumpToPpid(row.ppid),
-        });
         y += 46.0;
         self.painter.draw_line(
             r.x,
@@ -2554,44 +2734,56 @@ impl VeltUi {
             .map(|(_, tr)| tr);
         self.draw_kv(
             Rect::new(r.x, y, c2_w, 34.0),
-            "启动时间 / 已运行",
+            "启动时间 · 运行时长",
             &self.process_time_text,
             true,
         );
-        let arch_str = if row.arch.is_empty() {
-            "—"
-        } else {
-            &row.arch
-        };
-        let trust_fmt = match trust_ref {
-            Some(tr) => match (&tr.status, tr.signer.as_deref()) {
-                (SignatureStatus::Verified, Some(signer)) => {
-                    format_text(&mut buf, format_args!("{arch_str} · 已签名 ({signer})"))
-                }
-                (SignatureStatus::Verified, None) => {
-                    format_text(&mut buf, format_args!("{arch_str} · 已签名 (可信)"))
-                }
-                (SignatureStatus::Unsigned, _) => {
-                    format_text(&mut buf, format_args!("{arch_str} · 未签名"))
-                }
-                (SignatureStatus::Invalid(_), Some(signer)) => {
-                    format_text(&mut buf, format_args!("{arch_str} · 签名异常 ({signer})"))
-                }
-                (SignatureStatus::Invalid(_), None) => {
-                    format_text(&mut buf, format_args!("{arch_str} · 签名异常"))
-                }
-                (SignatureStatus::Unknown, _) => {
-                    format_text(&mut buf, format_args!("{arch_str} · 未知"))
-                }
-            },
-            None => format_text(&mut buf, format_args!("{arch_str} · 检测中...")),
-        };
-        self.draw_kv(
-            Rect::new(r.x + c2_w, y, c2_w, 34.0),
-            "架构 / 数字签名",
-            trust_fmt,
-            false,
+        let pub_r = Rect::new(r.x + c2_w, y, c2_w, 34.0);
+        self.painter.draw_text(
+            "发布者与签名",
+            Rect::new(pub_r.x, pub_r.y, pub_r.w, 14.0),
+            FontStyle::Small,
+            TextAlign::Left,
+            &t.text_3,
         );
+        let (pub_verified, pub_text) = match trust_ref {
+            Some(tr) => match (&tr.status, tr.signer.as_deref()) {
+                (SignatureStatus::Verified, Some(signer)) => (true, signer),
+                (SignatureStatus::Verified, None) => (true, "已签名 (可信)"),
+                (SignatureStatus::Unsigned, _) => (false, "未签名"),
+                (SignatureStatus::Invalid(_), Some(signer)) => (false, signer),
+                (SignatureStatus::Invalid(_), None) => (false, "签名无效"),
+                (SignatureStatus::Unknown, _) => (false, "未知"),
+            },
+            None => (false, "校验中…"),
+        };
+        if pub_verified {
+            self.painter.draw_ui_glyph(
+                UiGlyph::ShieldCheck,
+                Rect::new(pub_r.x, pub_r.y + 18.0, 13.0, 13.0),
+                t.success,
+            );
+            self.painter.draw_text(
+                pub_text,
+                Rect::new(
+                    pub_r.x + 17.0,
+                    pub_r.y + 16.0,
+                    (pub_r.w - 20.0).max(20.0),
+                    18.0,
+                ),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_1,
+            );
+        } else {
+            self.painter.draw_text(
+                pub_text,
+                Rect::new(pub_r.x, pub_r.y + 16.0, (pub_r.w - 4.0).max(20.0), 18.0),
+                FontStyle::Small,
+                TextAlign::Left,
+                &t.text_2,
+            );
+        }
         self.fmt_buf = buf;
         y += 46.0;
         self.painter.draw_line(
@@ -2605,66 +2797,85 @@ impl VeltUi {
         y += 14.0;
 
         self.painter.draw_text(
-            "命令行",
-            Rect::new(r.x, y, 100.0, 16.0),
+            "可执行文件路径",
+            Rect::new(r.x, y, 120.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
         );
-        let open_r = Rect::new(r.x + cw - 94.0, y, 52.0, 16.0);
-        let copy_r = Rect::new(r.x + cw - 34.0, y, 34.0, 16.0);
-        self.painter.draw_text(
-            "打开目录",
-            open_r,
-            FontStyle::Small,
-            TextAlign::Right,
-            &t.text_2,
+        let copy_r = Rect::new(r.x + cw - 48.0, y, 48.0, 16.0);
+        self.painter.draw_ui_glyph(
+            UiGlyph::Copy,
+            Rect::new(copy_r.x, copy_r.y + 2.0, 12.0, 12.0),
+            t.text_2,
         );
         self.painter.draw_text(
             "复制",
-            copy_r,
+            Rect::new(copy_r.x + 14.0, copy_r.y, 34.0, 16.0),
             FontStyle::Small,
-            TextAlign::Right,
+            TextAlign::Left,
             &t.text_2,
         );
-        self.hit_regions.push(HitRegion {
-            rect: open_r,
-            action: UiAction::OpenSelectedLocation,
-        });
         self.hit_regions.push(HitRegion {
             rect: copy_r,
             action: UiAction::CopyCommandLine,
         });
         y += 22.0;
 
-        let cmd_r = Rect::new(r.x, y, cw, 56.0);
-        self.painter.fill_rounded_rect(cmd_r, 7.0, &t.subtle);
-        let cmd_text = self
-            .selected_detail
-            .as_ref()
-            .filter(|d| d.pid == row.pid)
-            .map(|d| {
-                if !d.command_line.is_empty() {
-                    d.command_line.as_str()
-                } else if !d.exe_path.is_empty() {
-                    d.exe_path.as_str()
-                } else {
-                    "—"
-                }
-            })
-            .unwrap_or(if row.exe_path.is_empty() {
-                "—"
-            } else {
-                &row.exe_path
-            });
+        let cmd_r = Rect::new(r.x, y, cw, 52.0);
+        widgets::draw_card_frame(&self.painter, cmd_r, 7.0, t.subtle, t.border);
+        let exe_text = if !row.exe_path.is_empty() {
+            row.exe_path.as_ref()
+        } else {
+            self.selected_detail
+                .as_ref()
+                .filter(|d| d.pid == row.pid)
+                .map(|d| {
+                    if !d.exe_path.is_empty() {
+                        d.exe_path.as_str()
+                    } else if !d.command_line.is_empty() {
+                        d.command_line.as_str()
+                    } else {
+                        "—"
+                    }
+                })
+                .unwrap_or("—")
+        };
         self.painter.draw_text(
-            cmd_text,
+            exe_text,
             Rect::new(cmd_r.x + 8.0, cmd_r.y + 6.0, cmd_r.w - 16.0, cmd_r.h - 12.0),
             FontStyle::SmallMonoWrap,
             TextAlign::Left,
             &t.text_2,
         );
-        y += 64.0;
+        y += 62.0;
+
+        let quick_w = ((cw - 12.0) / 3.0).max(60.0);
+        let eco_r = Rect::new(r.x, y, quick_w, 26.0);
+        let trim_r = Rect::new(r.x + quick_w + 6.0, y, quick_w, 26.0);
+        let wait_r = Rect::new(r.x + (quick_w + 6.0) * 2.0, y, quick_w, 26.0);
+        self.draw_outline_btn(
+            eco_r,
+            "效率模式",
+            row.is_efficiency_mode,
+            false,
+            UiAction::SetEfficiencyModePid(row.pid, row.create_time, !row.is_efficiency_mode),
+        );
+        self.draw_outline_btn(
+            trim_r,
+            "修剪内存",
+            false,
+            false,
+            UiAction::EmptyWorkingSetPid(row.pid, row.create_time),
+        );
+        self.draw_outline_btn(
+            wait_r,
+            "等待链",
+            false,
+            false,
+            UiAction::AnalyzeWaitChain(velt_core::ProcessKey::new(row.pid, row.create_time)),
+        );
+        y += 34.0;
 
         let hash_btn_w = ((cw - 8.0) * 0.5).max(88.0);
         let sha_r = Rect::new(r.x, y, hash_btn_w, 24.0);
@@ -2683,21 +2894,7 @@ impl VeltUi {
             false,
             UiAction::LookupProcessFileHashPid(row.pid),
         );
-        y += 30.0;
-        let is_watched = state.is_process_watched(&row.exe_path, &row.name);
-        let watch_r = Rect::new(r.x, y, cw, 24.0);
-        self.draw_outline_btn(
-            watch_r,
-            if is_watched {
-                "停止观察进程"
-            } else {
-                "观察进程（跨次运行记录）"
-            },
-            is_watched,
-            false,
-            UiAction::ToggleWatchProcessPid(row.pid),
-        );
-        y += 36.0;
+        y += 34.0;
 
         let cur_prio = self
             .selected_detail
@@ -2714,7 +2911,7 @@ impl VeltUi {
             None => "—",
         };
         self.painter.draw_text(
-            "进程优先级",
+            "CPU 调度优先级",
             Rect::new(r.x, y, 120.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
@@ -2935,8 +3132,8 @@ impl VeltUi {
         y += 38.0;
 
         self.painter.draw_text(
-            "核心亲和性",
-            Rect::new(r.x, y, 100.0, 16.0),
+            "处理器相关性 (Affinity)",
+            Rect::new(r.x, y, 160.0, 16.0),
             FontStyle::Small,
             TextAlign::Left,
             &t.text_3,
