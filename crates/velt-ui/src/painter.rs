@@ -933,6 +933,7 @@ impl Painter {
         }
     }
 
+    #[inline(never)]
     pub fn draw_chevron(&self, rect: Rect, expanded: bool, color: &D2D1_COLOR_F) {
         if let Some((target, brush)) = self.set_color(color) {
             self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -972,6 +973,7 @@ impl Painter {
         }
     }
 
+    #[inline(never)]
     pub fn draw_sparkline(
         &self,
         rect: Rect,
@@ -1005,6 +1007,7 @@ impl Painter {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     pub fn draw_ring_progress(
         &self,
         cx: f32,
@@ -1048,6 +1051,7 @@ impl Painter {
         draw_arc(active_segs.min(SEGS), fill);
     }
 
+    #[inline(never)]
     pub fn draw_dashed_rect(
         &self,
         rect: Rect,
@@ -1076,6 +1080,7 @@ impl Painter {
         }
     }
 
+    #[inline(never)]
     pub fn push_clip(&self, rect: Rect) -> ClipGuard {
         let target = if let Some(target) = &self.target {
             self.clip_depth.set(self.clip_depth.get() + 1);
@@ -1112,6 +1117,7 @@ impl Painter {
         }
     }
 
+    #[inline(never)]
     pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, width: f32, color: &D2D1_COLOR_F) {
         if let Some(canvas) = self.vector_canvas() {
             canvas.stroke_circle(cx, cy, r, width, color);
@@ -1129,10 +1135,12 @@ impl Painter {
         })
     }
 
+    #[inline(never)]
     pub fn draw_sidebar_icon(&self, icon: SidebarIcon, rect: Rect, color: D2D1_COLOR_F) {
         self.draw_vector_icon(VectorIcon::Sidebar(icon), rect, [color; 3]);
     }
 
+    #[inline(never)]
     pub fn draw_ui_glyph(&self, glyph: UiGlyph, rect: Rect, color: D2D1_COLOR_F) {
         self.draw_vector_icon(VectorIcon::Glyph(glyph), rect, [color; 3]);
     }
@@ -1293,6 +1301,7 @@ impl Painter {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn draw_fitted_text(&self, text: &str, rect: Rect, color: D2D1_COLOR_F) {
         let width = (self.measure_text_width(text, FontStyle::SmallMono) + 2.0).max(1.0);
         let height = 18.0;
@@ -1340,7 +1349,6 @@ impl Painter {
     }
 
     /// Draws a dashed curve overlay without gridlines or area fill.
-    #[inline(never)]
     pub fn draw_dashed_line_chart(
         &self,
         slot: usize,
@@ -1350,73 +1358,28 @@ impl Painter {
         max_val: f32,
         color: D2D1_COLOR_F,
     ) {
-        if values.len() < 2 || max_val <= 0.0 || rect.w <= 1.0 || rect.h <= 1.0 {
-            return;
-        }
-        let Some(target) = self.target.as_ref() else {
-            return;
+        let transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
         };
-        let Some(brush) = self.brush.as_ref() else {
-            return;
-        };
-
-        let pad_y = (rect.h * 0.1).min(10.0);
-        let usable_h = (rect.h - pad_y * 2.0).max(1.0);
-        let slots = (values.len() - 1).max(1) as f32;
-        let step_x = rect.w / slots;
-        let point_at = |idx: usize, val: f32| -> Vector2 {
-            let norm = (val / max_val).clamp(0.0, 1.0);
-            Vector2 {
-                X: rect.x + idx as f32 * step_x,
-                Y: rect.y + rect.h - pad_y - norm * usable_h,
-            }
-        };
-
-        let key = (
+        self.draw_chart_inner(
+            slot,
             revision,
-            [
-                rect.x.to_bits(),
-                rect.y.to_bits(),
-                rect.w.to_bits(),
-                rect.h.to_bits(),
-                max_val.to_bits(),
-            ],
+            rect,
+            (values, &[]),
+            max_val,
+            ChartColors {
+                stroke: color,
+                fill: transparent,
+                grid: transparent,
+            },
+            true,
         );
-        let mut charts = self.charts.borrow_mut();
-        if slot >= charts.len() {
-            charts.resize_with(slot + 1, || None);
-        }
-        let cached = &mut charts[slot];
-        if cached.as_ref().is_none_or(|chart| chart.key != key) {
-            // SAFETY: factory owns both paths; sinks close before rendering.
-            let geometry = unsafe {
-                (|| -> windows_core::Result<ChartGeometry> {
-                    let area = self.factory.CreatePathGeometry()?;
-                    let line = self.factory.CreatePathGeometry()?;
-                    let sink = line.Open()?;
-                    sink.BeginFigure(point_at(0, values[0]), D2D1_FIGURE_BEGIN_HOLLOW);
-                    for (idx, &v) in values.iter().enumerate().skip(1) {
-                        sink.AddLine(point_at(idx, v));
-                    }
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    sink.Close()?;
-                    Ok(ChartGeometry { key, area, line })
-                })()
-            };
-            *cached = geometry.ok();
-        }
-        if let Some(chart) = cached {
-            self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            // SAFETY: path is closed; target, brush, and dashed_style belong to this painter.
-            unsafe {
-                brush.SetColor(&color);
-                target.DrawGeometry(&chart.line, brush, 1.4, self.dashed_style.as_ref());
-            }
-        }
     }
 
     /// Explicit normalized X positions share the same revision contract as sample values.
-    #[inline(never)]
     pub(crate) fn draw_area_chart_x(
         &self,
         slot: usize,
@@ -1426,9 +1389,25 @@ impl Painter {
         max_val: f32,
         colors: ChartColors,
     ) {
+        self.draw_chart_inner(slot, revision, rect, series, max_val, colors, false);
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_chart_inner(
+        &self,
+        slot: usize,
+        revision: u64,
+        rect: Rect,
+        series: (&[f32], &[f32]),
+        max_val: f32,
+        colors: ChartColors,
+        dashed_only: bool,
+    ) {
         let (values, x_positions) = series;
         let ChartColors { stroke, fill, grid } = colors;
-        if grid.a > 0.0
+        if !dashed_only
+            && grid.a > 0.0
             && let (Some(target), Some(brush)) = (self.target.as_ref(), self.brush.as_ref())
         {
             self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1516,24 +1495,26 @@ impl Painter {
             let geometry = unsafe {
                 (|| -> windows_core::Result<ChartGeometry> {
                     let area = self.factory.CreatePathGeometry()?;
-                    let sink = area.Open()?;
                     let first = point_at(0, values[0]);
-                    sink.BeginFigure(
-                        Vector2 {
-                            X: first.X,
+                    if !dashed_only {
+                        let sink = area.Open()?;
+                        sink.BeginFigure(
+                            Vector2 {
+                                X: first.X,
+                                Y: rect.y + rect.h,
+                            },
+                            D2D1_FIGURE_BEGIN_FILLED,
+                        );
+                        for (idx, &v) in values.iter().enumerate() {
+                            sink.AddLine(point_at(idx, v));
+                        }
+                        sink.AddLine(Vector2 {
+                            X: point_at(values.len() - 1, 0.0).X,
                             Y: rect.y + rect.h,
-                        },
-                        D2D1_FIGURE_BEGIN_FILLED,
-                    );
-                    for (idx, &v) in values.iter().enumerate() {
-                        sink.AddLine(point_at(idx, v));
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        sink.Close()?;
                     }
-                    sink.AddLine(Vector2 {
-                        X: point_at(values.len() - 1, 0.0).X,
-                        Y: rect.y + rect.h,
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    sink.Close()?;
                     let line = self.factory.CreatePathGeometry()?;
                     let sink = line.Open()?;
                     sink.BeginFigure(first, D2D1_FIGURE_BEGIN_HOLLOW);
@@ -1551,12 +1532,16 @@ impl Painter {
             self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             // SAFETY: paths are closed and target/brush belong to this painter.
             unsafe {
-                if fill.a > 0.0 {
+                if !dashed_only && fill.a > 0.0 {
                     brush.SetColor(&fill);
                     target.FillGeometry(&chart.area, brush, None);
                 }
                 brush.SetColor(&stroke);
-                target.DrawGeometry(&chart.line, brush, 1.6, None);
+                if dashed_only {
+                    target.DrawGeometry(&chart.line, brush, 1.4, self.dashed_style.as_ref());
+                } else {
+                    target.DrawGeometry(&chart.line, brush, 1.6, None);
+                }
             }
         }
     }
@@ -1612,6 +1597,7 @@ impl Painter {
         Ok(layout)
     }
 
+    #[inline(never)]
     pub fn measure_text_width(&self, text: &str, style: FontStyle) -> f32 {
         if text.is_empty() {
             return 0.0;
@@ -1681,6 +1667,7 @@ impl Painter {
         text.len()
     }
 
+    #[inline(never)]
     pub fn draw_icon(
         &mut self,
         cache_key: &str,
@@ -1881,297 +1868,271 @@ impl VectorCanvas<'_> {
         }
     }
 
-    fn draw_sidebar_icon(&self, icon: SidebarIcon, rect: Rect, color: D2D1_COLOR_F) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_arc(
+        &self,
+        ox: f32,
+        oy: f32,
+        s: f32,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        start: f32,
+        end: f32,
+        steps: usize,
+        stroke: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        let mut pts = [(0.0_f32, 0.0_f32); 17];
+        let count = (steps + 1).min(pts.len());
+        let denom = (count - 1).max(1) as f32;
+        for (i, pt) in pts.iter_mut().take(count).enumerate() {
+            let a = start + (end - start) * (i as f32 / denom);
+            let (sa, ca) = a.sin_cos();
+            *pt = (ox + (cx + ca * r) * s, oy + (cy + sa * r) * s);
+        }
+        self.draw_round_polyline(&pts[..count], stroke, color);
+    }
+
+    /// Compact bytecode interpreter for 16x16 vector icons (coords in tenths, radii in twentieths).
+    #[inline(never)]
+    fn draw_icon_ops(&self, rect: Rect, color: D2D1_COLOR_F, stroke_cfg: (f32, f32), ops: &[u8]) {
+        const OP_LINE: u8 = 1;
+        const OP_POLY: u8 = 2;
+        const OP_RRECT: u8 = 3;
+        const OP_SCIRCLE: u8 = 4;
+        const OP_FCIRCLE: u8 = 5;
+
         let side = rect.w.min(rect.h).max(1.0);
         let s = side / 16.0;
         let ox = rect.x + (rect.w - side) * 0.5;
         let oy = rect.y + (rect.h - side) * 0.5;
-        let px = |x: f32| ox + x * s;
-        let py = |y: f32| oy + y * s;
-        let stroke = (1.4 * s).max(1.1);
+        let stroke = (stroke_cfg.0 * s).max(stroke_cfg.1);
+        let px = |v: u8| ox + (v as f32 * 0.1) * s;
+        let py = |v: u8| oy + (v as f32 * 0.1) * s;
+        let sw = |pct: u8| stroke * (pct as f32 * 0.01);
 
-        match icon {
-            SidebarIcon::Processes => {
-                for (rx, ry) in [(2.2, 2.2), (8.8, 2.2), (2.2, 8.8), (8.8, 8.8)] {
+        let mut i = 0;
+        let mut pts = [(0.0_f32, 0.0_f32); 16];
+        while i < ops.len() {
+            match ops[i] {
+                OP_LINE => {
+                    self.draw_round_line(
+                        px(ops[i + 2]),
+                        py(ops[i + 3]),
+                        px(ops[i + 4]),
+                        py(ops[i + 5]),
+                        sw(ops[i + 1]),
+                        color,
+                    );
+                    i += 6;
+                }
+                OP_POLY => {
+                    let w = sw(ops[i + 1]);
+                    let n = (ops[i + 2] as usize).min(pts.len());
+                    for (k, pt) in pts.iter_mut().take(n).enumerate() {
+                        *pt = (px(ops[i + 3 + k * 2]), py(ops[i + 4 + k * 2]));
+                    }
+                    self.draw_round_polyline(&pts[..n], w, color);
+                    i += 3 + n * 2;
+                }
+                OP_RRECT => {
                     self.stroke_rounded_rect(
-                        Rect::new(px(rx), py(ry), 5.0 * s, 5.0 * s),
-                        1.2 * s,
-                        stroke,
+                        Rect::new(
+                            px(ops[i + 2]),
+                            py(ops[i + 3]),
+                            (ops[i + 4] as f32 * 0.1) * s,
+                            (ops[i + 5] as f32 * 0.1) * s,
+                        ),
+                        (ops[i + 6] as f32 * 0.1) * s,
+                        sw(ops[i + 1]),
                         &color,
                     );
+                    i += 7;
                 }
+                OP_SCIRCLE => {
+                    self.stroke_circle(
+                        px(ops[i + 2]),
+                        py(ops[i + 3]),
+                        (ops[i + 4] as f32 * 0.05) * s,
+                        sw(ops[i + 1]),
+                        &color,
+                    );
+                    i += 5;
+                }
+                OP_FCIRCLE => {
+                    self.fill_circle(
+                        px(ops[i + 1]),
+                        py(ops[i + 2]),
+                        (ops[i + 3] as f32 * 0.05) * s,
+                        &color,
+                    );
+                    i += 4;
+                }
+                _ => break,
             }
-            SidebarIcon::Performance => {
-                let pulse = [
-                    (px(1.5), py(8.5)),
-                    (px(4.3), py(8.5)),
-                    (px(6.2), py(3.0)),
-                    (px(9.2), py(13.0)),
-                    (px(11.3), py(8.5)),
-                    (px(14.5), py(8.5)),
-                ];
-                self.draw_round_polyline(&pulse, stroke, color);
-            }
+        }
+    }
+
+    fn draw_sidebar_icon(&self, icon: SidebarIcon, rect: Rect, color: D2D1_COLOR_F) {
+        const L: u8 = 1;
+        const P: u8 = 2;
+        const R: u8 = 3;
+        const C: u8 = 4;
+        const F: u8 = 5;
+
+        const OPS_PROCESSES: &[u8] = &[
+            R, 100, 22, 22, 50, 50, 12, R, 100, 88, 22, 50, 50, 12, R, 100, 22, 88, 50, 50, 12, R,
+            100, 88, 88, 50, 50, 12,
+        ];
+        const OPS_PERFORMANCE: &[u8] =
+            &[P, 100, 6, 15, 85, 43, 85, 62, 30, 92, 130, 113, 85, 145, 85];
+        const OPS_STARTUP: &[u8] = &[L, 100, 80, 20, 80, 76];
+        const OPS_USERS: &[u8] = &[
+            C, 100, 62, 52, 46, P, 100, 6, 18, 134, 24, 110, 42, 99, 82, 99, 100, 110, 106, 134, P,
+            100, 6, 104, 34, 117, 36, 125, 46, 125, 59, 117, 69, 104, 72, P, 100, 3, 115, 99, 132,
+            108, 142, 134,
+        ];
+        const OPS_SERVICES: &[u8] = &[
+            R, 100, 24, 24, 46, 46, 11, R, 100, 24, 90, 46, 46, 11, R, 100, 90, 90, 46, 46, 11, R,
+            100, 95, 19, 46, 46, 11,
+        ];
+        const OPS_HUNTER: &[u8] = &[
+            C, 100, 80, 80, 112, C, 90, 80, 80, 62, F, 80, 80, 23, L, 100, 80, 80, 121, 39,
+        ];
+        const OPS_MEMORY_CLEANER: &[u8] = &[
+            R, 100, 36, 36, 88, 88, 15, R, 85, 62, 62, 36, 36, 7, L, 90, 60, 14, 60, 34, L, 90, 60,
+            126, 60, 146, L, 90, 14, 60, 34, 60, L, 90, 126, 60, 146, 60, L, 90, 100, 14, 100, 34,
+            L, 90, 100, 126, 100, 146, L, 90, 14, 100, 34, 100, L, 90, 126, 100, 146, 100,
+        ];
+        const OPS_SETTINGS: &[u8] = &[C, 100, 80, 80, 80, C, 100, 80, 80, 36];
+
+        let ops = match icon {
+            SidebarIcon::Processes => OPS_PROCESSES,
+            SidebarIcon::Performance => OPS_PERFORMANCE,
+            SidebarIcon::Startup => OPS_STARTUP,
+            SidebarIcon::Users => OPS_USERS,
+            SidebarIcon::Services => OPS_SERVICES,
+            SidebarIcon::Hunter => OPS_HUNTER,
+            SidebarIcon::MemoryCleaner => OPS_MEMORY_CLEANER,
+            SidebarIcon::Settings => OPS_SETTINGS,
+        };
+        self.draw_icon_ops(rect, color, (1.4, 1.1), ops);
+
+        let side = rect.w.min(rect.h).max(1.0);
+        let s = side / 16.0;
+        let ox = rect.x + (rect.w - side) * 0.5;
+        let oy = rect.y + (rect.h - side) * 0.5;
+        let stroke = (1.4 * s).max(1.1);
+        match icon {
             SidebarIcon::Startup => {
-                self.draw_round_line(px(8.0), py(2.0), px(8.0), py(7.6), stroke, color);
-                // Open power circle arc from ~-52 deg to ~232 deg (gap at top).
-                let mut pts = [(0.0_f32, 0.0_f32); 17];
-                let start = -std::f32::consts::FRAC_PI_2 + 0.62;
-                let end = std::f32::consts::TAU - std::f32::consts::FRAC_PI_2 - 0.62;
-                for (i, pt) in pts.iter_mut().enumerate() {
-                    let a = start + (end - start) * (i as f32 / 16.0);
-                    let (sa, ca) = a.sin_cos();
-                    *pt = (px(8.0 + ca * 5.2), py(8.6 + sa * 5.2));
-                }
-                self.draw_round_polyline(&pts, stroke, color);
-            }
-            SidebarIcon::Users => {
-                // Primary user (left-center)
-                self.stroke_circle(px(6.2), py(5.2), 2.3 * s, stroke, &color);
-                let front = [
-                    (px(1.8), py(13.4)),
-                    (px(2.4), py(11.0)),
-                    (px(4.2), py(9.9)),
-                    (px(8.2), py(9.9)),
-                    (px(10.0), py(11.0)),
-                    (px(10.6), py(13.4)),
-                ];
-                self.draw_round_polyline(&front, stroke, color);
-                // Secondary user (right)
-                let back_head = [
-                    (px(10.4), py(3.4)),
-                    (px(11.7), py(3.6)),
-                    (px(12.5), py(4.6)),
-                    (px(12.5), py(5.9)),
-                    (px(11.7), py(6.9)),
-                    (px(10.4), py(7.2)),
-                ];
-                self.draw_round_polyline(&back_head, stroke, color);
-                let back_shoulder = [
-                    (px(11.5), py(9.9)),
-                    (px(13.2), py(10.8)),
-                    (px(14.2), py(13.4)),
-                ];
-                self.draw_round_polyline(&back_shoulder, stroke, color);
-            }
-            SidebarIcon::Services => {
-                self.stroke_rounded_rect(
-                    Rect::new(px(2.4), py(2.4), 4.6 * s, 4.6 * s),
-                    1.1 * s,
+                self.draw_arc(
+                    ox,
+                    oy,
+                    s,
+                    8.0,
+                    8.6,
+                    5.2,
+                    -std::f32::consts::FRAC_PI_2 + 0.62,
+                    std::f32::consts::TAU - std::f32::consts::FRAC_PI_2 - 0.62,
+                    16,
                     stroke,
-                    &color,
+                    color,
                 );
-                self.stroke_rounded_rect(
-                    Rect::new(px(2.4), py(9.0), 4.6 * s, 4.6 * s),
-                    1.1 * s,
-                    stroke,
-                    &color,
-                );
-                self.stroke_rounded_rect(
-                    Rect::new(px(9.0), py(9.0), 4.6 * s, 4.6 * s),
-                    1.1 * s,
-                    stroke,
-                    &color,
-                );
-                self.stroke_rounded_rect(
-                    Rect::new(px(9.5), py(1.9), 4.6 * s, 4.6 * s),
-                    1.1 * s,
-                    stroke,
-                    &color,
-                );
-            }
-            SidebarIcon::Hunter => {
-                self.stroke_circle(px(8.0), py(8.0), 5.6 * s, stroke, &color);
-                self.stroke_circle(px(8.0), py(8.0), 3.1 * s, stroke * 0.9, &color);
-                self.fill_circle(px(8.0), py(8.0), 1.15 * s, &color);
-                self.draw_round_line(px(8.0), py(8.0), px(12.1), py(3.9), stroke, color);
-            }
-            SidebarIcon::MemoryCleaner => {
-                self.stroke_rounded_rect(
-                    Rect::new(px(3.6), py(3.6), 8.8 * s, 8.8 * s),
-                    1.5 * s,
-                    stroke,
-                    &color,
-                );
-                self.stroke_rounded_rect(
-                    Rect::new(px(6.2), py(6.2), 3.6 * s, 3.6 * s),
-                    0.7 * s,
-                    stroke * 0.85,
-                    &color,
-                );
-                for pos in [6.0, 10.0] {
-                    self.draw_round_line(px(pos), py(1.4), px(pos), py(3.4), stroke * 0.9, color);
-                    self.draw_round_line(px(pos), py(12.6), px(pos), py(14.6), stroke * 0.9, color);
-                    self.draw_round_line(px(1.4), py(pos), px(3.4), py(pos), stroke * 0.9, color);
-                    self.draw_round_line(px(12.6), py(pos), px(14.6), py(pos), stroke * 0.9, color);
-                }
             }
             SidebarIcon::Settings => {
-                self.stroke_circle(px(8.0), py(8.0), 4.0 * s, stroke, &color);
-                self.stroke_circle(px(8.0), py(8.0), 1.8 * s, stroke, &color);
                 for i in 0..8 {
                     let angle = i as f32 * std::f32::consts::FRAC_PI_4;
                     let (sin_a, cos_a) = angle.sin_cos();
                     self.draw_round_line(
-                        px(8.0 + cos_a * 4.2),
-                        py(8.0 + sin_a * 4.2),
-                        px(8.0 + cos_a * 6.0),
-                        py(8.0 + sin_a * 6.0),
+                        ox + (8.0 + cos_a * 4.2) * s,
+                        oy + (8.0 + sin_a * 4.2) * s,
+                        ox + (8.0 + cos_a * 6.0) * s,
+                        oy + (8.0 + sin_a * 6.0) * s,
                         stroke * 1.15,
                         color,
                     );
                 }
             }
+            _ => {}
         }
     }
 
     fn draw_ui_glyph(&self, glyph: UiGlyph, rect: Rect, color: D2D1_COLOR_F) {
-        let side = rect.w.min(rect.h).max(1.0);
-        let s = side / 16.0;
-        let ox = rect.x + (rect.w - side) * 0.5;
-        let oy = rect.y + (rect.h - side) * 0.5;
-        let px = |x: f32| ox + x * s;
-        let py = |y: f32| oy + y * s;
-        let stroke = (1.35 * s).max(1.05);
+        const L: u8 = 1;
+        const P: u8 = 2;
+        const R: u8 = 3;
+        const C: u8 = 4;
+        const F: u8 = 5;
 
-        match glyph {
-            UiGlyph::Eye => {
-                let top = [
-                    (px(1.6), py(8.0)),
-                    (px(4.2), py(4.8)),
-                    (px(8.0), py(3.8)),
-                    (px(11.8), py(4.8)),
-                    (px(14.4), py(8.0)),
-                ];
-                let bot = [
-                    (px(1.6), py(8.0)),
-                    (px(4.2), py(11.2)),
-                    (px(8.0), py(12.2)),
-                    (px(11.8), py(11.2)),
-                    (px(14.4), py(8.0)),
-                ];
-                self.draw_round_polyline(&top, stroke, color);
-                self.draw_round_polyline(&bot, stroke, color);
-                self.stroke_circle(px(8.0), py(8.0), 2.1 * s, stroke, &color);
-            }
-            UiGlyph::Warning => {
-                let tri = [
-                    (px(8.0), py(2.2)),
-                    (px(14.2), py(13.2)),
-                    (px(1.8), py(13.2)),
-                    (px(8.0), py(2.2)),
-                ];
-                self.draw_round_polyline(&tri, stroke, color);
-                self.draw_round_line(px(8.0), py(6.2), px(8.0), py(9.6), stroke, color);
-                self.fill_circle(px(8.0), py(11.5), 0.85 * s, &color);
-            }
-            UiGlyph::Leaf => {
-                let outline = [
-                    (px(3.0), py(13.0)),
-                    (px(3.6), py(7.6)),
-                    (px(6.8), py(4.2)),
-                    (px(13.2), py(2.8)),
-                    (px(12.0), py(9.2)),
-                    (px(8.6), py(12.2)),
-                    (px(3.0), py(13.0)),
-                ];
-                self.draw_round_polyline(&outline, stroke, color);
-                self.draw_round_line(px(3.0), py(13.0), px(9.6), py(6.4), stroke * 0.9, color);
-            }
-            UiGlyph::ShieldCheck => {
-                let shield = [
-                    (px(8.0), py(1.8)),
-                    (px(13.2), py(4.0)),
-                    (px(12.6), py(9.4)),
-                    (px(8.0), py(14.0)),
-                    (px(3.4), py(9.4)),
-                    (px(2.8), py(4.0)),
-                    (px(8.0), py(1.8)),
-                ];
-                self.draw_round_polyline(&shield, stroke, color);
-                let check = [(px(5.4), py(8.0)), (px(7.3), py(9.9)), (px(10.8), py(6.0))];
-                self.draw_round_polyline(&check, stroke, color);
-            }
-            UiGlyph::Stop => {
-                self.stroke_rounded_rect(
-                    Rect::new(px(3.2), py(3.2), 9.6 * s, 9.6 * s),
-                    1.6 * s,
-                    stroke,
-                    &color,
-                );
-            }
-            UiGlyph::Play => {
-                let tri = [
-                    (px(4.5), py(3.0)),
-                    (px(12.8), py(8.0)),
-                    (px(4.5), py(13.0)),
-                    (px(4.5), py(3.0)),
-                ];
-                self.draw_round_polyline(&tri, stroke, color);
-            }
-            UiGlyph::Restart => {
-                let mut pts = [(0.0_f32, 0.0_f32); 13];
-                let start = -0.35_f32;
-                let end = std::f32::consts::TAU - 1.15;
-                for (i, pt) in pts.iter_mut().enumerate() {
-                    let a = start + (end - start) * (i as f32 / 12.0);
-                    let (sa, ca) = a.sin_cos();
-                    *pt = (px(8.0 + ca * 4.8), py(8.0 + sa * 4.8));
-                }
-                self.draw_round_polyline(&pts, stroke, color);
-                let arrow = [(px(10.4), py(2.4)), (px(12.8), py(4.8)), (px(9.6), py(5.8))];
-                self.draw_round_polyline(&arrow, stroke, color);
-            }
-            UiGlyph::Folder => {
-                let path = [
-                    (px(2.0), py(4.2)),
-                    (px(6.2), py(4.2)),
-                    (px(7.6), py(5.8)),
-                    (px(14.0), py(5.8)),
-                    (px(14.0), py(12.6)),
-                    (px(2.0), py(12.6)),
-                    (px(2.0), py(4.2)),
-                ];
-                self.draw_round_polyline(&path, stroke, color);
-            }
-            UiGlyph::Pause => {
-                self.stroke_rounded_rect(
-                    Rect::new(px(4.0), py(3.0), 2.8 * s, 10.0 * s),
-                    0.8 * s,
-                    stroke,
-                    &color,
-                );
-                self.stroke_rounded_rect(
-                    Rect::new(px(9.2), py(3.0), 2.8 * s, 10.0 * s),
-                    0.8 * s,
-                    stroke,
-                    &color,
-                );
-            }
-            UiGlyph::Copy => {
-                self.stroke_rounded_rect(
-                    Rect::new(px(5.4), py(5.4), 8.2 * s, 8.2 * s),
-                    1.4 * s,
-                    stroke,
-                    &color,
-                );
-                let back = [
-                    (px(4.8), py(10.4)),
-                    (px(2.6), py(10.4)),
-                    (px(2.6), py(2.6)),
-                    (px(10.4), py(2.6)),
-                    (px(10.4), py(4.8)),
-                ];
-                self.draw_round_polyline(&back, stroke, color);
-            }
-            UiGlyph::ZoomIn | UiGlyph::ZoomOut => {
-                self.stroke_circle(px(7.2), py(7.2), 4.4 * s, stroke, &color);
-                self.draw_round_line(px(10.5), py(10.5), px(13.8), py(13.8), stroke * 1.1, color);
-                self.draw_round_line(px(5.2), py(7.2), px(9.2), py(7.2), stroke * 0.95, color);
-                if matches!(glyph, UiGlyph::ZoomIn) {
-                    self.draw_round_line(px(7.2), py(5.2), px(7.2), py(9.2), stroke * 0.95, color);
-                }
-            }
+        const OPS_EYE: &[u8] = &[
+            P, 100, 5, 16, 80, 42, 48, 80, 38, 118, 48, 144, 80, P, 100, 5, 16, 80, 42, 112, 80,
+            122, 118, 112, 144, 80, C, 100, 80, 80, 42,
+        ];
+        const OPS_WARNING: &[u8] = &[
+            P, 100, 4, 80, 22, 142, 132, 18, 132, 80, 22, L, 100, 80, 62, 80, 96, F, 80, 115, 17,
+        ];
+        const OPS_LEAF: &[u8] = &[
+            P, 100, 7, 30, 130, 36, 76, 68, 42, 132, 28, 120, 92, 86, 122, 30, 130, L, 90, 30, 130,
+            96, 64,
+        ];
+        const OPS_SHIELD_CHECK: &[u8] = &[
+            P, 100, 7, 80, 18, 132, 40, 126, 94, 80, 140, 34, 94, 28, 40, 80, 18, P, 100, 3, 54,
+            80, 73, 99, 108, 60,
+        ];
+        const OPS_STOP: &[u8] = &[R, 100, 32, 32, 96, 96, 16];
+        const OPS_PLAY: &[u8] = &[P, 100, 4, 45, 30, 128, 80, 45, 130, 45, 30];
+        const OPS_RESTART: &[u8] = &[P, 100, 3, 104, 24, 128, 48, 96, 58];
+        const OPS_FOLDER: &[u8] = &[
+            P, 100, 7, 20, 42, 62, 42, 76, 58, 140, 58, 140, 126, 20, 126, 20, 42,
+        ];
+        const OPS_PAUSE: &[u8] = &[R, 100, 40, 30, 28, 100, 8, R, 100, 92, 30, 28, 100, 8];
+        const OPS_COPY: &[u8] = &[
+            R, 100, 54, 54, 82, 82, 14, P, 100, 5, 48, 104, 26, 104, 26, 26, 104, 26, 104, 48,
+        ];
+        const OPS_ZOOM_OUT: &[u8] = &[
+            C, 100, 72, 72, 88, L, 110, 105, 105, 138, 138, L, 95, 52, 72, 92, 72,
+        ];
+        const OPS_ZOOM_IN: &[u8] = &[
+            C, 100, 72, 72, 88, L, 110, 105, 105, 138, 138, L, 95, 52, 72, 92, 72, L, 95, 72, 52,
+            72, 92,
+        ];
+
+        let ops = match glyph {
+            UiGlyph::Eye => OPS_EYE,
+            UiGlyph::Warning => OPS_WARNING,
+            UiGlyph::Leaf => OPS_LEAF,
+            UiGlyph::ShieldCheck => OPS_SHIELD_CHECK,
+            UiGlyph::Stop => OPS_STOP,
+            UiGlyph::Play => OPS_PLAY,
+            UiGlyph::Restart => OPS_RESTART,
+            UiGlyph::Folder => OPS_FOLDER,
+            UiGlyph::Pause => OPS_PAUSE,
+            UiGlyph::Copy => OPS_COPY,
+            UiGlyph::ZoomIn => OPS_ZOOM_IN,
+            UiGlyph::ZoomOut => OPS_ZOOM_OUT,
+        };
+        self.draw_icon_ops(rect, color, (1.35, 1.05), ops);
+
+        if matches!(glyph, UiGlyph::Restart) {
+            let side = rect.w.min(rect.h).max(1.0);
+            let s = side / 16.0;
+            let ox = rect.x + (rect.w - side) * 0.5;
+            let oy = rect.y + (rect.h - side) * 0.5;
+            let stroke = (1.35 * s).max(1.05);
+            self.draw_arc(
+                ox,
+                oy,
+                s,
+                8.0,
+                8.0,
+                4.8,
+                -0.35,
+                std::f32::consts::TAU - 1.15,
+                12,
+                stroke,
+                color,
+            );
         }
     }
 }

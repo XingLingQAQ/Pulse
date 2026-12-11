@@ -874,7 +874,8 @@ impl AppState {
 
         self.collapsed_categories[target_category.index()] = false;
         if self.mode == ViewMode::Normal {
-            self.expanded_groups.insert(target_name.to_lowercase());
+            self.expanded_groups
+                .insert(velt_core::to_lowercase_unicode(&target_name));
         } else if self.tree_view {
             let mut cur_ppid = target.ppid;
             let mut child_time = target.create_time;
@@ -911,7 +912,7 @@ impl AppState {
     }
 
     pub fn toggle_group_expanded(&mut self, name: &str) {
-        let key = name.to_lowercase();
+        let key = velt_core::to_lowercase_unicode(name);
         if !self.expanded_groups.remove(&key) {
             self.expanded_groups.insert(key);
         }
@@ -1257,7 +1258,7 @@ impl AppState {
                 })
                 .collect(),
         };
-        let query = self.search_query.trim().to_lowercase();
+        let query = velt_core::to_lowercase_unicode(self.search_query.trim());
         let port_query = query.strip_prefix(':');
         rows.retain(|row| {
             let matches_filter = match self.filter {
@@ -1278,7 +1279,7 @@ impl AppState {
                         .is_some_and(|p| p.to_string().starts_with(pq))
             } else {
                 query.is_empty()
-                    || row.name.to_lowercase().contains(&query)
+                    || velt_core::to_lowercase_unicode(&row.name).contains(&query)
                     || row.pid.to_string().contains(&query)
                     || row
                         .primary_port
@@ -1460,7 +1461,7 @@ impl AppState {
     }
 
     pub fn aggregate_user_sessions(&self, sessions: &[UserSession]) -> Vec<UserSessionRow> {
-        let query = self.search_query.to_lowercase();
+        let query = velt_core::to_lowercase_unicode(&self.search_query);
         let mut per_session: HashMap<u32, (f32, u64, u32)> = HashMap::new();
         if let Some(snapshot) = &self.latest {
             for p in &snapshot.processes {
@@ -1474,8 +1475,8 @@ impl AppState {
             .iter()
             .filter(|s| {
                 query.is_empty()
-                    || s.username.to_lowercase().contains(&query)
-                    || s.session_name.to_lowercase().contains(&query)
+                    || velt_core::to_lowercase_unicode(&s.username).contains(&query)
+                    || velt_core::to_lowercase_unicode(&s.session_name).contains(&query)
                     || s.session_id.to_string().contains(&query)
             })
             .map(|s| {
@@ -1498,14 +1499,14 @@ impl AppState {
     }
 
     pub fn visible_services<'a>(&self, services: &'a [ServiceInfo]) -> Vec<&'a ServiceInfo> {
-        let query = self.search_query.to_lowercase();
+        let query = velt_core::to_lowercase_unicode(&self.search_query);
         services
             .iter()
             .filter(|s| {
                 query.is_empty()
-                    || s.name.to_lowercase().contains(&query)
-                    || s.display_name.to_lowercase().contains(&query)
-                    || s.description.to_lowercase().contains(&query)
+                    || velt_core::to_lowercase_unicode(&s.name).contains(&query)
+                    || velt_core::to_lowercase_unicode(&s.display_name).contains(&query)
+                    || velt_core::to_lowercase_unicode(&s.description).contains(&query)
                     || s.pid.is_some_and(|pid| pid.to_string().contains(&query))
             })
             .collect()
@@ -1515,14 +1516,14 @@ impl AppState {
         let Some(snapshot) = &self.latest else {
             return Vec::new();
         };
-        let query = self.search_query.to_lowercase();
+        let query = velt_core::to_lowercase_unicode(&self.search_query);
         snapshot
             .ports
             .iter()
             .filter(|port| {
                 query.is_empty()
                     || port.local_port.to_string().contains(&query)
-                    || port.process_name.to_lowercase().contains(&query)
+                    || velt_core::to_lowercase_unicode(&port.process_name).contains(&query)
                     || port.pid.to_string().contains(&query)
             })
             .collect()
@@ -1542,12 +1543,11 @@ fn sort_rows(rows: &mut [ProcessRow], sort: SortColumn, asc: bool) {
         SortColumn::Name | SortColumn::User | SortColumn::Description
     ) {
         rows.sort_by_cached_key(|row| {
-            let text = match sort {
+            let text = velt_core::to_lowercase_unicode(match sort {
                 SortColumn::Name => row.name.as_str(),
                 SortColumn::User => row.user.as_ref(),
                 _ => row.desc.as_ref(),
-            }
-            .to_lowercase();
+            });
             let key = if asc {
                 TextSortKey::Ascending(text)
             } else {
@@ -1641,7 +1641,7 @@ fn aggregate(
 ) -> Vec<ProcessRow> {
     let mut groups: HashMap<String, (ProcessRow, u64)> = HashMap::new();
     for process in processes {
-        match groups.entry(process.name.to_lowercase()) {
+        match groups.entry(velt_core::to_lowercase_unicode(&process.name)) {
             Entry::Vacant(entry) => {
                 let mut row = ProcessRow::from(process);
                 row.primary_port = primary_ports.get(&process.pid).copied();
@@ -1725,7 +1725,7 @@ fn aggregate(
     }
     let pid_groups: HashMap<_, _> = processes
         .iter()
-        .map(|p| (p.pid, p.name.to_lowercase()))
+        .map(|p| (p.pid, velt_core::to_lowercase_unicode(&p.name)))
         .collect();
     let mut engine_totals = HashMap::<(&str, u64, u32, u32), f32>::new();
     for engine in engines {
@@ -1758,7 +1758,7 @@ pub fn stabilize_process_list_order(
         if let Some(header) = item.category_header {
             Key::Category(header.category.index())
         } else if item.row.child_count > 1 && !item.is_group_child {
-            Key::Group(item.row.name.to_lowercase())
+            Key::Group(velt_core::to_lowercase_unicode(&item.row.name))
         } else {
             Key::Process(item.row.pid, item.row.create_time, item.is_group_child)
         }
@@ -1894,7 +1894,7 @@ pub fn filter_port_indices(
     proto_filter: PortProtoFilter,
     state_filter: PortStateFilter,
 ) -> Vec<usize> {
-    let raw = query.trim().to_lowercase();
+    let raw = velt_core::to_lowercase_unicode(query.trim());
     let mut matched_indices = Vec::new();
     for (idx, p) in ports.iter().enumerate() {
         if !proto_filter.matches(p) || !state_filter.matches(p) {
@@ -1918,10 +1918,10 @@ pub fn filter_port_indices(
             };
             p.local_port.to_string().contains(&raw)
                 || proto.contains(&raw)
-                || p.process_name.to_lowercase().contains(&raw)
-                || p.local_addr.to_lowercase().contains(&raw)
+                || velt_core::to_lowercase_unicode(&p.process_name).contains(&raw)
+                || velt_core::to_lowercase_unicode(&p.local_addr).contains(&raw)
                 || p.pid.to_string().contains(&raw)
-                || p.state.to_lowercase().contains(&raw)
+                || velt_core::to_lowercase_unicode(p.state).contains(&raw)
         };
         if matches_query {
             matched_indices.push(idx);
@@ -1955,7 +1955,7 @@ pub fn build_port_display_items(
     let mut group_map: HashMap<String, usize> = HashMap::new();
     for idx in matched_indices {
         let p = &ports[idx];
-        let key = p.process_name.to_lowercase();
+        let key = velt_core::to_lowercase_unicode(&p.process_name);
         if let Some(&gi) = group_map.get(&key) {
             groups[gi].2.push(idx);
         } else {

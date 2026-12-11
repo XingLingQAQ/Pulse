@@ -259,7 +259,7 @@ impl RuleEvaluator {
         for rule in rules {
             self.rules.insert(rule.id, rule.clone());
             self.patterns
-                .insert(rule.id, rule.process_pattern.trim().to_lowercase());
+                .insert(rule.id, rule.process_pattern.trim().to_ascii_lowercase());
         }
     }
 
@@ -370,7 +370,7 @@ pub fn parse_palette_command(input: &str) -> PaletteCommand {
         return PaletteCommand::Empty;
     }
     let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let head = parts.next().unwrap_or("").to_lowercase();
+    let head = parts.next().unwrap_or("").to_ascii_lowercase();
     let rest = parts.next().unwrap_or("").trim();
 
     match head.as_str() {
@@ -383,7 +383,7 @@ pub fn parse_palette_command(input: &str) -> PaletteCommand {
         "lock" if !rest.is_empty() => PaletteCommand::FindLock(rest.trim_matches('"').to_owned()),
         "svc" => {
             let mut sub = rest.splitn(2, char::is_whitespace);
-            let op_str = sub.next().unwrap_or("").to_lowercase();
+            let op_str = sub.next().unwrap_or("").to_ascii_lowercase();
             let name = sub.next().unwrap_or("").trim();
             if !name.is_empty() {
                 match op_str.as_str() {
@@ -412,13 +412,13 @@ pub fn parse_palette_command(input: &str) -> PaletteCommand {
         }
         "eco" if !rest.is_empty() => PaletteCommand::EcoMode(rest.to_owned()),
         "trim" if !rest.is_empty() => PaletteCommand::TrimMemory(rest.to_owned()),
-        "clean" => match rest.to_lowercase().as_str() {
+        "clean" => match rest.to_ascii_lowercase().as_str() {
             "mem" => PaletteCommand::CleanMemory { deep: false },
             "mem deep" => PaletteCommand::CleanMemory { deep: true },
             _ => PaletteCommand::FuzzyJump(trimmed.to_owned()),
         },
         "flush" if rest.eq_ignore_ascii_case("dns") => PaletteCommand::FlushDns,
-        "theme" => match rest.to_lowercase().as_str() {
+        "theme" => match rest.to_ascii_lowercase().as_str() {
             "dark" => PaletteCommand::SetThemeDark(true),
             "light" => PaletteCommand::SetThemeDark(false),
             _ => PaletteCommand::FuzzyJump(trimmed.to_owned()),

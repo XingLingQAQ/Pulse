@@ -164,7 +164,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         Err(CoreError::AccessDenied) | Err(CoreError::Win32(5)) => {
                             "需要管理员权限以断开 TCP 连接".to_owned()
                         }
-                        Err(e) => format!("断开 TCP 连接失败: {e}"),
+                        Err(e) => super::fmt_err("断开 TCP 连接失败", &e),
                     },
                 );
             } else if let Some(ui) = &mut app.ui {

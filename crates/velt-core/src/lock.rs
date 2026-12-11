@@ -72,7 +72,7 @@ pub fn parse_lock_paths(raw: &str) -> Vec<String> {
         }
         if !segment.contains('"') && !segment.contains('\'') {
             let norm = normalize_lock_path(segment);
-            if !norm.is_empty() && seen.insert(norm.to_lowercase()) {
+            if !norm.is_empty() && seen.insert(norm.to_ascii_lowercase()) {
                 out.push(norm);
             }
             continue;
@@ -107,7 +107,7 @@ pub fn parse_lock_paths(raw: &str) -> Vec<String> {
                 buf
             };
             let norm = normalize_lock_path(&item);
-            if !norm.is_empty() && seen.insert(norm.to_lowercase()) {
+            if !norm.is_empty() && seen.insert(norm.to_ascii_lowercase()) {
                 out.push(norm);
             }
         }
@@ -288,7 +288,7 @@ pub fn find_lockers_for_paths(
         let mut list = Vec::new();
         for p in paths {
             let norm = normalize_lock_path(p);
-            if !norm.is_empty() && seen.insert(norm.to_lowercase()) {
+            if !norm.is_empty() && seen.insert(norm.to_ascii_lowercase()) {
                 list.push(norm);
             }
         }
@@ -324,7 +324,7 @@ pub fn find_lockers_for_paths(
         let target = Path::new(target_path);
         let is_dir = target.is_dir();
         let norm_lower = target_path
-            .to_lowercase()
+            .to_ascii_lowercase()
             .trim_end_matches(['\\', '/'])
             .to_owned();
         let dir_prefix = format!("{norm_lower}\\");
@@ -333,7 +333,7 @@ pub fn find_lockers_for_paths(
             Ok(lockers) => {
                 any_succeeded = true;
                 for item in lockers {
-                    if seen_keys.insert((item.pid, item.matched_target.to_lowercase())) {
+                    if seen_keys.insert((item.pid, item.matched_target.to_ascii_lowercase())) {
                         matched.push(item);
                     }
                 }
@@ -347,7 +347,7 @@ pub fn find_lockers_for_paths(
             if proc_item.exe_path.is_empty() {
                 continue;
             }
-            let exe_lower = proc_item.exe_path.to_lowercase();
+            let exe_lower = proc_item.exe_path.to_ascii_lowercase();
             let hits = if is_dir {
                 exe_lower.starts_with(&dir_prefix)
             } else {
@@ -368,7 +368,10 @@ pub fn find_lockers_for_paths(
 
         if is_dir {
             for (pid, created, name, cwd) in &cwd_cache {
-                let cwd_lower = cwd.to_lowercase().trim_end_matches(['\\', '/']).to_owned();
+                let cwd_lower = cwd
+                    .to_ascii_lowercase()
+                    .trim_end_matches(['\\', '/'])
+                    .to_owned();
                 if (cwd_lower == norm_lower || cwd_lower.starts_with(&dir_prefix))
                     && seen_keys.insert((*pid, norm_lower.clone()))
                 {

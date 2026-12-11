@@ -1530,7 +1530,7 @@ impl VeltApp {
             Err(CoreError::AccessDenied) | Err(CoreError::Win32(5)) => {
                 "刷新 DNS 缓存需要管理员权限".to_owned()
             }
-            Err(e) => format!("刷新 DNS 缓存失败: {e}"),
+            Err(e) => actions::fmt_err("刷新 DNS 缓存失败", &e),
         });
     }
 
@@ -1933,7 +1933,7 @@ impl VeltApp {
         self.run_task(
             move || match terminate_process_for_instance(pid, Some(created)) {
                 Ok(()) => format!("已结束进程 PID {pid}"),
-                Err(e) => format!("结束失败: {e}"),
+                Err(e) => actions::fmt_err("结束失败", &e),
             },
         );
     }
@@ -1967,7 +1967,7 @@ impl VeltApp {
                         format!("已挂起 PID {pid}")
                     }
                 }
-                Err(e) => format!("操作失败: {e}"),
+                Err(e) => actions::fmt_err("操作失败", &e),
             }
         });
     }
@@ -2018,7 +2018,7 @@ impl VeltApp {
 
     fn resolve_target_instances(&self, target: &str) -> Vec<(u32, i64)> {
         let pid = target.trim().parse::<u32>().ok();
-        let q = target.trim().to_lowercase();
+        let q = target.trim().to_ascii_lowercase();
         self.state
             .latest
             .as_ref()
@@ -2028,7 +2028,7 @@ impl VeltApp {
                     .filter(|p| {
                         p.pid > 4
                             && pid.map_or_else(
-                                || p.name.to_lowercase().contains(&q),
+                                || p.name.to_ascii_lowercase().contains(&q),
                                 |pid| p.pid == pid,
                             )
                     })
@@ -2129,11 +2129,11 @@ impl VeltApp {
                                     )
                                 }) {
                                 Ok(()) => format!("已结束进程 PID {}", p.pid),
-                                Err(e) => format!("结束失败: {e}"),
+                                Err(e) => actions::fmt_err("结束失败", &e),
                             },
                             None => format!("未找到监听 :{port} 的进程"),
                         },
-                        Err(e) => format!("查询端口失败: {e}"),
+                        Err(e) => actions::fmt_err("查询端口失败", &e),
                     }
                 });
             }
@@ -2158,7 +2158,7 @@ impl VeltApp {
                             }
                             format!("已执行服务 {name}")
                         }
-                        Err(e) => format!("服务操作失败: {e}"),
+                        Err(e) => actions::fmt_err("服务操作失败", &e),
                     };
                     if let Ok(mut g) = toast_slot.lock() {
                         *g = Some(msg);
@@ -2243,7 +2243,7 @@ impl VeltApp {
                 }
             }
             PaletteCommand::FuzzyJump(q) => {
-                let lower = q.trim().to_lowercase();
+                let lower = q.trim().to_ascii_lowercase();
                 if let Some(rest) = lower.strip_prefix("tab ") {
                     let target = match rest.trim() {
                         "processes" | "进程" => Some(ActiveTab::Processes),
@@ -2493,7 +2493,7 @@ impl WindowHandler for VeltApp {
         };
         if let Some(tx) = &self.icon_tx {
             for path in missing {
-                if self.icon_queued.insert(path.to_lowercase()) {
+                if self.icon_queued.insert(path.to_ascii_lowercase()) {
                     let _ = tx.send(path);
                 }
             }
@@ -3813,7 +3813,7 @@ impl WindowHandler for VeltApp {
                 Ok(TabData::Services(items)) if ui.active_tab == ActiveTab::Services => {
                     ui.set_services(items)
                 }
-                Err(e) => ui.show_toast(format!("读取页面数据失败: {e}")),
+                Err(e) => ui.show_toast(actions::fmt_err("读取页面数据失败", &e)),
                 _ => {}
             }
         }
@@ -4000,7 +4000,7 @@ impl WindowHandler for VeltApp {
                     ui.wait_chain_modal = Some(report)
                 }
                 Ok(_) => ui.show_toast("目标进程已变化，请重新选择"),
-                Err(e) => ui.show_toast(format!("等待链分析失败: {e}")),
+                Err(e) => ui.show_toast(actions::fmt_err("等待链分析失败", &e)),
             }
         }
         if let Some(ui) = &mut self.ui {
@@ -4119,7 +4119,7 @@ impl WindowHandler for VeltApp {
         }
         if let Some(ui) = &mut self.ui {
             for (path, pixels) in ready {
-                self.icon_queued.remove(&path.to_lowercase());
+                self.icon_queued.remove(&path.to_ascii_lowercase());
                 ui.accept_icon(&path, pixels);
             }
         }

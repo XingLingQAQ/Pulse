@@ -10,10 +10,41 @@ use velt_core::{
 use velt_ui::{AffinityPreset, UiAction};
 use windows::Win32::Foundation::HWND;
 
-use super::DispatchFlow;
+use super::{DispatchFlow, fmt_err};
 use crate::{
     VeltApp, copy_to_clipboard, open_file_location, post_snapshot_ready, resolve_process_path,
 };
+
+#[inline(never)]
+fn kill_tree_task(app: &mut VeltApp, pid: u32, snap: std::sync::Arc<velt_core::SystemSnapshot>) {
+    app.run_task(move || match terminate_process_tree(pid, &snap.processes) {
+        Ok(n) => format!("已结束进程树 ({n} 个进程)"),
+        Err(e) => fmt_err("结束进程树失败", &e),
+    });
+}
+
+#[inline(never)]
+fn toast_result(
+    app: &mut VeltApp,
+    res: Result<(), velt_core::CoreError>,
+    refresh_detail: bool,
+    ok_msg: String,
+    err_prefix: &str,
+) {
+    let msg = match res {
+        Ok(()) => {
+            if refresh_detail {
+                app.detail_request = None;
+                app.refresh_selected_detail();
+            }
+            ok_msg
+        }
+        Err(e) => fmt_err(err_prefix, &e),
+    };
+    if let Some(ui) = &mut app.ui {
+        ui.show_toast(msg);
+    }
+}
 
 pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option<DispatchFlow> {
     match *action {
@@ -71,7 +102,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::SuspendThread(tid) => {
             let msg = match suspend_thread(tid) {
                 Ok(()) => format!("已暂停线程 TID {tid}"),
-                Err(e) => format!("暂停线程失败: {e}"),
+                Err(e) => super::fmt_err("暂停线程失败", &e),
             };
             if let Some(ui) = &mut app.ui {
                 ui.show_toast(msg);
@@ -81,7 +112,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::ResumeThread(tid) => {
             let msg = match resume_thread(tid) {
                 Ok(()) => format!("已恢复线程 TID {tid}"),
-                Err(e) => format!("恢复线程失败: {e}"),
+                Err(e) => super::fmt_err("恢复线程失败", &e),
             };
             if let Some(ui) = &mut app.ui {
                 ui.show_toast(msg);
@@ -163,7 +194,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         }
                         "已复制文件 SHA-256".to_owned()
                     }
-                    Err(e) => format!("计算 SHA-256 失败: {e}"),
+                    Err(e) => super::fmt_err("计算 SHA-256 失败", &e),
                 }
             });
         }
@@ -183,10 +214,10 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         let url = virustotal_file_url(&sha256);
                         match run_new_task(&url, false) {
                             Ok(()) => "已在浏览器中打开文件哈希查询".to_owned(),
-                            Err(e) => format!("打开浏览器失败: {e}"),
+                            Err(e) => super::fmt_err("打开浏览器失败", &e),
                         }
                     }
-                    Err(e) => format!("计算 SHA-256 失败: {e}"),
+                    Err(e) => super::fmt_err("计算 SHA-256 失败", &e),
                 }
             });
         }
@@ -211,7 +242,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             "已关闭效率模式"
                         }
                     ),
-                    Err(e) => format!("设置效率模式失败: {e}"),
+                    Err(e) => super::fmt_err("设置效率模式失败", &e),
                 }
             });
         }
@@ -219,7 +250,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             app.run_task(
                 move || match empty_working_set_for_instance(pid, Some(created)) {
                     Ok(()) => format!("已清理 PID {pid} 闲置工作集"),
-                    Err(e) => format!("内存瘦身失败: {e}"),
+                    Err(e) => super::fmt_err("内存瘦身失败", &e),
                 },
             );
         }
@@ -246,7 +277,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     let path = default_minidump_path(&name, pid);
                     let msg = match write_minidump_for_instance(pid, Some(created), &path) {
                         Ok(()) => format!("已生成转储: {}", path.display()),
-                        Err(e) => format!("创建转储失败: {e}"),
+                        Err(e) => super::fmt_err("创建转储失败", &e),
                     };
                     if let Ok(mut g) = toast_slot.lock() {
                         *g = Some(msg);
@@ -315,10 +346,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         .iter()
                         .any(|p| p.pid == pid && p.create_time == created)
                 {
-                    app.run_task(move || match terminate_process_tree(pid, &snap.processes) {
-                        Ok(n) => format!("已结束进程树 ({n} 个进程)"),
-                        Err(e) => format!("结束进程树失败: {e}"),
-                    });
+                    kill_tree_task(app, pid, snap);
                 } else {
                     app.clear_selection_if_hidden();
                 }
@@ -330,10 +358,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     .iter()
                     .any(|p| p.pid == pid && p.create_time == created)
             }) {
-                app.run_task(move || match terminate_process_tree(pid, &snap.processes) {
-                    Ok(n) => format!("已结束进程树 ({n} 个进程)"),
-                    Err(e) => format!("结束进程树失败: {e}"),
-                });
+                kill_tree_task(app, pid, snap);
             }
         }
         UiAction::JumpToPpid(ppid) => {
@@ -348,90 +373,70 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::SetPrioritySelected(class) => {
             if let Some((pid, created)) = app.state.selected_process {
-                let msg = match set_process_priority_for_instance(pid, Some(created), class) {
-                    Ok(()) => {
-                        app.detail_request = None;
-                        app.refresh_selected_detail();
-                        format!("已更新 PID {pid} 优先级")
-                    }
-                    Err(e) => format!("修改优先级失败: {e}"),
-                };
-                if let Some(ui) = &mut app.ui {
-                    ui.show_toast(msg);
-                }
+                let res = set_process_priority_for_instance(pid, Some(created), class);
+                toast_result(
+                    app,
+                    res,
+                    true,
+                    format!("已更新 PID {pid} 优先级"),
+                    "修改优先级失败",
+                );
             }
         }
         UiAction::SetProcessPriorityPid(pid, created, class) => {
-            let msg = match set_process_priority_for_instance(pid, Some(created), class) {
-                Ok(()) => {
-                    if app.state.selected_pid() == Some(pid) {
-                        app.detail_request = None;
-                        app.refresh_selected_detail();
-                    }
-                    format!("已更新 PID {pid} 优先级")
-                }
-                Err(e) => format!("修改优先级失败: {e}"),
-            };
-            if let Some(ui) = &mut app.ui {
-                ui.show_toast(msg);
-            }
+            let res = set_process_priority_for_instance(pid, Some(created), class);
+            let refresh = app.state.selected_pid() == Some(pid);
+            toast_result(
+                app,
+                res,
+                refresh,
+                format!("已更新 PID {pid} 优先级"),
+                "修改优先级失败",
+            );
         }
         UiAction::SetIoPrioritySelected(io) => {
             if let Some((pid, created)) = app.state.selected_process {
-                let msg = match set_process_io_priority_for_instance(pid, Some(created), io) {
-                    Ok(()) => {
-                        app.detail_request = None;
-                        app.refresh_selected_detail();
-                        format!("已将 PID {pid} I/O 优先级设为{}", io.label())
-                    }
-                    Err(e) => format!("设置 I/O 优先级失败: {e}"),
-                };
-                if let Some(ui) = &mut app.ui {
-                    ui.show_toast(msg);
-                }
+                let res = set_process_io_priority_for_instance(pid, Some(created), io);
+                toast_result(
+                    app,
+                    res,
+                    true,
+                    format!("已将 PID {pid} I/O 优先级设为{}", io.label()),
+                    "设置 I/O 优先级失败",
+                );
             }
         }
         UiAction::SetProcessIoPriorityPid(pid, created, io) => {
-            let msg = match set_process_io_priority_for_instance(pid, Some(created), io) {
-                Ok(()) => {
-                    app.detail_request = None;
-                    app.refresh_selected_detail();
-                    format!("已将 PID {pid} I/O 优先级设为{}", io.label())
-                }
-                Err(e) => format!("设置 I/O 优先级失败: {e}"),
-            };
-            if let Some(ui) = &mut app.ui {
-                ui.show_toast(msg);
-            }
+            let res = set_process_io_priority_for_instance(pid, Some(created), io);
+            toast_result(
+                app,
+                res,
+                true,
+                format!("已将 PID {pid} I/O 优先级设为{}", io.label()),
+                "设置 I/O 优先级失败",
+            );
         }
         UiAction::SetMemoryPrioritySelected(level) => {
             if let Some((pid, created)) = app.state.selected_process {
-                let msg = match set_process_memory_priority_for_instance(pid, Some(created), level)
-                {
-                    Ok(()) => {
-                        app.detail_request = None;
-                        app.refresh_selected_detail();
-                        format!("已将 PID {pid} 内存优先级设为 {level}")
-                    }
-                    Err(e) => format!("设置内存优先级失败: {e}"),
-                };
-                if let Some(ui) = &mut app.ui {
-                    ui.show_toast(msg);
-                }
+                let res = set_process_memory_priority_for_instance(pid, Some(created), level);
+                toast_result(
+                    app,
+                    res,
+                    true,
+                    format!("已将 PID {pid} 内存优先级设为 {level}"),
+                    "设置内存优先级失败",
+                );
             }
         }
         UiAction::SetProcessMemoryPriorityPid(pid, created, level) => {
-            let msg = match set_process_memory_priority_for_instance(pid, Some(created), level) {
-                Ok(()) => {
-                    app.detail_request = None;
-                    app.refresh_selected_detail();
-                    format!("已将 PID {pid} 内存优先级设为 {level}")
-                }
-                Err(e) => format!("设置内存优先级失败: {e}"),
-            };
-            if let Some(ui) = &mut app.ui {
-                ui.show_toast(msg);
-            }
+            let res = set_process_memory_priority_for_instance(pid, Some(created), level);
+            toast_result(
+                app,
+                res,
+                true,
+                format!("已将 PID {pid} 内存优先级设为 {level}"),
+                "设置内存优先级失败",
+            );
         }
         UiAction::AttachDebuggerPid(pid, created) => {
             app.run_task(
@@ -440,7 +445,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     Err(velt_core::CoreError::NotFound) => {
                         "进程已退出，或尚未设置调试器".to_owned()
                     }
-                    Err(e) => format!("附加调试器失败: {e}"),
+                    Err(e) => super::fmt_err("附加调试器失败", &e),
                 },
             );
         }
@@ -463,7 +468,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             app.refresh_selected_detail();
                             format!("已更新 PID {pid} 亲和性")
                         }
-                        Err(e) => format!("绑核失败: {e}"),
+                        Err(e) => super::fmt_err("绑核失败", &e),
                     }
                 };
                 if let Some(ui) = &mut app.ui {
@@ -498,7 +503,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                                 app.refresh_selected_detail();
                                 format!("已应用 PID {pid} 亲和性预设")
                             }
-                            Err(e) => format!("绑核失败: {e}"),
+                            Err(e) => super::fmt_err("绑核失败", &e),
                         };
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(msg);
@@ -591,7 +596,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 };
                 match set_process_affinity_for_instance(pid, Some(created), target_mask) {
                     Ok(()) => format!("已应用 PID {pid} 亲和性预设"),
-                    Err(e) => format!("绑核失败: {e}"),
+                    Err(e) => super::fmt_err("绑核失败", &e),
                 }
             });
         }
@@ -619,7 +624,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             app.run_task(move || match toggle_window_topmost(pid) {
                 Ok(true) => "已置顶进程窗口".to_owned(),
                 Ok(false) => "已取消置顶窗口".to_owned(),
-                Err(e) => format!("置顶窗口失败: {e}"),
+                Err(e) => super::fmt_err("置顶窗口失败", &e),
             });
         }
         UiAction::ToggleLeakFilter => {
@@ -719,7 +724,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         UiAction::CenterWindowPid(pid) => {
             app.run_task(move || match center_process_window(pid) {
                 Ok(()) => "已将窗口拉回屏幕居中".to_owned(),
-                Err(e) => format!("居中窗口失败: {e}"),
+                Err(e) => super::fmt_err("居中窗口失败", &e),
             });
         }
         _ => return None,

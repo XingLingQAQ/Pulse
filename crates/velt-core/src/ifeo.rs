@@ -64,7 +64,7 @@ fn debugger_matches(debugger: &str, exe: &str) -> bool {
         .unwrap_or(debugger);
     std::path::Path::new(exe).is_absolute()
         && !debugger.contains(['"', '\0', '\r', '\n'])
-        && debugger.to_lowercase() == exe.to_lowercase()
+        && debugger.eq_ignore_ascii_case(exe)
 }
 
 pub fn needs_ifeo_sync(debugger: &str, current_exe: &str) -> bool {

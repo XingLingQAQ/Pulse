@@ -46,7 +46,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             "需要管理员权限才能修改此启动项".to_string()
                         }
                     }
-                    Err(e) => format!("修改启动项失败: {e}"),
+                    Err(e) => super::fmt_err("修改启动项失败", &e),
                 });
             } else if let Some(ui) = &mut app.ui {
                 ui.show_toast("未找到目标启动项（列表已更新）");
@@ -62,7 +62,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         }
                         format!("已添加启动项: {name}")
                     }
-                    Err(e) => format!("添加启动项失败: {e}"),
+                    Err(e) => super::fmt_err("添加启动项失败", &e),
                 });
             }
         }
@@ -137,7 +137,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             }
                         }
                         Err(CoreError::Win32(1223)) => "已取消删除启动项".to_string(),
-                        Err(e) => format!("删除启动项失败: {e}"),
+                        Err(e) => super::fmt_err("删除启动项失败", &e),
                     });
                 }
             } else if let Some(ui) = &mut app.ui {
@@ -198,7 +198,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             "需要管理员权限才能删除服务".to_string()
                         }
                     }
-                    Err(e) => format!("删除服务失败: {e}"),
+                    Err(e) => super::fmt_err("删除服务失败", &e),
                 });
             } else if let Some(ui) = &mut app.ui {
                 ui.show_toast("未找到目标服务（列表已更新）");
@@ -268,7 +268,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
                 match result {
                     Ok(()) => format!("已断开会话 {sid}"),
-                    Err(e) => format!("断开失败: {e}"),
+                    Err(e) => super::fmt_err("断开失败", &e),
                 }
             });
         }
@@ -296,7 +296,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 }
                 match result {
                     Ok(()) => format!("已注销会话 {sid}"),
-                    Err(e) => format!("注销失败: {e}"),
+                    Err(e) => super::fmt_err("注销失败", &e),
                 }
             });
         }
@@ -327,7 +327,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                                 "已启动"
                             }
                         ),
-                        Err(e) => format!("服务操作失败: {e}"),
+                        Err(e) => super::fmt_err("服务操作失败", &e),
                     }
                 });
             } else if let Some(ui) = &mut app.ui {
@@ -356,7 +356,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             format!("已重启服务 {}", svc.name)
                         }
                         Err(CoreError::AccessDenied) => "需要管理员权限重启服务".to_owned(),
-                        Err(e) => format!("重启失败: {e}"),
+                        Err(e) => super::fmt_err("重启失败", &e),
                     };
                     if let Ok(mut g) = toast_slot.lock() {
                         *g = Some(msg);

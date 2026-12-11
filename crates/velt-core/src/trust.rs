@@ -50,11 +50,11 @@ pub(crate) fn check_system_path_anomaly(exe_path: &str, process_name: &str) -> O
     if exe_path.is_empty() {
         return None;
     }
-    let pname = process_name.to_lowercase();
+    let pname = process_name.to_ascii_lowercase();
     if !CORE_SYSTEM_BINARIES.contains(&pname.as_str()) {
         return None;
     }
-    let lower = exe_path.to_lowercase();
+    let lower = exe_path.to_ascii_lowercase();
     if lower.starts_with("c:\\windows\\system32\\") || lower.starts_with("c:\\windows\\syswow64\\")
     {
         None

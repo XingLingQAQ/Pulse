@@ -85,10 +85,7 @@ impl VeltUi {
             TextAlign::Center,
             &t.accent_inv,
         );
-        self.hit_regions.push(HitRegion {
-            rect: add_r,
-            action: UiAction::AddStartupItem,
-        });
+        self.push_hit(add_r, UiAction::AddStartupItem);
 
         let hdr = Rect::new(
             body.x + 20.0,

@@ -239,10 +239,7 @@ impl VeltUi {
                 action,
             );
         } else if repairable {
-            self.hit_regions.push(HitRegion {
-                rect: label,
-                action,
-            });
+            self.push_hit(label, action);
         }
     }
 
@@ -1187,10 +1184,7 @@ impl VeltUi {
                         TextAlign::Right,
                         &t.danger,
                     );
-                    self.hit_regions.push(HitRegion {
-                        rect: del_r,
-                        action: UiAction::DeleteRule(idx),
-                    });
+                    self.push_hit(del_r, UiAction::DeleteRule(idx));
                 }
             }
             self.rules = rules;
@@ -1401,10 +1395,7 @@ impl VeltUi {
                 TextAlign::Left,
                 &if active { t.text_1 } else { t.text_2 },
             );
-            self.hit_regions.push(HitRegion {
-                rect: pr,
-                action: UiAction::SetAccentColor(code),
-            });
+            self.push_hit(pr, UiAction::SetAccentColor(code));
             px += pw + 6.0;
         }
     }

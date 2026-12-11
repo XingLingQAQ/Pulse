@@ -177,10 +177,10 @@ impl VeltUi {
                     );
                     let chev_r = Rect::new(rr.x + 8.0, rr.y + (rr.h - 16.0) * 0.5, 16.0, 16.0);
                     widgets::draw_chevron(&self.painter, chev_r, *expanded, t.text_3);
-                    self.hit_regions.push(HitRegion {
-                        rect: Rect::new(rr.x + 4.0, rr.y, user_w, rr.h),
-                        action: UiAction::ToggleExpandSession(u.session_id),
-                    });
+                    self.push_hit(
+                        Rect::new(rr.x + 4.0, rr.y, user_w, rr.h),
+                        UiAction::ToggleExpandSession(u.session_id),
+                    );
 
                     let badge_r = Rect::new(rr.x + 28.0, rr.y + (rr.h - 22.0) * 0.5, 22.0, 22.0);
                     widgets::draw_card_frame(&self.painter, badge_r, 5.0, t.subtle, t.border);

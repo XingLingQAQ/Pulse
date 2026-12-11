@@ -741,7 +741,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 {
                     "任务管理器已由其他程序接管，请先关闭原设置".to_string()
                 }
-                Err(e) => format!("更改默认任务管理器失败: {e}"),
+                Err(e) => super::fmt_err("更改默认任务管理器失败", &e),
             };
             if let Some(ui) = &mut app.ui {
                 ui.show_toast(msg);

@@ -174,7 +174,8 @@ pub fn prev_word_boundary(s: &str, idx: usize) -> usize {
     if i == 0 {
         return 0;
     }
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let is_word =
+        |c: char| c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace());
     let p0 = prev_char_boundary(s, i);
     let last_word = s[p0..i].chars().next().is_some_and(is_word);
     while i > 0 {
@@ -191,7 +192,8 @@ pub fn prev_word_boundary(s: &str, idx: usize) -> usize {
 
 pub fn next_word_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let is_word =
+        |c: char| c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace());
     if i < s.len() {
         let n0 = next_char_boundary(s, i);
         if let Some(first) = s[i..n0].chars().next()
@@ -230,7 +232,8 @@ pub fn pop_word_segment(s: &mut String) {
     let Some(last) = s.chars().next_back() else {
         return;
     };
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let is_word =
+        |c: char| c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace());
     if is_word(last) {
         while s.chars().next_back().is_some_and(is_word) {
             s.pop();

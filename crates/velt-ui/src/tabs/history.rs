@@ -260,7 +260,7 @@ impl VeltUi {
             );
             let ir = Rect::new(r.x + 6.0, r.y + 6.0, 14.0, 14.0);
             self.painter.draw_ui_glyph(glyph, ir, t.text_2);
-            self.hit_regions.push(HitRegion { rect: r, action });
+            self.push_hit(r, action);
         }
 
         // Refresh history series cache
@@ -498,10 +498,7 @@ impl VeltUi {
                     grid: t.border,
                 },
             );
-            self.hit_regions.push(HitRegion {
-                rect: plot_r,
-                action: UiAction::TogglePinHistoryPoint,
-            });
+            self.push_hit(plot_r, UiAction::TogglePinHistoryPoint);
             let hover_idx = if !overlay_open
                 && viewport.contains(self.hover_pos.0, self.hover_pos.1)
                 && plot_r.contains(self.hover_pos.0, self.hover_pos.1)
@@ -636,10 +633,7 @@ impl VeltUi {
                     hovered_block = Some((start_secs, avg_cpu, peak_cpu, total_samples));
                 }
                 if total_samples > 0 {
-                    self.hit_regions.push(HitRegion {
-                        rect: cr,
-                        action: UiAction::JumpToHistoryRange(start_secs, end_secs),
-                    });
+                    self.push_hit(cr, UiAction::JumpToHistoryRange(start_secs, end_secs));
                 }
             }
         }
@@ -878,497 +872,11 @@ impl VeltUi {
                     &if running { t.success } else { t.text_3 },
                 );
 
-                self.hit_regions.push(HitRegion {
-                    rect: rr,
-                    action: UiAction::SelectWatchProgram(i),
-                });
+                self.push_hit(rr, UiAction::SelectWatchProgram(i));
                 row_y += 40.0;
             }
         }
         self.label_buf = wbuf;
-    }
-
-    #[allow(dead_code)]
-    #[inline(never)]
-    fn draw_history_system(&mut self, right_r: Rect, px: f32, pw: f32, overlay_open: bool) {
-        let t = self.theme;
-        let seg1_w = 64.0;
-        let seg2_w = 56.0;
-        let track_w = seg1_w + seg2_w + 8.0;
-        let narrow = pw < 570.0;
-        let controls_h = if pw < 354.0 {
-            112.0
-        } else if narrow {
-            80.0
-        } else {
-            48.0
-        };
-        let top_cols = ((pw + 8.0) / 98.0).floor().clamp(1.0, 5.0) as usize;
-        let top_rows = 5usize.div_ceil(top_cols);
-        let required_h =
-            52.0 + controls_h + 120.0 + 14.0 + 58.0 + 14.0 + 20.0 + top_rows as f32 * 50.0 + 12.0;
-        let viewport = Rect::new(
-            right_r.x,
-            right_r.y + 50.0,
-            right_r.w,
-            (right_r.h - 50.0).max(1.0),
-        );
-        self.list_scroll.viewport = viewport;
-        self.list_scroll.content_h = (required_h - 50.0).max(viewport.h);
-        self.clamp_list_scroll(viewport.h, self.list_scroll.content_h);
-        let right_r = Rect::new(
-            right_r.x,
-            right_r.y - self.list_scroll.offset,
-            right_r.w,
-            right_r.h.max(required_h),
-        );
-        let seg_y = (right_r.y + 52.0 + if narrow { 32.0 } else { 0.0 }).round();
-        let track_r = Rect::new(
-            if pw < 354.0 {
-                px
-            } else {
-                (px + pw - track_w).round()
-            },
-            seg_y + if pw < 354.0 { 34.0 } else { 0.0 },
-            track_w,
-            28.0,
-        );
-
-        let seg_pad = 3.0;
-        let seg_gap = 2.0;
-        let m_seg_w = 48.0;
-        let metric_track_w = m_seg_w * 4.0 + seg_gap * 3.0 + seg_pad * 2.0;
-        let metric_track_r = Rect::new(
-            if narrow {
-                px
-            } else {
-                (track_r.x - metric_track_w - 10.0).round()
-            },
-            seg_y,
-            metric_track_w,
-            28.0,
-        );
-
-        let reset_w = 72.0;
-        if self.history_zoom_range.is_some() {
-            let reset_r = Rect::new(
-                if pw < 354.0 {
-                    px + track_w + 10.0
-                } else if narrow {
-                    px + pw - reset_w
-                } else {
-                    (metric_track_r.x - reset_w - 10.0).round()
-                },
-                if pw < 354.0 {
-                    track_r.y
-                } else if narrow {
-                    right_r.y + 52.0
-                } else {
-                    seg_y
-                },
-                reset_w,
-                28.0,
-            );
-            self.draw_outline_btn(reset_r, "回到最新", true, false, UiAction::ResetHistoryZoom);
-        }
-
-        let now = now_unix_secs();
-        let window_secs = if self.history_window_7d {
-            SEVEN_DAYS_SECS
-        } else {
-            ONE_DAY_SECS
-        };
-        let (range_start, range_end) = self
-            .history_zoom_range
-            .unwrap_or_else(|| (now.saturating_sub(window_secs), now));
-
-        let key = (
-            self.history_points.len(),
-            range_end / 60,
-            self.history_window_7d,
-            self.history_metric,
-            self.history_zoom_range,
-        );
-        let history_changed = self.history_cache_key != Some(key);
-        if history_changed {
-            self.history_start = self
-                .history_points
-                .partition_point(|p| p.timestamp_secs < range_start);
-            self.history_end = self
-                .history_points
-                .partition_point(|p| p.timestamp_secs <= range_end)
-                .max(self.history_start);
-            let points = &self.history_points[self.history_start..self.history_end];
-            self.history_summary = summarize_history(&points.iter().collect::<Vec<_>>());
-            self.history_cpu.clear();
-            self.history_x.clear();
-            self.history_display_range = Some((range_start, range_end));
-            for point in points {
-                self.history_x.push(history_fraction(
-                    point.timestamp_secs,
-                    (range_start, range_end),
-                ));
-                let val = match self.history_metric {
-                    HistoryMetric::Cpu => point.cpu_percent,
-                    HistoryMetric::Memory => point.memory_percent,
-                    HistoryMetric::Disk => point.disk_kbps as f32 / 1024.0,
-                    HistoryMetric::Network => point.net_kbps as f32 / 1024.0,
-                };
-                self.history_cpu.push(val);
-            }
-            self.history_max = match self.history_metric {
-                HistoryMetric::Cpu | HistoryMetric::Memory => 100.0,
-                HistoryMetric::Disk | HistoryMetric::Network => {
-                    (self.history_cpu.iter().copied().fold(0.0_f32, f32::max) * 1.15).max(2.0)
-                }
-            };
-            self.history_revision = self.history_revision.wrapping_add(1);
-            self.history_cache_key = Some(key);
-        }
-
-        let pts_len = self.history_end.saturating_sub(self.history_start);
-        let sub_w = if narrow {
-            (pw - if self.history_zoom_range.is_some() && pw >= 354.0 {
-                82.0
-            } else {
-                0.0
-            })
-            .max(1.0)
-        } else {
-            (metric_track_r.x
-                - px
-                - if self.history_zoom_range.is_some() {
-                    reset_w + 22.0
-                } else {
-                    12.0
-                })
-            .max(80.0)
-        };
-        if history_changed {
-            if let Some((zs, ze)) = self.history_zoom_range {
-                let s_str = format_unix_local(zs);
-                let e_str = format_unix_local(ze);
-                format_text(
-                    &mut self.history_range_text,
-                    format_args!("缩放区间 {s_str} ~ {e_str} · {pts_len} 条记录（滚轮缩放）"),
-                );
-            } else {
-                let win_label = if self.history_window_7d {
-                    "7 天"
-                } else {
-                    "24 小时"
-                };
-                format_text(
-                    &mut self.history_range_text,
-                    format_args!("最近 {win_label} · {pts_len} 条记录（图表区滚轮可缩放）"),
-                );
-            }
-        }
-        self.painter.draw_text(
-            &self.history_range_text,
-            Rect::new(
-                px,
-                if narrow {
-                    right_r.y + 54.0
-                } else {
-                    seg_y + 6.0
-                },
-                sub_w,
-                16.0,
-            ),
-            FontStyle::Small,
-            TextAlign::Left,
-            &t.text_3,
-        );
-
-        let metric_seg_items = [
-            widgets::SegmentItem {
-                label: "CPU",
-                active: self.history_metric == HistoryMetric::Cpu,
-                width: Some(m_seg_w),
-            },
-            widgets::SegmentItem {
-                label: "内存",
-                active: self.history_metric == HistoryMetric::Memory,
-                width: Some(m_seg_w),
-            },
-            widgets::SegmentItem {
-                label: "磁盘",
-                active: self.history_metric == HistoryMetric::Disk,
-                width: Some(m_seg_w),
-            },
-            widgets::SegmentItem {
-                label: "网络",
-                active: self.history_metric == HistoryMetric::Network,
-                width: Some(m_seg_w),
-            },
-        ];
-        widgets::draw_segmented_control(
-            &self.painter,
-            &t,
-            self.hover_pos,
-            !overlay_open,
-            &mut self.hit_regions,
-            metric_track_r,
-            &metric_seg_items,
-            widgets::SegmentStyle::Bordered,
-            FontStyle::Small,
-            &mut |i| {
-                UiAction::SetHistoryMetric(match i {
-                    0 => HistoryMetric::Cpu,
-                    1 => HistoryMetric::Memory,
-                    2 => HistoryMetric::Disk,
-                    _ => HistoryMetric::Network,
-                })
-            },
-        );
-
-        self.draw_segmented_two(
-            track_r,
-            seg1_w,
-            "24 小时",
-            "7 天",
-            !self.history_window_7d,
-            self.history_seg_x,
-            UiAction::SetHistoryWindow7d(false),
-            UiAction::SetHistoryWindow7d(true),
-        );
-
-        let chart_y = right_r.y + 52.0 + controls_h;
-        let chart_h = (right_r.h - (chart_y - right_r.y) - 130.0 - top_rows as f32 * 50.0)
-            .clamp(120.0, 310.0);
-        let chart_r = Rect::new(px, chart_y, pw, chart_h);
-        widgets::draw_card_frame(&self.painter, chart_r, 12.0, t.panel, t.border);
-
-        let axis_w = 48.0;
-        let plot_r = Rect::new(
-            chart_r.x + 12.0 + axis_w,
-            chart_r.y + 12.0,
-            (chart_r.w - 24.0 - axis_w).max(40.0),
-            (chart_r.h - 24.0).max(20.0),
-        );
-        self.history_plot = plot_r;
-        self.history_hover_idx = None;
-        if pts_len == 0 {
-            self.painter.draw_text(
-                if self.history_zoom_range.is_some() {
-                    "当前缩放时段内暂无记录，可滚轮缩小或点击「回到最新」"
-                } else {
-                    "每分钟自动记录一次资源使用情况"
-                },
-                chart_r,
-                FontStyle::Small,
-                TextAlign::Center,
-                &t.text_3,
-            );
-            return;
-        }
-
-        let chart_max = self.history_max;
-        let mkind = match self.history_metric {
-            HistoryMetric::Cpu => MetricKind::Cpu,
-            HistoryMetric::Memory => MetricKind::Memory,
-            HistoryMetric::Disk => MetricKind::Disk,
-            HistoryMetric::Network => MetricKind::Network,
-        };
-        let stroke_col = t.metric_color(mkind);
-        let mut area_fill = stroke_col;
-        area_fill.a = if t.mode == ThemeMode::Dark {
-            0.16
-        } else {
-            0.10
-        };
-        self.painter.draw_area_chart_x(
-            1,
-            self.history_revision,
-            plot_r,
-            (&self.history_cpu, &self.history_x),
-            chart_max,
-            ChartColors {
-                stroke: stroke_col,
-                fill: area_fill,
-                grid: t.border,
-            },
-        );
-
-        let is_pct = matches!(
-            self.history_metric,
-            HistoryMetric::Cpu | HistoryMetric::Memory
-        );
-        let mut axis_buf = std::mem::take(&mut self.label_buf);
-        for (frac, y_off) in [
-            (1.0_f32, plot_r.y - 2.0),
-            (0.5, plot_r.y + plot_r.h * 0.5 - 7.0),
-            (0.0, plot_r.y + plot_r.h - 12.0),
-        ] {
-            let v = chart_max * frac;
-            let lbl = if is_pct {
-                format_text(&mut axis_buf, format_args!("{v:.0}%", v = Fixed::new(v)))
-            } else {
-                format_text(&mut axis_buf, format_args!("{v:.1}M", v = Fixed::new(v)))
-            };
-            self.painter.draw_text(
-                lbl,
-                Rect::new(chart_r.x + 8.0, y_off, axis_w - 4.0, 14.0),
-                FontStyle::SmallMono,
-                TextAlign::Right,
-                &t.text_3,
-            );
-        }
-        self.label_buf = axis_buf;
-
-        self.hit_regions.push(HitRegion {
-            rect: chart_r,
-            action: UiAction::TogglePinHistoryPoint,
-        });
-
-        let hover_idx = if !overlay_open
-            && viewport.contains(self.hover_pos.0, self.hover_pos.1)
-            && plot_r.contains(self.hover_pos.0, self.hover_pos.1)
-        {
-            self.history_index_at(self.hover_pos.0)
-        } else {
-            None
-        };
-        self.history_hover_idx = hover_idx;
-        let active_idx = hover_idx
-            .or(self.history_pinned_idx.filter(|&i| i < pts_len))
-            .unwrap_or(pts_len - 1);
-
-        if pts_len >= 2 {
-            let cx = plot_r.x + self.history_x[active_idx] * plot_r.w;
-            self.painter
-                .draw_line(cx, plot_r.y, cx, plot_r.y + plot_r.h, 1.0, &t.border_strong);
-            let pad_y = 10.0;
-            let usable_h = (plot_r.h - pad_y * 2.0).max(1.0);
-            let val_y = plot_r.y + plot_r.h
-                - pad_y
-                - (self.history_cpu[active_idx] / chart_max).clamp(0.0, 1.0) * usable_h;
-            self.painter.fill_circle(cx, val_y, 4.0, &stroke_col);
-        }
-
-        let stats_y = chart_r.y + chart_r.h + 14.0;
-        let stat_h = 58.0;
-        let (mut min_v, mut max_v, mut sum_v) = (f32::MAX, 0.0_f32, 0.0_f64);
-        for &v in &self.history_cpu {
-            min_v = min_v.min(v);
-            max_v = max_v.max(v);
-            sum_v += v as f64;
-        }
-        if self.history_cpu.is_empty() {
-            min_v = 0.0;
-        }
-        let avg_v = if self.history_cpu.is_empty() {
-            0.0
-        } else {
-            (sum_v / self.history_cpu.len() as f64) as f32
-        };
-        let cur_v = self.history_cpu.get(active_idx).copied().unwrap_or(0.0);
-
-        if self.history_point_key != Some((self.history_revision, active_idx)) {
-            let fmt_val = |v: f32| {
-                if is_pct {
-                    format!("{v:.1}%", v = Fixed::new(v))
-                } else {
-                    format!("{v:.2} MB/s", v = Fixed::new(v))
-                }
-            };
-            self.history_summary_text[0] = fmt_val(cur_v);
-            self.history_summary_text[1] = fmt_val(avg_v);
-            self.history_summary_text[2] = fmt_val(max_v);
-            self.history_summary_text[3] = fmt_val(min_v);
-
-            let active_pt = &self.history_points[self.history_start + active_idx];
-            let ts_str = format_unix_local(active_pt.timestamp_secs);
-            format_text(
-                &mut self.history_top_header,
-                format_args!("当时 Top 5 繁忙进程 · {ts_str}"),
-            );
-            for (i, (out, tp)) in self
-                .history_top_text
-                .iter_mut()
-                .zip(&active_pt.top_processes)
-                .enumerate()
-            {
-                format_text(
-                    &mut out.0,
-                    format_args!(
-                        "{}. {}",
-                        i + 1,
-                        if tp.name.is_empty() { "—" } else { &tp.name }
-                    ),
-                );
-                if tp.name.is_empty() {
-                    out.1.clear();
-                    out.1.push_str("无记录");
-                } else {
-                    format_text(
-                        &mut out.1,
-                        format_args!("{:.1}% · {}M", Fixed::new(tp.cpu_percent), tp.memory_mb),
-                    );
-                }
-            }
-            self.history_point_key = Some((self.history_revision, active_idx));
-        }
-
-        let cur_label = if hover_idx.is_some() || self.history_pinned_idx.is_some() {
-            "选中时刻"
-        } else {
-            "当前值"
-        };
-        let stat_items = [
-            (cur_label, self.history_summary_text[0].as_str()),
-            ("平均值", self.history_summary_text[1].as_str()),
-            ("峰值", self.history_summary_text[2].as_str()),
-            ("最低值", self.history_summary_text[3].as_str()),
-        ];
-        widgets::draw_stat_tiles(&self.painter, &t, px, stats_y, pw, stat_h, &stat_items);
-
-        let top_y = stats_y + stat_h + 14.0;
-        #[cfg(test)]
-        {
-            self.history_chart_bottom_y = chart_r.y + chart_r.h;
-            self.history_stats_top_y = stats_y;
-            self.history_stats_bottom_y = stats_y + stat_h;
-            self.history_top_row_y = top_y;
-        }
-        self.painter.draw_text(
-            &self.history_top_header,
-            Rect::new(px, top_y, pw, 16.0),
-            FontStyle::Small,
-            TextAlign::Left,
-            &t.text_3,
-        );
-
-        let pill_y = top_y + 20.0;
-        let card_w = (pw - (top_cols - 1) as f32 * 8.0) / top_cols as f32;
-        for (i, (title, sub)) in self.history_top_text.iter().enumerate() {
-            let tr = Rect::new(
-                px + (i % top_cols) as f32 * (card_w + 8.0),
-                pill_y + (i / top_cols) as f32 * 50.0,
-                card_w,
-                42.0,
-            );
-            #[cfg(test)]
-            {
-                self.history_top_rects[i] = tr;
-            }
-            widgets::draw_card_frame(&self.painter, tr, 8.0, t.panel, t.border);
-            self.painter.draw_text(
-                title,
-                Rect::new(tr.x + 8.0, tr.y + 4.0, (tr.w - 16.0).max(16.0), 18.0),
-                FontStyle::Small,
-                TextAlign::Left,
-                &t.text_1,
-            );
-            self.painter.draw_text(
-                sub,
-                Rect::new(tr.x + 8.0, tr.y + 22.0, (tr.w - 16.0).max(16.0), 16.0),
-                FontStyle::SmallMono,
-                TextAlign::Left,
-                &t.text_3,
-            );
-        }
     }
 
     #[inline(never)]
@@ -1462,13 +970,11 @@ impl VeltUi {
                 hovered_cell = Some(*cell);
             }
             if cell.sample_count > 0 {
-                self.hit_regions.push(HitRegion {
-                    rect: cr,
-                    action: UiAction::JumpToHistoryRange(
-                        cell.bucket_start_secs,
-                        cell.bucket_end_secs,
-                    ),
-                });
+                widgets::push_hit(
+                    &mut self.hit_regions,
+                    cr,
+                    UiAction::JumpToHistoryRange(cell.bucket_start_secs, cell.bucket_end_secs),
+                );
             }
         }
 
@@ -1602,13 +1108,14 @@ impl VeltUi {
                 TextAlign::Right,
                 &t.text_2,
             );
-            self.hit_regions.push(HitRegion {
-                rect: rr,
-                action: UiAction::JumpToHistoryRange(
+            widgets::push_hit(
+                &mut self.hit_regions,
+                rr,
+                UiAction::JumpToHistoryRange(
                     ev.start_secs.saturating_sub(1800),
                     ev.end_secs.saturating_add(1800),
                 ),
-            });
+            );
         }
         drop(_clip);
         self.clip_regions_since(
@@ -1703,10 +1210,7 @@ impl VeltUi {
                 &if active { t.text_1 } else { t.text_2 },
             );
             if let Some(rect) = pr.intersect(strip) {
-                self.hit_regions.push(HitRegion {
-                    rect,
-                    action: UiAction::SelectWatchProgram(i),
-                });
+                self.push_hit(rect, UiAction::SelectWatchProgram(i));
             }
             cx += pill_w + 6.0;
         }
@@ -1979,10 +1483,10 @@ impl VeltUi {
                 &t.text_1,
             );
             self.label_buf = rbuf;
-            self.hit_regions.push(HitRegion {
-                rect: Rect::new(rr.x, rr.y, (rr.w - 68.0).max(60.0), row_h),
-                action: UiAction::SelectWatchRun(idx),
-            });
+            self.push_hit(
+                Rect::new(rr.x, rr.y, (rr.w - 68.0).max(60.0), row_h),
+                UiAction::SelectWatchRun(idx),
+            );
 
             if !selected {
                 let is_cmp = self.watch_compare_run == Some(idx);

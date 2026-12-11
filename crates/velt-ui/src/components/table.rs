@@ -147,10 +147,7 @@ pub(crate) fn draw_inline_actions(
         };
         painter.draw_text(act.label, ar, FontStyle::Small, TextAlign::Center, color);
         if let Some(ui_action) = make_action(i) {
-            hit_regions.push(HitRegion {
-                rect: ar,
-                action: ui_action,
-            });
+            super::widgets::push_hit(hit_regions, ar, ui_action);
         }
         x += act.width + gap;
     }

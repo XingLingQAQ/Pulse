@@ -1035,6 +1035,21 @@ pub fn decode_utf16_nul(units: &[u16]) -> String {
     String::from_utf16_lossy(&units[..end])
 }
 
+#[inline(never)]
+pub fn to_lowercase_unicode(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    let mut utf16: Vec<u16> = s.encode_utf16().collect();
+    if !utf16.is_empty() {
+        // SAFETY: `utf16` is a valid mutable UTF-16 buffer; `CharLowerBuffW` mutates it in place.
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::CharLowerBuffW(&mut utf16);
+        }
+    }
+    String::from_utf16_lossy(&utf16)
+}
+
 #[cfg(test)]
 mod tests;
 

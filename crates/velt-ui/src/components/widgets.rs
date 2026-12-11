@@ -21,6 +21,11 @@ pub fn draw_chevron(painter: &Painter, rect: Rect, expanded: bool, color: D2D1_C
 /// Draws a rounded card container and returns the inner `body` rectangle.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+pub(crate) fn push_hit(hit_regions: &mut Vec<HitRegion>, rect: Rect, action: UiAction) {
+    hit_regions.push(HitRegion { rect, action });
+}
+
+#[inline(never)]
 pub fn draw_card(
     painter: &Painter,
     rect: Rect,
@@ -184,10 +189,7 @@ pub(crate) fn draw_modal_card(
             a: opacity,
         },
     );
-    hit_regions.push(HitRegion {
-        rect: screen,
-        action: dismiss,
-    });
+    push_hit(hit_regions, screen, dismiss);
     let card = Rect::new(
         (screen.w - width) * 0.5,
         (screen.h - height) * 0.5,
@@ -196,10 +198,7 @@ pub(crate) fn draw_modal_card(
     );
     painter.draw_shadow_rounded_rect(card, 12.0, 1.0);
     draw_card_frame(painter, card, 12.0, theme.surface, theme.border_strong);
-    hit_regions.push(HitRegion {
-        rect: card,
-        action: UiAction::None,
-    });
+    push_hit(hit_regions, card, UiAction::None);
     card
 }
 
@@ -349,10 +348,7 @@ pub(crate) fn draw_segmented_control(
             }
         };
         painter.draw_text(item.label, sr, font, TextAlign::Center, &fg);
-        hit_regions.push(HitRegion {
-            rect: sr,
-            action: make_action(i),
-        });
+        push_hit(hit_regions, sr, make_action(i));
         x += w + gap;
     }
 }
@@ -428,7 +424,7 @@ pub(crate) fn draw_filter_pill(
             );
         }
     }
-    hit_regions.push(HitRegion { rect, action });
+    push_hit(hit_regions, rect, action);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -519,10 +515,7 @@ pub(crate) fn draw_checkbox_row(
         TextAlign::Left,
         &fade_color(if hovered { theme.text_1 } else { theme.text_2 }, alpha),
     );
-    hit_regions.push(HitRegion {
-        rect: row_r,
-        action,
-    });
+    push_hit(hit_regions, row_r, action);
 }
 
 #[inline(never)]
@@ -615,7 +608,7 @@ pub(crate) fn draw_close_icon_btn(
             );
         }
     }
-    hit_regions.push(HitRegion { rect, action });
+    push_hit(hit_regions, rect, action);
 }
 
 #[inline(never)]
@@ -757,7 +750,7 @@ pub(crate) fn draw_underline_tabs(
             active_span = Some((tr.x, tr.w));
         }
         if let Some(action) = make_action(i) {
-            hit_regions.push(HitRegion { rect: tr, action });
+            push_hit(hit_regions, tr, action);
         }
         x += item.width + style.gap;
     }
@@ -845,7 +838,7 @@ pub(crate) fn draw_outline_btn(
             ),
         );
     }
-    hit_regions.push(HitRegion { rect, action });
+    push_hit(hit_regions, rect, action);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -879,7 +872,7 @@ pub(crate) fn draw_primary_btn(
         TextAlign::Center,
         &fade_color(theme.accent_inv, alpha),
     );
-    hit_regions.push(HitRegion { rect, action });
+    push_hit(hit_regions, rect, action);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -948,10 +941,7 @@ pub(crate) fn draw_segmented_two(
             TextAlign::Center,
             &if active { theme.text_1 } else { theme.text_2 },
         );
-        hit_regions.push(HitRegion {
-            rect: seg_r,
-            action,
-        });
+        push_hit(hit_regions, seg_r, action);
     }
 }
 
@@ -970,7 +960,7 @@ pub(crate) fn draw_pill_switch(
     painter.fill_rounded_rect(sw_r, 9.0, &track_col);
     let knob_x = sw_r.x + 9.0 + 14.0 * pos;
     painter.fill_circle(knob_x, sw_r.y + 9.0, 7.0, &knob_col);
-    hit_regions.push(HitRegion { rect: sw_r, action });
+    push_hit(hit_regions, sw_r, action);
 }
 
 #[inline(never)]

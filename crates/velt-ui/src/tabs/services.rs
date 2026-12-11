@@ -18,16 +18,16 @@ impl VeltUi {
             (k.0, k.1.as_str()) == (self.services.len(), state.search_query.as_str())
         }) {
             let skey = (self.services.len(), state.search_query.clone());
-            let q = state.search_query.to_lowercase();
+            let q = state.search_query.to_ascii_lowercase();
             self.cached_svc_indices = self
                 .services
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| {
                     q.is_empty()
-                        || s.name.to_lowercase().contains(&q)
-                        || s.display_name.to_lowercase().contains(&q)
-                        || s.description.to_lowercase().contains(&q)
+                        || s.name.to_ascii_lowercase().contains(&q)
+                        || s.display_name.to_ascii_lowercase().contains(&q)
+                        || s.description.to_ascii_lowercase().contains(&q)
                         || s.pid.is_some_and(|p| p.to_string().contains(&q))
                 })
                 .map(|(i, _)| i)
@@ -285,7 +285,7 @@ impl VeltUi {
                     TextAlign::Left,
                     &fg,
                 );
-                self.hit_regions.push(HitRegion { rect: br, action });
+                widgets::push_hit(&mut self.hit_regions, br, action);
             }
             let title_start = self.context_titles.len();
             let _ = write!(self.context_titles, "{}", s.name);

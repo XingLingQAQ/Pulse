@@ -68,7 +68,7 @@ impl VeltUi {
         for item in &items {
             if let PortDisplayItem::GroupHeader { process_name, .. } = item {
                 self.port_group_keys
-                    .push(Arc::from(process_name.to_lowercase().as_str()));
+                    .push(Arc::from(process_name.to_ascii_lowercase().as_str()));
             }
         }
         self.cached_port_items = items;
@@ -822,10 +822,7 @@ impl VeltUi {
                             &t.text_1,
                         );
                         if let Some(key) = current_group_key {
-                            self.hit_regions.push(HitRegion {
-                                rect: rr,
-                                action: UiAction::TogglePortGroup(key),
-                            });
+                            self.push_hit(rr, UiAction::TogglePortGroup(key));
                         }
                         continue;
                     }

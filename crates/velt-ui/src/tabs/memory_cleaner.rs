@@ -377,10 +377,7 @@ impl VeltUi {
                 &t.text_3,
             );
 
-            self.hit_regions.push(HitRegion {
-                rect: cr,
-                action: UiAction::ToggleMemTarget(idx),
-            });
+            self.push_hit(cr, UiAction::ToggleMemTarget(idx));
         }
         y += 3.0 * (cell_h + cell_gap) + 12.0;
 

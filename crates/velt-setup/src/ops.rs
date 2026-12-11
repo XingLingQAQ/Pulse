@@ -353,7 +353,7 @@ fn process_created(handle: HANDLE) -> Option<i64> {
 
 fn find_velt_pids_in_dir(install_dir: &str) -> Vec<(u32, i64)> {
     let target_exe = PathBuf::from(normalize_install_dir(install_dir)).join("velt.exe");
-    let target_lower = target_exe.to_string_lossy().to_lowercase();
+    let target_lower = target_exe.to_string_lossy().to_ascii_lowercase();
     let current_pid = std::process::id();
     let mut pids = Vec::new();
 
@@ -387,7 +387,7 @@ fn find_velt_pids_in_dir(install_dir: &str) -> Vec<(u32, i64)> {
                     .is_ok()
                     {
                         let path = String::from_utf16_lossy(&buf[..len as usize]);
-                        if path.to_lowercase() == target_lower
+                        if path.to_ascii_lowercase() == target_lower
                             && let Some(created) = process_created(proc_handle)
                         {
                             pids.push((entry.th32ProcessID, created));

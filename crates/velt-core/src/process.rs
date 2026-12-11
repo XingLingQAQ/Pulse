@@ -389,7 +389,7 @@ fn expand_debugger_environment(template: &str) -> Option<String> {
         if let Some(end) = end
             && rest[1..end]
                 .chars()
-                .all(|c| c.is_alphanumeric() || c == '_')
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
             let wide = crate::to_wide_null(&rest[..=end]);
             // SAFETY: wide is terminated; None requests the required UTF-16 capacity.
@@ -1297,7 +1297,7 @@ pub(crate) struct ProcessMeta {
 }
 
 pub fn classify_subprocess_role(cmd_line: &str) -> Option<&'static str> {
-    let lower = cmd_line.to_lowercase();
+    let lower = cmd_line.to_ascii_lowercase();
     let idx = lower.find("--type=")?;
     let rest = &lower[idx + "--type=".len()..];
     let proc_type = rest

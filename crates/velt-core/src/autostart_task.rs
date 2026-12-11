@@ -364,7 +364,7 @@ fn paths_match(path: &str, expected: &Path) -> bool {
     let Ok(path) = validate_executable(Path::new(path)) else {
         return false;
     };
-    path.to_string_lossy().to_lowercase() == expected.to_string_lossy().to_lowercase()
+    path.to_string_lossy().to_ascii_lowercase() == expected.to_string_lossy().to_ascii_lowercase()
 }
 
 fn owns_definition(def: &ITaskDefinition, exe: &Path, sid: &BSTR) -> TaskResult<bool> {

@@ -426,10 +426,7 @@ impl VeltUi {
             TextAlign::Center,
             &t.text_1,
         );
-        self.hit_regions.push(HitRegion {
-            rect: loc_r,
-            action: UiAction::RevealAnomaly(primary.key),
-        });
+        self.push_hit(loc_r, UiAction::RevealAnomaly(primary.key));
 
         self.painter.fill_rounded_rect(act_r, 5.0, &t.accent);
         self.painter.draw_text(
@@ -439,17 +436,11 @@ impl VeltUi {
             TextAlign::Center,
             &t.accent_inv,
         );
-        self.hit_regions.push(HitRegion {
-            rect: act_r,
-            action: act_action,
-        });
+        self.push_hit(act_r, act_action);
 
         self.painter
             .draw_text("×", close_r, FontStyle::Body, TextAlign::Center, &t.text_2);
-        self.hit_regions.push(HitRegion {
-            rect: close_r,
-            action: UiAction::DismissAnomalyBanner,
-        });
+        self.push_hit(close_r, UiAction::DismissAnomalyBanner);
     }
 
     #[inline(never)]
@@ -648,10 +639,11 @@ impl VeltUi {
                 2.0,
                 0.5,
             );
-            self.hit_regions.push(HitRegion {
-                rect: cell_r,
-                action: UiAction::JumpPerfMetric(pmetric),
-            });
+            widgets::push_hit(
+                &mut self.hit_regions,
+                cell_r,
+                UiAction::JumpPerfMetric(pmetric),
+            );
         }
     }
 
@@ -929,10 +921,7 @@ impl VeltUi {
             TextAlign::Left,
             &if state.paused { t.amber } else { t.text_2 },
         );
-        self.hit_regions.push(HitRegion {
-            rect: pause_r,
-            action: UiAction::TogglePause,
-        });
+        self.push_hit(pause_r, UiAction::TogglePause);
 
         let view_lbl = if state.tree_view {
             "视图·树 ▾"
@@ -1044,10 +1033,7 @@ impl VeltUi {
                     TextAlign::Left,
                     &if active { t.amber } else { t.text_1 },
                 );
-                self.hit_regions.push(HitRegion {
-                    rect: badge_r,
-                    action: UiAction::ToggleLeakFilter,
-                });
+                self.push_hit(badge_r, UiAction::ToggleLeakFilter);
             }
         }
         let mode_items = [
@@ -1441,10 +1427,7 @@ impl VeltUi {
                 let hovered = !self.any_overlay_open()
                     && !self.col_menu_open
                     && rr.contains(self.hover_pos.0, self.hover_pos.1);
-                self.hit_regions.push(HitRegion {
-                    rect: rr,
-                    action: UiAction::ToggleCategory(header.category),
-                });
+                self.push_hit(rr, UiAction::ToggleCategory(header.category));
                 if hovered {
                     self.painter.fill_rounded_rect(rr, 8.0, &t.hover);
                 }
@@ -1478,10 +1461,7 @@ impl VeltUi {
             }
             let row = &item.row;
             let rr = Rect::new(r.x + 10.0, ry, r.w - 22.0, self.row_height());
-            self.hit_regions.push(HitRegion {
-                rect: rr,
-                action: UiAction::SelectProcess(row.pid, row.create_time),
-            });
+            self.push_hit(rr, UiAction::SelectProcess(row.pid, row.create_time));
             let ctx_selected = self.is_context_pid(row.pid);
             let selected =
                 state.selected_process == Some((row.pid, row.create_time)) || ctx_selected;
@@ -1544,10 +1524,7 @@ impl VeltUi {
                     item.is_expanded,
                     if chev_hovered { t.text_1 } else { t.text_2 },
                 );
-                self.hit_regions.push(HitRegion {
-                    rect: chev_hit,
-                    action: UiAction::ToggleExpandPid(row.pid),
-                });
+                self.push_hit(chev_hit, UiAction::ToggleExpandPid(row.pid));
             } else if item.is_group_child || (state.tree_view && row.depth > 0) {
                 self.painter.draw_text(
                     "└",
@@ -2099,10 +2076,10 @@ impl VeltUi {
     pub(crate) fn draw_col_menu(&mut self, tree_view: bool) {
         let t = self.theme;
         let cols_r = self.col_menu_anchor;
-        self.hit_regions.push(HitRegion {
-            rect: Rect::new(0.0, 0.0, self.width, self.height),
-            action: UiAction::ToggleColMenu,
-        });
+        self.push_hit(
+            Rect::new(0.0, 0.0, self.width, self.height),
+            UiAction::ToggleColMenu,
+        );
         let pop_w = 168.0;
         let pop_h = 328.0;
         let pop_x =
@@ -2110,10 +2087,7 @@ impl VeltUi {
         let pop_r = Rect::new(pop_x, cols_r.y + cols_r.h + 4.0, pop_w, pop_h);
         self.painter.draw_shadow_rounded_rect(pop_r, 9.0, 0.85);
         widgets::draw_card_frame(&self.painter, pop_r, 9.0, t.surface, t.border_strong);
-        self.hit_regions.push(HitRegion {
-            rect: pop_r,
-            action: UiAction::None,
-        });
+        self.push_hit(pop_r, UiAction::None);
 
         let tree_ir = Rect::new(pop_r.x + 6.0, pop_r.y + 6.0, pop_w - 12.0, 28.0);
         if tree_ir.contains(self.hover_pos.0, self.hover_pos.1) {
@@ -2133,10 +2107,7 @@ impl VeltUi {
             TextAlign::Left,
             &t.text_1,
         );
-        self.hit_regions.push(HitRegion {
-            rect: tree_ir,
-            action: UiAction::ToggleTreeView,
-        });
+        self.push_hit(tree_ir, UiAction::ToggleTreeView);
 
         let sep_y = (pop_r.y + 39.0).round() + 0.5;
         self.painter.draw_line(
@@ -2180,10 +2151,7 @@ impl VeltUi {
                 TextAlign::Left,
                 &t.text_1,
             );
-            self.hit_regions.push(HitRegion {
-                rect: ir,
-                action: UiAction::ToggleProcCol(idx),
-            });
+            self.push_hit(ir, UiAction::ToggleProcCol(idx));
         }
 
         let sep2_y = (pop_r.y + 198.0).round() + 0.5;
@@ -2230,7 +2198,7 @@ impl VeltUi {
                 TextAlign::Left,
                 &t.text_1,
             );
-            self.hit_regions.push(HitRegion { rect: ir, action });
+            self.push_hit(ir, action);
         }
     }
 
@@ -2261,10 +2229,7 @@ impl VeltUi {
             TextAlign::Center,
             &if close_hovered { t.text_1 } else { t.text_3 },
         );
-        self.hit_regions.push(HitRegion {
-            rect: close_r,
-            action: UiAction::CloseDrawer,
-        });
+        self.push_hit(close_r, UiAction::CloseDrawer);
 
         let key = (state.view_rev, state.selected_process);
         if self.selected_row_key != Some(key) {
@@ -2410,10 +2375,7 @@ impl VeltUi {
             Rect::new(q_dir.x + 8.0, q_dir.y + 7.0, 14.0, 14.0),
             t.text_2,
         );
-        self.hit_regions.push(HitRegion {
-            rect: q_dir,
-            action: UiAction::OpenSelectedLocation,
-        });
+        self.push_hit(q_dir, UiAction::OpenSelectedLocation);
         self.draw_outline_btn(q3, "结束进程树", false, true, UiAction::EndTreeSelected);
 
         let tabs_y = (r.y + top_h).round() + 0.5;
@@ -2806,10 +2768,7 @@ impl VeltUi {
             TextAlign::Left,
             &t.text_2,
         );
-        self.hit_regions.push(HitRegion {
-            rect: copy_r,
-            action: UiAction::CopyCommandLine,
-        });
+        self.push_hit(copy_r, UiAction::CopyCommandLine);
         y += 22.0;
 
         let cmd_r = Rect::new(r.x, y, cw, 52.0);
@@ -3139,10 +3098,7 @@ impl VeltUi {
             let br = Rect::new(px_right, y, w, 16.0);
             self.painter
                 .draw_text(lbl, br, FontStyle::Small, TextAlign::Right, &t.text_2);
-            self.hit_regions.push(HitRegion {
-                rect: br,
-                action: UiAction::SetAffinityPreset(preset),
-            });
+            self.push_hit(br, UiAction::SetAffinityPreset(preset));
             px_right -= 6.0;
         }
         y += 22.0;
@@ -3178,10 +3134,7 @@ impl VeltUi {
                 TextAlign::Center,
                 &if on { t.ink_inv } else { t.text_3 },
             );
-            self.hit_regions.push(HitRegion {
-                rect: cr,
-                action: UiAction::ToggleCoreAffinity(c),
-            });
+            self.push_hit(cr, UiAction::ToggleCoreAffinity(c));
         }
         drop(_clip);
         self.clip_regions_since(hit_start, dbl_start, rclick_start, r);

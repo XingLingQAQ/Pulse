@@ -14,6 +14,16 @@ use crate::VeltApp;
 
 pub(crate) use navigation::{confirm_restart_explorer, open_pro_inspector, submit_run_modal};
 
+#[inline(never)]
+pub(crate) fn fmt_err(prefix: &str, err: &dyn std::fmt::Display) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(prefix.len() + 32);
+    s.push_str(prefix);
+    s.push_str(": ");
+    let _ = write!(s, "{err}");
+    s
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchFlow {
     Continue,

@@ -39,7 +39,7 @@ impl IconCache {
         if exe_path.is_empty() {
             return None;
         }
-        let key = exe_path.to_lowercase();
+        let key = exe_path.to_ascii_lowercase();
         if let Some(cached) = self.entries.get(&key) {
             return cached.clone();
         }
@@ -52,7 +52,7 @@ impl IconCache {
         if exe_path.is_empty() {
             return Some(None);
         }
-        self.entries.get(&exe_path.to_lowercase()).cloned()
+        self.entries.get(&exe_path.to_ascii_lowercase()).cloned()
     }
 
     pub fn get_cached_key(&self, lowercase_path: &str) -> Option<Option<Arc<IconPixels>>> {
@@ -63,7 +63,7 @@ impl IconCache {
         if exe_path.is_empty() {
             return;
         }
-        self.insert_entry(exe_path.to_lowercase(), pixels.map(Arc::new));
+        self.insert_entry(exe_path.to_ascii_lowercase(), pixels.map(Arc::new));
     }
 
     pub fn clear(&mut self) {

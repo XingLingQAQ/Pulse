@@ -321,7 +321,7 @@ impl AnomalyDetector {
                 && mb > 0
             {
                 self.memory_rules.push((
-                    rule.process_pattern.trim().to_lowercase(),
+                    rule.process_pattern.trim().to_ascii_lowercase(),
                     mb.saturating_mul(MIB),
                 ));
             }

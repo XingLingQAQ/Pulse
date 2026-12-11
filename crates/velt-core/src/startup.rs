@@ -175,7 +175,7 @@ fn approval_enabled(kind: REG_VALUE_TYPE, data: &[u8]) -> bool {
 }
 
 fn sort_items(items: &mut [StartupItem]) {
-    items.sort_by_cached_key(|item| (item.name.to_lowercase(), item.id.clone()));
+    items.sort_by_cached_key(|item| (item.name.to_ascii_lowercase(), item.id.clone()));
 }
 
 fn approval_location(source: StartupSource) -> (HKEY, PCWSTR) {

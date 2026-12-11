@@ -372,7 +372,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         velt_state::export_processes_csv(&items, cols)
                     }
                     ActiveTab::Services => {
-                        let q = app.state.search_query.to_lowercase();
+                        let q = app.state.search_query.to_ascii_lowercase();
                         let list: Vec<&velt_core::ServiceInfo> = app
                             .ui
                             .as_ref()
@@ -381,9 +381,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                                     .iter()
                                     .filter(|s| {
                                         q.is_empty()
-                                            || s.name.to_lowercase().contains(&q)
-                                            || s.display_name.to_lowercase().contains(&q)
-                                            || s.description.to_lowercase().contains(&q)
+                                            || s.name.to_ascii_lowercase().contains(&q)
+                                            || s.display_name.to_ascii_lowercase().contains(&q)
+                                            || s.description.to_ascii_lowercase().contains(&q)
                                             || s.pid.is_some_and(|p| p.to_string().contains(&q))
                                     })
                                     .collect()
