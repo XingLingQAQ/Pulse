@@ -330,17 +330,30 @@ pub(crate) fn migrate_legacy_data_dir(velt_dir: &std::path::Path, legacy_dir: &s
     if std::fs::rename(legacy_dir, velt_dir).is_ok() {
         return;
     }
+    let Ok(entries) = std::fs::read_dir(legacy_dir) else {
+        return;
+    };
+    let files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    if files.is_empty() {
+        return;
+    }
     if std::fs::create_dir_all(velt_dir).is_err() {
         return;
     }
-    if let Ok(entries) = std::fs::read_dir(legacy_dir) {
-        for entry in entries.flatten() {
-            let src = entry.path();
-            if src.is_file() {
-                let dst = velt_dir.join(entry.file_name());
-                let _ = std::fs::copy(&src, &dst);
-            }
+    let mut copied_any = false;
+    for src in files {
+        if let Some(name) = src.file_name()
+            && std::fs::copy(&src, velt_dir.join(name)).is_ok()
+        {
+            copied_any = true;
         }
+    }
+    if !copied_any {
+        let _ = std::fs::remove_dir(velt_dir);
     }
 }
 
@@ -563,22 +576,66 @@ fn serialize_string_array(items: &[String]) -> String {
     out
 }
 
+fn find_json_value_start<'a>(content: &'a str, key: &str) -> Option<&'a str> {
+    let key_bytes = key.as_bytes();
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            let key_start = i + 1;
+            let key_end = key_start + key_bytes.len();
+            if key_end < bytes.len()
+                && &bytes[key_start..key_end] == key_bytes
+                && bytes[key_end] == b'"'
+            {
+                let mut j = key_end + 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    return Some(content[j + 1..].trim_start());
+                }
+            }
+            in_str = true;
+        }
+        i += 1;
+    }
+    None
+}
+
 fn parse_string_array(content: &str, key: &str) -> Option<Vec<String>> {
-    let needle = format!("\"{key}\":");
-    let start = content.find(&needle)? + needle.len();
-    let rest = content[start..].trim_start();
+    let rest = find_json_value_start(content, key)?;
     if !rest.starts_with('[') {
         return None;
     }
     let mut out = Vec::new();
-    let mut chars = rest[1..].chars();
     let mut in_str = false;
     let mut escaped = false;
     let mut cur = String::new();
-    for ch in chars.by_ref() {
+    for ch in rest[1..].chars() {
         if in_str {
             if escaped {
-                cur.push(ch);
+                let mapped = match ch {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    other => other,
+                };
+                cur.push(mapped);
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
@@ -595,16 +652,14 @@ fn parse_string_array(content: &str, key: &str) -> Option<Vec<String>> {
         } else if ch == '"' {
             in_str = true;
         } else if ch == ']' {
-            break;
+            return Some(out);
         }
     }
-    Some(out)
+    None
 }
 
 fn extract_token<'a>(content: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\":");
-    let start = content.find(&needle)? + needle.len();
-    let rest = content[start..].trim_start();
+    let rest = find_json_value_start(content, key)?;
     let end = rest.find([',', '}', '\n', '\r']).unwrap_or(rest.len());
     Some(rest[..end].trim())
 }
@@ -897,18 +952,47 @@ pub fn query_system_taskbar_dark_mode() -> Option<bool> {
     query_personalize_dark(SYSTEM_USES_LIGHT_THEME_VALUE)
 }
 
-/// Loads settings without resolving or migrating the user's data directory.
-pub fn load_settings_from(path: &std::path::Path) -> VeltSettings {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return VeltSettings::default();
-    };
-    parse_settings(&content)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsLoadOutcome {
+    Loaded(VeltSettings),
+    Missing(VeltSettings),
+    LoadError(VeltSettings),
 }
 
-pub(crate) fn save_settings_to(
-    path: &std::path::Path,
-    settings: &VeltSettings,
-) -> Result<(), CoreError> {
+impl SettingsLoadOutcome {
+    pub fn into_settings(self) -> VeltSettings {
+        match self {
+            Self::Loaded(s) | Self::Missing(s) | Self::LoadError(s) => s,
+        }
+    }
+
+    pub const fn is_error(&self) -> bool {
+        matches!(self, Self::LoadError(_))
+    }
+}
+
+/// Loads settings and distinguishes a missing file from a read or parse error.
+pub fn load_settings_checked_from(path: &std::path::Path) -> SettingsLoadOutcome {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return SettingsLoadOutcome::Missing(VeltSettings::default());
+        }
+        Err(_) => return SettingsLoadOutcome::LoadError(VeltSettings::default()),
+    };
+    let trimmed = content.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return SettingsLoadOutcome::LoadError(VeltSettings::default());
+    }
+    SettingsLoadOutcome::Loaded(parse_settings(trimmed))
+}
+
+/// Loads settings without resolving or migrating the user's data directory.
+pub fn load_settings_from(path: &std::path::Path) -> VeltSettings {
+    load_settings_checked_from(path).into_settings()
+}
+
+pub fn save_settings_to(path: &std::path::Path, settings: &VeltSettings) -> Result<(), CoreError> {
     crate::atomic_write_file(path, serialize_settings(settings).as_bytes())
         .map_err(|e| CoreError::Win32(e.raw_os_error().unwrap_or(5) as u32))
 }
@@ -1120,6 +1204,64 @@ mod tests {
         assert_eq!(parse_settings("{}"), def);
         assert_eq!(parse_settings(r#"{"default_tab": 8}"#).default_tab, 0);
         assert_eq!(parse_settings(r#"{"default_tab": 99}"#).default_tab, 0);
+    }
+
+    #[test]
+    fn parser_handles_whitespace_before_colon_and_escaped_string_arrays() {
+        let raw = r#"{
+            "theme_dark"  :  true,
+            "accent_color" : 6,
+            "custom_accent_hex" : 11141375,
+            "leak_ignored_processes" : [ "foo \"bar\".exe", "C:\\Tools\\app.exe" ]
+        }"#;
+        let parsed = parse_settings(raw);
+        assert!(parsed.theme_dark);
+        assert_eq!(parsed.accent_color, 6);
+        assert_eq!(parsed.custom_accent_hex, Some(0xAA00FF));
+        assert_eq!(
+            parsed.leak_ignored_processes,
+            vec!["foo \"bar\".exe".to_owned(), r"C:\Tools\app.exe".to_owned()]
+        );
+        assert!(
+            parse_string_array(
+                r#"{"leak_ignored_processes": ["unterminated""#,
+                "leak_ignored_processes"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn load_settings_checked_distinguishes_loaded_missing_and_error() {
+        let dir =
+            std::env::temp_dir().join(format!("velt_settings_checked_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let missing = dir.join("missing.json");
+        assert!(matches!(
+            load_settings_checked_from(&missing),
+            SettingsLoadOutcome::Missing(_)
+        ));
+
+        let corrupt = dir.join("corrupt.json");
+        std::fs::write(&corrupt, "{ truncated").unwrap();
+        assert!(matches!(
+            load_settings_checked_from(&corrupt),
+            SettingsLoadOutcome::LoadError(_)
+        ));
+
+        let valid = dir.join("valid.json");
+        let expected = VeltSettings {
+            accent_color: 6,
+            custom_accent_hex: Some(0x123456),
+            ..VeltSettings::default()
+        };
+        save_settings_to(&valid, &expected).unwrap();
+        assert_eq!(
+            load_settings_checked_from(&valid),
+            SettingsLoadOutcome::Loaded(expected)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

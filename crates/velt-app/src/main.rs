@@ -150,7 +150,10 @@ impl Drop for CleanInFlightGuard {
 
 struct PillShared {
     maintenance: Option<Arc<MaintenanceQueue>>,
+    data_dir: Option<std::path::PathBuf>,
     settings: VeltSettings,
+    settings_load_failed: bool,
+    settings_dirty: bool,
     settings_save_failed: bool,
     theme: Theme,
     cpu_pct: f32,
@@ -170,12 +173,38 @@ struct PillShared {
 }
 
 impl PillShared {
+    fn apply_loaded_settings(&mut self, outcome: velt_core::SettingsLoadOutcome) {
+        self.settings_load_failed = outcome.is_error();
+        self.settings = outcome.into_settings();
+        self.settings_dirty = false;
+    }
+
     fn save_settings(&mut self) {
-        self.settings_save_failed = save_settings(&self.settings).is_err();
-        if self.settings_save_failed
-            && let Some(hwnd) = self.main_hwnd
-        {
-            post_snapshot_ready(hwnd.0 as isize);
+        if self.settings_load_failed {
+            return;
+        }
+        let res = match &self.data_dir {
+            Some(dir) => velt_core::save_settings_to(&dir.join("settings.json"), &self.settings),
+            None => save_settings(&self.settings),
+        };
+        match res {
+            Ok(()) => {
+                self.settings_dirty = false;
+                self.settings_save_failed = false;
+            }
+            Err(_) => {
+                self.settings_dirty = true;
+                self.settings_save_failed = true;
+                if let Some(hwnd) = self.main_hwnd {
+                    post_snapshot_ready(hwnd.0 as isize);
+                }
+            }
+        }
+    }
+
+    fn flush_dirty_settings(&mut self) {
+        if self.settings_dirty && !self.settings_load_failed {
+            self.save_settings();
         }
     }
 }
@@ -868,6 +897,7 @@ impl Drop for VeltApp {
         if let Err(error) = flush_rules(&mut self.unsaved_rules, save_rules) {
             eprintln!("Could not save rules: {error}");
         }
+        self.pill_shared.borrow_mut().flush_dirty_settings();
     }
 }
 
@@ -901,6 +931,10 @@ impl VeltApp {
         }
         if self.instance_guard.is_none() {
             return false;
+        }
+        if let Some(dir) = &self.data_dir {
+            let outcome = velt_core::load_settings_checked_from(&dir.join("settings.json"));
+            self.pill_shared.borrow_mut().apply_loaded_settings(outcome);
         }
         self.state.process_watch = self
             .data_dir
@@ -1267,27 +1301,37 @@ impl VeltApp {
             icon_tx: None,
             icon_ready: Arc::new(Mutex::new(Vec::new())),
             icon_queued: HashSet::new(),
-            pill_shared: Rc::new(RefCell::new(PillShared {
-                maintenance: None,
-                settings_save_failed: false,
-                settings: data_dir
-                    .map(|dir| velt_core::load_settings_from(&dir.join("settings.json")))
-                    .unwrap_or_default(),
-                theme: Theme::light(),
-                cpu_pct: 0.0,
-                mem_pct: 0.0,
-                rx_bps: 0,
-                tx_bps: 0,
-                gpu_pct: None,
-                disk_pct: None,
-                cpu_spark: [0.0; 16],
-                pill_hwnd: None,
-                taskbar_hwnd: None,
-                taskbar_vertical: false,
-                taskbar_dark: query_system_taskbar_dark_mode().unwrap_or(true),
-                main_hwnd: None,
-                pending_clean,
-                clean_in_flight,
+            pill_shared: Rc::new(RefCell::new({
+                let outcome = data_dir
+                    .map(|dir| velt_core::load_settings_checked_from(&dir.join("settings.json")))
+                    .unwrap_or_else(|| {
+                        velt_core::SettingsLoadOutcome::Missing(VeltSettings::default())
+                    });
+                let settings_load_failed = outcome.is_error();
+                let settings = outcome.into_settings();
+                PillShared {
+                    maintenance: None,
+                    data_dir: data_dir.map(std::path::Path::to_owned),
+                    settings_load_failed,
+                    settings_dirty: false,
+                    settings_save_failed: false,
+                    settings,
+                    theme: Theme::light(),
+                    cpu_pct: 0.0,
+                    mem_pct: 0.0,
+                    rx_bps: 0,
+                    tx_bps: 0,
+                    gpu_pct: None,
+                    disk_pct: None,
+                    cpu_spark: [0.0; 16],
+                    pill_hwnd: None,
+                    taskbar_hwnd: None,
+                    taskbar_vertical: false,
+                    taskbar_dark: query_system_taskbar_dark_mode().unwrap_or(true),
+                    main_hwnd: None,
+                    pending_clean,
+                    clean_in_flight,
+                }
             })),
             last_auto_clean: None,
             last_watch_save: None,
@@ -4688,6 +4732,46 @@ mod tests {
                 .len(),
             2
         );
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn settings_load_error_blocks_overwrite_and_cached_data_dir_persists() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("velt-settings-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{ corrupt")?;
+
+        let app = VeltApp::new_with_data_dir(None, None, None, Some(&dir));
+        {
+            let mut st = app.pill_shared.borrow_mut();
+            assert!(st.settings_load_failed);
+            st.settings.accent_color = 3;
+            st.save_settings();
+        }
+        assert_eq!(std::fs::read_to_string(&path)?, "{ corrupt");
+
+        let updated = VeltSettings {
+            theme_dark: true,
+            accent_color: 6,
+            custom_accent_hex: Some(0x10B981),
+            ..VeltSettings::default()
+        };
+        velt_core::save_settings_to(&path, &updated).unwrap();
+        let outcome = velt_core::load_settings_checked_from(&path);
+        {
+            let mut st = app.pill_shared.borrow_mut();
+            st.apply_loaded_settings(outcome);
+            assert!(!st.settings_load_failed);
+            assert_eq!(st.settings.accent_color, 6);
+            assert_eq!(st.settings.custom_accent_hex, Some(0x10B981));
+            st.settings.row_density = 2;
+            st.save_settings();
+        }
+        let reloaded = velt_core::load_settings_from(&path);
+        assert_eq!(reloaded.row_density, 2);
+        assert_eq!(reloaded.custom_accent_hex, Some(0x10B981));
         std::fs::remove_dir_all(dir)
     }
 

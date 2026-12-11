@@ -60,6 +60,7 @@ impl AccentColor {
 pub struct Theme {
     pub mode: ThemeMode,
     pub accent_color: AccentColor,
+    pub custom_accent_hex: Option<u32>,
     pub surface: D2D1_COLOR_F,
     pub sidebar: D2D1_COLOR_F,
     pub panel: D2D1_COLOR_F,
@@ -169,9 +170,13 @@ impl Theme {
         accent_color: AccentColor,
         custom_hex: Option<u32>,
     ) -> Self {
-        let (accent, accent_inv, accent_soft) = match (accent_color, custom_hex) {
+        let custom_accent_hex = match custom_hex {
+            Some(hex) => Some(hex & 0x00FF_FFFF),
+            None => None,
+        };
+        let (accent, accent_inv, accent_soft) = match (accent_color, custom_accent_hex) {
             (AccentColor::Custom, Some(hex)) => {
-                let c = rgb(hex & 0x00FF_FFFF);
+                let c = rgb(hex);
                 let lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
                 let inv = if lum > 0.62 {
                     rgb(0x111113)
@@ -182,7 +187,7 @@ impl Theme {
                     ThemeMode::Light => 0.12,
                     ThemeMode::Dark => 0.18,
                 };
-                (c, inv, rgba(hex & 0x00FF_FFFF, soft_a))
+                (c, inv, rgba(hex, soft_a))
             }
             _ => accent_palette(mode, accent_color),
         };
@@ -190,6 +195,7 @@ impl Theme {
             ThemeMode::Light => Self {
                 mode,
                 accent_color,
+                custom_accent_hex,
                 surface: rgb(0xffffff),
                 sidebar: rgb(0xfafafa),
                 panel: rgb(0xfcfcfd),
@@ -215,6 +221,7 @@ impl Theme {
             ThemeMode::Dark => Self {
                 mode,
                 accent_color,
+                custom_accent_hex,
                 surface: rgb(0x16171a),
                 sidebar: rgb(0x131416),
                 panel: rgb(0x191a1e),
@@ -241,7 +248,7 @@ impl Theme {
     }
 
     pub fn set_accent(&mut self, accent: AccentColor) {
-        *self = Self::with_accent(self.mode, accent);
+        *self = Self::with_custom_accent(self.mode, accent, self.custom_accent_hex);
     }
 
     pub const fn metric_color(&self, kind: MetricKind) -> D2D1_COLOR_F {
@@ -285,7 +292,7 @@ impl Theme {
             ThemeMode::Light => ThemeMode::Dark,
             ThemeMode::Dark => ThemeMode::Light,
         };
-        *self = Self::with_accent(next, self.accent_color);
+        *self = Self::with_custom_accent(next, self.accent_color, self.custom_accent_hex);
     }
 }
 
@@ -303,6 +310,27 @@ mod tests {
         assert_eq!(t.mode, ThemeMode::Dark);
         assert_eq!(t.accent_color, AccentColor::Cobalt);
         assert_ne!(t.accent.r, light_accent.r);
+    }
+
+    #[test]
+    fn theme_toggle_and_set_accent_preserve_custom_accent_hex() {
+        let mut t =
+            Theme::with_custom_accent(ThemeMode::Light, AccentColor::Custom, Some(0xE11D48));
+        assert_eq!(t.custom_accent_hex, Some(0xE11D48));
+        let expected_r = (0xE1 as f32) / 255.0;
+        assert!((t.accent.r - expected_r).abs() < 0.001);
+
+        t.toggle();
+        assert_eq!(t.mode, ThemeMode::Dark);
+        assert_eq!(t.accent_color, AccentColor::Custom);
+        assert_eq!(t.custom_accent_hex, Some(0xE11D48));
+        assert!((t.accent.r - expected_r).abs() < 0.001);
+
+        t.set_accent(AccentColor::Cobalt);
+        assert_eq!(t.custom_accent_hex, Some(0xE11D48));
+        t.set_accent(AccentColor::Custom);
+        assert_eq!(t.custom_accent_hex, Some(0xE11D48));
+        assert!((t.accent.r - expected_r).abs() < 0.001);
     }
 
     #[test]
