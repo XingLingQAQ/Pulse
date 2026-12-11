@@ -176,8 +176,8 @@ impl VeltUi {
             let Some(rr) = vis.row_rect(body, idx) else {
                 continue;
             };
-            let hovered = !self.run_modal_open
-                && !self.context_menu.open
+            let hovered = !self.any_overlay_open()
+                && !self.col_menu_open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1);
             table::draw_row_shell(
                 &self.painter,

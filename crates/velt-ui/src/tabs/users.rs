@@ -64,7 +64,7 @@ impl VeltUi {
                         .map(|p| (p.pid, p.name.as_str(), p.cpu_percent, p.private_working_set))
                         .collect();
                     children.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
-                    for (pid, name, cpu_percent, memory_bytes) in children.into_iter().take(6) {
+                    for (pid, name, cpu_percent, memory_bytes) in children {
                         flat.push(UserFlatEntry::Process {
                             pid,
                             name: name.to_owned(),
@@ -155,8 +155,8 @@ impl VeltUi {
             let Some(rr) = vis.row_rect(body, disp_i) else {
                 continue;
             };
-            let hovered = !self.run_modal_open
-                && !self.context_menu.open
+            let hovered = !self.any_overlay_open()
+                && !self.col_menu_open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1);
 
             match entry {

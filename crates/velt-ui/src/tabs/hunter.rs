@@ -324,7 +324,7 @@ impl VeltUi {
                         &self.painter,
                         &t,
                         self.hover_pos,
-                        !self.run_modal_open && !self.context_menu.open,
+                        !self.any_overlay_open() && !self.col_menu_open,
                         &mut self.hit_regions,
                         pr,
                         format_text(&mut label_buf, format_args!(":{port}")),
@@ -507,8 +507,8 @@ impl VeltUi {
                     let Some(rr) = vis.row_rect(body, idx) else {
                         continue;
                     };
-                    let hovered = !self.run_modal_open
-                        && !self.context_menu.open
+                    let hovered = !self.any_overlay_open()
+                        && !self.col_menu_open
                         && rr.contains(self.hover_pos.0, self.hover_pos.1);
                     table::draw_row_shell(
                         &self.painter,
@@ -833,8 +833,8 @@ impl VeltUi {
                     let Some(p) = state.latest.as_ref().and_then(|s| s.ports.get(index)) else {
                         continue;
                     };
-                    let hovered = !self.run_modal_open
-                        && !self.context_menu.open
+                    let hovered = !self.any_overlay_open()
+                        && !self.col_menu_open
                         && rr.contains(self.hover_pos.0, self.hover_pos.1);
                     table::draw_row_shell(
                         &self.painter,

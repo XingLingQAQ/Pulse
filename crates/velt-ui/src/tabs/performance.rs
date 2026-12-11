@@ -617,8 +617,8 @@ impl VeltUi {
                 };
                 let cr = Rect::new(left_r.x + 12.0, cy, left_w - 24.0, card_h);
                 let active = self.active_metric == *metric;
-                let hovered = !self.run_modal_open
-                    && !self.context_menu.open
+                let hovered = !self.any_overlay_open()
+                    && !self.col_menu_open
                     && nav_r.contains(self.hover_pos.0, self.hover_pos.1)
                     && cr.contains(self.hover_pos.0, self.hover_pos.1);
                 let mkind = match metric {

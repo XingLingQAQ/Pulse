@@ -154,8 +154,8 @@ impl VeltUi {
             let Some(rr) = vis.row_rect(body, disp_i) else {
                 continue;
             };
-            let hovered = !self.run_modal_open
-                && !self.context_menu.open
+            let hovered = !self.any_overlay_open()
+                && !self.col_menu_open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1);
             table::draw_row_shell(
                 &self.painter,
@@ -247,7 +247,7 @@ impl VeltUi {
             let btn_y = (rr.y + (rr.h - btn_h) * 0.5).round();
             let gap = 6.0;
             let start_x = (vx + (act_w - (btn_w * 2.0 + gap)) * 0.5).round();
-            let allow_hover = !self.run_modal_open && !self.context_menu.open;
+            let allow_hover = !self.any_overlay_open() && !self.col_menu_open;
             for (i, (glyph, label, action)) in [
                 (
                     if is_running {

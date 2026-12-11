@@ -1022,6 +1022,17 @@ fn normal_mode_aggregates_and_selects_the_largest_individual_process() {
 }
 
 #[test]
+fn grouped_process_row_marks_efficiency_mode_when_any_child_is_efficient() {
+    let mut efficient = process(10, "chrome.exe", 100, 1.0);
+    efficient.is_efficiency_mode = true;
+    let normal = process(20, "chrome.exe", 200, 2.0);
+    let state = state(vec![normal, efficient]);
+    let rows = state.visible_rows();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].is_efficiency_mode);
+}
+
+#[test]
 fn equal_memory_representatives_are_deterministic() {
     let state = state(vec![process(20, "A", 100, 1.0), process(10, "a", 100, 2.0)]);
     assert_eq!(pids(&state), vec![10]);

@@ -1465,8 +1465,8 @@ impl VeltUi {
             let ctx_selected = self.is_context_pid(row.pid);
             let selected =
                 state.selected_process == Some((row.pid, row.create_time)) || ctx_selected;
-            let hovered = !self.run_modal_open
-                && !self.context_menu.open
+            let hovered = !self.any_overlay_open()
+                && !self.col_menu_open
                 && rr.contains(self.hover_pos.0, self.hover_pos.1);
 
             if selected {
@@ -1578,6 +1578,8 @@ impl VeltUi {
                     .painter
                     .measure_text_width(&self.label_buf, primary_style);
             }
+            let secondary_measured =
+                secondary_exe.map(|exe| self.painter.measure_text_width(exe, FontStyle::Small));
             let cell_layout = if row.semantic_tag.is_empty() && secondary_exe.is_none() {
                 NameCellLayout {
                     primary_rect_w: label_w,
@@ -1595,7 +1597,7 @@ impl VeltUi {
                     label_w,
                     primary_measured,
                     tag_measured,
-                    secondary_exe.is_some(),
+                    secondary_measured,
                 )
             };
             self.painter.draw_text(
@@ -1639,7 +1641,7 @@ impl VeltUi {
             let mut inline_x = if let (Some(exe), Some((sec_x, sec_w))) =
                 (secondary_exe, cell_layout.secondary_rect)
             {
-                let sec_measured = self.painter.measure_text_width(exe, FontStyle::Small);
+                let sec_measured = secondary_measured.unwrap_or(0.0);
                 self.painter.draw_text(
                     exe,
                     Rect::new(sec_x, rr.y, sec_w, rr.h),
@@ -1713,11 +1715,16 @@ impl VeltUi {
                 vx += pid_w;
             }
             if self.show_col_status {
+                let status_style = if item.is_group_child {
+                    FontStyle::Small
+                } else {
+                    FontStyle::Body
+                };
                 if row.is_hung {
                     self.painter.draw_text(
                         "无响应",
                         Rect::new(vx, rr.y, status_w, rr.h),
-                        FontStyle::Small,
+                        status_style,
                         TextAlign::Center,
                         &t.danger,
                     );
@@ -1725,12 +1732,12 @@ impl VeltUi {
                     self.painter.draw_text(
                         "已挂起",
                         Rect::new(vx, rr.y, status_w, rr.h),
-                        FontStyle::Small,
+                        status_style,
                         TextAlign::Center,
                         &t.amber,
                     );
                 } else if row.is_efficiency_mode {
-                    let content_w = 40.0_f32.min((status_w - 4.0).max(24.0));
+                    let content_w = 46.0_f32.min((status_w - 4.0).max(24.0));
                     let content_x = (vx + (status_w - content_w) * 0.5).round();
                     self.painter.draw_ui_glyph(
                         UiGlyph::Leaf,
@@ -1740,7 +1747,7 @@ impl VeltUi {
                     self.painter.draw_text(
                         "效率",
                         Rect::new(content_x + 13.0, rr.y, (content_w - 13.0).max(12.0), rr.h),
-                        FontStyle::Small,
+                        status_style,
                         TextAlign::Left,
                         &t.success,
                     );
@@ -1748,7 +1755,7 @@ impl VeltUi {
                     self.painter.draw_text(
                         "运行中",
                         Rect::new(vx, rr.y, status_w, rr.h),
-                        FontStyle::Small,
+                        status_style,
                         TextAlign::Center,
                         &t.text_3,
                     );

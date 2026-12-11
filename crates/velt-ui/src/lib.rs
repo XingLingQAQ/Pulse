@@ -4895,8 +4895,8 @@ impl VeltUi {
     ) {
         let t = self.theme;
         let active = self.active_tab == tab;
-        let hovered = !self.run_modal_open
-            && !self.context_menu.open
+        let hovered = !self.any_overlay_open()
+            && !self.col_menu_open
             && btn.contains(self.hover_pos.0, self.hover_pos.1);
 
         if !active && hovered {
@@ -6529,7 +6529,7 @@ impl VeltUi {
         first_action: UiAction,
         second_action: UiAction,
     ) {
-        let allow_hover = !self.run_modal_open && !self.context_menu.open;
+        let allow_hover = !self.any_overlay_open() && !self.col_menu_open;
         widgets::draw_segmented_two(
             &self.painter,
             &self.theme,
@@ -6640,10 +6640,16 @@ pub(crate) fn layout_name_cell_segments(
     label_w: f32,
     primary_w: f32,
     tag_w: Option<f32>,
-    has_secondary: bool,
+    secondary_w: Option<f32>,
 ) -> NameCellLayout {
     let label_w = label_w.max(0.0);
-    let primary_rect_w = primary_w.max(0.0).min(label_w);
+    let reserve_sec = if label_w >= 160.0 {
+        secondary_w.map_or(0.0, |sw| sw.max(0.0).ceil().clamp(48.0, 110.0) + 8.0)
+    } else {
+        0.0
+    };
+    let primary_budget = (label_w - reserve_sec).max(20.0).min(label_w);
+    let primary_rect_w = (primary_w.max(0.0).ceil() + 2.0).min(primary_budget);
     let right_edge = label_x + label_w;
     let mut cursor = label_x + primary_rect_w;
 
@@ -6651,9 +6657,9 @@ pub(crate) fn layout_name_cell_segments(
     let mut tag_text_rect = None;
     if let Some(tw) = tag_w {
         let tag_x = cursor + 6.0;
-        let avail = (right_edge - tag_x).max(0.0);
+        let avail = (right_edge - reserve_sec - tag_x).max(0.0);
         if avail > 24.0 {
-            let pill_w = (tw.max(0.0) + 10.0).min(avail);
+            let pill_w = (tw.max(0.0).ceil() + 12.0).min(avail);
             tag_rect = Some((tag_x, pill_w));
             let text_w = (pill_w - 10.0).max(0.0);
             if text_w > 4.0 {
@@ -6663,7 +6669,7 @@ pub(crate) fn layout_name_cell_segments(
         }
     }
 
-    let secondary_rect = if has_secondary {
+    let secondary_rect = if secondary_w.is_some() {
         let sec_x = cursor + 8.0;
         let sec_w = (right_edge - sec_x).max(0.0);
         (sec_w > 34.0).then_some((sec_x, sec_w))
@@ -8994,26 +9000,107 @@ mod tests {
 
     #[test]
     fn name_cell_layout_stays_single_line_and_never_overflows() {
-        let wide = layout_name_cell_segments(50.0, 260.0, 90.0, Some(64.0), true);
-        assert_eq!(wide.primary_rect_w, 90.0);
+        let wide = layout_name_cell_segments(50.0, 260.0, 90.0, Some(64.0), Some(56.0));
+        assert_eq!(wide.primary_rect_w, 92.0);
         let (px, pw) = wide.tag_rect.expect("tag pill should fit");
-        assert!(px >= 50.0 + 90.0);
+        assert!(px >= 50.0 + 92.0);
         assert!(px + pw <= 310.0);
         let (sx, sw) = wide.secondary_rect.expect("secondary exe should fit");
         assert!(sx >= px + pw);
         assert!(sx + sw <= 310.0);
 
-        let tight = layout_name_cell_segments(50.0, 120.0, 95.0, Some(80.0), true);
-        assert_eq!(tight.primary_rect_w, 95.0);
+        // Short fractional name gets ceil + 2px headroom so DirectWrite never clips to "V...".
+        let short_name = layout_name_cell_segments(50.0, 240.0, 24.3, None, Some(48.0));
+        assert_eq!(short_name.primary_rect_w, 27.0);
+        assert!(short_name.secondary_rect.is_some());
+
+        // Long window title reserves space for the secondary .exe label when label_w >= 160.
+        let long_title = layout_name_cell_segments(50.0, 220.0, 320.0, None, Some(64.0));
+        let (lsx, lsw) = long_title
+            .secondary_rect
+            .expect("secondary exe must stay visible for long titles");
+        assert!(lsw >= 64.0);
+        assert!(lsx + lsw <= 270.0);
+
+        let tight = layout_name_cell_segments(50.0, 120.0, 95.0, Some(80.0), Some(60.0));
+        assert_eq!(tight.primary_rect_w, 97.0);
         if let Some((tpx, tpw)) = tight.tag_rect {
             assert!(tpx + tpw <= 170.0);
         }
         assert!(tight.secondary_rect.is_none());
 
-        let ultra_narrow = layout_name_cell_segments(50.0, 40.0, 140.0, Some(60.0), true);
+        let ultra_narrow = layout_name_cell_segments(50.0, 40.0, 140.0, Some(60.0), Some(50.0));
         assert_eq!(ultra_narrow.primary_rect_w, 40.0);
         assert!(ultra_narrow.tag_rect.is_none());
         assert!(ultra_narrow.secondary_rect.is_none());
+    }
+
+    #[test]
+    fn users_tab_expanded_session_lists_all_processes_beyond_six_and_overlay_blocks_hover()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        // SAFETY: STATIC is built in; the test owns this hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Velt users expand test"),
+                WS_POPUP,
+                0,
+                0,
+                960,
+                640,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut collector = velt_core::SystemCollector::new()?;
+            let mut snap = collector.collect()?;
+            let base = snap.processes[0].clone();
+            snap.processes.clear();
+            for i in 0..10u32 {
+                let mut p = base.clone();
+                p.pid = 100 + i;
+                p.session_id = 1;
+                p.name = format!("proc{i}.exe");
+                p.private_working_set = (10 - i) as u64 * 1024 * 1024;
+                snap.processes.push(p);
+            }
+            let mut state = AppState::new();
+            state.apply_snapshot(Arc::new(snap));
+
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.set_active_tab(ActiveTab::Users);
+            ui.set_sessions(vec![UserSession {
+                session_id: 1,
+                username: "Alice".to_owned(),
+                domain: String::new(),
+                session_name: "Console".to_owned(),
+                state: SessionState::Active,
+                logon_time: 100,
+            }]);
+            ui.expanded_sessions.insert(1);
+            ui.hover_pos = (260.0, 120.0);
+            ui.palette_open = true;
+            assert!(ui.any_overlay_open());
+            ui.paint(hwnd, &state);
+            let proc_rows = ui
+                .users_flat_rows
+                .iter()
+                .filter(|e| matches!(e, UserFlatEntry::Process { .. }))
+                .count();
+            assert_eq!(proc_rows, 10);
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        result
     }
 
     #[test]

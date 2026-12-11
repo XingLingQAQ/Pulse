@@ -1709,7 +1709,7 @@ fn aggregate(
                     .write_total_bytes
                     .saturating_add(process.write_total_bytes);
                 row.is_suspended &= process.is_suspended;
-                row.is_efficiency_mode &= process.is_efficiency_mode;
+                row.is_efficiency_mode |= process.is_efficiency_mode;
                 row.is_hung |= process.is_hung;
                 row.has_visible_window |= process.has_visible_window;
                 if process.category.index() < row.category.index() {
