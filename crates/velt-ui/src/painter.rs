@@ -8,20 +8,23 @@ use std::rc::Rc;
 use velt_core::IconPixels;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
     D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DASH_STYLE_CUSTOM,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_HARDWARE,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
-    ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle,
+    ID2D1GeometrySink, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -341,6 +344,7 @@ impl Drop for ClipGuard {
 }
 
 struct VectorCanvas<'a> {
+    factory: &'a ID2D1Factory,
     target: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
     round_style: Option<&'a ID2D1StrokeStyle>,
@@ -1253,6 +1257,7 @@ impl Painter {
         let brush = self.brush.as_ref()?;
         self.set_aa_mode(target, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         Some(VectorCanvas {
+            factory: &self.factory,
             target,
             brush,
             round_style: self.round_style.as_ref(),
@@ -1381,6 +1386,7 @@ impl Painter {
             offscreen.BeginDraw();
             offscreen.Clear(Some(&D2D1_COLOR_F::default()));
             VectorCanvas {
+                factory: &self.factory,
                 target: &offscreen,
                 brush: &brush,
                 round_style: self.round_style.as_ref(),
@@ -2102,103 +2108,271 @@ impl VectorCanvas<'_> {
         }
     }
 
+    fn stroke_d2d_path(
+        &self,
+        stroke: f32,
+        color: D2D1_COLOR_F,
+        build: impl FnOnce(&ID2D1GeometrySink),
+    ) {
+        // SAFETY: factory, target, brush, and round_style are live Direct2D resources on the UI thread.
+        unsafe {
+            let Ok(path) = self.factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = path.Open() else {
+                return;
+            };
+            build(&sink);
+            if sink.Close().is_err() {
+                return;
+            }
+            self.brush.SetColor(&color);
+            self.target
+                .DrawGeometry(&path, self.brush, stroke, self.round_style);
+        }
+    }
+
     fn draw_sidebar_icon(&self, icon: SidebarIcon, rect: Rect, color: D2D1_COLOR_F) {
-        const L: u8 = 1;
-        const P: u8 = 2;
-        const R: u8 = 3;
-        const C: u8 = 4;
-        const F: u8 = 5;
-
-        const OPS_PROCESSES: &[u8] = &[
-            R, 100, 22, 22, 50, 50, 12, R, 100, 88, 22, 50, 50, 12, R, 100, 22, 88, 50, 50, 12, R,
-            100, 88, 88, 50, 50, 12,
-        ];
-        const OPS_PERFORMANCE: &[u8] =
-            &[P, 100, 6, 15, 85, 43, 85, 62, 30, 92, 130, 113, 85, 145, 85];
-        const OPS_STARTUP: &[u8] = &[L, 100, 80, 20, 80, 76];
-        const OPS_USERS: &[u8] = &[
-            C, 100, 62, 52, 46, P, 100, 6, 18, 134, 24, 110, 42, 99, 82, 99, 100, 110, 106, 134, P,
-            100, 6, 104, 34, 117, 36, 125, 46, 125, 59, 117, 69, 104, 72, P, 100, 3, 115, 99, 132,
-            108, 142, 134,
-        ];
-        const OPS_SERVICES: &[u8] = &[
-            R, 100, 24, 24, 46, 46, 11, R, 100, 24, 90, 46, 46, 11, R, 100, 90, 90, 46, 46, 11, R,
-            100, 95, 19, 46, 46, 11,
-        ];
-        // Hollow thin-line radar (占用与端口): outer ring + inner ring + scan line + tiny center dot
-        const OPS_HUNTER: &[u8] = &[
-            C, 96, 80, 80, 116, C, 92, 80, 80, 66, L, 96, 80, 80, 120, 40, F, 80, 80, 14,
-        ];
-        // Hollow thin-line chip (内存清理): outer hollow rounded square + inner hollow square + 4-side thin pins
-        const OPS_MEMORY_CLEANER: &[u8] = &[
-            R, 96, 36, 36, 88, 88, 15, R, 90, 60, 60, 40, 40, 6, L, 92, 60, 16, 60, 35, L, 92, 100,
-            16, 100, 35, L, 92, 60, 125, 60, 144, L, 92, 100, 125, 100, 144, L, 92, 16, 60, 35, 60,
-            L, 92, 16, 100, 35, 100, L, 92, 125, 60, 144, 60, L, 92, 125, 100, 144, 100,
-        ];
-        // Hollow thin-line gear center ring (设置); outer hollow gear contour drawn below
-        const OPS_SETTINGS: &[u8] = &[C, 96, 80, 80, 44];
-
-        let ops = match icon {
-            SidebarIcon::Processes => OPS_PROCESSES,
-            SidebarIcon::Performance => OPS_PERFORMANCE,
-            SidebarIcon::Startup => OPS_STARTUP,
-            SidebarIcon::Users => OPS_USERS,
-            SidebarIcon::Services => OPS_SERVICES,
-            SidebarIcon::Hunter => OPS_HUNTER,
-            SidebarIcon::MemoryCleaner => OPS_MEMORY_CLEANER,
-            SidebarIcon::Settings => OPS_SETTINGS,
-        };
-        let stroke_cfg = match icon {
-            SidebarIcon::Hunter | SidebarIcon::MemoryCleaner | SidebarIcon::Settings => (1.28, 1.0),
-            _ => (1.4, 1.1),
-        };
-        self.draw_icon_ops(rect, color, stroke_cfg, ops);
-
-        let side = rect.w.min(rect.h).max(1.0);
-        let s = side / 16.0;
+        // Exact Lucide 24x24 viewBox scaled to 15x15 DIP at 100% scale (stroke 1.25 DIP).
+        let side = (rect.w.min(rect.h).max(1.0)) * (15.0 / 16.0);
+        let s = side / 24.0;
         let ox = rect.x + (rect.w - side) * 0.5;
         let oy = rect.y + (rect.h - side) * 0.5;
-        let stroke = (stroke_cfg.0 * s).max(stroke_cfg.1);
+        let stroke = (2.0 * s).max(1.0);
+        let pt = |x: f32, y: f32| Vector2 {
+            X: ox + x * s,
+            Y: oy + y * s,
+        };
+        let arc_seg = |x: f32, y: f32, r: f32, large: bool, cw: bool| D2D1_ARC_SEGMENT {
+            point: pt(x, y),
+            size: D2D_SIZE_F {
+                width: r * s,
+                height: r * s,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: if cw {
+                D2D1_SWEEP_DIRECTION_CLOCKWISE
+            } else {
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+            },
+            arcSize: if large {
+                D2D1_ARC_SIZE_LARGE
+            } else {
+                D2D1_ARC_SIZE_SMALL
+            },
+        };
+
         match icon {
+            SidebarIcon::Processes => {
+                // Lucide LayoutGrid: 4 hollow rounded squares (3,3), (14,3), (14,14), (3,14), 7x7, rx=1
+                for (rx, ry) in [(3.0, 3.0), (14.0, 3.0), (14.0, 14.0), (3.0, 14.0)] {
+                    self.stroke_rounded_rect(
+                        Rect::new(ox + rx * s, oy + ry * s, 7.0 * s, 7.0 * s),
+                        1.0 * s,
+                        stroke,
+                        &color,
+                    );
+                }
+            }
+            SidebarIcon::Performance => {
+                // Lucide Activity: M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2
+                self.stroke_d2d_path(stroke, color, |sink| unsafe {
+                    sink.BeginFigure(pt(22.0, 12.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(pt(19.52, 12.0));
+                    sink.AddArc(&arc_seg(17.59, 13.46, 2.0, false, false));
+                    sink.AddLine(pt(15.24, 21.82));
+                    sink.AddArc(&arc_seg(14.76, 21.82, 0.25, false, true));
+                    sink.AddLine(pt(9.24, 2.18));
+                    sink.AddArc(&arc_seg(8.76, 2.18, 0.25, false, false));
+                    sink.AddLine(pt(6.41, 10.54));
+                    sink.AddArc(&arc_seg(4.49, 12.0, 2.0, false, true));
+                    sink.AddLine(pt(2.0, 12.0));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                });
+            }
             SidebarIcon::Startup => {
-                self.draw_arc(
-                    ox,
-                    oy,
-                    s,
-                    8.0,
-                    8.6,
-                    5.2,
-                    -std::f32::consts::FRAC_PI_2 + 0.62,
-                    std::f32::consts::TAU - std::f32::consts::FRAC_PI_2 - 0.62,
-                    16,
+                // Lucide Power: M12 2v10 + M18.4 6.6a9 9 0 1 1-12.77.04
+                self.stroke_d2d_path(stroke, color, |sink| unsafe {
+                    sink.BeginFigure(pt(12.0, 2.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(pt(12.0, 12.0));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                    sink.BeginFigure(pt(18.4, 6.6), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&arc_seg(5.63, 6.64, 9.0, true, true));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                });
+            }
+            SidebarIcon::Users => {
+                // Lucide Users: circle(9,7,r=4) + shoulder + secondary user arcs
+                self.stroke_circle(ox + 9.0 * s, oy + 7.0 * s, 4.0 * s, stroke, &color);
+                self.stroke_d2d_path(stroke, color, |sink| unsafe {
+                    // M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2
+                    sink.BeginFigure(pt(16.0, 21.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(pt(16.0, 19.0));
+                    sink.AddArc(&arc_seg(12.0, 15.0, 4.0, false, false));
+                    sink.AddLine(pt(6.0, 15.0));
+                    sink.AddArc(&arc_seg(2.0, 19.0, 4.0, false, false));
+                    sink.AddLine(pt(2.0, 21.0));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                    // M16 3.13a4 4 0 0 1 0 7.75
+                    sink.BeginFigure(pt(16.0, 3.13), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&arc_seg(16.0, 10.88, 4.0, false, true));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                    // M22 21v-2a4 4 0 0 0-3-3.87
+                    sink.BeginFigure(pt(22.0, 21.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(pt(22.0, 19.0));
+                    sink.AddArc(&arc_seg(19.0, 15.13, 4.0, false, false));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                });
+            }
+            SidebarIcon::Services => {
+                // Lucide Sliders: 3 vertical sliders with horizontal knobs
+                self.stroke_d2d_path(stroke, color, |sink| unsafe {
+                    for (x0, y0, x1, y1) in [
+                        (4.0, 21.0, 4.0, 14.0),
+                        (4.0, 10.0, 4.0, 3.0),
+                        (2.0, 14.0, 6.0, 14.0),
+                        (12.0, 21.0, 12.0, 12.0),
+                        (12.0, 8.0, 12.0, 3.0),
+                        (10.0, 8.0, 14.0, 8.0),
+                        (20.0, 21.0, 20.0, 16.0),
+                        (20.0, 12.0, 20.0, 3.0),
+                        (18.0, 16.0, 22.0, 16.0),
+                    ] {
+                        sink.BeginFigure(pt(x0, y0), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(x1, y1));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
+                });
+            }
+            SidebarIcon::Hunter => {
+                // Lucide Radar: outer/inner open arcs + dots + center hollow circle + scan line
+                self.stroke_circle(ox + 12.0 * s, oy + 12.0 * s, 2.0 * s, stroke, &color);
+                self.stroke_d2d_path(stroke, color, |sink| unsafe {
+                    // M19.07 4.93A10 10 0 0 0 6.99 3.34
+                    sink.BeginFigure(pt(19.07, 4.93), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&arc_seg(6.99, 3.34, 10.0, false, false));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                    // M2.29 9.62A10 10 0 1 0 21.31 8.35
+                    sink.BeginFigure(pt(2.29, 9.62), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&arc_seg(21.31, 8.35, 10.0, true, false));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                    // M16.24 7.76A6 6 0 1 0 8.23 16.67
+                    sink.BeginFigure(pt(16.24, 7.76), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&arc_seg(8.23, 16.67, 6.0, true, false));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                    // M17.99 11.66A6 6 0 0 1 15.77 16.67
+                    sink.BeginFigure(pt(17.99, 11.66), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&arc_seg(15.77, 16.67, 6.0, false, true));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                    // m13.41 10.59 5.66-5.66
+                    sink.BeginFigure(pt(13.41, 10.59), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(pt(19.07, 4.93));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                    // M4 6h.01 & M12 18h.01
+                    sink.BeginFigure(pt(4.0, 6.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(pt(4.01, 6.0));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                    sink.BeginFigure(pt(12.0, 18.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(pt(12.01, 18.0));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                });
+            }
+            SidebarIcon::MemoryCleaner => {
+                // Lucide Cpu: outer rect(4,4,16,16,rx=2) + inner rect(9,9,6,6,rx=1) + 8 pins
+                self.stroke_rounded_rect(
+                    Rect::new(ox + 4.0 * s, oy + 4.0 * s, 16.0 * s, 16.0 * s),
+                    2.0 * s,
                     stroke,
-                    color,
+                    &color,
                 );
+                self.stroke_rounded_rect(
+                    Rect::new(ox + 9.0 * s, oy + 9.0 * s, 6.0 * s, 6.0 * s),
+                    1.0 * s,
+                    stroke,
+                    &color,
+                );
+                self.stroke_d2d_path(stroke, color, |sink| unsafe {
+                    for (x0, y0, x1, y1) in [
+                        (9.0, 2.0, 9.0, 4.0),
+                        (15.0, 2.0, 15.0, 4.0),
+                        (9.0, 20.0, 9.0, 22.0),
+                        (15.0, 20.0, 15.0, 22.0),
+                        (2.0, 9.0, 4.0, 9.0),
+                        (2.0, 15.0, 4.0, 15.0),
+                        (20.0, 9.0, 22.0, 9.0),
+                        (20.0, 15.0, 22.0, 15.0),
+                    ] {
+                        sink.BeginFigure(pt(x0, y0), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(x1, y1));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
+                });
             }
             SidebarIcon::Settings => {
-                // Continuous hollow 8-tooth gear outline with thin stroke and open interior
-                let mut pts = [(0.0_f32, 0.0_f32); 33];
-                let outer_r = 6.15_f32;
-                let valley_r = 4.65_f32;
-                let mut idx = 0usize;
-                for i in 0..8 {
-                    let base = i as f32 * std::f32::consts::FRAC_PI_4;
-                    let offsets = [
-                        (base - 0.25, valley_r),
-                        (base - 0.13, outer_r),
-                        (base + 0.13, outer_r),
-                        (base + 0.25, valley_r),
-                    ];
-                    for (ang, rad) in offsets {
-                        let (sa, ca) = ang.sin_cos();
-                        pts[idx] = (ox + (8.0 + ca * rad) * s, oy + (8.0 + sa * rad) * s);
-                        idx += 1;
-                    }
-                }
-                pts[32] = pts[0];
-                self.draw_round_polyline(&pts, stroke, color);
+                // Lucide Settings: smooth 6-tooth hollow gear + center hollow circle(12,12,r=3)
+                self.stroke_circle(ox + 12.0 * s, oy + 12.0 * s, 3.0 * s, stroke, &color);
+                self.stroke_d2d_path(stroke, color, |sink| unsafe {
+                    sink.BeginFigure(pt(12.22, 2.00), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(pt(11.78, 2.00));
+                    sink.AddArc(&arc_seg(9.78, 4.00, 2.0, false, false));
+                    sink.AddLine(pt(9.78, 4.18));
+                    sink.AddArc(&arc_seg(8.78, 5.91, 2.0, false, true));
+                    sink.AddLine(pt(8.35, 6.16));
+                    sink.AddArc(&arc_seg(6.35, 6.16, 2.0, false, true));
+                    sink.AddLine(pt(6.20, 6.08));
+                    sink.AddArc(&arc_seg(3.47, 6.81, 2.0, false, false));
+                    sink.AddLine(pt(3.25, 7.19));
+                    sink.AddArc(&arc_seg(3.98, 9.92, 2.0, false, false));
+                    sink.AddLine(pt(4.13, 10.02));
+                    sink.AddArc(&arc_seg(5.13, 11.74, 2.0, false, true));
+                    sink.AddLine(pt(5.13, 12.25));
+                    sink.AddArc(&arc_seg(4.13, 13.99, 2.0, false, true));
+                    sink.AddLine(pt(3.98, 14.08));
+                    sink.AddArc(&arc_seg(3.25, 16.81, 2.0, false, false));
+                    sink.AddLine(pt(3.47, 17.19));
+                    sink.AddArc(&arc_seg(6.20, 17.92, 2.0, false, false));
+                    sink.AddLine(pt(6.35, 17.84));
+                    sink.AddArc(&arc_seg(8.35, 17.84, 2.0, false, true));
+                    sink.AddLine(pt(8.78, 18.09));
+                    sink.AddArc(&arc_seg(9.78, 19.82, 2.0, false, true));
+                    sink.AddLine(pt(9.78, 20.00));
+                    sink.AddArc(&arc_seg(11.78, 22.00, 2.0, false, false));
+                    sink.AddLine(pt(12.22, 22.00));
+                    sink.AddArc(&arc_seg(14.22, 20.00, 2.0, false, false));
+                    sink.AddLine(pt(14.22, 19.82));
+                    sink.AddArc(&arc_seg(15.22, 18.09, 2.0, false, true));
+                    sink.AddLine(pt(15.65, 17.84));
+                    sink.AddArc(&arc_seg(17.65, 17.84, 2.0, false, true));
+                    sink.AddLine(pt(17.80, 17.92));
+                    sink.AddArc(&arc_seg(20.53, 17.19, 2.0, false, false));
+                    sink.AddLine(pt(20.75, 16.80));
+                    sink.AddArc(&arc_seg(20.02, 14.07, 2.0, false, false));
+                    sink.AddLine(pt(19.87, 13.99));
+                    sink.AddArc(&arc_seg(18.87, 12.25, 2.0, false, true));
+                    sink.AddLine(pt(18.87, 11.75));
+                    sink.AddArc(&arc_seg(19.87, 10.01, 2.0, false, true));
+                    sink.AddLine(pt(20.02, 9.92));
+                    sink.AddArc(&arc_seg(20.75, 7.19, 2.0, false, false));
+                    sink.AddLine(pt(20.53, 6.81));
+                    sink.AddArc(&arc_seg(17.80, 6.08, 2.0, false, false));
+                    sink.AddLine(pt(17.65, 6.16));
+                    sink.AddArc(&arc_seg(15.65, 6.16, 2.0, false, true));
+                    sink.AddLine(pt(15.22, 5.91));
+                    sink.AddArc(&arc_seg(14.22, 4.18, 2.0, false, true));
+                    sink.AddLine(pt(14.22, 4.00));
+                    sink.AddArc(&arc_seg(12.22, 2.00, 2.0, false, false));
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                });
             }
-            _ => {}
         }
     }
 
@@ -2650,6 +2824,7 @@ mod tests {
                         );
                         let direct = render_pixels(&painter, |target, brush| {
                             let canvas = VectorCanvas {
+                                factory: &painter.factory,
                                 target,
                                 brush,
                                 round_style: painter.round_style.as_ref(),

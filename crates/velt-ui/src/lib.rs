@@ -5146,11 +5146,41 @@ impl VeltUi {
             &t.border,
         );
 
+        // Official VeltLogo (22x22 DIP from 512x512 viewBox)
+        let logo_x = r.x + 14.0;
+        let logo_y = r.y + 11.0;
+        let ls = 22.0 / 512.0;
+        let logo_box = Rect::new(
+            logo_x + 24.0 * ls,
+            logo_y + 24.0 * ls,
+            464.0 * ls,
+            464.0 * ls,
+        );
         self.painter
-            .fill_circle(r.x + 22.0, r.y + 22.0, 4.0, &t.accent);
+            .fill_rounded_rect(logo_box, 120.0 * ls, &t.surface);
+        self.painter.stroke_rounded_rect(
+            logo_box,
+            120.0 * ls,
+            (16.0 * ls).max(0.75),
+            &t.border_strong,
+        );
+        let bar_ink_hi = fade_color(t.text_1, 0.86);
+        let bar_ink_lo = fade_color(t.text_1, 0.62);
+        for (bx, by, bw, bh, col) in [
+            (128.0, 218.0, 46.0, 96.0, bar_ink_hi),
+            (198.0, 114.0, 46.0, 284.0, t.accent),
+            (268.0, 176.0, 46.0, 176.0, bar_ink_hi),
+            (338.0, 226.0, 46.0, 76.0, bar_ink_lo),
+        ] {
+            self.painter.fill_rounded_rect(
+                Rect::new(logo_x + bx * ls, logo_y + by * ls, bw * ls, bh * ls),
+                23.0 * ls,
+                &col,
+            );
+        }
         self.painter.draw_text(
             "Velt",
-            Rect::new(r.x + 34.0, r.y + 9.0, 120.0, 26.0),
+            Rect::new(r.x + 42.0, r.y + 9.0, 112.0, 26.0),
             FontStyle::Brand,
             TextAlign::Left,
             &t.text_1,
