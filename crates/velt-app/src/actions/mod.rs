@@ -24,6 +24,25 @@ pub(crate) fn fmt_err(prefix: &str, err: &dyn std::fmt::Display) -> String {
     s
 }
 
+#[inline(never)]
+pub(crate) fn concat_str(a: &str, b: &str, c: &str) -> String {
+    let mut s = String::with_capacity(a.len() + b.len() + c.len());
+    s.push_str(a);
+    s.push_str(b);
+    s.push_str(c);
+    s
+}
+
+#[inline(never)]
+pub(crate) fn fmt_u64(prefix: &str, val: u64, suffix: &str) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(prefix.len() + suffix.len() + 12);
+    s.push_str(prefix);
+    let _ = write!(s, "{val}");
+    s.push_str(suffix);
+    s
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchFlow {
     Continue,

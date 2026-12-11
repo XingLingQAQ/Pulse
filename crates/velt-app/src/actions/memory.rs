@@ -102,7 +102,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.auto_clean_mem_threshold = val;
                 ui.show_toast(match val {
-                    Some(t) => format!("已开启物理内存 ≥ {t}% 自动清理"),
+                    Some(t) => super::fmt_u64("已开启物理内存 ≥ ", t as u64, "% 自动清理"),
                     None => "已关闭物理内存阈值自动清理".to_owned(),
                 });
             }
@@ -117,7 +117,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             if let Some(ui) = &mut app.ui {
                 ui.auto_clean_interval_mins = mins;
                 ui.show_toast(match mins {
-                    Some(m) => format!("已开启每 {m} 分钟定时清理内存"),
+                    Some(m) => super::fmt_u64("已开启每 ", m as u64, " 分钟定时清理内存"),
                     None => "已关闭定时自动清理".to_owned(),
                 });
             }

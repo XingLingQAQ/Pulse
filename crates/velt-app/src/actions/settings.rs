@@ -64,9 +64,13 @@ fn elevated_startup_error(error: velt_core::autostart_task::TaskQueryError) -> S
     format!("{error}，{hint}")
 }
 
+#[inline(never)]
+fn current_exe_path() -> Result<std::path::PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("无法获取程序位置，请重新启动后重试（{e}）"))
+}
+
 fn query_elevated_startup() -> Result<TaskStatus, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("无法获取程序位置，请重新启动后重试（{e}）"))?;
+    let exe = current_exe_path()?;
     velt_core::autostart_task::query(&exe).map_err(elevated_startup_error)
 }
 
@@ -135,8 +139,7 @@ fn change_autostart(app: &mut VeltApp, elevated: bool) {
             set_run_at_startup(enabled).map_err(|e| normal_startup_error("更改普通自启", e))
         };
         let set_high = |enabled| {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("无法获取程序位置，请重新启动后重试（{e}）"))?;
+            let exe = current_exe_path()?;
             if enabled {
                 velt_core::autostart_task::enable(&exe).map_err(elevated_startup_error)
             } else {
@@ -257,7 +260,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
             }
             if let Some(ui) = &mut app.ui {
                 ui.sample_interval_ms = ms;
-                ui.show_toast(format!("刷新频率已设为 {ms} ms"));
+                ui.show_toast(super::fmt_u64("刷新频率已设为 ", ms, " ms"));
             }
             app.restart_collector(ms);
         }
@@ -625,8 +628,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
         }
         UiAction::RepairElevatedAutostartAccess => {
             let result = (|| -> Result<&'static str, String> {
-                let exe = std::env::current_exe()
-                    .map_err(|e| format!("无法获取程序位置，请重新启动后重试（{e}）"))?;
+                let exe = current_exe_path()?;
                 match velt_core::autostart_task::repair_security(&exe)
                     .map_err(elevated_startup_error)?
                 {
@@ -743,7 +745,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     if let Some(tx) = &app.maintenance {
                         tx.send(Maintenance::Rules(app.rules.clone()));
                     }
-                    ui.show_toast(format!("已添加规则: {pat}"));
+                    ui.show_toast(super::concat_str("已添加规则: ", &pat, ""));
                 }
             }
         }
@@ -769,7 +771,11 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 if let Some(tx) = &app.maintenance {
                     tx.send(Maintenance::Rules(app.rules.clone()));
                 }
-                ui.show_toast(format!("已删除规则: {}", removed.process_pattern));
+                ui.show_toast(super::concat_str(
+                    "已删除规则: ",
+                    &removed.process_pattern,
+                    "",
+                ));
             }
         }
         UiAction::ToggleLeakDetection => {
@@ -820,7 +826,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     velt_core::ByteUnit::BinaryIec => "二进制 IEC (KiB/MiB/GiB)",
                     velt_core::ByteUnit::DecimalSi => "十进制 SI (kB/MB/GB)",
                 };
-                ui.show_toast(format!("字节单位已切换为: {label}"));
+                ui.show_toast(super::concat_str("字节单位已切换为: ", label, ""));
             }
         }
         UiAction::OpenColPicker => {
@@ -888,7 +894,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     if idx < ui.leak_ignored_processes.len() {
                         ui.leak_ignored_processes.remove(idx);
                     }
-                    ui.show_toast(format!("已恢复监测 {name}"));
+                    ui.show_toast(super::concat_str("已恢复监测 ", &name, ""));
                 }
             }
         }

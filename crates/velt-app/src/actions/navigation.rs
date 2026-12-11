@@ -29,7 +29,7 @@ pub(crate) fn confirm_restart_explorer(app: &mut VeltApp) {
         .unwrap_or_default();
     app.run_task(move || match restart_explorer(&pids) {
         Ok(()) => "已重启资源管理器".to_owned(),
-        Err(e) => format!("重启资源管理器失败: {e}"),
+        Err(e) => super::fmt_err("重启资源管理器失败", &e),
     });
 }
 
@@ -50,9 +50,9 @@ pub(crate) fn submit_run_modal(app: &mut VeltApp) {
                 if let Ok(mut slot) = launched.lock() {
                     *slot = Some(cmd.clone());
                 }
-                format!("已启动: {}", cmd.trim())
+                super::concat_str("已启动: ", cmd.trim(), "")
             }
-            Err(e) => format!("启动失败: {e}"),
+            Err(e) => super::fmt_err("启动失败", &e),
         });
     }
 }
@@ -222,7 +222,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 collector.set_net_adapter(*luid);
             }
             if let Some(ui) = &mut app.ui {
-                ui.show_toast(format!("网络监控已切换为: {label}"));
+                ui.show_toast(super::concat_str("网络监控已切换为: ", &label, ""));
             }
             app.ensure_animating(hwnd);
         }
@@ -407,8 +407,8 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     _ => String::new(),
                 };
                 let msg = match std::fs::write(&path, csv_data.as_bytes()) {
-                    Ok(()) => format!("已导出 CSV: {path}"),
-                    Err(e) => format!("导出 CSV 失败: {e}"),
+                    Ok(()) => super::concat_str("已导出 CSV: ", &path, ""),
+                    Err(e) => super::fmt_err("导出 CSV 失败", &e),
                 };
                 if let Some(ui) = &mut app.ui {
                     ui.show_toast(msg);

@@ -71,13 +71,13 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.clear_text_focus();
                 ui.reset_scroll();
                 let cnt = ui.hunter_filtered_ports(&app.state).len();
-                ui.show_toast(format!("匹配到 {cnt} 个端口"));
+                ui.show_toast(super::fmt_u64("匹配到 ", cnt as u64, " 个端口"));
             }
         }
         UiAction::SelectQuickPort(port) => {
             if let Some(ui) = &mut app.ui {
                 ui.hunter_mode = HunterMode::Port;
-                ui.hunter_port_input = format!(":{port}");
+                ui.hunter_port_input = super::fmt_u64(":", *port as u64, "");
                 ui.clear_text_focus();
                 ui.reset_scroll();
             }
@@ -121,7 +121,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     let ok = copy_to_clipboard(hwnd, &addr);
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(if ok {
-                            format!("已复制端口地址 {addr}")
+                            super::concat_str("已复制端口地址 ", &addr, "")
                         } else {
                             "复制失败".to_owned()
                         });
@@ -142,7 +142,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 ui.drawer_open = true;
                 ui.set_active_tab(ActiveTab::Processes);
                 ui.reset_scroll();
-                ui.show_toast(format!("已定位 PID {pid}"));
+                ui.show_toast(super::fmt_u64("已定位 PID ", *pid as u64, ""));
             }
             app.refresh_selected_detail();
         }
@@ -160,7 +160,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 app.run_task(
                     move || match disconnect_tcp_port_connections(&addr, port, pid) {
                         Ok(0) => "该端口当前无活动 IPv4 TCP 连接可断开".to_owned(),
-                        Ok(n) => format!("已断开 {n} 条 TCP 连接（进程保留运行）"),
+                        Ok(n) => {
+                            super::fmt_u64("已断开 ", n as u64, " 条 TCP 连接（进程保留运行）")
+                        }
                         Err(CoreError::AccessDenied) | Err(CoreError::Win32(5)) => {
                             "需要管理员权限以断开 TCP 连接".to_owned()
                         }
@@ -189,7 +191,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     let ok = copy_to_clipboard(hwnd, &name);
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(if ok {
-                            format!("已复制名称 {name}")
+                            super::concat_str("已复制名称 ", &name, "")
                         } else {
                             "复制失败".to_owned()
                         });

@@ -3163,11 +3163,10 @@ impl VeltUi {
                 (t.surface, t.border, t.text_3)
             };
             widgets::draw_card_frame(&self.painter, cr, 5.0, bg, border);
-            let label = if c < 100 {
-                format_text(&mut label_buf, format_args!("CPU {c}"))
-            } else {
-                format_text(&mut label_buf, format_args!("C{c}"))
-            };
+            let label = format_text(
+                &mut label_buf,
+                format_args!("{}{c}", if c < 100 { "CPU " } else { "C" }),
+            );
             self.painter
                 .draw_text(label, cr, FontStyle::SmallMono, TextAlign::Center, &fg);
             self.push_hit(cr, UiAction::ToggleCoreAffinity(c));

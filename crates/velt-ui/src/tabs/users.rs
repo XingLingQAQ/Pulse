@@ -63,7 +63,7 @@ impl VeltUi {
                         .filter(|p| p.session_id == u.session_id)
                         .map(|p| (p.pid, p.name.as_str(), p.cpu_percent, p.private_working_set))
                         .collect();
-                    children.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+                    children.sort_unstable_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
                     for (pid, name, cpu_percent, memory_bytes) in children {
                         flat.push(UserFlatEntry::Process {
                             pid,

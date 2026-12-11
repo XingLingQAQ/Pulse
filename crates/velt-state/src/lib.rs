@@ -1964,7 +1964,7 @@ pub fn build_port_display_items(
             groups.push((p.process_name.clone(), p.pid, vec![idx], key));
         }
     }
-    groups.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.1.cmp(&b.1)));
+    groups.sort_unstable_by(|a, b| a.3.cmp(&b.3).then_with(|| a.1.cmp(&b.1)));
 
     let force_expand = !query.trim().is_empty();
     let mut items = Vec::with_capacity(groups.len() + matched_count);

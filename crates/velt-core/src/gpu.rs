@@ -575,7 +575,7 @@ pub(crate) fn deduplicate_gpu_adapters(adapters: Vec<GpuAdapterInfo>) -> Vec<Gpu
             merged.push(candidate);
         }
     }
-    merged.sort_by(|a, b| {
+    merged.sort_unstable_by(|a, b| {
         b.dedicated_vram_bytes
             .cmp(&a.dedicated_vram_bytes)
             .then_with(|| a.name.cmp(&b.name))

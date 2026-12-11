@@ -1958,7 +1958,7 @@ impl VeltApp {
     fn terminate_pid_with_toast(&mut self, pid: u32, created: i64) {
         self.run_task(
             move || match terminate_process_for_instance(pid, Some(created)) {
-                Ok(()) => format!("已结束进程 PID {pid}"),
+                Ok(()) => actions::fmt_u64("已结束进程 PID ", pid as u64, ""),
                 Err(e) => actions::fmt_err("结束失败", &e),
             },
         );
@@ -1986,13 +1986,15 @@ impl VeltApp {
             };
 
             match res {
-                Ok(()) => {
+                Ok(()) => actions::fmt_u64(
                     if suspended {
-                        format!("已恢复 PID {pid}")
+                        "已恢复 PID "
                     } else {
-                        format!("已挂起 PID {pid}")
-                    }
-                }
+                        "已挂起 PID "
+                    },
+                    pid as u64,
+                    "",
+                ),
                 Err(e) => actions::fmt_err("操作失败", &e),
             }
         });
@@ -2024,7 +2026,7 @@ impl VeltApp {
                 .unwrap_or(&paths[0])
                 .to_owned()
         } else {
-            format!("{} 个目标", paths.len())
+            actions::fmt_u64("", paths.len() as u64, " 个目标")
         };
 
         if let Some(ui) = &mut self.ui {
@@ -2035,7 +2037,11 @@ impl VeltApp {
             ui.clear_text_focus();
             ui.trigger_tab_fade();
             ui.reset_scroll();
-            ui.show_toast(format!("正在检测 {short_label} 占用进程..."));
+            ui.show_toast(actions::concat_str(
+                "正在检测 ",
+                &short_label,
+                " 占用进程...",
+            ));
         }
         if let (Some(worker), Some(ui)) = (&self.locker_worker, &self.ui) {
             worker.request((paths, self.state.latest.clone(), ui.page_generation));
@@ -2126,7 +2132,7 @@ impl VeltApp {
                 if let Some(ui) = &mut self.ui {
                     ui.set_active_tab(ActiveTab::Hunter);
                     ui.hunter_mode = HunterMode::Port;
-                    ui.hunter_port_input = format!(":{port}");
+                    ui.hunter_port_input = actions::fmt_u64(":", port as u64, "");
                     ui.clear_text_focus();
                     ui.reset_scroll();
                 }
@@ -2147,10 +2153,10 @@ impl VeltApp {
                                         Some(sample.create_time),
                                     )
                                 }) {
-                                Ok(()) => format!("已结束进程 PID {}", p.pid),
+                                Ok(()) => actions::fmt_u64("已结束进程 PID ", p.pid as u64, ""),
                                 Err(e) => actions::fmt_err("结束失败", &e),
                             },
-                            None => format!("未找到监听 :{port} 的进程"),
+                            None => actions::fmt_u64("未找到监听 :", port as u64, " 的进程"),
                         },
                         Err(e) => actions::fmt_err("查询端口失败", &e),
                     }
@@ -2159,7 +2165,7 @@ impl VeltApp {
             PaletteCommand::FindLock(path) => self.inspect_file_locks(&path),
             PaletteCommand::ServiceControl { op, name } => {
                 if let Some(ui) = &mut self.ui {
-                    ui.show_toast(format!("正在执行服务 {name}..."));
+                    ui.show_toast(actions::concat_str("正在执行服务 ", &name, "..."));
                 }
                 let toast_slot = self.pending_toast.clone();
                 let svc_slot = self.pending_services.clone();
@@ -2175,7 +2181,7 @@ impl VeltApp {
                             if let Ok(mut g) = svc_slot.lock() {
                                 *g = Some(());
                             }
-                            format!("已执行服务 {name}")
+                            actions::concat_str("已执行服务 ", &name, "")
                         }
                         Err(e) => actions::fmt_err("服务操作失败", &e),
                     };
@@ -2198,7 +2204,7 @@ impl VeltApp {
                             ok_cnt += 1;
                         }
                     }
-                    format!("已为 {ok_cnt} 个进程开启 EcoQoS")
+                    actions::fmt_u64("已为 ", ok_cnt as u64, " 个进程开启 EcoQoS")
                 });
             }
             PaletteCommand::TrimMemory(target) => {
@@ -2210,7 +2216,7 @@ impl VeltApp {
                             ok_cnt += 1;
                         }
                     }
-                    format!("已清理 {ok_cnt} 个进程工作集")
+                    actions::fmt_u64("已清理 ", ok_cnt as u64, " 个进程工作集")
                 });
             }
             PaletteCommand::CleanMemory { deep } => {
@@ -3610,7 +3616,11 @@ impl WindowHandler for VeltApp {
                             };
                             if !self.update_toast_shown {
                                 self.update_toast_shown = true;
-                                ui.show_toast(format!("发现新版本 {tag}，可在设置中更新"));
+                                ui.show_toast(actions::concat_str(
+                                    "发现新版本 ",
+                                    &tag,
+                                    "，可在设置中更新",
+                                ));
                             }
                         }
                         if let Some(url) = auto_dl {
@@ -3644,7 +3654,7 @@ impl WindowHandler for VeltApp {
                 } => {
                     if let Some(ui) = &mut self.ui {
                         ui.update_status = UpdateStatus::Error(err.clone());
-                        ui.show_toast(format!("自动更新失败：{err}"));
+                        ui.show_toast(actions::concat_str("自动更新失败：", &err, ""));
                     }
                 }
             }
@@ -3707,7 +3717,11 @@ impl WindowHandler for VeltApp {
                         ui.hunter_lockers = rows;
                         ui.hunter_error = None;
                         if cnt == 0 {
-                            ui.show_toast(format!("{} 当前无进程占用", pending.short_label));
+                            ui.show_toast(actions::concat_str(
+                                &pending.short_label,
+                                " 当前无进程占用",
+                                "",
+                            ));
                         } else {
                             ui.show_toast(format!(
                                 "{} 被 {} 等 {cnt} 个进程占用",
@@ -4218,7 +4232,7 @@ impl WindowHandler for VeltApp {
                         (p.pid, name, p.cpu_percent)
                     })
                     .collect();
-                list.sort_by(|a, b| b.2.total_cmp(&a.2));
+                list.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
                 list.truncate(3);
                 list
             })
@@ -4479,7 +4493,7 @@ fn format_relaunch_args(launch: &LaunchArgs) -> String {
         ));
     }
     if let Some(tab) = launch.tab {
-        parts.push(format!("--tab {}", tab.min(8)));
+        parts.push(actions::fmt_u64("--tab ", tab.min(8) as u64, ""));
     }
     parts.join(" ")
 }
@@ -4490,7 +4504,7 @@ fn format_takeover_args(
     tab: u8,
     minimized: bool,
 ) -> String {
-    let mut args = format!("--takeover-pid {old_pid}");
+    let mut args = actions::fmt_u64("--takeover-pid ", old_pid as u64, "");
     if let Some(b) = bounds {
         let max_flag = u8::from(b.maximized);
         args.push_str(&format!(
@@ -4498,7 +4512,7 @@ fn format_takeover_args(
             b.x, b.y, b.w, b.h, max_flag
         ));
     }
-    args.push_str(&format!(" --tab {}", tab.min(8)));
+    args.push_str(&actions::fmt_u64(" --tab ", tab.min(8) as u64, ""));
     if minimized {
         args.push_str(" --minimized");
     }

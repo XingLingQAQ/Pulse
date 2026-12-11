@@ -37,7 +37,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         if let Ok(mut slot) = slot.lock() {
                             *slot = Some(());
                         }
-                        format!("{} {}", item.name, if target { "已启用" } else { "已禁用" })
+                        super::concat_str(&item.name, " ", if target { "已启用" } else { "已禁用" })
                     }
                     Err(CoreError::AccessDenied) => {
                         if relaunch_elevated_with_args(&takeover_args) {
@@ -60,7 +60,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         if let Ok(mut slot) = slot.lock() {
                             *slot = Some(());
                         }
-                        format!("已添加启动项: {name}")
+                        super::concat_str("已添加启动项: ", &name, "")
                     }
                     Err(e) => super::fmt_err("添加启动项失败", &e),
                 });
@@ -124,9 +124,9 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                                 *slot = Some(());
                             }
                             if item.source == StartupSource::StartupFolder {
-                                format!("已将启动项「{}」移至回收站", item.name)
+                                super::concat_str("已将启动项「", &item.name, "」移至回收站")
                             } else {
-                                format!("已删除启动项: {}", item.name)
+                                super::concat_str("已删除启动项: ", &item.name, "")
                             }
                         }
                         Err(CoreError::AccessDenied) => {
@@ -186,7 +186,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         if let Ok(mut slot) = slot.lock() {
                             *slot = Some(());
                         }
-                        format!("已删除服务 {}", svc.name)
+                        super::concat_str("已删除服务 ", &svc.name, "")
                     }
                     Err(CoreError::AccessDenied) if velt_core::is_elevated() => {
                         "此服务受保护，或当前账户没有删除权限".to_string()
@@ -267,7 +267,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     *slot = Some(());
                 }
                 match result {
-                    Ok(()) => format!("已断开会话 {sid}"),
+                    Ok(()) => super::fmt_u64("已断开会话 ", sid as u64, ""),
                     Err(e) => super::fmt_err("断开失败", &e),
                 }
             });
@@ -295,7 +295,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     *slot = Some(());
                 }
                 match result {
-                    Ok(()) => format!("已注销会话 {sid}"),
+                    Ok(()) => super::fmt_u64("已注销会话 ", sid as u64, ""),
                     Err(e) => super::fmt_err("注销失败", &e),
                 }
             });
@@ -318,14 +318,14 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                         *slot = Some(());
                     }
                     match result {
-                        Ok(()) => format!(
-                            "服务 {} {}",
-                            svc.name,
+                        Ok(()) => super::concat_str(
+                            "服务 ",
+                            &svc.name,
                             if svc.status == velt_core::ServiceStatus::Running {
-                                "已停止"
+                                " 已停止"
                             } else {
-                                "已启动"
-                            }
+                                " 已启动"
+                            },
                         ),
                         Err(e) => super::fmt_err("服务操作失败", &e),
                     }
@@ -342,7 +342,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                 .cloned();
             if let Some(svc) = svc {
                 if let Some(ui) = &mut app.ui {
-                    ui.show_toast(format!("正在重启服务 {}...", svc.name));
+                    ui.show_toast(super::concat_str("正在重启服务 ", &svc.name, "..."));
                 }
                 let toast_slot = app.pending_toast.clone();
                 let svc_slot = app.pending_services.clone();
@@ -353,7 +353,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                             if let Ok(mut g) = svc_slot.lock() {
                                 *g = Some(());
                             }
-                            format!("已重启服务 {}", svc.name)
+                            super::concat_str("已重启服务 ", &svc.name, "")
                         }
                         Err(CoreError::AccessDenied) => "需要管理员权限重启服务".to_owned(),
                         Err(e) => super::fmt_err("重启失败", &e),
@@ -378,7 +378,7 @@ pub(crate) fn handle(app: &mut VeltApp, hwnd: HWND, action: &UiAction) -> Option
                     let ok = !name.is_empty() && copy_to_clipboard(hwnd, &name);
                     if let Some(ui) = &mut app.ui {
                         ui.show_toast(if ok {
-                            format!("已复制名称 {name}")
+                            super::concat_str("已复制名称 ", &name, "")
                         } else {
                             "复制失败".to_owned()
                         });

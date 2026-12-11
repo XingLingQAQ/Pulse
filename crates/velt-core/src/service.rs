@@ -195,7 +195,7 @@ pub fn list_services() -> Result<Vec<ServiceInfo>, CoreError> {
         });
     }
 
-    services.sort_by(|a, b| {
+    services.sort_unstable_by(|a, b| {
         let a_run = matches!(a.status, ServiceStatus::Running);
         let b_run = matches!(b.status, ServiceStatus::Running);
         b_run.cmp(&a_run).then_with(|| {

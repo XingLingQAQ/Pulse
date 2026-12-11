@@ -372,21 +372,37 @@ pub fn settings_file_path() -> Option<PathBuf> {
 fn startup_command_matches(command: &str, exe: &std::path::Path) -> bool {
     let path = exe.to_string_lossy();
     let command = command.trim();
-    let quoted = format!("\"{path}\"");
-    [
-        path.as_ref(),
-        &quoted,
-        &format!("{quoted} --minimized"),
-        &format!("{quoted} --no-elevate"),
-        &format!("{quoted} --no-elevate --minimized"),
-    ]
-    .iter()
-    .any(|expected| command.eq_ignore_ascii_case(expected))
+    if command.eq_ignore_ascii_case(path.as_ref()) {
+        return true;
+    }
+    let Some(rest) = command.strip_prefix('"') else {
+        return false;
+    };
+    let Some(after_path) = rest
+        .get(..path.len())
+        .filter(|p| p.eq_ignore_ascii_case(path.as_ref()))
+        .and_then(|_| rest.get(path.len()..))
+        .and_then(|s| s.strip_prefix('"'))
+    else {
+        return false;
+    };
+    after_path.is_empty()
+        || after_path.eq_ignore_ascii_case(" --minimized")
+        || after_path.eq_ignore_ascii_case(" --no-elevate")
+        || after_path.eq_ignore_ascii_case(" --no-elevate --minimized")
 }
 
 fn startup_command_is_current(command: &str, exe: &std::path::Path) -> bool {
-    let expected = format!("\"{}\" --no-elevate --minimized", exe.to_string_lossy());
-    command.trim().eq_ignore_ascii_case(&expected)
+    let path = exe.to_string_lossy();
+    let command = command.trim();
+    let Some(rest) = command.strip_prefix('"') else {
+        return false;
+    };
+    rest.get(..path.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(path.as_ref()))
+        && rest
+            .get(path.len()..)
+            .is_some_and(|s| s.eq_ignore_ascii_case("\" --no-elevate --minimized"))
 }
 
 fn needs_run_at_startup_sync(value_name: &str, command: &str, exe: &std::path::Path) -> bool {
@@ -479,81 +495,156 @@ fn remove_owned_startup_value(
 }
 
 pub(crate) fn serialize_settings(s: &VeltSettings) -> String {
-    let thresh = s
-        .auto_clean_mem_threshold
-        .map_or_else(|| "null".to_owned(), |v| v.to_string());
-    let interval_mins = s
-        .auto_clean_interval_mins
-        .map_or_else(|| "null".to_owned(), |v| v.to_string());
-    let (px, py) = match s.floating_pill_pos {
-        Some((x, y)) => (x.to_string(), y.to_string()),
-        None => ("null".to_owned(), "null".to_owned()),
-    };
-    let net_luid = s
-        .selected_net_adapter_luid
-        .map_or_else(|| "null".to_owned(), |v| v.to_string());
-    let custom_hex = s
-        .custom_accent_hex
-        .map_or_else(|| "null".to_owned(), |v| v.to_string());
-    let ignored_json = serialize_string_array(&s.leak_ignored_processes);
+    use std::fmt::Write as _;
+    enum Val<'a> {
+        Bool(bool),
+        U64(u64),
+        OptU64(Option<u64>),
+        OptI32(Option<i32>),
+        Str(&'a str),
+    }
     let t = s.mem_clean_targets;
-    format!(
-        "{{\n  \"auto_clean_mem_threshold\": {},\n  \"auto_clean_interval_mins\": {},\n  \"mem_target_working_sets\": {},\n  \"mem_target_low_standby\": {},\n  \"mem_target_full_standby\": {},\n  \"mem_target_combine\": {},\n  \"mem_target_file_cache\": {},\n  \"mem_target_modified\": {},\n  \"floating_pill_enabled\": {},\n  \"floating_pill_metrics\": {},\n  \"floating_pill_locked\": {},\n  \"floating_pill_x\": {},\n  \"floating_pill_y\": {},\n  \"floating_pill_style\": {},\n  \"floating_pill_opacity\": {},\n  \"floating_pill_show_bars\": {},\n  \"floating_pill_snap_edge\": {},\n  \"floating_pill_auto_hide_fullscreen\": {},\n  \"pill_click_through\": {},\n  \"taskbar_display_enabled\": {},\n  \"taskbar_display_metrics\": {},\n  \"taskbar_display_side\": \"{}\",\n  \"taskbar_display_auto_hide_fullscreen\": {},\n  \"launch_at_startup\": {},\n  \"close_behavior\": \"{}\",\n  \"esc_closes_window\": {},\n  \"memory_clean_hotkey\": {},\n  \"always_on_top\": {},\n  \"default_tab\": {},\n  \"tray_icon_style\": \"{}\",\n  \"theme_dark\": {},\n  \"theme_follow_system\": {},\n  \"accent_color\": {},\n  \"custom_accent_hex\": {},\n  \"row_density\": {},\n  \"font_scale_pct\": {},\n  \"sample_interval_ms\": {},\n  \"auto_check_update\": {},\n  \"auto_update\": {},\n  \"selected_net_adapter_luid\": {},\n  \"cpu_use_utility\": {},\n  \"leak_detection_enabled\": {},\n  \"leak_ignored_processes\": {},\n  \"hover_pause_sort\": {},\n  \"proc_col_status\": {},\n  \"proc_col_gpu\": {},\n  \"proc_col_disk\": {},\n  \"proc_col_net\": {},\n  \"proc_col_threads\": {},\n  \"proc_extra_cols\": {},\n  \"byte_unit\": \"{}\",\n  \"trim_on_tray_hide\": {},\n  \"hardware_acceleration\": {}\n}}\n",
-        thresh,
-        interval_mins,
-        t.working_sets,
-        t.low_priority_standby,
-        t.standby_list,
-        t.combine_pages,
-        t.system_file_cache,
-        t.modified_page_list,
-        s.floating_pill_enabled,
-        s.floating_pill_metrics.bits(),
-        s.floating_pill_locked,
-        px,
-        py,
-        s.floating_pill_style,
-        s.floating_pill_opacity,
-        s.floating_pill_show_bars,
-        s.floating_pill_snap_edge,
-        s.floating_pill_auto_hide_fullscreen,
-        s.pill_click_through,
-        s.taskbar_display_enabled,
-        s.taskbar_display_metrics.bits(),
-        s.taskbar_display_side.as_str(),
-        s.taskbar_display_auto_hide_fullscreen,
-        s.launch_at_startup,
-        s.close_behavior.as_str(),
-        s.esc_closes_window,
-        s.memory_clean_hotkey
-            .map_or_else(|| "null".to_owned(), |h| h.encode().to_string()),
-        s.always_on_top,
-        s.default_tab,
-        s.tray_icon_style.as_str(),
-        s.theme_dark,
-        s.theme_follow_system,
-        s.accent_color,
-        custom_hex,
-        s.row_density,
-        s.font_scale_pct,
-        s.sample_interval_ms,
-        s.auto_check_update,
-        s.auto_update,
-        net_luid,
-        s.cpu_use_utility,
-        s.leak_detection_enabled,
-        ignored_json,
-        s.hover_pause_sort,
-        s.proc_col_status,
-        s.proc_col_gpu,
-        s.proc_col_disk,
-        s.proc_col_net,
-        s.proc_col_threads,
-        s.proc_extra_cols & EXTRA_COL_ALL_MASK,
-        s.byte_unit.as_str(),
-        s.trim_on_tray_hide,
-        s.hardware_acceleration
-    )
+    let fields: [(&str, Val<'_>); 52] = [
+        (
+            "auto_clean_mem_threshold",
+            Val::OptU64(s.auto_clean_mem_threshold.map(u64::from)),
+        ),
+        (
+            "auto_clean_interval_mins",
+            Val::OptU64(s.auto_clean_interval_mins.map(u64::from)),
+        ),
+        ("mem_target_working_sets", Val::Bool(t.working_sets)),
+        ("mem_target_low_standby", Val::Bool(t.low_priority_standby)),
+        ("mem_target_full_standby", Val::Bool(t.standby_list)),
+        ("mem_target_combine", Val::Bool(t.combine_pages)),
+        ("mem_target_file_cache", Val::Bool(t.system_file_cache)),
+        ("mem_target_modified", Val::Bool(t.modified_page_list)),
+        ("floating_pill_enabled", Val::Bool(s.floating_pill_enabled)),
+        (
+            "floating_pill_metrics",
+            Val::U64(s.floating_pill_metrics.bits() as u64),
+        ),
+        ("floating_pill_locked", Val::Bool(s.floating_pill_locked)),
+        (
+            "floating_pill_x",
+            Val::OptI32(s.floating_pill_pos.map(|(x, _)| x)),
+        ),
+        (
+            "floating_pill_y",
+            Val::OptI32(s.floating_pill_pos.map(|(_, y)| y)),
+        ),
+        (
+            "floating_pill_style",
+            Val::U64(s.floating_pill_style as u64),
+        ),
+        (
+            "floating_pill_opacity",
+            Val::U64(s.floating_pill_opacity as u64),
+        ),
+        (
+            "floating_pill_show_bars",
+            Val::Bool(s.floating_pill_show_bars),
+        ),
+        (
+            "floating_pill_snap_edge",
+            Val::Bool(s.floating_pill_snap_edge),
+        ),
+        (
+            "floating_pill_auto_hide_fullscreen",
+            Val::Bool(s.floating_pill_auto_hide_fullscreen),
+        ),
+        ("pill_click_through", Val::Bool(s.pill_click_through)),
+        (
+            "taskbar_display_enabled",
+            Val::Bool(s.taskbar_display_enabled),
+        ),
+        (
+            "taskbar_display_metrics",
+            Val::U64(s.taskbar_display_metrics.bits() as u64),
+        ),
+        (
+            "taskbar_display_side",
+            Val::Str(s.taskbar_display_side.as_str()),
+        ),
+        (
+            "taskbar_display_auto_hide_fullscreen",
+            Val::Bool(s.taskbar_display_auto_hide_fullscreen),
+        ),
+        ("launch_at_startup", Val::Bool(s.launch_at_startup)),
+        ("close_behavior", Val::Str(s.close_behavior.as_str())),
+        ("esc_closes_window", Val::Bool(s.esc_closes_window)),
+        (
+            "memory_clean_hotkey",
+            Val::OptU64(s.memory_clean_hotkey.map(|h| u64::from(h.encode()))),
+        ),
+        ("always_on_top", Val::Bool(s.always_on_top)),
+        ("default_tab", Val::U64(s.default_tab as u64)),
+        ("tray_icon_style", Val::Str(s.tray_icon_style.as_str())),
+        ("theme_dark", Val::Bool(s.theme_dark)),
+        ("theme_follow_system", Val::Bool(s.theme_follow_system)),
+        ("accent_color", Val::U64(s.accent_color as u64)),
+        (
+            "custom_accent_hex",
+            Val::OptU64(s.custom_accent_hex.map(u64::from)),
+        ),
+        ("row_density", Val::U64(s.row_density as u64)),
+        ("font_scale_pct", Val::U64(s.font_scale_pct as u64)),
+        ("sample_interval_ms", Val::U64(s.sample_interval_ms)),
+        ("auto_check_update", Val::Bool(s.auto_check_update)),
+        ("auto_update", Val::Bool(s.auto_update)),
+        (
+            "selected_net_adapter_luid",
+            Val::OptU64(s.selected_net_adapter_luid),
+        ),
+        ("cpu_use_utility", Val::Bool(s.cpu_use_utility)),
+        (
+            "leak_detection_enabled",
+            Val::Bool(s.leak_detection_enabled),
+        ),
+        ("hover_pause_sort", Val::Bool(s.hover_pause_sort)),
+        ("proc_col_status", Val::Bool(s.proc_col_status)),
+        ("proc_col_gpu", Val::Bool(s.proc_col_gpu)),
+        ("proc_col_disk", Val::Bool(s.proc_col_disk)),
+        ("proc_col_net", Val::Bool(s.proc_col_net)),
+        ("proc_col_threads", Val::Bool(s.proc_col_threads)),
+        (
+            "proc_extra_cols",
+            Val::U64((s.proc_extra_cols & EXTRA_COL_ALL_MASK) as u64),
+        ),
+        ("byte_unit", Val::Str(s.byte_unit.as_str())),
+        ("trim_on_tray_hide", Val::Bool(s.trim_on_tray_hide)),
+        ("hardware_acceleration", Val::Bool(s.hardware_acceleration)),
+    ];
+    let mut out = String::with_capacity(1536);
+    out.push_str("{\n");
+    for (k, v) in fields {
+        out.push_str("  \"");
+        out.push_str(k);
+        out.push_str("\": ");
+        match v {
+            Val::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+            Val::U64(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Val::OptU64(Some(n)) => {
+                let _ = write!(out, "{n}");
+            }
+            Val::OptI32(Some(n)) => {
+                let _ = write!(out, "{n}");
+            }
+            Val::OptU64(None) | Val::OptI32(None) => out.push_str("null"),
+            Val::Str(sv) => {
+                out.push('"');
+                out.push_str(sv);
+                out.push('"');
+            }
+        }
+        out.push_str(",\n");
+    }
+    out.push_str("  \"leak_ignored_processes\": ");
+    out.push_str(&serialize_string_array(&s.leak_ignored_processes));
+    out.push_str("\n}\n");
+    out
 }
 
 fn serialize_string_array(items: &[String]) -> String {
@@ -664,235 +755,177 @@ fn extract_token<'a>(content: &'a str, key: &str) -> Option<&'a str> {
     Some(rest[..end].trim())
 }
 
+fn extract_bool(content: &str, key: &str, default: bool) -> bool {
+    extract_token(content, key).map_or(default, |v| v == "true")
+}
+
+fn extract_u64(content: &str, key: &str) -> Option<u64> {
+    extract_token(content, key)?.parse::<u64>().ok()
+}
+
 pub(crate) fn parse_settings(content: &str) -> VeltSettings {
-    let def = VeltSettings::default();
-    let auto_clean_mem_threshold = extract_token(content, "auto_clean_mem_threshold")
-        .and_then(|v| v.parse::<u8>().ok())
+    let mut s = VeltSettings::default();
+    let bool_fields: [(&str, &mut bool); 29] = [
+        (
+            "mem_target_working_sets",
+            &mut s.mem_clean_targets.working_sets,
+        ),
+        (
+            "mem_target_low_standby",
+            &mut s.mem_clean_targets.low_priority_standby,
+        ),
+        (
+            "mem_target_full_standby",
+            &mut s.mem_clean_targets.standby_list,
+        ),
+        ("mem_target_combine", &mut s.mem_clean_targets.combine_pages),
+        (
+            "mem_target_file_cache",
+            &mut s.mem_clean_targets.system_file_cache,
+        ),
+        (
+            "mem_target_modified",
+            &mut s.mem_clean_targets.modified_page_list,
+        ),
+        ("floating_pill_enabled", &mut s.floating_pill_enabled),
+        ("floating_pill_locked", &mut s.floating_pill_locked),
+        ("floating_pill_show_bars", &mut s.floating_pill_show_bars),
+        ("floating_pill_snap_edge", &mut s.floating_pill_snap_edge),
+        (
+            "floating_pill_auto_hide_fullscreen",
+            &mut s.floating_pill_auto_hide_fullscreen,
+        ),
+        ("pill_click_through", &mut s.pill_click_through),
+        ("launch_at_startup", &mut s.launch_at_startup),
+        ("esc_closes_window", &mut s.esc_closes_window),
+        ("always_on_top", &mut s.always_on_top),
+        ("theme_dark", &mut s.theme_dark),
+        ("theme_follow_system", &mut s.theme_follow_system),
+        ("auto_check_update", &mut s.auto_check_update),
+        ("auto_update", &mut s.auto_update),
+        ("cpu_use_utility", &mut s.cpu_use_utility),
+        ("leak_detection_enabled", &mut s.leak_detection_enabled),
+        ("hover_pause_sort", &mut s.hover_pause_sort),
+        ("proc_col_status", &mut s.proc_col_status),
+        ("proc_col_gpu", &mut s.proc_col_gpu),
+        ("proc_col_disk", &mut s.proc_col_disk),
+        ("proc_col_net", &mut s.proc_col_net),
+        ("proc_col_threads", &mut s.proc_col_threads),
+        ("trim_on_tray_hide", &mut s.trim_on_tray_hide),
+        ("hardware_acceleration", &mut s.hardware_acceleration),
+    ];
+    for (k, slot) in bool_fields {
+        *slot = extract_bool(content, k, *slot);
+    }
+    let bounded_u8: [(&str, &mut u8, u8); 4] = [
+        ("floating_pill_style", &mut s.floating_pill_style, 2),
+        ("default_tab", &mut s.default_tab, 7),
+        ("accent_color", &mut s.accent_color, 6),
+        ("row_density", &mut s.row_density, 2),
+    ];
+    for (k, slot, max) in bounded_u8 {
+        if let Some(v) = extract_u64(content, k).and_then(|v| u8::try_from(v).ok())
+            && v <= max
+        {
+            *slot = v;
+        }
+    }
+    s.auto_clean_mem_threshold = extract_u64(content, "auto_clean_mem_threshold")
+        .and_then(|v| u8::try_from(v).ok())
         .filter(|&v| matches!(v, 75 | 80 | 85 | 90));
-    let auto_clean_interval_mins = extract_token(content, "auto_clean_interval_mins")
-        .and_then(|v| v.parse::<u16>().ok())
+    s.auto_clean_interval_mins = extract_u64(content, "auto_clean_interval_mins")
+        .and_then(|v| u16::try_from(v).ok())
         .filter(|&v| matches!(v, 15 | 30 | 60));
-    let mem_clean_targets = MemoryCleanTargets {
-        working_sets: extract_token(content, "mem_target_working_sets")
-            .map_or(def.mem_clean_targets.working_sets, |v| v == "true"),
-        low_priority_standby: extract_token(content, "mem_target_low_standby")
-            .map_or(def.mem_clean_targets.low_priority_standby, |v| v == "true"),
-        standby_list: extract_token(content, "mem_target_full_standby")
-            .map_or(def.mem_clean_targets.standby_list, |v| v == "true"),
-        combine_pages: extract_token(content, "mem_target_combine")
-            .map_or(def.mem_clean_targets.combine_pages, |v| v == "true"),
-        system_file_cache: extract_token(content, "mem_target_file_cache")
-            .map_or(def.mem_clean_targets.system_file_cache, |v| v == "true"),
-        modified_page_list: extract_token(content, "mem_target_modified")
-            .map_or(def.mem_clean_targets.modified_page_list, |v| v == "true"),
-    };
-    let raw_floating_enabled = extract_token(content, "floating_pill_enabled")
-        .map_or(def.floating_pill_enabled, |v| v == "true");
-    let floating_pill_locked = extract_token(content, "floating_pill_locked")
-        .map_or(def.floating_pill_locked, |v| v == "true");
     let x = extract_token(content, "floating_pill_x").and_then(|v| v.parse::<i32>().ok());
     let y = extract_token(content, "floating_pill_y").and_then(|v| v.parse::<i32>().ok());
-    let floating_pill_style = extract_token(content, "floating_pill_style")
-        .and_then(|v| v.parse::<u8>().ok())
-        .filter(|&v| v <= 2)
-        .unwrap_or(def.floating_pill_style);
-    let floating_pill_opacity = extract_token(content, "floating_pill_opacity")
-        .and_then(|v| v.parse::<u8>().ok())
+    s.floating_pill_pos = x.zip(y);
+    if let Some(v) = extract_u64(content, "floating_pill_opacity")
+        .and_then(|v| u8::try_from(v).ok())
         .filter(|&v| matches!(v, 100 | 92 | 82 | 72))
-        .unwrap_or(def.floating_pill_opacity);
-    let floating_pill_metrics = extract_token(content, "floating_pill_metrics")
-        .and_then(|v| v.parse::<u8>().ok())
+    {
+        s.floating_pill_opacity = v;
+    }
+    s.floating_pill_metrics = extract_u64(content, "floating_pill_metrics")
+        .and_then(|v| u8::try_from(v).ok())
         .map(MonitorMetrics::from_bits)
         .unwrap_or_else(|| {
             let mut bits = 0u8;
-            if extract_token(content, "floating_pill_show_cpu").is_none_or(|v| v == "true") {
-                bits |= METRIC_CPU;
-            }
-            if extract_token(content, "floating_pill_show_mem").is_none_or(|v| v == "true") {
-                bits |= METRIC_MEM;
-            }
-            if extract_token(content, "floating_pill_show_net").is_none_or(|v| v == "true") {
-                bits |= METRIC_NET;
-            }
-            if extract_token(content, "floating_pill_show_gpu").is_none_or(|v| v == "true") {
-                bits |= METRIC_GPU;
+            for (k, bit) in [
+                ("floating_pill_show_cpu", METRIC_CPU),
+                ("floating_pill_show_mem", METRIC_MEM),
+                ("floating_pill_show_net", METRIC_NET),
+                ("floating_pill_show_gpu", METRIC_GPU),
+            ] {
+                if extract_bool(content, k, true) {
+                    bits |= bit;
+                }
             }
             MonitorMetrics::from_bits(bits)
         });
-    let floating_pill_show_bars = extract_token(content, "floating_pill_show_bars")
-        .map_or(def.floating_pill_show_bars, |v| v == "true");
-    let floating_pill_snap_edge = extract_token(content, "floating_pill_snap_edge")
-        .map_or(def.floating_pill_snap_edge, |v| v == "true");
-    let floating_pill_auto_hide_fullscreen =
-        extract_token(content, "floating_pill_auto_hide_fullscreen")
-            .map_or(def.floating_pill_auto_hide_fullscreen, |v| v == "true");
-    let pill_click_through = extract_token(content, "pill_click_through")
-        .map_or(def.pill_click_through, |v| v == "true");
-
-    let (
-        floating_pill_enabled,
-        taskbar_display_enabled,
-        taskbar_display_metrics,
-        taskbar_display_side,
-        taskbar_display_auto_hide_fullscreen,
-    ) = if let Some(tb_enabled_tok) = extract_token(content, "taskbar_display_enabled") {
-        (
-            raw_floating_enabled,
-            tb_enabled_tok == "true",
-            extract_token(content, "taskbar_display_metrics")
-                .and_then(|v| v.parse::<u8>().ok())
-                .map_or(def.taskbar_display_metrics, MonitorMetrics::from_bits),
-            extract_token(content, "taskbar_display_side")
-                .or_else(|| extract_token(content, "pill_taskbar_side"))
-                .map_or(def.taskbar_display_side, TaskbarDockSide::parse),
-            extract_token(content, "taskbar_display_auto_hide_fullscreen")
-                .map_or(def.taskbar_display_auto_hide_fullscreen, |v| v == "true"),
-        )
-    } else {
-        // Seamless migration from legacy `dock_to_taskbar` configs.
-        let legacy_dock = extract_token(content, "dock_to_taskbar").is_some_and(|v| v == "true");
-        let legacy_side = extract_token(content, "pill_taskbar_side")
-            .map_or(def.taskbar_display_side, TaskbarDockSide::parse);
-        if legacy_dock {
-            (
-                false,
-                raw_floating_enabled,
-                floating_pill_metrics,
-                legacy_side,
-                floating_pill_auto_hide_fullscreen,
-            )
-        } else {
-            (
-                raw_floating_enabled,
-                false,
-                def.taskbar_display_metrics,
-                legacy_side,
-                def.taskbar_display_auto_hide_fullscreen,
-            )
+    if let Some(tb_enabled_tok) = extract_token(content, "taskbar_display_enabled") {
+        s.taskbar_display_enabled = tb_enabled_tok == "true";
+        if let Some(v) =
+            extract_u64(content, "taskbar_display_metrics").and_then(|v| u8::try_from(v).ok())
+        {
+            s.taskbar_display_metrics = MonitorMetrics::from_bits(v);
         }
-    };
-    let launch_at_startup =
-        extract_token(content, "launch_at_startup").map_or(def.launch_at_startup, |v| v == "true");
-    let memory_clean_hotkey = extract_token(content, "memory_clean_hotkey")
-        .and_then(|v| v.parse::<u32>().ok())
-        .and_then(HotkeyConfig::decode);
-    let esc_closes_window =
-        extract_token(content, "esc_closes_window").map_or(def.esc_closes_window, |v| v == "true");
-    let close_behavior = extract_token(content, "close_behavior")
-        .and_then(CloseBehavior::from_token)
-        .unwrap_or(def.close_behavior);
-    let always_on_top =
-        extract_token(content, "always_on_top").map_or(def.always_on_top, |v| v == "true");
-    let default_tab = extract_token(content, "default_tab")
-        .and_then(|v| v.parse::<u8>().ok())
-        .filter(|&v| v <= 7)
-        .unwrap_or(def.default_tab);
-    let tray_icon_style =
-        extract_token(content, "tray_icon_style").map_or(def.tray_icon_style, TrayIconStyle::parse);
-    let theme_dark = extract_token(content, "theme_dark").map_or(def.theme_dark, |v| v == "true");
-    let theme_follow_system = extract_token(content, "theme_follow_system")
-        .map_or(def.theme_follow_system, |v| v == "true");
-    let accent_color = extract_token(content, "accent_color")
-        .and_then(|v| v.parse::<u8>().ok())
-        .filter(|&v| v <= 6)
-        .unwrap_or(def.accent_color);
-    let custom_accent_hex = extract_token(content, "custom_accent_hex")
-        .and_then(|v| v.parse::<u32>().ok())
-        .map(|v| v & 0x00FF_FFFF);
-    let row_density = extract_token(content, "row_density")
-        .and_then(|v| v.parse::<u8>().ok())
-        .filter(|&v| v <= 2)
-        .unwrap_or(def.row_density);
-    let font_scale_pct = extract_token(content, "font_scale_pct")
-        .and_then(|v| v.parse::<u8>().ok())
-        .filter(|&v| matches!(v, 95 | 100 | 110))
-        .unwrap_or(def.font_scale_pct);
-    let sample_interval_ms = extract_token(content, "sample_interval_ms")
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&v| matches!(v, 500 | 1000 | 2000))
-        .unwrap_or(def.sample_interval_ms);
-    let auto_check_update =
-        extract_token(content, "auto_check_update").map_or(def.auto_check_update, |v| v == "true");
-    let auto_update =
-        extract_token(content, "auto_update").map_or(def.auto_update, |v| v == "true");
-    let selected_net_adapter_luid =
-        extract_token(content, "selected_net_adapter_luid").and_then(|v| v.parse::<u64>().ok());
-    let cpu_use_utility =
-        extract_token(content, "cpu_use_utility").map_or(def.cpu_use_utility, |v| v == "true");
-    let leak_detection_enabled = extract_token(content, "leak_detection_enabled")
-        .map_or(def.leak_detection_enabled, |v| v == "true");
-    let leak_ignored_processes =
-        parse_string_array(content, "leak_ignored_processes").unwrap_or(def.leak_ignored_processes);
-    let hover_pause_sort =
-        extract_token(content, "hover_pause_sort").map_or(def.hover_pause_sort, |v| v == "true");
-    let proc_col_status =
-        extract_token(content, "proc_col_status").map_or(def.proc_col_status, |v| v == "true");
-    let proc_col_gpu =
-        extract_token(content, "proc_col_gpu").map_or(def.proc_col_gpu, |v| v == "true");
-    let proc_col_disk =
-        extract_token(content, "proc_col_disk").map_or(def.proc_col_disk, |v| v == "true");
-    let proc_col_net =
-        extract_token(content, "proc_col_net").map_or(def.proc_col_net, |v| v == "true");
-    let proc_col_threads =
-        extract_token(content, "proc_col_threads").map_or(def.proc_col_threads, |v| v == "true");
-    let proc_extra_cols = extract_token(content, "proc_extra_cols")
-        .and_then(|v| v.parse::<u32>().ok())
-        .map_or(def.proc_extra_cols, |v| v & EXTRA_COL_ALL_MASK);
-    let byte_unit = extract_token(content, "byte_unit").map_or(def.byte_unit, ByteUnit::parse);
-    let trim_on_tray_hide =
-        extract_token(content, "trim_on_tray_hide").map_or(def.trim_on_tray_hide, |v| v == "true");
-    let hardware_acceleration = extract_token(content, "hardware_acceleration")
-        .map_or(def.hardware_acceleration, |v| v == "true");
-
-    VeltSettings {
-        auto_clean_mem_threshold,
-        auto_clean_interval_mins,
-        mem_clean_targets,
-        floating_pill_enabled,
-        floating_pill_metrics,
-        floating_pill_locked,
-        floating_pill_pos: x.zip(y),
-        floating_pill_style,
-        floating_pill_opacity,
-        floating_pill_show_bars,
-        floating_pill_snap_edge,
-        floating_pill_auto_hide_fullscreen,
-        pill_click_through,
-        taskbar_display_enabled,
-        taskbar_display_metrics,
-        taskbar_display_side,
-        taskbar_display_auto_hide_fullscreen,
-        launch_at_startup,
-        close_behavior,
-        esc_closes_window,
-        memory_clean_hotkey,
-        always_on_top,
-        default_tab,
-        tray_icon_style,
-        theme_dark,
-        theme_follow_system,
-        accent_color,
-        custom_accent_hex,
-        row_density,
-        font_scale_pct,
-        sample_interval_ms,
-        auto_check_update,
-        auto_update,
-        selected_net_adapter_luid,
-        cpu_use_utility,
-        leak_detection_enabled,
-        leak_ignored_processes,
-        hover_pause_sort,
-        proc_col_status,
-        proc_col_gpu,
-        proc_col_disk,
-        proc_col_net,
-        proc_col_threads,
-        proc_extra_cols,
-        byte_unit,
-        trim_on_tray_hide,
-        hardware_acceleration,
+        if let Some(v) = extract_token(content, "taskbar_display_side")
+            .or_else(|| extract_token(content, "pill_taskbar_side"))
+        {
+            s.taskbar_display_side = TaskbarDockSide::parse(v);
+        }
+        s.taskbar_display_auto_hide_fullscreen = extract_bool(
+            content,
+            "taskbar_display_auto_hide_fullscreen",
+            s.taskbar_display_auto_hide_fullscreen,
+        );
+    } else {
+        if let Some(v) = extract_token(content, "pill_taskbar_side") {
+            s.taskbar_display_side = TaskbarDockSide::parse(v);
+        }
+        if extract_bool(content, "dock_to_taskbar", false) {
+            s.taskbar_display_enabled = s.floating_pill_enabled;
+            s.floating_pill_enabled = false;
+            s.taskbar_display_metrics = s.floating_pill_metrics;
+            s.taskbar_display_auto_hide_fullscreen = s.floating_pill_auto_hide_fullscreen;
+        } else {
+            s.taskbar_display_enabled = false;
+        }
     }
+    s.memory_clean_hotkey = extract_u64(content, "memory_clean_hotkey")
+        .and_then(|v| u32::try_from(v).ok())
+        .and_then(HotkeyConfig::decode);
+    if let Some(v) = extract_token(content, "close_behavior").and_then(CloseBehavior::from_token) {
+        s.close_behavior = v;
+    }
+    if let Some(v) = extract_token(content, "tray_icon_style") {
+        s.tray_icon_style = TrayIconStyle::parse(v);
+    }
+    s.custom_accent_hex = extract_u64(content, "custom_accent_hex")
+        .and_then(|v| u32::try_from(v).ok())
+        .map(|v| v & 0x00FF_FFFF);
+    if let Some(v) = extract_u64(content, "font_scale_pct")
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|&v| matches!(v, 95 | 100 | 110))
+    {
+        s.font_scale_pct = v;
+    }
+    if let Some(v) =
+        extract_u64(content, "sample_interval_ms").filter(|&v| matches!(v, 500 | 1000 | 2000))
+    {
+        s.sample_interval_ms = v;
+    }
+    s.selected_net_adapter_luid = extract_u64(content, "selected_net_adapter_luid");
+    if let Some(v) = parse_string_array(content, "leak_ignored_processes") {
+        s.leak_ignored_processes = v;
+    }
+    if let Some(v) = extract_u64(content, "proc_extra_cols").and_then(|v| u32::try_from(v).ok()) {
+        s.proc_extra_cols = v & EXTRA_COL_ALL_MASK;
+    }
+    if let Some(v) = extract_token(content, "byte_unit") {
+        s.byte_unit = ByteUnit::parse(v);
+    }
+    s
 }
 
 impl VeltSettings {

@@ -652,7 +652,7 @@ pub(super) fn query_process_handles(target_pid: u32) -> Result<Vec<ProcessHandle
                 }
             }
         }
-        items.sort_by(|a, b| {
+        items.sort_unstable_by(|a, b| {
             let a_is_file = a.kind == "File";
             let b_is_file = b.kind == "File";
             b_is_file

@@ -167,7 +167,7 @@ fn summarize_adapters(rows: &[MIB_IF_ROW2], default_index: Option<u32>) -> Vec<C
             }
         })
         .collect();
-    adapters.sort_by(|a, b| {
+    adapters.sort_unstable_by(|a, b| {
         b.is_hardware
             .cmp(&a.is_hardware)
             .then_with(|| a.name.cmp(&b.name))
