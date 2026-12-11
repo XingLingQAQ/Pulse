@@ -6460,6 +6460,35 @@ impl VeltUi {
         );
     }
 
+    #[inline(never)]
+    pub(crate) fn draw_outline_icon_btn(
+        &mut self,
+        rect: Rect,
+        glyph: crate::painter::UiGlyph,
+        label: &str,
+        active: bool,
+        danger: bool,
+        action: UiAction,
+    ) {
+        let allow_hover = !self.any_overlay_open();
+        widgets::draw_outline_btn(
+            &self.painter,
+            &self.theme,
+            self.hover_pos,
+            self.mouse_down,
+            &mut self.hit_regions,
+            rect,
+            Some(glyph),
+            label,
+            active,
+            danger,
+            action,
+            allow_hover,
+            1.0,
+            FontStyle::Small,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_outline_btn_inner(
         &mut self,
@@ -6479,6 +6508,7 @@ impl VeltUi {
             self.mouse_down,
             &mut self.hit_regions,
             rect,
+            None,
             label,
             active,
             danger,
@@ -9094,6 +9124,91 @@ mod tests {
                 .filter(|e| matches!(e, UserFlatEntry::Process { .. }))
                 .count();
             assert_eq!(proc_rows, 10);
+            Ok(())
+        })();
+        // SAFETY: all rendering has finished; this test owns hwnd.
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        result
+    }
+
+    #[test]
+    fn inspector_icon_buttons_affinity_and_sidebar_icons_render_without_overlap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        // SAFETY: STATIC is built in; the test owns this hidden window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("Velt inspector polish test"),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                820,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut collector = velt_core::SystemCollector::new()?;
+            let snap = collector.collect()?;
+            let target_pid = snap.processes[0].pid;
+            let mut state = AppState::new();
+            state.apply_snapshot(Arc::new(snap));
+            state.select_process(target_pid);
+
+            let mut ui = VeltUi::new(96)?;
+            ui.set_render_preference(RenderPreference::Software);
+            ui.resize(1280, 820, 96);
+            ui.drawer_open = true;
+            ui.drawer_progress = 1.0;
+            ui.selected_detail = Some(velt_core::ProcessDetail {
+                pid: target_pid,
+                exe_path: r"C:\test.exe".to_owned(),
+                command_line: String::new(),
+                affinity_mask: 0x00FF,
+                system_affinity_mask: 0xFFFF,
+                priority_class: velt_core::PriorityClass::Normal,
+                io_priority: Some(velt_core::IoPriority::Normal),
+                memory_priority: Some(5),
+            });
+            ui.paint(hwnd, &state);
+
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|h| matches!(h.action, UiAction::ToggleSuspendSelected))
+            );
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|h| matches!(h.action, UiAction::ToggleWatchProcessPid(_)))
+            );
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|h| matches!(h.action, UiAction::EndTreeSelected))
+            );
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|h| matches!(h.action, UiAction::SetEfficiencyModePid(_, _, _)))
+            );
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|h| matches!(h.action, UiAction::EmptyWorkingSetPid(_, _)))
+            );
+            assert!(
+                ui.hit_regions
+                    .iter()
+                    .any(|h| matches!(h.action, UiAction::AnalyzeWaitChain(_)))
+            );
             Ok(())
         })();
         // SAFETY: all rendering has finished; this test owns hwnd.

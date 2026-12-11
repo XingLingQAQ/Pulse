@@ -93,6 +93,8 @@ pub enum UiGlyph {
     Copy,
     ZoomIn,
     ZoomOut,
+    Scissors,
+    Activity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1994,18 +1996,19 @@ impl VectorCanvas<'_> {
             108, 142, 134,
         ];
         const OPS_SERVICES: &[u8] = &[
-            R, 100, 24, 24, 46, 46, 11, R, 100, 24, 90, 46, 46, 11, R, 100, 90, 90, 46, 46, 11, R,
-            100, 95, 19, 46, 46, 11,
+            L, 100, 36, 24, 36, 82, L, 100, 36, 118, 36, 136, L, 100, 22, 100, 50, 100, L, 100, 80,
+            24, 80, 40, L, 100, 80, 76, 80, 136, L, 100, 66, 58, 94, 58, L, 100, 124, 24, 124, 74,
+            L, 100, 124, 110, 124, 136, L, 100, 110, 92, 138, 92,
         ];
         const OPS_HUNTER: &[u8] = &[
-            C, 100, 80, 80, 112, C, 90, 80, 80, 62, F, 80, 80, 23, L, 100, 80, 80, 121, 39,
+            C, 100, 80, 80, 112, C, 90, 80, 80, 62, F, 80, 80, 16, L, 100, 88, 72, 116, 44,
         ];
         const OPS_MEMORY_CLEANER: &[u8] = &[
-            R, 100, 36, 36, 88, 88, 15, R, 85, 62, 62, 36, 36, 7, L, 90, 60, 14, 60, 34, L, 90, 60,
-            126, 60, 146, L, 90, 14, 60, 34, 60, L, 90, 126, 60, 146, 60, L, 90, 100, 14, 100, 34,
-            L, 90, 100, 126, 100, 146, L, 90, 14, 100, 34, 100, L, 90, 126, 100, 146, 100,
+            R, 100, 38, 38, 84, 84, 14, R, 90, 64, 64, 32, 32, 6, L, 90, 62, 16, 62, 36, L, 90, 98,
+            16, 98, 36, L, 90, 62, 124, 62, 144, L, 90, 98, 124, 98, 144, L, 90, 16, 62, 36, 62, L,
+            90, 16, 98, 36, 98, L, 90, 124, 62, 144, 62, L, 90, 124, 98, 144, 98,
         ];
-        const OPS_SETTINGS: &[u8] = &[C, 100, 80, 80, 80, C, 100, 80, 80, 36];
+        const OPS_SETTINGS: &[u8] = &[C, 100, 80, 80, 86, C, 100, 80, 80, 38];
 
         let ops = match icon {
             SidebarIcon::Processes => OPS_PROCESSES,
@@ -2045,11 +2048,11 @@ impl VectorCanvas<'_> {
                     let angle = i as f32 * std::f32::consts::FRAC_PI_4;
                     let (sin_a, cos_a) = angle.sin_cos();
                     self.draw_round_line(
-                        ox + (8.0 + cos_a * 4.2) * s,
-                        oy + (8.0 + sin_a * 4.2) * s,
-                        ox + (8.0 + cos_a * 6.0) * s,
-                        oy + (8.0 + sin_a * 6.0) * s,
-                        stroke * 1.15,
+                        ox + (8.0 + cos_a * 5.25) * s,
+                        oy + (8.0 + sin_a * 5.25) * s,
+                        ox + (8.0 + cos_a * 6.2) * s,
+                        oy + (8.0 + sin_a * 6.2) * s,
+                        stroke,
                         color,
                     );
                 }
@@ -2097,6 +2100,10 @@ impl VectorCanvas<'_> {
             C, 100, 72, 72, 88, L, 110, 105, 105, 138, 138, L, 95, 52, 72, 92, 72, L, 95, 72, 52,
             72, 92,
         ];
+        const OPS_SCISSORS: &[u8] = &[
+            C, 95, 42, 46, 36, C, 95, 42, 114, 36, L, 95, 56, 56, 134, 122, L, 95, 56, 104, 134, 38,
+        ];
+        const OPS_ACTIVITY: &[u8] = &[P, 100, 6, 18, 82, 46, 82, 64, 34, 92, 126, 112, 82, 142, 82];
 
         let ops = match glyph {
             UiGlyph::Eye => OPS_EYE,
@@ -2111,6 +2118,8 @@ impl VectorCanvas<'_> {
             UiGlyph::Copy => OPS_COPY,
             UiGlyph::ZoomIn => OPS_ZOOM_IN,
             UiGlyph::ZoomOut => OPS_ZOOM_OUT,
+            UiGlyph::Scissors => OPS_SCISSORS,
+            UiGlyph::Activity => OPS_ACTIVITY,
         };
         self.draw_icon_ops(rect, color, (1.35, 1.05), ops);
 

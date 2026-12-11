@@ -766,6 +766,7 @@ pub(crate) fn draw_outline_btn(
     mouse_down: bool,
     hit_regions: &mut Vec<HitRegion>,
     rect: Rect,
+    glyph: Option<crate::painter::UiGlyph>,
     label: &str,
     active: bool,
     danger: bool,
@@ -776,7 +777,7 @@ pub(crate) fn draw_outline_btn(
 ) {
     let hovered = allow_hover && rect.contains(hover_pos.0, hover_pos.1);
     let pressed = hovered && mouse_down;
-    if danger {
+    let fg = if danger {
         if pressed {
             painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.danger, 0.16 * alpha));
         } else if hovered {
@@ -795,13 +796,7 @@ pub(crate) fn draw_outline_btn(
             1.0,
             &fade_color(theme.danger, border_alpha * alpha),
         );
-        painter.draw_text(
-            label,
-            rect,
-            font,
-            TextAlign::Center,
-            &fade_color(theme.danger, alpha),
-        );
+        fade_color(theme.danger, alpha)
     } else {
         if pressed {
             painter.fill_rounded_rect(rect, 6.0, &fade_color(theme.selected, alpha));
@@ -823,20 +818,34 @@ pub(crate) fn draw_outline_btn(
                 alpha,
             ),
         );
+        fade_color(
+            if active || hovered {
+                theme.text_1
+            } else {
+                theme.text_2
+            },
+            alpha,
+        )
+    };
+    if let Some(g) = glyph {
+        let glyph_s = 12.0_f32;
+        let gap = 5.0_f32;
+        let text_w = painter.measure_text_width(label, font);
+        let content_w = (glyph_s + gap + text_w).min((rect.w - 8.0).max(glyph_s));
+        let start_x = (rect.x + (rect.w - content_w) * 0.5).round();
+        let glyph_y = (rect.y + (rect.h - glyph_s) * 0.5).round();
+        painter.draw_ui_glyph(g, Rect::new(start_x, glyph_y, glyph_s, glyph_s), fg);
+        let text_x = start_x + glyph_s + gap;
+        let text_avail = (rect.x + rect.w - text_x - 3.0).max(8.0);
         painter.draw_text(
             label,
-            rect,
+            Rect::new(text_x, rect.y, text_avail, rect.h),
             font,
-            TextAlign::Center,
-            &fade_color(
-                if active || hovered {
-                    theme.text_1
-                } else {
-                    theme.text_2
-                },
-                alpha,
-            ),
+            TextAlign::Left,
+            &fg,
         );
+    } else {
+        painter.draw_text(label, rect, font, TextAlign::Center, &fg);
     }
     push_hit(hit_regions, rect, action);
 }

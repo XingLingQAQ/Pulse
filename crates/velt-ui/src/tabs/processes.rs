@@ -2358,19 +2358,26 @@ impl VeltUi {
 
         let is_watched = state.is_process_watched(&row.exe_path, &row.name);
         let act_y = r.y + 78.0;
-        let q1 = Rect::new(px, act_y, 64.0, 28.0);
-        let q2 = Rect::new(px + 70.0, act_y, 76.0, 28.0);
-        let q_dir = Rect::new(px + 152.0, act_y, 30.0, 28.0);
-        let q3 = Rect::new(px + pw - 90.0, act_y, 90.0, 28.0);
-        self.draw_outline_btn(
+        let q1 = Rect::new(px, act_y, 68.0, 28.0);
+        let q2 = Rect::new(px + 74.0, act_y, 78.0, 28.0);
+        let q_dir = Rect::new(px + 158.0, act_y, 28.0, 28.0);
+        let q3_w = 96.0_f32.min((pw - 190.0).max(78.0));
+        let q3 = Rect::new(px + pw - q3_w, act_y, q3_w, 28.0);
+        self.draw_outline_icon_btn(
             q1,
+            if row.is_suspended {
+                UiGlyph::Play
+            } else {
+                UiGlyph::Pause
+            },
             if row.is_suspended { "恢复" } else { "挂起" },
             row.is_suspended,
             false,
             UiAction::ToggleSuspendSelected,
         );
-        self.draw_outline_btn(
+        self.draw_outline_icon_btn(
             q2,
+            UiGlyph::Eye,
             if is_watched { "追踪中" } else { "追踪" },
             is_watched,
             false,
@@ -2379,11 +2386,18 @@ impl VeltUi {
         widgets::draw_card_frame(&self.painter, q_dir, 6.0, t.surface, t.border_strong);
         self.painter.draw_ui_glyph(
             UiGlyph::Folder,
-            Rect::new(q_dir.x + 8.0, q_dir.y + 7.0, 14.0, 14.0),
+            Rect::new(q_dir.x + 7.0, q_dir.y + 7.0, 14.0, 14.0),
             t.text_2,
         );
         self.push_hit(q_dir, UiAction::OpenSelectedLocation);
-        self.draw_outline_btn(q3, "结束进程树", false, true, UiAction::EndTreeSelected);
+        self.draw_outline_icon_btn(
+            q3,
+            UiGlyph::Stop,
+            "结束进程树",
+            false,
+            true,
+            UiAction::EndTreeSelected,
+        );
 
         let tabs_y = (r.y + top_h).round() + 0.5;
         self.painter
@@ -2810,22 +2824,25 @@ impl VeltUi {
         let eco_r = Rect::new(r.x, y, quick_w, 26.0);
         let trim_r = Rect::new(r.x + quick_w + 6.0, y, quick_w, 26.0);
         let wait_r = Rect::new(r.x + (quick_w + 6.0) * 2.0, y, quick_w, 26.0);
-        self.draw_outline_btn(
+        self.draw_outline_icon_btn(
             eco_r,
+            UiGlyph::Leaf,
             "效率模式",
             row.is_efficiency_mode,
             false,
             UiAction::SetEfficiencyModePid(row.pid, row.create_time, !row.is_efficiency_mode),
         );
-        self.draw_outline_btn(
+        self.draw_outline_icon_btn(
             trim_r,
+            UiGlyph::Scissors,
             "修剪内存",
             false,
             false,
             UiAction::EmptyWorkingSetPid(row.pid, row.create_time),
         );
-        self.draw_outline_btn(
+        self.draw_outline_icon_btn(
             wait_r,
+            UiGlyph::Activity,
             "等待链",
             false,
             false,
@@ -3132,15 +3149,27 @@ impl VeltUi {
             }
             let cr = Rect::new(r.x + col as f32 * (cell_w + 5.0), cy, cell_w, 25.0);
             let on = (mask & (1usize << c)) != 0;
+            let (bg, border, fg) = if on {
+                (
+                    if t.mode == ThemeMode::Dark {
+                        t.selected
+                    } else {
+                        t.subtle
+                    },
+                    t.border_strong,
+                    t.text_1,
+                )
+            } else {
+                (t.surface, t.border, t.text_3)
+            };
+            widgets::draw_card_frame(&self.painter, cr, 5.0, bg, border);
+            let label = if c < 100 {
+                format_text(&mut label_buf, format_args!("CPU {c}"))
+            } else {
+                format_text(&mut label_buf, format_args!("C{c}"))
+            };
             self.painter
-                .fill_rounded_rect(cr, 5.0, &if on { t.ink } else { t.subtle });
-            self.painter.draw_text(
-                format_text(&mut label_buf, format_args!("C{c}")),
-                cr,
-                FontStyle::SmallMono,
-                TextAlign::Center,
-                &if on { t.ink_inv } else { t.text_3 },
-            );
+                .draw_text(label, cr, FontStyle::SmallMono, TextAlign::Center, &fg);
             self.push_hit(cr, UiAction::ToggleCoreAffinity(c));
         }
         drop(_clip);
