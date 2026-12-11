@@ -2122,19 +2122,21 @@ impl VectorCanvas<'_> {
             108, 142, 134,
         ];
         const OPS_SERVICES: &[u8] = &[
-            L, 100, 36, 24, 36, 82, L, 100, 36, 118, 36, 136, L, 100, 22, 100, 50, 100, L, 100, 80,
-            24, 80, 40, L, 100, 80, 76, 80, 136, L, 100, 66, 58, 94, 58, L, 100, 124, 24, 124, 74,
-            L, 100, 124, 110, 124, 136, L, 100, 110, 92, 138, 92,
+            R, 100, 24, 24, 46, 46, 11, R, 100, 24, 90, 46, 46, 11, R, 100, 90, 90, 46, 46, 11, R,
+            100, 95, 19, 46, 46, 11,
         ];
+        // Hollow thin-line radar (占用与端口): outer ring + inner ring + scan line + tiny center dot
         const OPS_HUNTER: &[u8] = &[
-            C, 100, 80, 80, 112, C, 90, 80, 80, 62, F, 80, 80, 16, L, 100, 88, 72, 116, 44,
+            C, 96, 80, 80, 116, C, 92, 80, 80, 66, L, 96, 80, 80, 120, 40, F, 80, 80, 14,
         ];
+        // Hollow thin-line chip (内存清理): outer hollow rounded square + inner hollow square + 4-side thin pins
         const OPS_MEMORY_CLEANER: &[u8] = &[
-            R, 100, 38, 38, 84, 84, 14, R, 90, 64, 64, 32, 32, 6, L, 90, 62, 16, 62, 36, L, 90, 98,
-            16, 98, 36, L, 90, 62, 124, 62, 144, L, 90, 98, 124, 98, 144, L, 90, 16, 62, 36, 62, L,
-            90, 16, 98, 36, 98, L, 90, 124, 62, 144, 62, L, 90, 124, 98, 144, 98,
+            R, 96, 36, 36, 88, 88, 15, R, 90, 60, 60, 40, 40, 6, L, 92, 60, 16, 60, 35, L, 92, 100,
+            16, 100, 35, L, 92, 60, 125, 60, 144, L, 92, 100, 125, 100, 144, L, 92, 16, 60, 35, 60,
+            L, 92, 16, 100, 35, 100, L, 92, 125, 60, 144, 60, L, 92, 125, 100, 144, 100,
         ];
-        const OPS_SETTINGS: &[u8] = &[C, 100, 80, 80, 86, C, 100, 80, 80, 38];
+        // Hollow thin-line gear center ring (设置); outer hollow gear contour drawn below
+        const OPS_SETTINGS: &[u8] = &[C, 96, 80, 80, 44];
 
         let ops = match icon {
             SidebarIcon::Processes => OPS_PROCESSES,
@@ -2146,13 +2148,17 @@ impl VectorCanvas<'_> {
             SidebarIcon::MemoryCleaner => OPS_MEMORY_CLEANER,
             SidebarIcon::Settings => OPS_SETTINGS,
         };
-        self.draw_icon_ops(rect, color, (1.4, 1.1), ops);
+        let stroke_cfg = match icon {
+            SidebarIcon::Hunter | SidebarIcon::MemoryCleaner | SidebarIcon::Settings => (1.28, 1.0),
+            _ => (1.4, 1.1),
+        };
+        self.draw_icon_ops(rect, color, stroke_cfg, ops);
 
         let side = rect.w.min(rect.h).max(1.0);
         let s = side / 16.0;
         let ox = rect.x + (rect.w - side) * 0.5;
         let oy = rect.y + (rect.h - side) * 0.5;
-        let stroke = (1.4 * s).max(1.1);
+        let stroke = (stroke_cfg.0 * s).max(stroke_cfg.1);
         match icon {
             SidebarIcon::Startup => {
                 self.draw_arc(
@@ -2170,18 +2176,27 @@ impl VectorCanvas<'_> {
                 );
             }
             SidebarIcon::Settings => {
+                // Continuous hollow 8-tooth gear outline with thin stroke and open interior
+                let mut pts = [(0.0_f32, 0.0_f32); 33];
+                let outer_r = 6.15_f32;
+                let valley_r = 4.65_f32;
+                let mut idx = 0usize;
                 for i in 0..8 {
-                    let angle = i as f32 * std::f32::consts::FRAC_PI_4;
-                    let (sin_a, cos_a) = angle.sin_cos();
-                    self.draw_round_line(
-                        ox + (8.0 + cos_a * 5.25) * s,
-                        oy + (8.0 + sin_a * 5.25) * s,
-                        ox + (8.0 + cos_a * 6.2) * s,
-                        oy + (8.0 + sin_a * 6.2) * s,
-                        stroke,
-                        color,
-                    );
+                    let base = i as f32 * std::f32::consts::FRAC_PI_4;
+                    let offsets = [
+                        (base - 0.25, valley_r),
+                        (base - 0.13, outer_r),
+                        (base + 0.13, outer_r),
+                        (base + 0.25, valley_r),
+                    ];
+                    for (ang, rad) in offsets {
+                        let (sa, ca) = ang.sin_cos();
+                        pts[idx] = (ox + (8.0 + ca * rad) * s, oy + (8.0 + sa * rad) * s);
+                        idx += 1;
+                    }
                 }
+                pts[32] = pts[0];
+                self.draw_round_polyline(&pts, stroke, color);
             }
             _ => {}
         }

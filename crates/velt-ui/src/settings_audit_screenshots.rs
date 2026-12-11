@@ -291,3 +291,86 @@ fn render_settings_audit_screenshots() -> Result<(), Box<dyn std::error::Error>>
     println!("Rendered 11 screenshots to {}", out_dir.display());
     Ok(())
 }
+
+#[test]
+#[ignore = "Manual offscreen Direct2D+WIC round3 audit screenshot generator"]
+fn render_round3_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: STA COM initialization paired with ComGuard drop on this test thread.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com = ComGuard(hr.is_ok());
+
+    // SAFETY: COM is initialized on this thread; CLSID_WICImagingFactory is a standard system class.
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+
+    let out_dir = output_dir().with_file_name("audit_round3");
+    std::fs::create_dir_all(&out_dir)?;
+
+    let state = build_realistic_state();
+    let mut ui = VeltUi::new(96)?;
+    ui.tab_fade = 1.0;
+    ui.floating_pill_enabled = true;
+    ui.rules = build_sample_rules();
+
+    // Compute a Unix timestamp whose local HH:MM:SS is exactly 01:50:42
+    let target_hms: i64 = 3600 + 50 * 60 + 42;
+    let base_day: i64 = 1_765_497_600; // 2026-12-12 00:00:00 UTC
+    let offset = velt_core::local_utc_offset_secs(base_day as u64);
+    let last_check_ts = (base_day + target_hms - offset) as u64;
+
+    ui.last_update_check = Some(last_check_ts);
+    ui.update_status = crate::UpdateStatus::Available {
+        latest_tag: "v0.2.9".to_owned(),
+        html_url: "https://github.com/XingLingQAQ/Velt/releases/tag/v0.2.9".to_owned(),
+        download_url: Some(
+            "https://github.com/XingLingQAQ/Velt/releases/download/v0.2.9/velt-v0.2.9-x64.exe"
+                .to_owned(),
+        ),
+        summary: "优化版本与更新中心及启动自动检测 · 还原轻盈空心侧边栏图标与任务栏胶囊样式"
+            .to_owned(),
+        asset_size_bytes: Some(5_033_164), // 4.8 MB
+        published_at: Some("2026-12-12T01:40:00Z".to_owned()),
+        prerelease: Some(false),
+        skipped: false,
+    };
+
+    // 01: 设置页 系统与配置 (scrolled to bottom so 版本与更新中心 card is in full view)
+    ui.active_tab = ActiveTab::Settings;
+    ui.settings_category = 5;
+    ui.update_popup_visible = false;
+    ui.list_scroll.reset();
+    // First frame computes scroll bounds, then scroll to bottom
+    render_frame_to_png(
+        &wic,
+        &mut ui,
+        &state,
+        &out_dir.join("01_update_center_available.png"),
+    )?;
+    let max_scroll = ui.list_scroll.max_scroll();
+    ui.list_scroll.offset = max_scroll;
+    ui.list_scroll.target = max_scroll;
+    render_frame_to_png(
+        &wic,
+        &mut ui,
+        &state,
+        &out_dir.join("01_update_center_available.png"),
+    )?;
+
+    // 02: 主窗口右下角展示「发现 Velt 新版本」弹窗
+    ui.active_tab = ActiveTab::Performance;
+    ui.update_popup_visible = true;
+    ui.list_scroll.reset();
+    render_frame_to_png(&wic, &mut ui, &state, &out_dir.join("02_update_popup.png"))?;
+
+    // 03: 完整展示左侧侧边栏（核验「服务」原样与「占用与端口」「内存清理」「设置」空心细线条）
+    ui.active_tab = ActiveTab::Performance;
+    ui.update_popup_visible = false;
+    ui.list_scroll.reset();
+    render_frame_to_png(&wic, &mut ui, &state, &out_dir.join("03_sidebar_icons.png"))?;
+
+    println!(
+        "Rendered 3 round3 audit screenshots to {}",
+        out_dir.display()
+    );
+    Ok(())
+}

@@ -333,7 +333,11 @@ fn sync_taskbar_rect(
     plan: Option<TaskbarDockLayout>,
     hide_fs: bool,
 ) {
-    let Some(th) = shared.borrow().taskbar_hwnd else {
+    let (th, vertical) = {
+        let st = shared.borrow();
+        (st.taskbar_hwnd, st.taskbar_vertical)
+    };
+    let Some(th) = th else {
         return;
     };
     match plan {
@@ -341,8 +345,15 @@ fn sync_taskbar_rect(
         | Some(TaskbarDockLayout::Split {
             left: (x, y, w, h), ..
         }) => {
+            let dpi = velt_win32::query_taskbar_dpi().max(96);
+            let scale = dpi as f32 / 96.0;
+            let radius = if vertical {
+                (10.0 * scale).round() as i32
+            } else {
+                h / 2
+            };
             sync_pill_exact_rect(th, x, y, w, h, true);
-            apply_pill_region(th, w, h, 0);
+            apply_pill_region(th, w, h, radius);
             set_pill_visible(th, !hide_fs);
             if !hide_fs {
                 invalidate(th);
@@ -1537,7 +1548,12 @@ impl VeltApp {
             role: PillRole::Taskbar,
         };
         let th = create_pill_window(w, h, None, 100, handler).ok()?;
-        apply_pill_region(th, w, h, 0);
+        let radius = if tb_cfg.vertical {
+            (10.0 * scale).round() as i32
+        } else {
+            h / 2
+        };
+        apply_pill_region(th, w, h, radius);
         self.pill_shared.borrow_mut().taskbar_hwnd = Some(th);
         sync_taskbar_display_layout(&self.pill_shared);
         Some(th)

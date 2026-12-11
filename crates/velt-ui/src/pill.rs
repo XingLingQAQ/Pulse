@@ -201,6 +201,31 @@ pub fn taskbar_dimensions(
         return (54.0, h.max(48.0));
     }
 
+    if cfg.layout_mode == TaskbarLayoutMode::CompactSingle {
+        let show_gpu = cfg.metrics.has(METRIC_GPU) && has_gpu_sample;
+        let show_disk = cfg.metrics.has(METRIC_DISK) && has_disk_sample;
+        let mut w = 22.0;
+        let mut segs = 0;
+        for (on, seg_w) in [
+            (cfg.metrics.has(METRIC_CPU), 58.0),
+            (cfg.metrics.has(METRIC_MEM), 58.0),
+            (cfg.metrics.has(METRIC_NET), 96.0),
+            (show_gpu, 56.0),
+            (show_disk, 56.0),
+        ] {
+            if on {
+                w += seg_w;
+                segs += 1;
+            }
+        }
+        if segs == 0 {
+            w = 56.0;
+        } else {
+            w += (segs - 1) as f32 * 8.0;
+        }
+        return (w, 30.0);
+    }
+
     let (cols, count) = taskbar_columns(cfg.metrics, has_gpu_sample, has_disk_sample);
     if count == 0 {
         return (48.0, TASKBAR_BAND_H);
@@ -1150,67 +1175,75 @@ impl FloatingPillView {
         self.painter.end();
     }
 
-    /// Renders a borderless dual-row taskbar strip adapted to the Windows taskbar light/dark theme.
+    /// Renders a rounded taskbar capsule adapted to the Windows taskbar light/dark theme.
     pub fn paint_taskbar(&mut self, hwnd: HWND, cfg: &TaskbarDisplayConfig, metrics: PillMetrics) {
         let (_disp_cpu, _disp_mem, cpu, mem) =
             self.smooth_metrics(metrics.cpu_pct, metrics.mem_pct);
-        let (bg, hover_bg, text_primary, text_secondary, theme_ref) = if cfg.dark_taskbar {
-            (
-                D2D1_COLOR_F {
-                    r: 0.11,
-                    g: 0.11,
-                    b: 0.11,
-                    a: 1.0,
-                },
-                D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.08,
-                },
-                D2D1_COLOR_F {
-                    r: 0.95,
-                    g: 0.95,
-                    b: 0.95,
-                    a: 1.0,
-                },
-                D2D1_COLOR_F {
-                    r: 0.72,
-                    g: 0.72,
-                    b: 0.72,
-                    a: 1.0,
-                },
-                Theme::dark(),
-            )
+        let theme_ref = if cfg.dark_taskbar {
+            Theme::dark()
         } else {
-            (
-                D2D1_COLOR_F {
-                    r: 0.953,
-                    g: 0.953,
-                    b: 0.953,
-                    a: 1.0,
-                },
-                D2D1_COLOR_F {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.06,
-                },
-                D2D1_COLOR_F {
-                    r: 0.10,
-                    g: 0.10,
-                    b: 0.10,
-                    a: 1.0,
-                },
-                D2D1_COLOR_F {
-                    r: 0.34,
-                    g: 0.34,
-                    b: 0.34,
-                    a: 1.0,
-                },
-                Theme::light(),
-            )
+            Theme::light()
         };
+        let (bg, capsule_bg, hover_bg, border_col, text_primary, text_secondary) =
+            if cfg.dark_taskbar {
+                (
+                    D2D1_COLOR_F {
+                        r: 0.11,
+                        g: 0.11,
+                        b: 0.11,
+                        a: 1.0,
+                    },
+                    theme_ref.panel,
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.06,
+                    },
+                    theme_ref.border_strong,
+                    D2D1_COLOR_F {
+                        r: 0.95,
+                        g: 0.95,
+                        b: 0.95,
+                        a: 1.0,
+                    },
+                    D2D1_COLOR_F {
+                        r: 0.72,
+                        g: 0.72,
+                        b: 0.72,
+                        a: 1.0,
+                    },
+                )
+            } else {
+                (
+                    D2D1_COLOR_F {
+                        r: 0.953,
+                        g: 0.953,
+                        b: 0.953,
+                        a: 1.0,
+                    },
+                    theme_ref.panel,
+                    D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.04,
+                    },
+                    theme_ref.border_strong,
+                    D2D1_COLOR_F {
+                        r: 0.10,
+                        g: 0.10,
+                        b: 0.10,
+                        a: 1.0,
+                    },
+                    D2D1_COLOR_F {
+                        r: 0.40,
+                        g: 0.40,
+                        b: 0.40,
+                        a: 1.0,
+                    },
+                )
+            };
 
         if self.painter.begin(hwnd, bg).is_err() {
             return;
@@ -1221,13 +1254,19 @@ impl FloatingPillView {
         self.height = h;
         self.clean_btn_rect = None;
 
+        // Rounded capsule background + crisp refined border
+        let capsule = Rect::new(0.5, 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0));
+        let radius = if cfg.vertical {
+            10.0
+        } else {
+            (capsule.h * 0.5).min(18.0)
+        };
+        self.painter.fill_rounded_rect(capsule, radius, &capsule_bg);
         if self.hover.is_some() {
-            self.painter.fill_rounded_rect(
-                Rect::new(1.0, 2.0, (w - 2.0).max(0.0), (h - 4.0).max(0.0)),
-                4.0,
-                &hover_bg,
-            );
+            self.painter.fill_rounded_rect(capsule, radius, &hover_bg);
         }
+        self.painter
+            .stroke_rounded_rect(capsule, radius, 1.0, &border_col);
 
         if w + 0.5 < ideal.0 || h + 0.5 < ideal.1 {
             self.paint_constrained(
@@ -1239,6 +1278,96 @@ impl FloatingPillView {
                 mem,
                 text_primary,
             );
+            self.painter.end();
+            return;
+        }
+
+        if !cfg.vertical && cfg.layout_mode == TaskbarLayoutMode::CompactSingle {
+            let show_gpu = cfg.metrics.has(METRIC_GPU) && metrics.gpu_pct.is_some();
+            let show_disk = cfg.metrics.has(METRIC_DISK) && metrics.disk_pct.is_some();
+            let mut x = 11.0_f32;
+            let mut drawn = 0usize;
+            let div_col = theme_ref.border;
+            let draw_div = |painter: &crate::painter::Painter, cx: &mut f32, count: usize| {
+                if count > 0 {
+                    painter.draw_line(*cx + 3.5, 8.0, *cx + 3.5, (h - 8.0).max(9.0), 1.0, &div_col);
+                    *cx += 8.0;
+                }
+            };
+            for (bit, enabled, seg_w) in [
+                (METRIC_CPU, cfg.metrics.has(METRIC_CPU), 58.0_f32),
+                (METRIC_MEM, cfg.metrics.has(METRIC_MEM), 58.0_f32),
+                (METRIC_NET, cfg.metrics.has(METRIC_NET), 96.0_f32),
+                (METRIC_GPU, show_gpu, 56.0_f32),
+                (METRIC_DISK, show_disk, 56.0_f32),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                draw_div(&self.painter, &mut x, drawn);
+                if bit == METRIC_NET {
+                    let row_h = ((h - 4.0) * 0.5).max(11.0);
+                    let top_y = (h - row_h * 2.0) * 0.5;
+                    let up = crate::format_text(
+                        &mut self.text_buf,
+                        format_args!("↑{}", PillRate(metrics.tx_bps, cfg.byte_unit)),
+                    );
+                    self.painter.draw_text(
+                        up,
+                        Rect::new(x, top_y, seg_w, row_h),
+                        FontStyle::SmallMono,
+                        TextAlign::Center,
+                        &text_secondary,
+                    );
+                    let dn = crate::format_text(
+                        &mut self.text_buf,
+                        format_args!("↓{}", PillRate(metrics.rx_bps, cfg.byte_unit)),
+                    );
+                    self.painter.draw_text(
+                        dn,
+                        Rect::new(x, top_y + row_h, seg_w, row_h),
+                        FontStyle::SmallMono,
+                        TextAlign::Center,
+                        &text_primary,
+                    );
+                } else if let Some((label, val, pct)) =
+                    scalar_metric_value(bit, cpu, mem, metrics.gpu_pct, metrics.disk_pct)
+                {
+                    let dot_col = status_dot_color(&theme_ref, pct, pct);
+                    let val_col = crate::components::widgets::threshold_metric_color(
+                        &theme_ref,
+                        pct,
+                        text_primary,
+                    );
+                    self.painter.fill_circle(x + 3.0, h * 0.5, 2.4, &dot_col);
+                    self.painter.draw_text(
+                        label,
+                        Rect::new(x + 8.0, 0.0, 22.0, h),
+                        FontStyle::Small,
+                        TextAlign::Left,
+                        &text_secondary,
+                    );
+                    let txt = fmt_pill_pct(&mut self.text_buf, "", val, true);
+                    self.painter.draw_text(
+                        txt,
+                        Rect::new(x + 28.0, 0.0, seg_w - 28.0, h),
+                        FontStyle::SmallMono,
+                        TextAlign::Right,
+                        &val_col,
+                    );
+                }
+                x += seg_w;
+                drawn += 1;
+            }
+            if drawn == 0 {
+                self.painter.draw_text(
+                    "Velt",
+                    Rect::new(0.0, 0.0, w, h),
+                    FontStyle::Small,
+                    TextAlign::Center,
+                    &text_secondary,
+                );
+            }
             self.painter.end();
             return;
         }
