@@ -374,3 +374,290 @@ fn render_round3_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+
+fn save_wic_bitmap_png(
+    wic: &IWICImagingFactory,
+    wic_bmp: &windows::Win32::Graphics::Imaging::IWICBitmap,
+    width_px: u32,
+    height_px: u32,
+    path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut wide_path: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: WIC stream, encoder, frame, and bitmap are created on this STA thread and committed in order.
+    unsafe {
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromFilename(PCWSTR(wide_path.as_mut_ptr()), GENERIC_WRITE_ACCESS)?;
+        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.expect("WIC PNG encoder frame");
+        frame.Initialize(None)?;
+        frame.SetSize(width_px, height_px)?;
+        let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+        frame.SetPixelFormat(&mut fmt)?;
+        frame.WriteSource(wic_bmp, std::ptr::null())?;
+        frame.Commit()?;
+        encoder.Commit()?;
+    }
+    Ok(())
+}
+
+fn render_taskbar_sheet_png(
+    wic: &IWICImagingFactory,
+    dark: bool,
+    theme: crate::theme::Theme,
+    configs: &[crate::pill::TaskbarDisplayConfig],
+    metrics: crate::pill::PillMetrics,
+    path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::painter::{Painter, Rect};
+    use crate::pill::{draw_taskbar_capsule_widget, taskbar_dimensions};
+    use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+
+    let dpi: u32 = 192; // 2x HiDPI for crisp pixel-level inspection
+    let scale = dpi as f32 / 96.0;
+    let pad_x = 24.0_f32;
+    let pad_y = 18.0_f32;
+    let row_gap = 14.0_f32;
+
+    let mut max_w = 0.0_f32;
+    let mut total_h = pad_y * 2.0;
+    for (idx, cfg) in configs.iter().enumerate() {
+        let (w, h) = taskbar_dimensions(cfg, metrics.gpu_pct.is_some(), metrics.disk_pct.is_some());
+        max_w = max_w.max(w);
+        total_h += h;
+        if idx > 0 {
+            total_h += row_gap;
+        }
+    }
+    let dip_w = (max_w + pad_x * 2.0).ceil();
+    let dip_h = total_h.ceil();
+    let px_w = (dip_w * scale).round() as u32;
+    let px_h = (dip_h * scale).round() as u32;
+
+    let mut painter = Painter::new(dpi, 100)?;
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: dpi as f32,
+        dpiY: dpi as f32,
+        ..Default::default()
+    };
+    // SAFETY: WIC factory and D2D factory are initialized on this STA thread.
+    let (wic_bmp, rt) = unsafe {
+        let wic_bmp = wic.CreateBitmap(
+            px_w,
+            px_h,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad,
+        )?;
+        let rt = painter
+            .d2d_factory()
+            .CreateWicBitmapRenderTarget(&wic_bmp, &props)?;
+        (wic_bmp, rt)
+    };
+
+    let bg = if dark {
+        D2D1_COLOR_F {
+            r: 0.11,
+            g: 0.11,
+            b: 0.12,
+            a: 1.0,
+        }
+    } else {
+        D2D1_COLOR_F {
+            r: 0.945,
+            g: 0.953,
+            b: 0.965,
+            a: 1.0,
+        }
+    };
+    painter.begin_offscreen(rt, px_w, px_h, bg)?;
+    let mut text_buf = String::with_capacity(96);
+    let mut y = pad_y;
+    for cfg in configs {
+        let (w, h) = taskbar_dimensions(cfg, metrics.gpu_pct.is_some(), metrics.disk_pct.is_some());
+        draw_taskbar_capsule_widget(
+            &painter,
+            &theme,
+            Rect::new(pad_x, y, w, h),
+            cfg,
+            metrics,
+            metrics.cpu_pct,
+            metrics.mem_pct,
+            &mut text_buf,
+            false,
+        );
+        y += h + row_gap;
+    }
+    painter.end_offscreen()?;
+    save_wic_bitmap_png(wic, &wic_bmp, px_w, px_h, path)
+}
+
+#[test]
+#[ignore = "Manual offscreen Direct2D+WIC taskbar capsule & Lucide sidebar audit screenshots"]
+fn render_taskbar_and_sidebar_audit_screenshots() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::pill::{PillMetrics, TaskbarDisplayConfig};
+    use crate::theme::Theme;
+    use velt_core::{METRIC_ALL_MASK, MonitorMetrics, TaskbarLayoutMode};
+
+    // SAFETY: STA COM initialization paired with ComGuard drop on this test thread.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com = ComGuard(hr.is_ok());
+
+    // SAFETY: COM is initialized on this thread; CLSID_WICImagingFactory is a standard system class.
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+
+    let out_dir = output_dir().with_file_name("audit_taskbar");
+    std::fs::create_dir_all(&out_dir)?;
+
+    let metrics = PillMetrics {
+        cpu_pct: 8.0,
+        mem_pct: 61.0,
+        mem_used_bytes: 19_500_000_000,
+        rx_bps: 1_887_436, // 1.8M
+        tx_bps: 241_664,   // 236K
+        gpu_pct: Some(14.0),
+        npu_pct: None,
+        disk_pct: Some(5.0),
+        temp_celsius: Some(51),
+        cpu_spark: [8.0; 16],
+    };
+
+    // 01: Light default (CPU + MEM + NET) across CompactSingle, DualRow, SplitDual at 2x DPI
+    render_taskbar_sheet_png(
+        &wic,
+        false,
+        Theme::light(),
+        &[
+            TaskbarDisplayConfig {
+                metrics: MonitorMetrics::DEFAULT_TASKBAR,
+                layout_mode: TaskbarLayoutMode::CompactSingle,
+                dark_taskbar: false,
+                ..Default::default()
+            },
+            TaskbarDisplayConfig {
+                metrics: MonitorMetrics::DEFAULT_TASKBAR,
+                layout_mode: TaskbarLayoutMode::DualRow,
+                dark_taskbar: false,
+                ..Default::default()
+            },
+            TaskbarDisplayConfig {
+                metrics: MonitorMetrics::DEFAULT_TASKBAR,
+                layout_mode: TaskbarLayoutMode::SplitDual,
+                dark_taskbar: false,
+                ..Default::default()
+            },
+        ],
+        metrics,
+        &out_dir.join("01_taskbar_capsule_light.png"),
+    )?;
+
+    // 02: Light full metrics (CPU + MEM + NET + GPU + DISK + tray preview) at 2x DPI
+    render_taskbar_sheet_png(
+        &wic,
+        false,
+        Theme::light(),
+        &[
+            TaskbarDisplayConfig {
+                metrics: MonitorMetrics::from_bits(METRIC_ALL_MASK),
+                layout_mode: TaskbarLayoutMode::CompactSingle,
+                show_tray_preview: true,
+                dark_taskbar: false,
+                ..Default::default()
+            },
+            TaskbarDisplayConfig {
+                metrics: MonitorMetrics::from_bits(METRIC_ALL_MASK),
+                layout_mode: TaskbarLayoutMode::SplitDual,
+                show_tray_preview: true,
+                dark_taskbar: false,
+                ..Default::default()
+            },
+        ],
+        metrics,
+        &out_dir.join("02_taskbar_capsule_full.png"),
+    )?;
+
+    // 03: Dark theme (default + full metrics) at 2x DPI
+    render_taskbar_sheet_png(
+        &wic,
+        true,
+        Theme::dark(),
+        &[
+            TaskbarDisplayConfig {
+                metrics: MonitorMetrics::DEFAULT_TASKBAR,
+                layout_mode: TaskbarLayoutMode::CompactSingle,
+                dark_taskbar: true,
+                ..Default::default()
+            },
+            TaskbarDisplayConfig {
+                metrics: MonitorMetrics::from_bits(METRIC_ALL_MASK),
+                layout_mode: TaskbarLayoutMode::CompactSingle,
+                show_tray_preview: true,
+                dark_taskbar: true,
+                ..Default::default()
+            },
+        ],
+        metrics,
+        &out_dir.join("03_taskbar_capsule_dark.png"),
+    )?;
+
+    // 04: High-res 2x closeup of left sidebar showing VeltLogo + all 8 Lucide 24x24 icons (incl. bottom Settings)
+    {
+        let dpi: u32 = 192;
+        let px_w: u32 = 460; // 230 DIP at 2x
+        let px_h: u32 = 1040; // 520 DIP at 2x (includes bottom Settings button)
+        let state = build_realistic_state();
+        let mut ui = VeltUi::new(dpi)?;
+        ui.tab_fade = 1.0;
+        ui.active_tab = ActiveTab::Performance;
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi as f32,
+            dpiY: dpi as f32,
+            ..Default::default()
+        };
+        // SAFETY: WIC factory and D2D factory are initialized on this STA thread.
+        let (wic_bmp, rt) = unsafe {
+            let wic_bmp = wic.CreateBitmap(
+                px_w,
+                px_h,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )?;
+            let rt = ui
+                .painter
+                .d2d_factory()
+                .CreateWicBitmapRenderTarget(&wic_bmp, &props)?;
+            (wic_bmp, rt)
+        };
+        ui.paint_offscreen(rt, px_w / 2, px_h / 2, &state)?;
+        save_wic_bitmap_png(
+            &wic,
+            &wic_bmp,
+            px_w,
+            px_h,
+            &out_dir.join("04_sidebar_lucide.png"),
+        )?;
+    }
+
+    println!(
+        "Rendered 4 taskbar & sidebar audit screenshots to {}",
+        out_dir.display()
+    );
+    Ok(())
+}
