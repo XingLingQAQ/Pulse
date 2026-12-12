@@ -2176,114 +2176,129 @@ impl VectorCanvas<'_> {
             }
             SidebarIcon::Performance => {
                 // Lucide Activity: M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2
-                self.stroke_d2d_path(stroke, color, |sink| unsafe {
-                    sink.BeginFigure(pt(22.0, 12.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddLine(pt(19.52, 12.0));
-                    sink.AddArc(&arc_seg(17.59, 13.46, 2.0, false, false));
-                    sink.AddLine(pt(15.24, 21.82));
-                    sink.AddArc(&arc_seg(14.76, 21.82, 0.25, false, true));
-                    sink.AddLine(pt(9.24, 2.18));
-                    sink.AddArc(&arc_seg(8.76, 2.18, 0.25, false, false));
-                    sink.AddLine(pt(6.41, 10.54));
-                    sink.AddArc(&arc_seg(4.49, 12.0, 2.0, false, true));
-                    sink.AddLine(pt(2.0, 12.0));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                self.stroke_d2d_path(stroke, color, |sink| {
+                    // SAFETY: `sink` is a valid open `ID2D1GeometrySink` provided by `stroke_d2d_path`.
+                    unsafe {
+                        sink.BeginFigure(pt(22.0, 12.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(19.52, 12.0));
+                        sink.AddArc(&arc_seg(17.59, 13.46, 2.0, false, false));
+                        sink.AddLine(pt(15.24, 21.82));
+                        sink.AddArc(&arc_seg(14.76, 21.82, 0.25, false, true));
+                        sink.AddLine(pt(9.24, 2.18));
+                        sink.AddArc(&arc_seg(8.76, 2.18, 0.25, false, false));
+                        sink.AddLine(pt(6.41, 10.54));
+                        sink.AddArc(&arc_seg(4.49, 12.0, 2.0, false, true));
+                        sink.AddLine(pt(2.0, 12.0));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
                 });
             }
             SidebarIcon::Startup => {
                 // Lucide Power: M12 2v10 + M18.4 6.6a9 9 0 1 1-12.77.04
-                self.stroke_d2d_path(stroke, color, |sink| unsafe {
-                    sink.BeginFigure(pt(12.0, 2.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddLine(pt(12.0, 12.0));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                self.stroke_d2d_path(stroke, color, |sink| {
+                    // SAFETY: `sink` is a valid open `ID2D1GeometrySink` provided by `stroke_d2d_path`.
+                    unsafe {
+                        sink.BeginFigure(pt(12.0, 2.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(12.0, 12.0));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
 
-                    sink.BeginFigure(pt(18.4, 6.6), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddArc(&arc_seg(5.63, 6.64, 9.0, true, true));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        sink.BeginFigure(pt(18.4, 6.6), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&arc_seg(5.63, 6.64, 9.0, true, true));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
                 });
             }
             SidebarIcon::Users => {
                 // Lucide Users: circle(9,7,r=4) + shoulder + secondary user arcs
                 self.stroke_circle(ox + 9.0 * s, oy + 7.0 * s, 4.0 * s, stroke, &color);
-                self.stroke_d2d_path(stroke, color, |sink| unsafe {
-                    // M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2
-                    sink.BeginFigure(pt(16.0, 21.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddLine(pt(16.0, 19.0));
-                    sink.AddArc(&arc_seg(12.0, 15.0, 4.0, false, false));
-                    sink.AddLine(pt(6.0, 15.0));
-                    sink.AddArc(&arc_seg(2.0, 19.0, 4.0, false, false));
-                    sink.AddLine(pt(2.0, 21.0));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                self.stroke_d2d_path(stroke, color, |sink| {
+                    // SAFETY: `sink` is a valid open `ID2D1GeometrySink` provided by `stroke_d2d_path`.
+                    unsafe {
+                        // M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2
+                        sink.BeginFigure(pt(16.0, 21.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(16.0, 19.0));
+                        sink.AddArc(&arc_seg(12.0, 15.0, 4.0, false, false));
+                        sink.AddLine(pt(6.0, 15.0));
+                        sink.AddArc(&arc_seg(2.0, 19.0, 4.0, false, false));
+                        sink.AddLine(pt(2.0, 21.0));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
 
-                    // M16 3.13a4 4 0 0 1 0 7.75
-                    sink.BeginFigure(pt(16.0, 3.13), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddArc(&arc_seg(16.0, 10.88, 4.0, false, true));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        // M16 3.13a4 4 0 0 1 0 7.75
+                        sink.BeginFigure(pt(16.0, 3.13), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&arc_seg(16.0, 10.88, 4.0, false, true));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
 
-                    // M22 21v-2a4 4 0 0 0-3-3.87
-                    sink.BeginFigure(pt(22.0, 21.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddLine(pt(22.0, 19.0));
-                    sink.AddArc(&arc_seg(19.0, 15.13, 4.0, false, false));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        // M22 21v-2a4 4 0 0 0-3-3.87
+                        sink.BeginFigure(pt(22.0, 21.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(22.0, 19.0));
+                        sink.AddArc(&arc_seg(19.0, 15.13, 4.0, false, false));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
                 });
             }
             SidebarIcon::Services => {
                 // Lucide Sliders: 3 vertical sliders with horizontal knobs
-                self.stroke_d2d_path(stroke, color, |sink| unsafe {
-                    for (x0, y0, x1, y1) in [
-                        (4.0, 21.0, 4.0, 14.0),
-                        (4.0, 10.0, 4.0, 3.0),
-                        (2.0, 14.0, 6.0, 14.0),
-                        (12.0, 21.0, 12.0, 12.0),
-                        (12.0, 8.0, 12.0, 3.0),
-                        (10.0, 8.0, 14.0, 8.0),
-                        (20.0, 21.0, 20.0, 16.0),
-                        (20.0, 12.0, 20.0, 3.0),
-                        (18.0, 16.0, 22.0, 16.0),
-                    ] {
-                        sink.BeginFigure(pt(x0, y0), D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddLine(pt(x1, y1));
-                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                self.stroke_d2d_path(stroke, color, |sink| {
+                    // SAFETY: `sink` is a valid open `ID2D1GeometrySink` provided by `stroke_d2d_path`.
+                    unsafe {
+                        for (x0, y0, x1, y1) in [
+                            (4.0, 21.0, 4.0, 14.0),
+                            (4.0, 10.0, 4.0, 3.0),
+                            (2.0, 14.0, 6.0, 14.0),
+                            (12.0, 21.0, 12.0, 12.0),
+                            (12.0, 8.0, 12.0, 3.0),
+                            (10.0, 8.0, 14.0, 8.0),
+                            (20.0, 21.0, 20.0, 16.0),
+                            (20.0, 12.0, 20.0, 3.0),
+                            (18.0, 16.0, 22.0, 16.0),
+                        ] {
+                            sink.BeginFigure(pt(x0, y0), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddLine(pt(x1, y1));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        }
                     }
                 });
             }
             SidebarIcon::Hunter => {
                 // Lucide Radar: outer/inner open arcs + dots + center hollow circle + scan line
                 self.stroke_circle(ox + 12.0 * s, oy + 12.0 * s, 2.0 * s, stroke, &color);
-                self.stroke_d2d_path(stroke, color, |sink| unsafe {
-                    // M19.07 4.93A10 10 0 0 0 6.99 3.34
-                    sink.BeginFigure(pt(19.07, 4.93), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddArc(&arc_seg(6.99, 3.34, 10.0, false, false));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                self.stroke_d2d_path(stroke, color, |sink| {
+                    // SAFETY: `sink` is a valid open `ID2D1GeometrySink` provided by `stroke_d2d_path`.
+                    unsafe {
+                        // M19.07 4.93A10 10 0 0 0 6.99 3.34
+                        sink.BeginFigure(pt(19.07, 4.93), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&arc_seg(6.99, 3.34, 10.0, false, false));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
 
-                    // M2.29 9.62A10 10 0 1 0 21.31 8.35
-                    sink.BeginFigure(pt(2.29, 9.62), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddArc(&arc_seg(21.31, 8.35, 10.0, true, false));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        // M2.29 9.62A10 10 0 1 0 21.31 8.35
+                        sink.BeginFigure(pt(2.29, 9.62), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&arc_seg(21.31, 8.35, 10.0, true, false));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
 
-                    // M16.24 7.76A6 6 0 1 0 8.23 16.67
-                    sink.BeginFigure(pt(16.24, 7.76), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddArc(&arc_seg(8.23, 16.67, 6.0, true, false));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        // M16.24 7.76A6 6 0 1 0 8.23 16.67
+                        sink.BeginFigure(pt(16.24, 7.76), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&arc_seg(8.23, 16.67, 6.0, true, false));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
 
-                    // M17.99 11.66A6 6 0 0 1 15.77 16.67
-                    sink.BeginFigure(pt(17.99, 11.66), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddArc(&arc_seg(15.77, 16.67, 6.0, false, true));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        // M17.99 11.66A6 6 0 0 1 15.77 16.67
+                        sink.BeginFigure(pt(17.99, 11.66), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&arc_seg(15.77, 16.67, 6.0, false, true));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
 
-                    // m13.41 10.59 5.66-5.66
-                    sink.BeginFigure(pt(13.41, 10.59), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddLine(pt(19.07, 4.93));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        // m13.41 10.59 5.66-5.66
+                        sink.BeginFigure(pt(13.41, 10.59), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(19.07, 4.93));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
 
-                    // M4 6h.01 & M12 18h.01
-                    sink.BeginFigure(pt(4.0, 6.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddLine(pt(4.01, 6.0));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        // M4 6h.01 & M12 18h.01
+                        sink.BeginFigure(pt(4.0, 6.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(4.01, 6.0));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
 
-                    sink.BeginFigure(pt(12.0, 18.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddLine(pt(12.01, 18.0));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        sink.BeginFigure(pt(12.0, 18.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(12.01, 18.0));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
                 });
             }
             SidebarIcon::MemoryCleaner => {
@@ -2300,77 +2315,83 @@ impl VectorCanvas<'_> {
                     stroke,
                     &color,
                 );
-                self.stroke_d2d_path(stroke, color, |sink| unsafe {
-                    for (x0, y0, x1, y1) in [
-                        (9.0, 2.0, 9.0, 4.0),
-                        (15.0, 2.0, 15.0, 4.0),
-                        (9.0, 20.0, 9.0, 22.0),
-                        (15.0, 20.0, 15.0, 22.0),
-                        (2.0, 9.0, 4.0, 9.0),
-                        (2.0, 15.0, 4.0, 15.0),
-                        (20.0, 9.0, 22.0, 9.0),
-                        (20.0, 15.0, 22.0, 15.0),
-                    ] {
-                        sink.BeginFigure(pt(x0, y0), D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddLine(pt(x1, y1));
-                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                self.stroke_d2d_path(stroke, color, |sink| {
+                    // SAFETY: `sink` is a valid open `ID2D1GeometrySink` provided by `stroke_d2d_path`.
+                    unsafe {
+                        for (x0, y0, x1, y1) in [
+                            (9.0, 2.0, 9.0, 4.0),
+                            (15.0, 2.0, 15.0, 4.0),
+                            (9.0, 20.0, 9.0, 22.0),
+                            (15.0, 20.0, 15.0, 22.0),
+                            (2.0, 9.0, 4.0, 9.0),
+                            (2.0, 15.0, 4.0, 15.0),
+                            (20.0, 9.0, 22.0, 9.0),
+                            (20.0, 15.0, 22.0, 15.0),
+                        ] {
+                            sink.BeginFigure(pt(x0, y0), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddLine(pt(x1, y1));
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        }
                     }
                 });
             }
             SidebarIcon::Settings => {
                 // Lucide Settings: smooth 6-tooth hollow gear + center hollow circle(12,12,r=3)
                 self.stroke_circle(ox + 12.0 * s, oy + 12.0 * s, 3.0 * s, stroke, &color);
-                self.stroke_d2d_path(stroke, color, |sink| unsafe {
-                    sink.BeginFigure(pt(12.22, 2.00), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddLine(pt(11.78, 2.00));
-                    sink.AddArc(&arc_seg(9.78, 4.00, 2.0, false, false));
-                    sink.AddLine(pt(9.78, 4.18));
-                    sink.AddArc(&arc_seg(8.78, 5.91, 2.0, false, true));
-                    sink.AddLine(pt(8.35, 6.16));
-                    sink.AddArc(&arc_seg(6.35, 6.16, 2.0, false, true));
-                    sink.AddLine(pt(6.20, 6.08));
-                    sink.AddArc(&arc_seg(3.47, 6.81, 2.0, false, false));
-                    sink.AddLine(pt(3.25, 7.19));
-                    sink.AddArc(&arc_seg(3.98, 9.92, 2.0, false, false));
-                    sink.AddLine(pt(4.13, 10.02));
-                    sink.AddArc(&arc_seg(5.13, 11.74, 2.0, false, true));
-                    sink.AddLine(pt(5.13, 12.25));
-                    sink.AddArc(&arc_seg(4.13, 13.99, 2.0, false, true));
-                    sink.AddLine(pt(3.98, 14.08));
-                    sink.AddArc(&arc_seg(3.25, 16.81, 2.0, false, false));
-                    sink.AddLine(pt(3.47, 17.19));
-                    sink.AddArc(&arc_seg(6.20, 17.92, 2.0, false, false));
-                    sink.AddLine(pt(6.35, 17.84));
-                    sink.AddArc(&arc_seg(8.35, 17.84, 2.0, false, true));
-                    sink.AddLine(pt(8.78, 18.09));
-                    sink.AddArc(&arc_seg(9.78, 19.82, 2.0, false, true));
-                    sink.AddLine(pt(9.78, 20.00));
-                    sink.AddArc(&arc_seg(11.78, 22.00, 2.0, false, false));
-                    sink.AddLine(pt(12.22, 22.00));
-                    sink.AddArc(&arc_seg(14.22, 20.00, 2.0, false, false));
-                    sink.AddLine(pt(14.22, 19.82));
-                    sink.AddArc(&arc_seg(15.22, 18.09, 2.0, false, true));
-                    sink.AddLine(pt(15.65, 17.84));
-                    sink.AddArc(&arc_seg(17.65, 17.84, 2.0, false, true));
-                    sink.AddLine(pt(17.80, 17.92));
-                    sink.AddArc(&arc_seg(20.53, 17.19, 2.0, false, false));
-                    sink.AddLine(pt(20.75, 16.80));
-                    sink.AddArc(&arc_seg(20.02, 14.07, 2.0, false, false));
-                    sink.AddLine(pt(19.87, 13.99));
-                    sink.AddArc(&arc_seg(18.87, 12.25, 2.0, false, true));
-                    sink.AddLine(pt(18.87, 11.75));
-                    sink.AddArc(&arc_seg(19.87, 10.01, 2.0, false, true));
-                    sink.AddLine(pt(20.02, 9.92));
-                    sink.AddArc(&arc_seg(20.75, 7.19, 2.0, false, false));
-                    sink.AddLine(pt(20.53, 6.81));
-                    sink.AddArc(&arc_seg(17.80, 6.08, 2.0, false, false));
-                    sink.AddLine(pt(17.65, 6.16));
-                    sink.AddArc(&arc_seg(15.65, 6.16, 2.0, false, true));
-                    sink.AddLine(pt(15.22, 5.91));
-                    sink.AddArc(&arc_seg(14.22, 4.18, 2.0, false, true));
-                    sink.AddLine(pt(14.22, 4.00));
-                    sink.AddArc(&arc_seg(12.22, 2.00, 2.0, false, false));
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                self.stroke_d2d_path(stroke, color, |sink| {
+                    // SAFETY: `sink` is a valid open `ID2D1GeometrySink` provided by `stroke_d2d_path`.
+                    unsafe {
+                        sink.BeginFigure(pt(12.22, 2.00), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(11.78, 2.00));
+                        sink.AddArc(&arc_seg(9.78, 4.00, 2.0, false, false));
+                        sink.AddLine(pt(9.78, 4.18));
+                        sink.AddArc(&arc_seg(8.78, 5.91, 2.0, false, true));
+                        sink.AddLine(pt(8.35, 6.16));
+                        sink.AddArc(&arc_seg(6.35, 6.16, 2.0, false, true));
+                        sink.AddLine(pt(6.20, 6.08));
+                        sink.AddArc(&arc_seg(3.47, 6.81, 2.0, false, false));
+                        sink.AddLine(pt(3.25, 7.19));
+                        sink.AddArc(&arc_seg(3.98, 9.92, 2.0, false, false));
+                        sink.AddLine(pt(4.13, 10.02));
+                        sink.AddArc(&arc_seg(5.13, 11.74, 2.0, false, true));
+                        sink.AddLine(pt(5.13, 12.25));
+                        sink.AddArc(&arc_seg(4.13, 13.99, 2.0, false, true));
+                        sink.AddLine(pt(3.98, 14.08));
+                        sink.AddArc(&arc_seg(3.25, 16.81, 2.0, false, false));
+                        sink.AddLine(pt(3.47, 17.19));
+                        sink.AddArc(&arc_seg(6.20, 17.92, 2.0, false, false));
+                        sink.AddLine(pt(6.35, 17.84));
+                        sink.AddArc(&arc_seg(8.35, 17.84, 2.0, false, true));
+                        sink.AddLine(pt(8.78, 18.09));
+                        sink.AddArc(&arc_seg(9.78, 19.82, 2.0, false, true));
+                        sink.AddLine(pt(9.78, 20.00));
+                        sink.AddArc(&arc_seg(11.78, 22.00, 2.0, false, false));
+                        sink.AddLine(pt(12.22, 22.00));
+                        sink.AddArc(&arc_seg(14.22, 20.00, 2.0, false, false));
+                        sink.AddLine(pt(14.22, 19.82));
+                        sink.AddArc(&arc_seg(15.22, 18.09, 2.0, false, true));
+                        sink.AddLine(pt(15.65, 17.84));
+                        sink.AddArc(&arc_seg(17.65, 17.84, 2.0, false, true));
+                        sink.AddLine(pt(17.80, 17.92));
+                        sink.AddArc(&arc_seg(20.53, 17.19, 2.0, false, false));
+                        sink.AddLine(pt(20.75, 16.80));
+                        sink.AddArc(&arc_seg(20.02, 14.07, 2.0, false, false));
+                        sink.AddLine(pt(19.87, 13.99));
+                        sink.AddArc(&arc_seg(18.87, 12.25, 2.0, false, true));
+                        sink.AddLine(pt(18.87, 11.75));
+                        sink.AddArc(&arc_seg(19.87, 10.01, 2.0, false, true));
+                        sink.AddLine(pt(20.02, 9.92));
+                        sink.AddArc(&arc_seg(20.75, 7.19, 2.0, false, false));
+                        sink.AddLine(pt(20.53, 6.81));
+                        sink.AddArc(&arc_seg(17.80, 6.08, 2.0, false, false));
+                        sink.AddLine(pt(17.65, 6.16));
+                        sink.AddArc(&arc_seg(15.65, 6.16, 2.0, false, true));
+                        sink.AddLine(pt(15.22, 5.91));
+                        sink.AddArc(&arc_seg(14.22, 4.18, 2.0, false, true));
+                        sink.AddLine(pt(14.22, 4.00));
+                        sink.AddArc(&arc_seg(12.22, 2.00, 2.0, false, false));
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    }
                 });
             }
         }
